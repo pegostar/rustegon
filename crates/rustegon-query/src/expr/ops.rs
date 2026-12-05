@@ -356,6 +356,11 @@ pub fn arith(op: ArithOp, a: &Value, b: &Value) -> ArithResult {
         (ArithOp::Mul, V::Int64(x), V::Int64(y)) => x.checked_mul(*y).map(V::Int64),
         (ArithOp::Add, V::Float64(x), V::Float64(y)) => Some(V::Float64(x + y)),
         (ArithOp::Add, ..) => update_arith(a, b, false),
+        // `a + (-b)` is not IEEE subtraction for `int64` / `float64` operands: `-0.0 - 0`
+        // would be `0.0`, and `-int64::MIN` overflows. Decimals have no such case.
+        (ArithOp::Sub, V::Int64(_) | V::Float64(_), V::Int64(_) | V::Float64(_)) => {
+            Some(V::Float64(as_f64(a)? - as_f64(b)?))
+        }
         (ArithOp::Sub, ..) => update_arith(a, &negate(b)?, false),
         (ArithOp::Mul, ..) => update_arith(a, b, true),
         (ArithOp::Div, ..) => divide(a, b, false),

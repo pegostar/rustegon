@@ -11,7 +11,9 @@
 //!   tags = 'old'` and `ELEM MATCH (items, qty > 2)`; both spellings are accepted.
 //! - Parameters become constants (FR-QL-003); `INTERVAL '…'` literals become their length in ms.
 //! - Functions are resolved against the catalog (`RGN-1012` unknown, `RGN-1011` wrong arity or
-//!   lambda shape, unsupported-feature error for M7+ names).
+//!   lambda shape, unsupported-feature error for later-milestone names). In a grouped context
+//!   ([`ExprBinder::begin_group`]) aggregate calls are collected (query-language.md §7.1);
+//!   elsewhere they are `RGN-1011`.
 //! - `BETWEEN` becomes a range conjunction; constant-left comparisons are flipped so that the
 //!   multikey operand is on the left.
 //! - Statically known type errors (`IN` over a non-array constant, non-string `LIKE` pattern,
@@ -22,14 +24,16 @@ use std::sync::Arc;
 use rustegon_common::Error;
 use rustegon_doc::Value;
 
+use super::BoundAgg;
 use crate::{
     ast::{BinaryOp, Expr, IsTest, Literal, Path, Quantifier, Segment},
-    error::{type_error, unknown_function, unsupported},
+    error::{invalid, type_error, unknown_function, unsupported},
     expr::{
-        ArithOp, BExpr, CmpOp, CompiledRegex, ContainsMode, FuncClass, IsKind, Step,
+        AggFunc, ArithOp, BExpr, CmpOp, CompiledRegex, ContainsMode, Func, FuncClass, IsKind, Step,
         func::build_regex, func_date::parse_interval, lookup_function,
     },
     params::Params,
+    plan::rewrite::normalize,
 };
 
 /// An element context (module docs).
@@ -39,6 +43,14 @@ struct ElementCtx {
     slot: usize,
 }
 
+/// A row field read where only aggregates exist (query-language.md §7.1 "Implicit group").
+fn ungrouped(field: Option<&str>) -> Error {
+    type_error(format!(
+        "`{}` must be a GROUP BY key or inside an aggregate function",
+        field.unwrap_or("path")
+    ))
+}
+
 /// Binds expressions of one statement.
 #[derive(Debug)]
 pub struct ExprBinder<'p> {
@@ -46,6 +58,17 @@ pub struct ExprBinder<'p> {
     alias: Option<String>,
     vars: Vec<String>,
     element: Option<ElementCtx>,
+    /// `Some` in a grouped context (query-language.md §7.1): the aggregates called so far.
+    aggs: Option<Vec<BoundAgg>>,
+    /// Binding the argument of an aggregate (evaluated on the input rows of the group).
+    in_agg: bool,
+    /// In a grouped context that follows SQL (query-language.md §7.1, DEC-024, DEC-025): the
+    /// names of the group keys, the only fields of the group row; any other row field outside an
+    /// aggregate is an error. Empty for the implicit group of a query without `GROUP BY`.
+    group_keys: Option<Vec<String>>,
+    /// Binding the `SELECT` list of a query without grouping: the only place `counter(name)`
+    /// is valid (PD-321).
+    counters: bool,
 }
 
 impl<'p> ExprBinder<'p> {
@@ -57,6 +80,150 @@ impl<'p> ExprBinder<'p> {
             alias,
             vars: Vec::new(),
             element: None,
+            aggs: None,
+            in_agg: false,
+            group_keys: None,
+            counters: false,
+        }
+    }
+
+    /// Allows `counter(name)` (the `SELECT` list of an ungrouped query, PD-321) until called
+    /// again with `false`.
+    pub fn allow_counters(&mut self, on: bool) {
+        self.counters = on;
+    }
+
+    /// `counter(name)` (data-model §10, PD-321): the value of the current document's counter,
+    /// fetched for each projected row, so only the `SELECT` list of a query without grouping
+    /// may call it, and the name must be a constant.
+    fn counter(&mut self, args: &[Expr]) -> Result<BExpr, Error> {
+        if !self.counters || self.aggs.is_some() {
+            return Err(type_error(
+                "counter() is only valid in the SELECT list of a query without GROUP BY",
+            )
+            .with_detail("function", "counter"));
+        }
+        let name = match args {
+            [arg] => match self.bind(arg)? {
+                BExpr::Const(Some(Value::String(s))) if !s.is_empty() && s.len() <= 1024 => s,
+                _ => {
+                    return Err(type_error(
+                        "the argument of counter() is a counter name: a string literal or parameter of 1 to 1024 bytes",
+                    )
+                    .with_detail("function", "counter"));
+                }
+            },
+            _ => {
+                return Err(type_error(format!(
+                    "counter() takes 1 argument(s), got {}",
+                    args.len()
+                ))
+                .with_detail("function", "counter"));
+            }
+        };
+        Ok(BExpr::Call {
+            func: Func::Counter,
+            args: vec![BExpr::Const(Some(Value::String(name)))],
+        })
+    }
+
+    /// Enters a grouped context: until [`ExprBinder::end_group`], a call of an aggregate
+    /// function is collected and replaced by a reference to the group-row field that will hold
+    /// its result (`$agg<n>`), and every other path reads the group row.
+    ///
+    /// With `keys` (the output names of the group keys, none for the implicit group of a query
+    /// without `GROUP BY`), a row field that is not a key and not inside an aggregate is
+    /// `RGN-1011`, as in SQL.
+    pub fn begin_group(&mut self, keys: Option<Vec<String>>) {
+        self.aggs = Some(Vec::new());
+        self.group_keys = keys;
+    }
+
+    /// Leaves the grouped context and returns the aggregates collected in it.
+    pub fn end_group(&mut self) -> Vec<BoundAgg> {
+        self.group_keys = None;
+        self.aggs.take().unwrap_or_default()
+    }
+
+    /// An aggregate call in a grouped context (rules of query-language.md §7.1).
+    fn aggregate(&mut self, func: AggFunc, args: &[Expr]) -> Result<BExpr, Error> {
+        if !self.vars.is_empty() {
+            // The variable would not exist when the aggregate is computed, once per group.
+            return Err(type_error(format!(
+                "{}() cannot be used inside a lambda, quantifier or element predicate",
+                func.name()
+            )));
+        }
+        let arity = if func.has_param() { 2 } else { 1 };
+        let (Some(arg), true) = (args.first(), args.len() == arity) else {
+            return Err(type_error(format!(
+                "{}() takes {arity} argument(s), got {}",
+                func.name(),
+                args.len()
+            ))
+            .with_detail("function", func.name()));
+        };
+        let param = match args.get(1) {
+            Some(e) => Some(self.agg_param(func, e)?),
+            None => None,
+        };
+        let arg = match arg {
+            Expr::Star if func == AggFunc::Count => None,
+            e => {
+                self.in_agg = true;
+                let bound = self.bind(e);
+                self.in_agg = false;
+                Some(normalize(bound?))
+            }
+        };
+        let collected = self.aggs.get_or_insert_with(Vec::new);
+        // The same aggregate written twice (`HAVING sum(x) > 1 … SELECT sum(x)`) is computed
+        // once.
+        let known = collected
+            .iter()
+            .find(|a| a.func == func && a.arg == arg && a.param == param)
+            .map(|a| a.name.clone());
+        let name = known.unwrap_or_else(|| {
+            let name = format!("$agg{}", collected.len());
+            collected.push(BoundAgg {
+                name: name.clone(),
+                func,
+                arg,
+                param,
+            });
+            name
+        });
+        Ok(BExpr::Field(vec![Step::field(name)]))
+    }
+
+    /// The constant second argument of `percentile` / `top_k` (query-language.md §7.2):
+    /// `p` as a `float64` in [0, 1], `k` as an `int64` of at least 1. Anything but a constant
+    /// of the right type — an expression reading the row included — is `RGN-1011`; a value
+    /// outside the domain `RGN-1001`.
+    fn agg_param(&mut self, func: AggFunc, e: &Expr) -> Result<Value, Error> {
+        let constant = match normalize(self.bind(e)?) {
+            BExpr::Const(v) => v,
+            _ => None,
+        };
+        if func == AggFunc::TopK {
+            return match constant {
+                Some(Value::Int64(k)) if k >= 1 => Ok(Value::Int64(k)),
+                Some(Value::Int64(_)) => Err(invalid("k of top_k must be at least 1")),
+                _ => Err(type_error("k of top_k must be a constant integer")),
+            };
+        }
+        // Converted as `avg` converts (a decimal through its text).
+        #[allow(clippy::cast_precision_loss)]
+        let p = match constant {
+            Some(Value::Int64(i)) => i as f64,
+            Some(Value::Float64(f)) => f,
+            Some(Value::Decimal(d)) => d.to_string().parse().unwrap_or(f64::NAN),
+            _ => return Err(type_error("p of percentile must be a constant number")),
+        };
+        if (0.0..=1.0).contains(&p) {
+            Ok(Value::Float64(p))
+        } else {
+            Err(invalid("p of percentile must be between 0 and 1"))
         }
     }
 
@@ -257,17 +424,34 @@ impl<'p> ExprBinder<'p> {
             Some(Step::Field { name, index: None }) => Some(name.clone()),
             _ => None,
         };
-        if let Some(first) = &first {
-            if let Some(slot) = self.vars.iter().rposition(|v| v == first) {
-                return Ok(BExpr::Var {
-                    slot,
-                    name: first.clone(),
-                    steps: steps[1..].to_vec(),
-                });
+        if let Some(first) = &first
+            && let Some(slot) = self.vars.iter().rposition(|v| v == first)
+        {
+            return Ok(BExpr::Var {
+                slot,
+                name: first.clone(),
+                steps: steps[1..].to_vec(),
+            });
+        }
+        if let Some(keys) = &self.group_keys
+            && !self.in_agg
+            && self.element.is_none()
+        {
+            let field = |step: Option<&Step>| match step {
+                Some(Step::Field { name, .. }) => Some(name.clone()),
+                _ => None,
+            };
+            // The `FROM` alias names the group row: `alias.key` reads a key, the alias alone the
+            // whole row (which exists only when the group has keys).
+            let aliased = first.is_some() && self.alias == first;
+            let whole_row = aliased && steps.len() == 1 && !keys.is_empty();
+            let name = field(steps.get(usize::from(aliased)));
+            if !whole_row && !name.as_ref().is_some_and(|n| keys.contains(n)) {
+                return Err(ungrouped(name.or(first).as_deref()));
             }
-            if self.alias.as_deref() == Some(first.as_str()) {
-                return Ok(BExpr::Field(steps[1..].to_vec()));
-            }
+        }
+        if first.is_some() && self.alias == first {
+            return Ok(BExpr::Field(steps[1..].to_vec()));
         }
         if let Some(el) = &self.element {
             let rest = if steps.starts_with(&el.prefix) {
@@ -366,6 +550,33 @@ impl<'p> ExprBinder<'p> {
     }
 
     fn call(&mut self, name: &str, args: &[Expr]) -> Result<BExpr, Error> {
+        if let Some(agg) = AggFunc::lookup(name) {
+            if self.aggs.is_some() && !self.in_agg {
+                return self.aggregate(agg, args);
+            }
+            // `first` / `last` are the scalar array functions outside a grouped context and
+            // inside an aggregate's argument (PD-238); the other names have no scalar form.
+            if !agg.has_scalar_form() {
+                return Err(type_error(if self.in_agg {
+                    format!("{}() cannot be nested in an aggregate", agg.name())
+                } else {
+                    format!(
+                        "aggregate {}() is only valid with GROUP BY or in an AGG list",
+                        agg.name()
+                    )
+                })
+                .with_detail("function", agg.name()));
+            }
+        }
+        if crate::expr::catalog::WINDOW_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()) {
+            return Err(type_error(format!(
+                "{name}() is a window function: it is only valid as a COMPUTE item of WINDOW"
+            ))
+            .with_detail("function", name.to_ascii_lowercase()));
+        }
+        if name.eq_ignore_ascii_case("counter") {
+            return self.counter(args);
+        }
         let (func, min, max) = match lookup_function(name) {
             Some(FuncClass::Scalar(f, min, max)) => (f, min, max),
             Some(FuncClass::Deferred(feature, milestone)) => {

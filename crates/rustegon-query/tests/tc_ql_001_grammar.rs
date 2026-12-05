@@ -210,6 +210,7 @@ const PRODUCTIONS: &[&str] = &[
     "create_change_subscription",
     "alter_collection_set",
     "alter_collection_split",
+    "alter_collection_set_revisions",
     "alter_index",
     "index_name",
     "drop_index",
@@ -221,6 +222,15 @@ const PRODUCTIONS: &[&str] = &[
     "show_transactions",
     "kill_query",
     "kill_transaction",
+    // §6.1 document counters and revisions (data-model §10, §11)
+    "increment_counter",
+    "get_counters",
+    "get_counters_all",
+    "get_revisions",
+    "get_revision",
+    "revert",
+    "list_deleted_revisions",
+    "delete_counter",
     // §12 transactions
     "begin",
     "begin_isolation",

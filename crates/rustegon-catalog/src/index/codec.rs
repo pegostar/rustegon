@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Index descriptor format 1: a canonical `RDoc` with fixed fields (indexing.md §1,
+//! Index descriptor formats 1 and 2: a canonical `RDoc` with fixed fields (indexing.md §1,
 //! database-engine.md §2.5 "Index descriptors").
 //!
 //! ```text
@@ -13,6 +13,10 @@
 //!   origin: "manual"|"auto", version, include: [string], multikey: bool,
 //!   created_at: datetime }
 //! ```
+//! Format 2 (M8a, TTL indexes, indexing.md §5.4) is format 1 with `kind: "ttl"` and one more
+//! field `expire_after_secs: int64 (≥ 0)`. It is written only for a TTL index, so every other
+//! descriptor keeps its format-1 bytes; format 1 with `kind: "ttl"` or the new field, or format
+//! 2 without them, is corruption.
 //! Integers are `int64` (ids must fit in u32, `version ≥ 1`); `created_at` is a `datetime`.
 //! Decoding is strict, as for catalog format 1 (`crate::codec`): an unknown field, a wrong type
 //! or an unknown enum string is corruption, because a new field means index format 2
@@ -25,8 +29,10 @@ use super::{
 };
 use crate::error::{CatalogError, CatalogResult};
 
-/// Index descriptor format written by this crate (the `index_format` field).
-pub const INDEX_FORMAT: i64 = 1;
+/// Newest index descriptor format (the `index_format` field), written for TTL indexes.
+pub const INDEX_FORMAT: i64 = 2;
+/// Format 1, still written for every other kind (module docs).
+const INDEX_FORMAT_V1: i64 = 1;
 
 const F_FORMAT: &str = "index_format";
 const F_TYPE: &str = "type";
@@ -49,6 +55,9 @@ const F_VERSION: &str = "version";
 const F_INCLUDE: &str = "include";
 const F_MULTIKEY: &str = "multikey";
 const F_CREATED_AT: &str = "created_at";
+const F_EXPIRE_AFTER: &str = "expire_after_secs";
+const KIND_SECONDARY: &str = "secondary";
+const KIND_TTL: &str = "ttl";
 const TYPE_INDEX: &str = "index";
 
 const TOP_FIELDS: &[&str] = &[
@@ -72,10 +81,32 @@ const TOP_FIELDS: &[&str] = &[
     F_MULTIKEY,
     F_CREATED_AT,
 ];
+/// Format 2: format 1 plus the TTL field.
+const TOP_FIELDS_V2: &[&str] = &[
+    F_FORMAT,
+    F_TYPE,
+    F_ID,
+    F_DATABASE_ID,
+    F_COLLECTION_ID,
+    F_NAME,
+    F_KIND,
+    F_FIELDS,
+    F_UNIQUE,
+    F_SPARSE,
+    F_PARTIAL,
+    F_HIDDEN,
+    F_SCOPE,
+    F_STATE,
+    F_ORIGIN,
+    F_VERSION,
+    F_INCLUDE,
+    F_MULTIKEY,
+    F_CREATED_AT,
+    F_EXPIRE_AFTER,
+];
 const FIELD_FIELDS: &[&str] = &[F_PATH, F_ORDER];
 
 /// String forms of the enums; one table per enum keeps encode and decode in sync.
-const KINDS: [(IndexKind, &str); 1] = [(IndexKind::Secondary, "secondary")];
 const ORDERS: [(IndexOrder, &str); 2] = [(IndexOrder::Asc, "asc"), (IndexOrder::Desc, "desc")];
 const SCOPES: [(IndexScope, &str); 2] =
     [(IndexScope::Global, "global"), (IndexScope::Local, "local")];
@@ -115,14 +146,24 @@ fn s(v: &str) -> Value {
 pub fn encode_index_descriptor(d: &IndexDescriptor) -> CatalogResult<Vec<u8>> {
     let version = i64::try_from(d.version)
         .map_err(|_| CatalogError::InvalidArgument("index version above i64::MAX".into()))?;
+    let (format, kind, expire_after) = match d.kind {
+        IndexKind::Secondary => (INDEX_FORMAT_V1, KIND_SECONDARY, None),
+        IndexKind::Ttl { expire_after_secs } => (
+            INDEX_FORMAT,
+            KIND_TTL,
+            Some(i64::try_from(expire_after_secs).map_err(|_| {
+                CatalogError::InvalidArgument("TTL expire_after_secs above i64::MAX".into())
+            })?),
+        ),
+    };
     let mut doc = Document::new();
-    doc.insert(F_FORMAT, Value::Int64(INDEX_FORMAT));
+    doc.insert(F_FORMAT, Value::Int64(format));
     doc.insert(F_TYPE, s(TYPE_INDEX));
     doc.insert(F_ID, Value::Int64(i64::from(d.id)));
     doc.insert(F_DATABASE_ID, Value::Int64(i64::from(d.database_id)));
     doc.insert(F_COLLECTION_ID, Value::Int64(i64::from(d.collection_id)));
     doc.insert(F_NAME, s(&d.name));
-    doc.insert(F_KIND, s(to_str(&KINDS, d.kind)));
+    doc.insert(F_KIND, s(kind));
     let fields = d
         .fields
         .iter()
@@ -150,6 +191,9 @@ pub fn encode_index_descriptor(d: &IndexDescriptor) -> CatalogResult<Vec<u8>> {
     );
     doc.insert(F_MULTIKEY, Value::Bool(d.multikey));
     doc.insert(F_CREATED_AT, Value::DateTime(d.created_at_ms));
+    if let Some(secs) = expire_after {
+        doc.insert(F_EXPIRE_AFTER, Value::Int64(secs));
+    }
     Ok(rdoc::encode(&doc)?)
 }
 
@@ -211,21 +255,38 @@ impl<'a> Obj<'a> {
 /// Decodes an index descriptor written by [`encode_index_descriptor`].
 ///
 /// # Errors
-/// [`CatalogError::Corrupt`] for bytes that are not a valid index-format-1 descriptor
+/// [`CatalogError::Corrupt`] for bytes that are not a valid index-format-1 or -2 descriptor
 /// (including an unsupported `index_format`).
 pub fn decode_index_descriptor(bytes: &[u8]) -> CatalogResult<IndexDescriptor> {
     let doc = rdoc::decode(bytes)
         .map_err(|e| CatalogError::corrupt(format!("index descriptor RDoc: {e}")))?;
-    match doc.get(F_FORMAT) {
-        Some(Value::Int64(INDEX_FORMAT)) => {}
+    let v2 = match doc.get(F_FORMAT) {
+        Some(Value::Int64(INDEX_FORMAT_V1)) => false,
+        Some(Value::Int64(INDEX_FORMAT)) => true,
         Some(Value::Int64(v)) => {
             return Err(CatalogError::corrupt(format!(
                 "unsupported index_format {v}"
             )));
         }
         _ => return Err(CatalogError::corrupt("missing index_format")),
-    }
-    let o = Obj::new(&doc, TOP_FIELDS, "index descriptor")?;
+    };
+    let allowed = if v2 { TOP_FIELDS_V2 } else { TOP_FIELDS };
+    let o = Obj::new(&doc, allowed, "index descriptor")?;
+    let kind = match (v2, o.string(F_KIND)?) {
+        (false, KIND_SECONDARY) => IndexKind::Secondary,
+        (true, KIND_TTL) => match o.req(F_EXPIRE_AFTER)? {
+            Value::Int64(secs) => IndexKind::Ttl {
+                expire_after_secs: u64::try_from(*secs)
+                    .map_err(|_| o.wrong(F_EXPIRE_AFTER, "≥ 0"))?,
+            },
+            _ => return Err(o.wrong(F_EXPIRE_AFTER, "an int64")),
+        },
+        (_, k) => {
+            return Err(CatalogError::corrupt(format!(
+                "index kind: unexpected value {k:?} for its index_format"
+            )));
+        }
+    };
     if o.string(F_TYPE)? != TYPE_INDEX {
         return Err(CatalogError::corrupt(
             "index descriptor: type is not \"index\"",
@@ -274,7 +335,7 @@ pub fn decode_index_descriptor(bytes: &[u8]) -> CatalogResult<IndexDescriptor> {
         database_id: o.id(F_DATABASE_ID)?,
         collection_id: o.id(F_COLLECTION_ID)?,
         name: o.string(F_NAME)?.to_owned(),
-        kind: from_str(&KINDS, F_KIND, o.string(F_KIND)?)?,
+        kind,
         fields,
         unique: o.boolean(F_UNIQUE)?,
         sparse: o.boolean(F_SPARSE)?,
@@ -356,6 +417,15 @@ mod tests {
                 d.insert(F_FORMAT, Value::Int64(2));
             }),
             Box::new(|d| {
+                d.insert(F_FORMAT, Value::Int64(3));
+            }),
+            Box::new(|d| {
+                d.insert(F_KIND, s("ttl"));
+            }),
+            Box::new(|d| {
+                d.insert(F_EXPIRE_AFTER, Value::Int64(5));
+            }),
+            Box::new(|d| {
                 d.insert(F_STATE, s("building"));
             }),
             Box::new(|d| {
@@ -379,5 +449,40 @@ mod tests {
             assert!(matches!(err, CatalogError::Corrupt(_)), "{err}");
         }
         assert!(decode_index_descriptor(b"junk").is_err());
+    }
+
+    #[test]
+    fn ttl_kind_is_format_2_and_strict() {
+        let mut d = sample();
+        d.kind = IndexKind::Ttl {
+            expire_after_secs: 3600,
+        };
+        let bytes = encode_index_descriptor(&d).unwrap();
+        let doc = rdoc::decode(&bytes).unwrap();
+        assert_eq!(doc.get(F_FORMAT), Some(&Value::Int64(2)));
+        assert_eq!(decode_index_descriptor(&bytes).unwrap(), d);
+        // A secondary index keeps its format-1 bytes.
+        let plain = rdoc::decode(&encode_index_descriptor(&sample()).unwrap()).unwrap();
+        assert_eq!(plain.get(F_FORMAT), Some(&Value::Int64(1)));
+        let bad: Vec<Box<dyn Fn(&mut Document)>> = vec![
+            Box::new(|d| {
+                d.remove(F_EXPIRE_AFTER);
+            }),
+            Box::new(|d| {
+                d.insert(F_EXPIRE_AFTER, Value::Int64(-1));
+            }),
+            Box::new(|d| {
+                d.insert(F_KIND, s("secondary"));
+            }),
+            Box::new(|d| {
+                d.insert(F_FORMAT, Value::Int64(1));
+            }),
+        ];
+        for f in &bad {
+            let mut m = doc.clone();
+            f(&mut m);
+            let err = decode_index_descriptor(&rdoc::encode(&m).unwrap()).unwrap_err();
+            assert!(matches!(err, CatalogError::Corrupt(_)), "{err}");
+        }
     }
 }

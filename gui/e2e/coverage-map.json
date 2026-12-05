@@ -71,13 +71,20 @@
       "DELETE /api/v1/databases/{db}/collections/{coll}",
       "GET /api/v1/databases/{db}/collections/{coll}/validator",
       "PUT /api/v1/databases/{db}/collections/{coll}/validator",
-      "DELETE /api/v1/databases/{db}/collections/{coll}/validator"
+      "DELETE /api/v1/databases/{db}/collections/{coll}/validator",
+      "GET /api/v1/databases/{db}/collections/{coll}/deleted-revisions",
+      "POST /api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}/revert"
     ],
     "/db/:db/c/:coll/new": ["POST /api/v1/databases/{db}/collections/{coll}/documents"],
     "/db/:db/c/:coll/doc/:id": [
       "GET /api/v1/databases/{db}/collections/{coll}/documents/{id}",
       "PUT /api/v1/databases/{db}/collections/{coll}/documents/{id}",
-      "DELETE /api/v1/databases/{db}/collections/{coll}/documents/{id}"
+      "DELETE /api/v1/databases/{db}/collections/{coll}/documents/{id}",
+      "GET /api/v1/databases/{db}/collections/{coll}/documents/{id}/counters",
+      "POST /api/v1/databases/{db}/collections/{coll}/documents/{id}/counters",
+      "GET /api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions",
+      "GET /api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}",
+      "POST /api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}/revert"
     ],
     "/query": [
       "GET /api/v1/databases",
@@ -95,6 +102,16 @@
       "GET /api/v1/databases/{db}/collections/{coll}/indexes/{name}",
       "DELETE /api/v1/databases/{db}/collections/{coll}/indexes/{name}",
       "GET /api/v1/databases/{db}/collections/{coll}/indexes/{name}/progress"
+    ],
+    "/changes": [
+      "GET /api/v1/databases",
+      "GET /api/v1/databases/{db}/collections",
+      "GET /api/v1/ws"
+    ],
+    "/changes/subscriptions": [
+      "GET /api/v1/subscriptions",
+      "POST /api/v1/subscriptions",
+      "DELETE /api/v1/subscriptions/{name}"
     ]
   },
   "excluded": {
@@ -113,6 +130,10 @@
     "POST /api/v1/databases/{db}/collections/{coll}/get-many": "Data plane bulk/partial access used by drivers; the document editor replaces documents with PUT + If-Match (PD-133).",
     "GET /api/v1/databases/{db}": "No editable database/collection settings in R1: S05/S06 scope (PD-133, PD-146).",
     "GET /api/v1/databases/{db}/collections/{coll}": "No editable database/collection settings in R1: S05/S06 scope (PD-133, PD-146).",
-    "PATCH /api/v1/databases/{db}/collections/{coll}": "No editable database/collection settings in R1: S05/S06 scope (PD-133, PD-146)."
+    "PATCH /api/v1/databases/{db}/collections/{coll}": "No editable database/collection settings in R1: S05/S06 scope (PD-133, PD-146).",
+    "POST /api/v1/databases/{db}/collections/{coll}/import": "Bulk import is a CLI/driver flow (rustegon import, FR-BLK-002, DEC-030); no GUI screen in M7a.",
+    "GET /api/v1/cluster/members": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet.",
+    "PUT /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet.",
+    "DELETE /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet."
   }
 }

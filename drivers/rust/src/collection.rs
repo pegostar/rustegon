@@ -19,15 +19,20 @@ use crate::{
     cursor::{Cursor, decode_document},
     database::DataContext,
     error::{Error, Result},
-    options::{Action, OpOptions, option_setters},
+    options::{Action, AtomicMode, ImportTarget, OpOptions, option_setters},
     pb::{
         self, BulkWriteRequest, CreateIndexRequest, DeleteRequest, DropIndexRequest, ExecOptions,
         ExecuteRequest, GetRequest, IndexBuildProgressRequest, IndexState as PbIndexState,
         InsertRequest, ListIndexesRequest, ReplaceRequest, UpdateRequest, UpsertRequest,
         bulk_operation, execute_request,
     },
-    transport::{OpKind, unary},
+    transport::{Attempt, Failure, MAX_MESSAGE_SIZE, OpKind, unary},
 };
+
+/// Default `RDoc` bytes per `ImportBatch` message of [`Collection::import_documents`] (1 MiB).
+const DEFAULT_IMPORT_BATCH_BYTES: u32 = 1 << 20;
+/// Largest `batch_bytes` (the 4 MiB per `ImportBatch` of import.proto).
+const MAX_IMPORT_BATCH_BYTES: u32 = 4 << 20;
 
 /// A collection handle (no I/O to create; cheap to clone).
 #[derive(Clone)]
@@ -135,6 +140,27 @@ pub struct BulkWriteResult {
     pub errors: Vec<BulkWriteError>,
 }
 
+/// A hybrid logical clock timestamp: physical nanoseconds since the Unix epoch, then a logical
+/// counter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HlcTimestamp {
+    /// Physical component, nanoseconds since the Unix epoch.
+    pub wall_nanos: u64,
+    /// Logical component.
+    pub logical: u32,
+}
+
+/// Result of [`Collection::import_documents`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportResult {
+    /// Documents imported.
+    pub documents: u64,
+    /// Bytes of the stored documents (`RDoc`).
+    pub bytes: u64,
+    /// Commit timestamp of the publish: every document is visible at it and above, none below.
+    pub visible_at: HlcTimestamp,
+}
+
 /// Build state of an index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexState {
@@ -239,6 +265,18 @@ impl Collection {
             return Err(Error::argument("empty collection name"));
         }
         self.ctx.check()
+    }
+
+    /// Watches the collection (FR-CDC-001): its committed changes in commit order, from now or
+    /// after `options.resume_after`. Needs `change_stream` on the collection.
+    ///
+    /// # Errors
+    /// RGN-1001/1010…1012 (options, filter), RGN-1030 (collection), RGN-1032 (expired token),
+    /// RGN-4002; an argument error on a transaction handle.
+    pub async fn watch(&self, options: crate::WatchOptions) -> Result<crate::ChangeStream> {
+        self.ctx.not_transactional("watch")?;
+        self.check()?;
+        crate::ChangeStream::open(&self.ctx.exec, &self.ctx.database, &self.name, options).await
     }
 
     /// Inserts a document.
@@ -512,12 +550,17 @@ impl Collection {
     }
 
     /// Several writes in one request (`ordered(false)` runs them all); per-operation failures
-    /// are reported in the result. Inside a transaction any failure fails the call.
+    /// are reported in the result, except with `atomic(AtomicMode::Atomic)` where any failure
+    /// fails the call (transactions.md §6). Inside a transaction the bulk is atomic whatever the
+    /// mode, and any failure fails the call.
     pub fn bulk_write(&self, operations: Vec<BulkOperation>) -> Action<'_, BulkWriteResult> {
         Action::new(move |o| async move {
             self.check()?;
             if operations.is_empty() {
                 return Err(Error::argument("a bulk write needs at least one operation"));
+            }
+            if o.chunk_size == Some(0) {
+                return Err(Error::argument("chunk_size must be positive"));
             }
             let mut s = ParamSink::new();
             let mut ops = Vec::with_capacity(operations.len());
@@ -559,6 +602,14 @@ impl Collection {
                 txn_id: self.ctx.txn_id(),
                 options: self.ctx.write_options(&o),
                 params: s.params,
+                // `Auto` stays unset (BULK_ATOMIC_MODE_UNSPECIFIED = AUTO on the server).
+                atomic: match o.atomic {
+                    AtomicMode::Auto => pb::BulkAtomicMode::Unspecified,
+                    AtomicMode::Atomic => pb::BulkAtomicMode::Atomic,
+                    AtomicMode::NonAtomic => pb::BulkAtomicMode::NonAtomic,
+                }
+                .into(),
+                chunk_size: o.chunk_size.unwrap_or(0),
             };
             let r = unary!(
                 self.ctx.exec,
@@ -583,6 +634,97 @@ impl Collection {
                         },
                     })
                     .collect(),
+            })
+        })
+    }
+
+    /// Bulk import fast path (FR-BLK-002, PD-328): streams `documents` to
+    /// `ImportService.Import` in batches of at most `batch_bytes` `RDoc` bytes. Nothing is visible
+    /// until the end, then every document at once at [`ImportResult::visible_at`]; any error
+    /// (including dropping the future) leaves nothing behind.
+    ///
+    /// Options: `target(ImportTarget)` (`Create`, the default: the collection must not exist
+    /// and is created as a plain collection; `ReplaceEmpty`: it exists and is empty and keeps
+    /// its options, indexes and validator), `generate_ids(bool)` (default `true`: the server
+    /// gives documents without `_id` an id), `skip_validation(bool)` (default `false`),
+    /// `batch_bytes(n)` (default 1 MiB, valid 1..=4 MiB, else `Error::Argument` before any
+    /// I/O; a document larger than the batch goes alone).
+    ///
+    /// Never retried (the input is consumed; a failed import leaves nothing, so import again).
+    /// The client's operation timeout bounds the whole import: set a longer
+    /// [`timeout`](Action::timeout) for long imports. Refused inside a transaction; RGN-1031
+    /// (`details["reason"] == "not_empty"`) for a non-empty target, RGN-1005 for a duplicate
+    /// `_id` or unique key, RGN-2009 in cluster mode.
+    pub fn import_documents<I>(&self, documents: I) -> Action<'_, ImportResult>
+    where
+        I: IntoIterator<Item = Document>,
+        I::IntoIter: Send + 'static,
+    {
+        let docs: Box<dyn Iterator<Item = Document> + Send> = Box::new(documents.into_iter());
+        Action::new(move |o| async move {
+            let limit = o.batch_bytes.unwrap_or(DEFAULT_IMPORT_BATCH_BYTES);
+            if !(1..=MAX_IMPORT_BATCH_BYTES).contains(&limit) {
+                return Err(Error::argument(format!(
+                    "batch_bytes must be in 1..={MAX_IMPORT_BATCH_BYTES}"
+                )));
+            }
+            self.ctx.not_transactional("import_documents")?;
+            self.check()?;
+            let header = pb::ImportHeader {
+                database: self.ctx.database.clone(),
+                collection: self.name.clone(),
+                target: match o.target {
+                    ImportTarget::Create => pb::ImportTarget::Create,
+                    ImportTarget::ReplaceEmpty => pb::ImportTarget::ReplaceEmpty,
+                }
+                .into(),
+                spec: None,
+                generate_ids: o.generate_ids.unwrap_or(true),
+                skip_validation: o.skip_validation,
+            };
+            let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+            let mut input = Some((
+                ImportStream::new(header, docs, limit as usize, failed_tx),
+                failed_rx,
+            ));
+            let r = self
+                .ctx
+                .exec
+                .run(self.ctx.spec(OpKind::NoRetry, &o), |a: Attempt| {
+                    let input = input.take();
+                    async move {
+                        // NoRetry still re-sends once after RGN-4005 (retry.yaml R5), but the
+                        // first attempt consumed the input.
+                        let Some((stream, mut failed)) = input else {
+                            return Err(Failure::from(Error::coded(
+                                crate::codes::SESSION_EXPIRED,
+                                false,
+                                "the session expired during an import whose input is consumed",
+                            )));
+                        };
+                        let mut client =
+                            pb::import_service_client::ImportServiceClient::new(a.channel.clone())
+                                .max_decoding_message_size(MAX_MESSAGE_SIZE)
+                                .max_encoding_message_size(MAX_MESSAGE_SIZE);
+                        let call = client.import(a.request(stream));
+                        // A document that cannot be encoded fails the import: dropping the call
+                        // resets the HTTP/2 stream, which the server treats as a cancel.
+                        tokio::select! {
+                            biased;
+                            Ok(e) = &mut failed => Err(Failure::from(e)),
+                            r = call => r.map_err(Failure::from),
+                        }
+                    }
+                })
+                .await?;
+            let ts = r.visible_at.unwrap_or_default();
+            Ok(ImportResult {
+                documents: r.documents,
+                bytes: r.bytes,
+                visible_at: HlcTimestamp {
+                    wall_nanos: ts.wall_ns,
+                    logical: ts.logical,
+                },
             })
         })
     }
@@ -830,5 +972,350 @@ impl Find<'_> {
         let out = c.next().await;
         let _ = c.close().await;
         out
+    }
+}
+
+/// The request stream of an import: the header, then batches encoded lazily from the input.
+struct ImportStream {
+    header: Option<pb::ImportRequest>,
+    docs: Box<dyn Iterator<Item = Document> + Send>,
+    /// An encoded document that did not fit the previous batch.
+    carry: Option<Vec<u8>>,
+    limit: usize,
+    /// Reports an encoding failure to the caller; `None` once it fired.
+    failed: Option<tokio::sync::oneshot::Sender<Error>>,
+}
+
+impl ImportStream {
+    fn new(
+        header: pb::ImportHeader,
+        docs: Box<dyn Iterator<Item = Document> + Send>,
+        limit: usize,
+        failed: tokio::sync::oneshot::Sender<Error>,
+    ) -> Self {
+        Self {
+            header: Some(pb::ImportRequest {
+                msg: Some(pb::import_request::Msg::Header(header)),
+            }),
+            docs,
+            carry: None,
+            limit,
+            failed: Some(failed),
+        }
+    }
+
+    /// The next batch: documents up to `limit` bytes, closed before a document that would
+    /// exceed it (a larger document goes alone).
+    fn next_batch(&mut self) -> Option<Result<Vec<Vec<u8>>>> {
+        let mut batch: Vec<Vec<u8>> = self.carry.take().into_iter().collect();
+        let mut size: usize = batch.iter().map(Vec::len).sum();
+        for d in self.docs.by_ref() {
+            let b = match rdoc::encode(&d) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e.into())),
+            };
+            if !batch.is_empty() && size + b.len() > self.limit {
+                self.carry = Some(b);
+                break;
+            }
+            size += b.len();
+            batch.push(b);
+        }
+        (!batch.is_empty()).then_some(Ok(batch))
+    }
+}
+
+impl tokio_stream::Stream for ImportStream {
+    type Item = pb::ImportRequest;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        if let Some(h) = this.header.take() {
+            return Poll::Ready(Some(h));
+        }
+        // After a failure the stream never ends: its end would publish a partial import. It
+        // stays pending (no wake-up needed) until the dropped call resets it.
+        if this.failed.is_none() {
+            return Poll::Pending;
+        }
+        match this.next_batch() {
+            None => Poll::Ready(None),
+            Some(Ok(documents)) => Poll::Ready(Some(pb::ImportRequest {
+                msg: Some(pb::import_request::Msg::Batch(pb::ImportBatch {
+                    documents,
+                })),
+            })),
+            Some(Err(e)) => {
+                if let Some(tx) = this.failed.take() {
+                    let _ = tx.send(e);
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc;
+
+    fn stream(docs: Vec<Document>, limit: usize) -> ImportStream {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ImportStream::new(
+            pb::ImportHeader::default(),
+            Box::new(docs.into_iter()),
+            limit,
+            tx,
+        )
+    }
+
+    // FR-BLK-002: batches close before the document that would exceed the limit; a document
+    // larger than the limit goes alone; every document is sent once, in order.
+    #[test]
+    fn import_batches_respect_the_byte_limit() {
+        let docs: Vec<Document> = (0..10i64)
+            .map(|i| doc! { "_id" => i, "pad" => "x".repeat(usize::try_from(i).unwrap_or(0) * 40) })
+            .collect();
+        let sizes: Vec<usize> = docs
+            .iter()
+            .map(|d| rdoc::encode(d).map_or(0, |b| b.len()))
+            .collect();
+        let limit = 150;
+        let mut s = stream(docs, limit);
+        let mut seen = Vec::new();
+        while let Some(b) = s.next_batch() {
+            let b = b.expect("encodable");
+            let total: usize = b.iter().map(Vec::len).sum();
+            assert_ne!(b.len(), 0);
+            assert!(b.len() == 1 || total <= limit, "batch of {total} bytes");
+            seen.extend(b.iter().map(Vec::len));
+        }
+        assert_eq!(seen, sizes);
+        assert!(
+            sizes.iter().any(|n| *n > limit),
+            "the test needs an oversized document"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- counters and revisions
+// FR-CNT-001, FR-REV-002, PD-323 (data-model.md §10, §11).
+
+/// One counter read by [`DocumentCounters::get`]; `value` is `None` for a counter never
+/// incremented (or deleted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterValue {
+    /// Counter name.
+    pub name: String,
+    /// Value.
+    pub value: Option<i64>,
+}
+
+/// Result of [`Collection::revert`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevertResult {
+    /// The new version (a new `_rev`).
+    pub document: Document,
+    /// The document had been deleted and was inserted again.
+    pub inserted: bool,
+}
+
+/// The counters of one document ([`Collection::counters`]); every call is one
+/// `DocumentService.Counters` request and the document must exist (RGN-1030).
+#[derive(Debug, Clone)]
+pub struct DocumentCounters {
+    coll: Collection,
+    id: Value,
+}
+
+impl DocumentCounters {
+    /// Adds `delta` (negative decrements) to the counter `name`.
+    pub fn increment(&self, name: &str, delta: i64) -> Action<'_, ()> {
+        let increments = vec![pb::CounterIncrement {
+            name: name.to_owned(),
+            delta,
+        }];
+        Action::new(move |o| async move {
+            self.call(OpKind::Write, increments, Vec::new(), Vec::new(), &o)
+                .await
+                .map(drop)
+        })
+    }
+
+    /// Removes the counter `name` (an absent counter is no error; a later increment restarts
+    /// at 0).
+    pub fn delete(&self, name: &str) -> Action<'_, ()> {
+        let deletes = vec![name.to_owned()];
+        Action::new(move |o| async move {
+            self.call(OpKind::Write, Vec::new(), Vec::new(), deletes, &o)
+                .await
+                .map(drop)
+        })
+    }
+
+    /// The named counters in request order; with no names, every counter in name order.
+    pub fn get<I, S>(&self, names: I) -> Action<'_, Vec<CounterValue>>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let names: Vec<String> = names.into_iter().map(Into::into).collect();
+        Action::new(move |o| async move {
+            let r = self
+                .call(OpKind::Read, Vec::new(), names, Vec::new(), &o)
+                .await?;
+            Ok(r.counters
+                .into_iter()
+                .map(|c| CounterValue {
+                    name: c.name,
+                    value: c.value,
+                })
+                .collect())
+        })
+    }
+
+    async fn call(
+        &self,
+        kind: OpKind,
+        increments: Vec<pb::CounterIncrement>,
+        names: Vec<String>,
+        deletes: Vec<String>,
+        o: &OpOptions,
+    ) -> Result<pb::CountersResponse> {
+        let c = &self.coll;
+        c.check()?;
+        let req = pb::CountersRequest {
+            database: c.ctx.database.clone(),
+            collection: c.name.clone(),
+            id: Some(value_proto(&self.id)?),
+            increments,
+            names,
+            txn_id: c.ctx.txn_id(),
+            deletes,
+        };
+        unary!(
+            c.ctx.exec,
+            c.ctx.spec(kind, o),
+            document_service_client::DocumentServiceClient,
+            counters,
+            req
+        )
+    }
+}
+
+impl Collection {
+    /// The counters handle of the document with `_id = id` (no I/O).
+    pub fn counters(&self, id: impl Into<Value>) -> DocumentCounters {
+        DocumentCounters {
+            coll: self.clone(),
+            id: id.into(),
+        }
+    }
+
+    /// The kept revisions of the document, newest first (the current version is not a
+    /// revision); `limit` caps how many.
+    pub fn list_revisions(
+        &self,
+        id: impl Into<Value>,
+        limit: Option<u32>,
+    ) -> Action<'_, Vec<Document>> {
+        let id = id.into();
+        Action::new(move |o| async move {
+            self.check()?;
+            let req = pb::ListRevisionsRequest {
+                database: self.ctx.database.clone(),
+                collection: self.name.clone(),
+                id: Some(value_proto(&id)?),
+                limit,
+                txn_id: self.ctx.txn_id(),
+            };
+            let r = unary!(
+                self.ctx.exec,
+                self.ctx.spec(OpKind::Read, &o),
+                document_service_client::DocumentServiceClient,
+                list_revisions,
+                req
+            )?;
+            r.revisions.iter().map(decode_document).collect()
+        })
+    }
+
+    /// The revision that had `_rev = rev`, `None` when there is none.
+    pub fn get_revision(&self, id: impl Into<Value>, rev: &str) -> Action<'_, Option<Document>> {
+        let id = id.into();
+        let rev = rev.to_owned();
+        Action::new(move |o| async move {
+            self.check()?;
+            let req = pb::GetRevisionRequest {
+                database: self.ctx.database.clone(),
+                collection: self.name.clone(),
+                id: Some(value_proto(&id)?),
+                rev,
+                txn_id: self.ctx.txn_id(),
+            };
+            let r = unary!(
+                self.ctx.exec,
+                self.ctx.spec(OpKind::Read, &o),
+                document_service_client::DocumentServiceClient,
+                get_revision,
+                req
+            )?;
+            r.revision.as_ref().map(decode_document).transpose()
+        })
+    }
+
+    /// Writes the revision that had `_rev = rev` back as a new version (RGN-1030 when there is
+    /// none); a deleted document is inserted again.
+    pub fn revert(&self, id: impl Into<Value>, rev: &str) -> Action<'_, RevertResult> {
+        let id = id.into();
+        let rev = rev.to_owned();
+        Action::new(move |o| async move {
+            self.check()?;
+            let req = pb::RevertRequest {
+                database: self.ctx.database.clone(),
+                collection: self.name.clone(),
+                id: Some(value_proto(&id)?),
+                rev,
+                txn_id: self.ctx.txn_id(),
+                options: self.ctx.write_options(&o),
+            };
+            let r = unary!(
+                self.ctx.exec,
+                self.ctx.spec(OpKind::Write, &o),
+                document_service_client::DocumentServiceClient,
+                revert,
+                req
+            )?;
+            Ok(RevertResult {
+                document: decode_document(&r.document.unwrap_or_default())?,
+                inserted: r.inserted,
+            })
+        })
+    }
+
+    /// The newest revision of each deleted document whose revisions are kept (the revision
+    /// bin), in `_id` order.
+    pub fn list_deleted_revisions(&self) -> Action<'_, Vec<Document>> {
+        Action::new(move |o| async move {
+            self.check()?;
+            let req = pb::ListDeletedRevisionsRequest {
+                database: self.ctx.database.clone(),
+                collection: self.name.clone(),
+                txn_id: self.ctx.txn_id(),
+            };
+            let r = unary!(
+                self.ctx.exec,
+                self.ctx.spec(OpKind::Read, &o),
+                document_service_client::DocumentServiceClient,
+                list_deleted_revisions,
+                req
+            )?;
+            r.documents.iter().map(decode_document).collect()
+        })
     }
 }

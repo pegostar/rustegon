@@ -31,7 +31,7 @@ use std::{
 
 use rustegon_catalog::{
     CollectionDescriptor, CollectionOptions, CollectionSpec, DatabaseOptions, IndexDescriptor,
-    IndexOrder, IndexState, ValidationAction, ValidationLevel,
+    IndexKind, IndexOrder, IndexState, ValidationAction, ValidationLevel,
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::Value;
@@ -229,12 +229,18 @@ fn definition_of(
             },
         });
     }
+    let (index_type, expire_after) = match d.kind {
+        IndexKind::Ttl { expire_after_secs } => (
+            IndexType::Ttl,
+            Some(lit(Literal::Int(
+                i64::try_from(expire_after_secs).unwrap_or(i64::MAX),
+            ))),
+        ),
+        IndexKind::Secondary if d.unique => (IndexType::Unique, None),
+        IndexKind::Secondary => (IndexType::Standard, None),
+    };
     let ci = CreateIndex {
-        index_type: if d.unique {
-            IndexType::Unique
-        } else {
-            IndexType::Standard
-        },
+        index_type,
         name: d.name.clone(),
         on: QualifiedName {
             database: Some(database.to_owned()),
@@ -250,7 +256,7 @@ fn definition_of(
                 boost: None,
             })
             .collect(),
-        expire_after: None,
+        expire_after,
         options,
     };
     // Canonical form: the AST the parser produces for its own printed text.
@@ -451,6 +457,8 @@ impl SchemaService {
                 validator: Some(v.definition_json),
                 validation_level: v.level,
                 validation_action: v.action,
+                ttl: None,
+                revisions: None,
             };
         }
         self.call(ctx, Completion::Await, move |db| {
@@ -867,12 +875,17 @@ impl SchemaService {
             Action::AlterCollection,
         )
         .await?;
-        let options = CollectionOptions {
-            validator: Some(validator.definition_json),
-            validation_level: validator.level,
-            validation_action: validator.action,
-        };
         self.call(ctx, Completion::Await, move |db| {
+            // TTL and revision options are kept: only the validator changes.
+            let current = db
+                .collection(&database, &collection)?
+                .ok_or_else(|| collection_not_found(&collection))?;
+            let options = CollectionOptions {
+                validator: Some(validator.definition_json),
+                validation_level: validator.level,
+                validation_action: validator.action,
+                ..current.options
+            };
             db.set_collection_options(&database, &collection, &options)
                 .map(|_| ())
         })
@@ -902,7 +915,12 @@ impl SchemaService {
             if current.options.validator.is_none() {
                 return Ok(false);
             }
-            db.set_collection_options(&database, &collection, &CollectionOptions::default())?;
+            let options = CollectionOptions {
+                ttl: current.options.ttl,
+                revisions: current.options.revisions,
+                ..CollectionOptions::default()
+            };
+            db.set_collection_options(&database, &collection, &options)?;
             Ok(true)
         })
         .await
@@ -926,6 +944,14 @@ fn same_index(a: &CreateIndex, b: &CreateIndex) -> bool {
             name: String::new(),
         };
         ci.options.sort_by(|x, y| x.name.cmp(&y.name));
+        // `EXPIRE AFTER '1 hour'` and the stored `EXPIRE AFTER 3600` are the same TTL.
+        if let Ok(spec) = EmbeddedDb::index_spec(&ci, &Params::new())
+            && let IndexKind::Ttl { expire_after_secs } = spec.kind
+        {
+            ci.expire_after = Some(Expr::Literal(Literal::Int(
+                i64::try_from(expire_after_secs).unwrap_or(i64::MAX),
+            )));
+        }
         print_statement(&Statement::CreateIndex(ci))
     };
     canonical(a) == canonical(b)

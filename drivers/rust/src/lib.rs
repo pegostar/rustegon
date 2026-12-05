@@ -31,6 +31,7 @@ pub mod scram;
 
 mod auth;
 mod builders;
+mod changes;
 mod client;
 mod codes;
 mod collection;
@@ -47,16 +48,23 @@ mod transport;
 
 pub use crate::{
     builders::{Filter, IndexKeys, Projection, Sort, SortKey, Update},
+    changes::{
+        ChangeBatch, ChangeEvent, ChangeStream, SubscriptionConsumer, SubscriptionInfo,
+        SubscriptionOptions, WatchOptions,
+    },
     client::{Client, ServerInfo},
     codec::{Document, Value},
     collection::{
-        BulkOperation, BulkWriteError, BulkWriteResult, Collection, DeleteResult, Find,
-        IndexDescription, IndexState, InsertManyResult, InsertOneResult, UpdateResult,
+        BulkOperation, BulkWriteError, BulkWriteResult, Collection, CounterValue, DeleteResult,
+        DocumentCounters, Find, HlcTimestamp, ImportResult, IndexDescription, IndexState,
+        InsertManyResult, InsertOneResult, RevertResult, UpdateResult,
     },
     cursor::Cursor,
     database::Database,
     error::{Error, ErrorClass, Result, RustegonError},
-    options::{Action, BoxFuture, ValidationAction, ValidationLevel, Validator},
+    options::{
+        Action, AtomicMode, BoxFuture, ImportTarget, ValidationAction, ValidationLevel, Validator,
+    },
     session::Session,
     settings::{
         AuthMechanism, Credential, DEFAULT_PORT, DRIVER_NAME, ReadConsistency, Settings,

@@ -22,8 +22,19 @@ use crate::{
     yaml::{self, Y, Yaml, conformance_dir, json_string, plain, to_document},
 };
 
-const CATEGORIES: [&str; 9] = [
-    "crud", "query", "cursor", "bulk", "txn", "errors", "schema", "auth", "client",
+const CATEGORIES: [&str; 12] = [
+    "crud",
+    "query",
+    "cursor",
+    "bulk",
+    "txn",
+    "errors",
+    "schema",
+    "auth",
+    "client",
+    "counters",
+    "revisions",
+    "changes",
 ];
 
 struct Entry {

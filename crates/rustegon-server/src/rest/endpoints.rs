@@ -47,6 +47,13 @@ pub mod rpc {
     pub const DOC_UPSERT: &str = "/rustegon.v1.DocumentService/Upsert";
     pub const DOC_DELETE: &str = "/rustegon.v1.DocumentService/Delete";
     pub const DOC_BULK_WRITE: &str = "/rustegon.v1.DocumentService/BulkWrite";
+    pub const IMPORT: &str = "/rustegon.v1.ImportService/Import";
+    pub const DOC_COUNTERS: &str = "/rustegon.v1.DocumentService/Counters";
+    pub const DOC_LIST_REVISIONS: &str = "/rustegon.v1.DocumentService/ListRevisions";
+    pub const DOC_GET_REVISION: &str = "/rustegon.v1.DocumentService/GetRevision";
+    pub const DOC_REVERT: &str = "/rustegon.v1.DocumentService/Revert";
+    pub const DOC_LIST_DELETED_REVISIONS: &str =
+        "/rustegon.v1.DocumentService/ListDeletedRevisions";
 
     pub const TXN_BEGIN: &str = "/rustegon.v1.TransactionService/Begin";
     pub const TXN_COMMIT: &str = "/rustegon.v1.TransactionService/Commit";
@@ -98,6 +105,11 @@ pub mod rpc {
     pub const GET_RESTORE_STATUS: &str = "/rustegon.v1.BackupService/GetRestoreStatus";
     pub const DUMP: &str = "/rustegon.v1.BackupService/Dump";
     pub const LOGICAL_RESTORE: &str = "/rustegon.v1.BackupService/LogicalRestore";
+
+    pub const WATCH: &str = "/rustegon.v1.ChangeStreamService/Watch";
+    pub const CREATE_SUBSCRIPTION: &str = "/rustegon.v1.ChangeStreamService/CreateSubscription";
+    pub const DELETE_SUBSCRIPTION: &str = "/rustegon.v1.ChangeStreamService/DeleteSubscription";
+    pub const LIST_SUBSCRIPTIONS: &str = "/rustegon.v1.ChangeStreamService/ListSubscriptions";
 
     /// HTTP-only: the Prometheus scrape (`crate::security::HTTP_ACCESS`, PD-059).
     pub const METRICS: &str = crate::security::METRICS_ENDPOINT;
@@ -155,6 +167,18 @@ pub const REST_ENDPOINTS: &[RestEndpoint] = &[
     ep("PATCH", "/api/v1/settings", rpc::UPDATE_SETTINGS),
     // REST only (PD-230): restarting applies static settings, so it needs their rule.
     ep("POST", "/api/v1/node/restart", rpc::UPDATE_SETTINGS),
+    // REST only (PD-380): the cluster's Raft configuration, under the settings' rules.
+    ep("GET", "/api/v1/cluster/members", rpc::GET_SETTINGS),
+    ep(
+        "PUT",
+        "/api/v1/cluster/members/{node_id}",
+        rpc::UPDATE_SETTINGS,
+    ),
+    ep(
+        "DELETE",
+        "/api/v1/cluster/members/{node_id}",
+        rpc::UPDATE_SETTINGS,
+    ),
     // Backups and snapshots (PD-062, PD-077). `Dump`/`LogicalRestore` stream over gRPC only;
     // `/dumps` are dumps the server keeps at a destination, under their rules (PD-226).
     ep("GET", "/api/v1/backups", rpc::LIST_BACKUPS),
@@ -315,6 +339,53 @@ pub const REST_ENDPOINTS: &[RestEndpoint] = &[
         "POST",
         "/api/v1/databases/{db}/collections/{coll}/bulk",
         rpc::DOC_BULK_WRITE,
+    ),
+    // Bulk import fast path (FR-BLK-002): NDJSON body, streamed.
+    ep(
+        "POST",
+        "/api/v1/databases/{db}/collections/{coll}/import",
+        rpc::IMPORT,
+    ),
+    // Counters and revisions (PD-282, PD-283).
+    ep(
+        "GET",
+        "/api/v1/databases/{db}/collections/{coll}/documents/{id}/counters",
+        rpc::DOC_COUNTERS,
+    ),
+    ep(
+        "POST",
+        "/api/v1/databases/{db}/collections/{coll}/documents/{id}/counters",
+        rpc::DOC_COUNTERS,
+    ),
+    ep(
+        "GET",
+        "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions",
+        rpc::DOC_LIST_REVISIONS,
+    ),
+    ep(
+        "GET",
+        "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}",
+        rpc::DOC_GET_REVISION,
+    ),
+    ep(
+        "POST",
+        "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}/revert",
+        rpc::DOC_REVERT,
+    ),
+    ep(
+        "GET",
+        "/api/v1/databases/{db}/collections/{coll}/deleted-revisions",
+        rpc::DOC_LIST_DELETED_REVISIONS,
+    ),
+    // Change streams and data subscriptions (FR-CDC-001…005, PD-355). The WebSocket upgrade
+    // is admitted by the rule of `Watch`; every `subscribe` frame is authorized again.
+    ep("GET", "/api/v1/ws", rpc::WATCH),
+    ep("GET", "/api/v1/subscriptions", rpc::LIST_SUBSCRIPTIONS),
+    ep("POST", "/api/v1/subscriptions", rpc::CREATE_SUBSCRIPTION),
+    ep(
+        "DELETE",
+        "/api/v1/subscriptions/{name}",
+        rpc::DELETE_SUBSCRIPTION,
     ),
 ];
 

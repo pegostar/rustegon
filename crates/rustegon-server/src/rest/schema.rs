@@ -280,7 +280,7 @@ pub struct RemovedResponse {
 // Conversions
 // ---------------------------------------------------------------------------------------------
 
-fn validator_in(v: &ValidatorJson) -> ValidatorDef {
+pub(super) fn validator_in(v: &ValidatorJson) -> ValidatorDef {
     ValidatorDef {
         definition_json: v.definition.get().to_owned(),
         level: match v.level {

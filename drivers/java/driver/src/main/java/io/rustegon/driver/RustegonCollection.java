@@ -3,6 +3,7 @@
 
 package io.rustegon.driver;
 
+import com.google.protobuf.ByteString;
 import io.rustegon.driver.internal.ErrorMapper;
 import io.rustegon.driver.internal.proto.AstCreateIndex;
 import io.rustegon.driver.internal.proto.AstIndexKey;
@@ -10,6 +11,7 @@ import io.rustegon.driver.internal.proto.AstIndexType;
 import io.rustegon.driver.internal.proto.AstPath;
 import io.rustegon.driver.internal.proto.AstQualifiedName;
 import io.rustegon.driver.internal.proto.AstSegment;
+import io.rustegon.driver.internal.proto.BulkAtomicMode;
 import io.rustegon.driver.internal.proto.BulkDelete;
 import io.rustegon.driver.internal.proto.BulkInsert;
 import io.rustegon.driver.internal.proto.BulkReplace;
@@ -24,11 +26,22 @@ import io.rustegon.driver.internal.proto.DocumentServiceGrpc;
 import io.rustegon.driver.internal.proto.DropIndexRequest;
 import io.rustegon.driver.internal.proto.GetRequest;
 import io.rustegon.driver.internal.proto.GetResponse;
+import io.rustegon.driver.internal.proto.ImportBatch;
+import io.rustegon.driver.internal.proto.ImportHeader;
+import io.rustegon.driver.internal.proto.ImportRequest;
+import io.rustegon.driver.internal.proto.ImportResponse;
+import io.rustegon.driver.internal.proto.ImportServiceGrpc;
+import io.rustegon.driver.internal.proto.GetRevisionRequest;
+import io.rustegon.driver.internal.proto.GetRevisionResponse;
 import io.rustegon.driver.internal.proto.IndexBuildProgressRequest;
 import io.rustegon.driver.internal.proto.InsertRequest;
 import io.rustegon.driver.internal.proto.InsertResponse;
+import io.rustegon.driver.internal.proto.ListDeletedRevisionsRequest;
 import io.rustegon.driver.internal.proto.ListIndexesRequest;
+import io.rustegon.driver.internal.proto.ListRevisionsRequest;
 import io.rustegon.driver.internal.proto.ReplaceRequest;
+import io.rustegon.driver.internal.proto.RevertRequest;
+import io.rustegon.driver.internal.proto.RevertResponse;
 import io.rustegon.driver.internal.proto.SchemaServiceGrpc;
 import io.rustegon.driver.internal.proto.UpdateRequest;
 import io.rustegon.driver.internal.proto.UpdateResponse;
@@ -38,12 +51,15 @@ import io.rustegon.driver.internal.proto.WriteOptions;
 import io.rustegon.driver.internal.proto.WriteResult;
 import io.rustegon.driver.rdoc.RDocReader;
 import io.rustegon.driver.rdoc.RDocument;
+import io.rustegon.driver.rdoc.RTimestamp;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -511,9 +527,11 @@ public final class RustegonCollection<T> {
     }
 
     /**
-     * Runs by-id operations in one request. Outside a transaction, failed operations are
-     * reported in the result and rolled back alone while the others commit; {@code ordered}
-     * stops at the first failure (protocol.md §3, PD-071).
+     * Runs by-id operations in one request. Outside a transaction the atomicity follows
+     * {@link BulkWriteOptions#atomic()} (transactions.md §6): with {@code AUTO} failed operations
+     * are reported in the result and rolled back alone while the others commit, {@code ATOMIC}
+     * fails the call on any failure, {@code NON_ATOMIC} commits chunks independently;
+     * {@code ordered} stops at the first failure (protocol.md §3, PD-071).
      *
      * @param operations the operations
      * @param options options
@@ -524,7 +542,14 @@ public final class RustegonCollection<T> {
             BulkWriteOptions options) {
         Ast.ParamSink params = Ast.ParamSink.of("u");
         BulkWriteRequest.Builder r = BulkWriteRequest.newBuilder().setDatabase(db.name())
-                .setCollection(name).setOrdered(options.ordered()).setOptions(writeOptions());
+                .setCollection(name).setOrdered(options.ordered()).setOptions(writeOptions())
+                .setChunkSize(options.chunkSize());
+        // AUTO stays unset (BULK_ATOMIC_MODE_UNSPECIFIED = AUTO on the server).
+        switch (options.atomic()) {
+            case ATOMIC -> r.setAtomic(BulkAtomicMode.BULK_ATOMIC_MODE_ATOMIC);
+            case NON_ATOMIC -> r.setAtomic(BulkAtomicMode.BULK_ATOMIC_MODE_NON_ATOMIC);
+            case AUTO -> { }
+        }
         for (BulkOperation<T> op : operations) {
             var b = io.rustegon.driver.internal.proto.BulkOperation.newBuilder();
             switch (op.kind) {
@@ -572,6 +597,227 @@ public final class RustegonCollection<T> {
         }
         return new BulkWriteResult(resp.getInserted(), resp.getMatched(), resp.getModified(),
                 resp.getDeleted(), errors);
+    }
+
+    // ------------------------------------------------------------------ bulk import
+
+    /**
+     * Imports documents through the bulk import fast path with the default options
+     * ({@link ImportOptions#defaults()}: {@code CREATE}, server-generated ids).
+     *
+     * @param documents the documents, read once
+     * @return the counts and the commit timestamp
+     * @throws RustegonException if the import fails (nothing was imported)
+     * @see #importDocuments(Iterable, ImportOptions)
+     */
+    public ImportResult importDocuments(Iterable<? extends T> documents) {
+        return importDocuments(documents, ImportOptions.defaults());
+    }
+
+    /**
+     * Imports documents through the bulk import fast path ({@code ImportService.Import},
+     * FR-BLK-002, PD-328): the documents are streamed in batches of about
+     * {@link ImportOptions#batchBytes()} RDoc bytes; nothing is visible until the end, then all
+     * of them at once at {@link ImportResult#visibleAt()}. Any failure leaves nothing behind:
+     * with {@code CREATE} the collection does not exist afterwards, with {@code REPLACE_EMPTY}
+     * the empty collection is unchanged. A non-empty target is refused with RGN-1031
+     * ({@code details().get("reason")} = {@code not_empty}), a duplicate {@code _id} or unique
+     * key with {@link DuplicateKeyException} (RGN-1005), cluster mode with RGN-2009.
+     *
+     * <p>Never retried: {@code documents} is consumed while it is sent (run the call again with
+     * fresh input). The handle's timeout ({@link #withTimeout}) covers the whole import, so a
+     * long import needs a longer one. Not available inside a transaction.
+     *
+     * @param documents the documents, read once; a missing {@code _id} is generated by the
+     *     server unless {@link ImportOptions#generateIds()} is off
+     * @param options target, ids, validation and batch size
+     * @return the counts and the commit timestamp
+     * @throws RustegonException if the import fails (nothing was imported)
+     * @throws IllegalStateException on a transaction handle
+     */
+    public ImportResult importDocuments(Iterable<? extends T> documents, ImportOptions options) {
+        Objects.requireNonNull(documents, "documents");
+        Objects.requireNonNull(options, "options");
+        if (txn() != null) {
+            throw new IllegalStateException("importDocuments cannot run inside a transaction");
+        }
+        ImportHeader header = ImportHeader.newBuilder().setDatabase(db.name())
+                .setCollection(name)
+                .setTarget(options.target() == ImportTarget.REPLACE_EMPTY
+                        ? io.rustegon.driver.internal.proto.ImportTarget.IMPORT_TARGET_REPLACE_EMPTY
+                        : io.rustegon.driver.internal.proto.ImportTarget.IMPORT_TARGET_CREATE)
+                .setGenerateIds(options.generateIds()).setSkipValidation(options.skipValidation())
+                .build();
+        ImportResponse resp = ops().clientStreaming(ImportServiceGrpc.getImportMethod(),
+                importRequests(header, documents.iterator(), options.batchBytes()), ctx);
+        return new ImportResult(resp.getDocuments(), resp.getBytes(), new RTimestamp(
+                resp.getVisibleAt().getWallNs(), resp.getVisibleAt().getLogical()));
+    }
+
+    /** The header, then batches encoded lazily: the input is never held in memory whole. */
+    private Iterator<ImportRequest> importRequests(ImportHeader header,
+            Iterator<? extends T> docs, int batchBytes) {
+        return new Iterator<>() {
+            private boolean headerSent;
+            /** First document of the next batch, read while closing the previous one. */
+            private ByteString pending;
+
+            @Override
+            public boolean hasNext() {
+                return !headerSent || pending != null || docs.hasNext();
+            }
+
+            @Override
+            public ImportRequest next() {
+                if (!headerSent) {
+                    headerSent = true;
+                    return ImportRequest.newBuilder().setHeader(header).build();
+                }
+                ImportBatch.Builder batch = ImportBatch.newBuilder();
+                long size = 0;
+                if (pending != null) {
+                    batch.addDocuments(pending);
+                    size = pending.size();
+                    pending = null;
+                }
+                while (docs.hasNext()) {
+                    ByteString d = Ast.document(codec.toDocument(Objects.requireNonNull(
+                            docs.next(), "document")));
+                    // Close the batch before a document that would push it over; a larger
+                    // document alone still goes (its own batch).
+                    if (batch.getDocumentsCount() > 0 && size + d.size() > batchBytes) {
+                        pending = d;
+                        break;
+                    }
+                    batch.addDocuments(d);
+                    size += d.size();
+                }
+                if (batch.getDocumentsCount() == 0) {
+                    throw new NoSuchElementException();
+                }
+                return ImportRequest.newBuilder().setBatch(batch).build();
+            }
+        };
+    }
+
+    // ------------------------------------------------------------------ change streams
+
+    /**
+     * Watches the collection (FR-CDC-001, PD-356): its committed changes in commit order, from
+     * now or after {@link ChangeStreamOptions#resumeAfter()}. Returns once the server accepted
+     * the stream, so a later write is delivered. Events carry schemaless documents. Needs
+     * {@code change_stream} on the collection.
+     *
+     * @param options the options
+     * @return the stream (close it)
+     * @throws RustegonException RGN-1001/1010…1012 (options, filter), RGN-1030 (collection),
+     *     RGN-1032 (expired token), RGN-4002
+     * @throws IllegalArgumentException on a transaction handle
+     */
+    public ChangeStream watch(ChangeStreamOptions options) {
+        return ChangeStream.open(ops(), db.name(), name, options, ctx);
+    }
+
+    // ------------------------------------------------------------------ counters and revisions
+
+    /**
+     * The counters of a document (no I/O; data-model.md §10, PD-323).
+     *
+     * @param id the document's id (the document must exist when a counter is used: RGN-1030)
+     * @return the counters handle
+     */
+    public DocumentCounters counters(Object id) {
+        return new DocumentCounters(this, id);
+    }
+
+    /**
+     * The revisions of a document, newest first; the current version is not a revision
+     * ({@code DocumentService.ListRevisions}, data-model.md §11).
+     *
+     * @param id the document's id (also of a deleted document whose revisions are kept)
+     * @param limit the maximum number of revisions, or {@code null} for all
+     * @return the revisions
+     * @throws RustegonException on failure
+     */
+    public List<T> listRevisions(Object id, Integer limit) {
+        ListRevisionsRequest.Builder r = ListRevisionsRequest.newBuilder().setDatabase(db.name())
+                .setCollection(name).setId(Ast.value(id));
+        if (limit != null) {
+            if (limit < 0) {
+                throw new IllegalArgumentException("limit must not be negative");
+            }
+            r.setLimit(limit);
+        }
+        if (txn() != null) {
+            r.setTxnId(txn());
+        }
+        return ops().unary(DocumentServiceGrpc.getListRevisionsMethod(), r.build(),
+                Operations.Kind.READ, ctx).getRevisionsList().stream().map(this::decode).toList();
+    }
+
+    /**
+     * The revision of a document that had the {@code _rev} {@code rev}
+     * ({@code DocumentService.GetRevision}).
+     *
+     * @param id the document's id
+     * @param rev the {@code _rev} the revision had (RGN-1001 if it is not a {@code _rev})
+     * @return the revision, empty when there is none
+     * @throws RustegonException on failure
+     */
+    public Optional<T> getRevision(Object id, String rev) {
+        GetRevisionRequest.Builder r = GetRevisionRequest.newBuilder().setDatabase(db.name())
+                .setCollection(name).setId(Ast.value(id)).setRev(nonEmptyRev(rev));
+        if (txn() != null) {
+            r.setTxnId(txn());
+        }
+        GetRevisionResponse resp = ops().unary(DocumentServiceGrpc.getGetRevisionMethod(),
+                r.build(), Operations.Kind.READ, ctx);
+        return resp.hasRevision() ? Optional.of(decode(resp.getRevision())) : Optional.empty();
+    }
+
+    /**
+     * Writes a revision back as the new version; a deleted document is inserted again
+     * ({@code DocumentService.Revert}).
+     *
+     * @param id the document's id
+     * @param rev the {@code _rev} of the revision (RGN-1030 when there is none)
+     * @return the new version and whether it was inserted
+     * @throws RustegonException on failure
+     */
+    public RevertResult<T> revert(Object id, String rev) {
+        RevertRequest.Builder r = RevertRequest.newBuilder().setDatabase(db.name())
+                .setCollection(name).setId(Ast.value(id)).setRev(nonEmptyRev(rev))
+                .setOptions(writeOptions());
+        if (txn() != null) {
+            r.setTxnId(txn());
+        }
+        RevertResponse resp = ops().unary(DocumentServiceGrpc.getRevertMethod(), r.build(),
+                Operations.Kind.WRITE, ctx);
+        return new RevertResult<>(decode(resp.getDocument()), resp.getInserted());
+    }
+
+    /**
+     * The newest revision of each deleted document (the revision bin), in {@code _id} order
+     * ({@code DocumentService.ListDeletedRevisions}).
+     *
+     * @return the revisions
+     * @throws RustegonException on failure
+     */
+    public List<T> listDeletedRevisions() {
+        ListDeletedRevisionsRequest.Builder r = ListDeletedRevisionsRequest.newBuilder()
+                .setDatabase(db.name()).setCollection(name);
+        if (txn() != null) {
+            r.setTxnId(txn());
+        }
+        return ops().unary(DocumentServiceGrpc.getListDeletedRevisionsMethod(), r.build(),
+                Operations.Kind.READ, ctx).getDocumentsList().stream().map(this::decode).toList();
+    }
+
+    private static String nonEmptyRev(String rev) {
+        if (Objects.requireNonNull(rev, "rev").isEmpty()) {
+            throw new IllegalArgumentException("rev must not be empty");
+        }
+        return rev;
     }
 
     // ------------------------------------------------------------------ indexes

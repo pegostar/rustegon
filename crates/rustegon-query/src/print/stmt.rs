@@ -6,8 +6,8 @@
 use super::Printer;
 use crate::ast::{
     AlterCollectionAction, Begin, ColumnDef, CreateIndex, CreateTable, CreateTimeseries, Duration,
-    Image, IndexType, Insert, InsertSource, Isolation, KillTarget, OnConflict, PopEnd, Priority,
-    Returning, ShowTarget, Statement, UpdateOp,
+    Expr, Image, IndexType, Insert, InsertSource, Isolation, KillTarget, OnConflict, PopEnd,
+    Priority, Returning, ShowTarget, Statement, UpdateOp,
 };
 
 impl Printer {
@@ -343,6 +343,31 @@ impl Printer {
                             p.out.push(')');
                         });
                     }
+                    AlterCollectionAction::SetRevisions {
+                        disabled,
+                        max,
+                        max_age,
+                        purge_on_delete,
+                    } => {
+                        self.kw(if *disabled {
+                            " SET REVISIONS (DISABLED"
+                        } else {
+                            " SET REVISIONS (ENABLED"
+                        });
+                        if let Some(m) = max {
+                            self.kw(", MAX ");
+                            self.expr(m);
+                        }
+                        if let Some(d) = max_age {
+                            self.kw(", MAX AGE ");
+                            self.duration(d);
+                        }
+                        if let Some(p) = purge_on_delete {
+                            self.kw(", PURGE ON DELETE ");
+                            self.expr(p);
+                        }
+                        self.out.push(')');
+                    }
                 }
             }
             Statement::AlterIndex { name, hidden } => {
@@ -384,6 +409,84 @@ impl Printer {
                     KillTarget::Transaction => "KILL TRANSACTION ",
                 });
                 self.expr(id);
+            }
+            _ => self.doc_op(s),
+        }
+    }
+
+    /// Counter and revision statements (data-model §10, §11).
+    fn doc_op(&mut self, s: &Statement) {
+        match s {
+            Statement::IncrementCounter {
+                counter,
+                collection,
+                id,
+                by,
+            } => {
+                self.kw("INCREMENT COUNTER ");
+                self.ident(counter);
+                self.kw(" ON ");
+                self.qualified(collection);
+                self.id_filter(id);
+                self.kw(" BY ");
+                self.expr(by);
+            }
+            Statement::DeleteCounter {
+                counter,
+                collection,
+                id,
+            } => {
+                self.kw("DELETE COUNTER ");
+                self.ident(counter);
+                self.kw(" ON ");
+                self.qualified(collection);
+                self.id_filter(id);
+            }
+            Statement::GetCounters {
+                names,
+                collection,
+                id,
+            } => {
+                self.kw("GET COUNTERS ");
+                if !names.is_empty() {
+                    self.out.push('(');
+                    self.list(names, |p, n| p.ident(n));
+                    self.kw(") ");
+                }
+                self.kw("FROM ");
+                self.qualified(collection);
+                self.id_filter(id);
+            }
+            Statement::GetRevisions {
+                collection,
+                id,
+                limit,
+            } => {
+                self.kw("GET REVISIONS FROM ");
+                self.qualified(collection);
+                self.id_filter(id);
+                if let Some(l) = limit {
+                    self.kw(" LIMIT ");
+                    self.expr(l);
+                }
+            }
+            Statement::GetRevision { collection, id, at } => {
+                self.kw("GET REVISION FROM ");
+                self.qualified(collection);
+                self.id_filter(id);
+                self.kw(" AT ");
+                self.expr(at);
+            }
+            Statement::Revert { collection, id, to } => {
+                self.kw("REVERT ");
+                self.qualified(collection);
+                self.id_filter(id);
+                self.kw(" TO ");
+                self.expr(to);
+            }
+            Statement::ListDeletedRevisions { collection } => {
+                self.kw("LIST DELETED REVISIONS FROM ");
+                self.qualified(collection);
             }
             _ => {}
         }
@@ -500,6 +603,12 @@ impl Printer {
             self.duration(d);
         }
         self.out.push(')');
+    }
+
+    /// ` WHERE _id = id` of the counter and revision statements.
+    fn id_filter(&mut self, id: &Expr) {
+        self.kw(" WHERE _id = ");
+        self.expr(id);
     }
 
     fn duration(&mut self, d: &Duration) {

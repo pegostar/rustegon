@@ -233,6 +233,22 @@ public final class RustegonDatabase {
     }
 
     /**
+     * Watches every collection of the database (FR-CDC-001, PD-356): the committed changes in
+     * commit order, from now or after {@link ChangeStreamOptions#resumeAfter()}. Returns once
+     * the server accepted the stream, so a later write is delivered. Needs
+     * {@code change_stream} on the database.
+     *
+     * @param options the options
+     * @return the stream (close it)
+     * @throws RustegonException RGN-1001/1010…1012 (options, filter), RGN-1030 (database),
+     *     RGN-1032 (expired token), RGN-4002
+     * @throws IllegalArgumentException on a transaction handle
+     */
+    public ChangeStream watch(ChangeStreamOptions options) {
+        return ChangeStream.open(ops, name, "", options, ctx);
+    }
+
+    /**
      * Creates a collection ({@code SchemaService.CreateCollection}).
      *
      * @param collection the name

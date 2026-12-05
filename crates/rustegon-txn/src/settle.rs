@@ -16,7 +16,11 @@
 //! one request: inside it the operations only note the index they would wait for, and the
 //! scope waits once, for the newest, when its closure returns.
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+    time::Duration,
+};
 
 use rustegon_mvcc::{Replica, ReplicaError};
 
@@ -31,6 +35,32 @@ type Owed = (Arc<dyn Replica>, u64);
 thread_local! {
     /// The waits the [`settled`] scope of this thread still owes; `None` outside a scope.
     static OWED: RefCell<Option<Vec<Owed>>> = const { RefCell::new(None) };
+    /// The deadline of the request this thread runs ([`with_deadline`]).
+    static DEADLINE: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Runs `f` as a request that ends at `deadline`, a monotonic instant of the clock the store
+/// was opened with (PD-301): every proposal the [`crate::Txn`] operations of `f` make on this
+/// thread carries it to [`Replica::propose`], so a replicated range stops waiting for an
+/// outcome there (outcome unknown, `RGN-3002`; a commit answers `RGN-2006`). The server's
+/// executor wraps every engine call of a request in it; `None` (the default outside) means no
+/// deadline. Nested calls override the outer deadline until they return.
+pub fn with_deadline<T>(deadline: Option<Duration>, f: impl FnOnce() -> T) -> T {
+    /// Restores the outer deadline, also when `f` panics.
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
+    }
+    let _restore = Restore(DEADLINE.replace(deadline));
+    f()
+}
+
+/// The deadline of [`with_deadline`] on this thread, if any.
+#[must_use]
+pub fn request_deadline() -> Option<Duration> {
+    DEADLINE.get()
 }
 
 /// Ends the scope of this thread when dropped, also by a panic of the closure: a thread left

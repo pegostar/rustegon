@@ -1,6 +1,6 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { createServer, IncomingMessage, request, Server, ServerResponse } from 'node:http';
-import { AddressInfo } from 'node:net';
+import { AddressInfo, connect } from 'node:net';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 
 const TYPES: Record<string, string> = {
@@ -65,6 +65,19 @@ export async function startGuiServer(
       'cache-control': 'no-store',
     });
     res.end(readFileSync(path));
+  });
+  // WebSocket upgrades (GET /api/v1/ws): replay the handshake upstream and splice the sockets.
+  server.on('upgrade', (req, socket, head) => {
+    const up = connect(port, host, () => {
+      const headers = Object.entries({ ...req.headers, host: api })
+        .map(([k, v]) => `${k}: ${String(v)}\r\n`)
+        .join('');
+      up.write(`GET ${req.url} HTTP/1.1\r\n${headers}\r\n`);
+      up.write(head);
+      socket.pipe(up).pipe(socket);
+    });
+    up.on('error', () => socket.destroy());
+    socket.on('error', () => up.destroy());
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const { port: own } = server.address() as AddressInfo;

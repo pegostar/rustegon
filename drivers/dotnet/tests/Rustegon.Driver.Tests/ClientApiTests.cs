@@ -93,6 +93,27 @@ public sealed class ClientSettingsWireTests
     }
 
     [Fact]
+    public async Task tc_drv_net_013_bulk_atomic_mode_and_chunk_size_reach_the_request()
+    {
+        // FR-BLK-001, PD-071: Auto leaves the field unset; ChunkSize is sent only when set.
+        (RustegonClient client, FakeGrpcServer fake) = Fake();
+        await using (client)
+        {
+            var ct = TestContext.Current.CancellationToken;
+            IRustegonCollection<RDocument> c = client.GetDatabase().GetCollection<RDocument>("c");
+            await c.BulkWriteAsync([BulkOperation.Delete<RDocument>(1)], cancellationToken: ct);
+            V1.BulkWriteRequest r = Last<V1.BulkWriteRequest>(fake, "DocumentService.BulkWrite");
+            Assert.Equal((V1.BulkAtomicMode.Unspecified, 0u), (r.Atomic, r.ChunkSize));
+            await c.BulkWriteAsync([BulkOperation.Delete<RDocument>(1)], new BulkWriteOptions { Atomic = AtomicMode.Atomic }, ct);
+            Assert.Equal(V1.BulkAtomicMode.Atomic, Last<V1.BulkWriteRequest>(fake, "DocumentService.BulkWrite").Atomic);
+            await c.BulkWriteAsync([BulkOperation.Delete<RDocument>(1)], new BulkWriteOptions { Atomic = AtomicMode.NonAtomic, ChunkSize = 7 }, ct);
+            r = Last<V1.BulkWriteRequest>(fake, "DocumentService.BulkWrite");
+            Assert.Equal((V1.BulkAtomicMode.NonAtomic, 7u), (r.Atomic, r.ChunkSize));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => c.BulkWriteAsync([BulkOperation.Delete<RDocument>(1)], new BulkWriteOptions { ChunkSize = 0 }, ct));
+        }
+    }
+
+    [Fact]
     public async Task tc_drv_net_017_per_operation_options_override_the_settings()
     {
         (RustegonClient client, FakeGrpcServer fake) = Fake(s =>
@@ -385,6 +406,10 @@ public sealed class ClientApiValidationTests
         await Assert.ThrowsAsync<RDocException>(() => c.InsertOneAsync(new RDocument { { "$set", 1 } }, cancellationToken: ct));
         Assert.Throws<ArgumentOutOfRangeException>(() => c.Find(Filter.Empty).Limit(-1));
         Assert.Throws<ArgumentOutOfRangeException>(() => c.Find(Filter.Empty).BatchSize(0));
+
+        // TC-DRV-NET-031 (FR-BLK-002): the import batch size is checked before any RPC.
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => c.ImportDocumentsAsync([new RDocument()], new ImportOptions { BatchBytes = 0 }, ct));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => c.ImportDocumentsAsync([new RDocument()], new ImportOptions { BatchBytes = ImportOptions.MaxBatchBytes + 1 }, ct));
         Assert.Empty(fake.Calls);
 
         // A transaction without DefaultDatabase needs "db.coll" (PD-099); DDL is not transactional.

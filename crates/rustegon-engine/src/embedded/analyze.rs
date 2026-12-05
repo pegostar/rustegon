@@ -46,7 +46,7 @@ use rustegon_catalog::{
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
-    keyspace::{Family, family_prefix},
+    keyspace::{Family, family_prefix, is_document_key},
     rdoc,
 };
 use rustegon_index::index_span;
@@ -299,7 +299,11 @@ fn collect(
     let Some(end) = prefix_end(&start) else {
         return Err(TxnError::Internal("document span without end".into()));
     };
-    for (_, bytes) in txn.scan(&start, &end, usize::MAX)? {
+    for (key, bytes) in txn.scan(&start, &end, usize::MAX)? {
+        // Counter keys share the document span (data-model.md §3.2).
+        if !is_document_key(&key, coll.shard_key.shard_hash()) {
+            continue;
+        }
         let doc = req!(rdoc::decode(&bytes).map_err(Error::from));
         collector.add_document(&doc, bytes.len());
     }

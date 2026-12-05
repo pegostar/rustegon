@@ -5,8 +5,8 @@
 //! FR-TLS-003, security.md §5, PD-054).
 //!
 //! - The policy comes from [`rustegon_net::transport_security`]: TLS with `security.tls = true`,
-//!   plain text otherwise on a single node (ADR-034); in cluster mode plain text is refused (the
-//!   node is always [`Deployment::SingleNode`] until M5 adds cluster membership). Plain text is
+//!   plain text otherwise on a single node (ADR-034); in cluster mode (`cluster.enabled`,
+//!   [`Deployment::Cluster`]) plain text is refused and the start fails. Plain text is
 //!   logged as a warning at startup and every [`PLAIN_TEXT_WARNING_PERIOD`] (F27).
 //! - With TLS, the node certificate is a [`ReloadableCert`] installed as the rustls certificate
 //!   resolver, so a reload takes effect at the next handshake on both listeners without a
@@ -49,15 +49,16 @@ pub struct Transport {
 /// `client_cert = "optional"`) the client CA. Blocking (file reads at startup).
 ///
 /// # Errors
-/// `RGN-1001` for a plain-text request the policy refuses or any unusable TLS file; the
-/// message names the file.
+/// `RGN-1001` for a plain-text request the policy refuses (always in cluster mode) or any
+/// unusable TLS file; the message names the file.
 pub fn setup(
     tls_on: bool,
+    deployment: Deployment,
     tls: &TlsSettings,
     fs: &Arc<dyn FileSystem>,
     clock: &Arc<dyn Clock>,
 ) -> Result<Transport> {
-    let policy = transport_security(tls_on, Deployment::SingleNode).map_err(|e| tls_error(&e))?;
+    let policy = transport_security(tls_on, deployment).map_err(|e| tls_error(&e))?;
     if policy == TransportSecurity::PlainText {
         return Ok(Transport {
             listener: ListenerSecurity::plain_text(policy).map_err(|e| tls_error(&e))?,

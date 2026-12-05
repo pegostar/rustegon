@@ -80,12 +80,14 @@ pub struct CompactionOptions {
     /// Writer options for outputs; `compression` is overridden per level.
     pub writer: SstWriterOptions,
     /// Most sub-ranges an L0 → base-level compaction is split into (`storage.max_compactions`,
-    /// §3; default [`default_max_subcompactions`]); 1 disables subcompactions.
+    /// §3; default [`default_max_subcompactions`]); 1 disables subcompactions. Also the most
+    /// threads copying the files of one prepared ingest (`LsmEngine::prepare_ingest`, PD-333).
     pub max_subcompactions: usize,
     /// Run subcompactions on parallel threads (production). `false` runs the same sub-jobs one
     /// after another in key order on the calling thread: the deterministic simulation needs a
     /// reproducible order of file-system operations to enumerate crash points (TC-STO-002).
-    /// Both modes produce identical outputs and install them identically.
+    /// Both modes produce identical outputs and install them identically. The copy of a
+    /// prepared ingest follows the same switch.
     pub parallel_subcompactions: bool,
 }
 

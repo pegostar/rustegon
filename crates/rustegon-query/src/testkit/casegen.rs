@@ -60,6 +60,8 @@ pub fn generate(seed: u64, config: &GenConfig) -> Case {
         .map(|_| {
             if rng.chance(config.write_percent) {
                 write_step(&mut rng, config)
+            } else if config.agg_percent > 0 && rng.chance(config.agg_percent) {
+                super::agggen::agg_step(&mut rng, config)
             } else {
                 read_step(&mut rng, config)
             }
@@ -72,7 +74,7 @@ pub fn generate(seed: u64, config: &GenConfig) -> Case {
     }
 }
 
-fn finish(stmt: &Statement, params: Params, predicate: Option<Expr>) -> Step {
+pub(super) fn finish(stmt: &Statement, params: Params, predicate: Option<Expr>) -> Step {
     let text = print_statement(stmt);
     let statement = parse_statement(&text).map_err(|e| e.to_string());
     // Predicates also take the round trip, so TLP runs exactly what the text says.
@@ -88,7 +90,7 @@ fn finish(stmt: &Statement, params: Params, predicate: Option<Expr>) -> Step {
     }
 }
 
-fn target() -> QualifiedName {
+pub(super) fn target() -> QualifiedName {
     QualifiedName::new(None, COLLECTION)
 }
 
@@ -96,15 +98,23 @@ fn read_step(rng: &mut Rng, config: &GenConfig) -> Step {
     let alias = rng.chance(30).then(|| "r".to_owned());
     let mut g = ExprGen {
         rng,
-        alias: alias.clone(),
+        alias,
         params: Params::new(),
         config: config.clone(),
     };
-    let depth = config.max_depth;
+    let q = read_query(&mut g);
+    let predicate = q.filter.clone();
+    finish(&Statement::Query(q), g.params, predicate)
+}
+
+/// An M3 read: `FROM t [AS r] [WHERE] [SELECT] [ORDER BY] [LIMIT [OFFSET]]`; a `LIMIT` always
+/// comes with a total order (a trailing `_id` key).
+pub(super) fn read_query(g: &mut ExprGen<'_>) -> Query {
+    let depth = g.config.max_depth;
     let mut q = Query::from_source(Source::Collection(target()));
     q.from = FromClause {
         source: Source::Collection(target()),
-        alias,
+        alias: g.alias.clone(),
         as_of: None,
     };
     q.filter = g.rng.chance(85).then(|| g.predicate(depth));
@@ -114,7 +124,7 @@ fn read_step(rng: &mut Rng, config: &GenConfig) -> Step {
         3 => Some(Select::Value {
             expr: g.scalar(depth),
         }),
-        _ => Some(select_items(&mut g, depth)),
+        _ => Some(select_items(g, depth)),
     };
     let limited = g.rng.chance(30);
     if g.rng.chance(50) || limited {
@@ -135,16 +145,15 @@ fn read_step(rng: &mut Rng, config: &GenConfig) -> Step {
         }
     }
     if limited {
-        q.limit = Some(count_expr(&mut g, 0, 6));
+        q.limit = Some(count_expr(g, 0, 6));
         if g.rng.chance(40) {
-            q.offset = Some(count_expr(&mut g, 0, 3));
+            q.offset = Some(count_expr(g, 0, 3));
         }
     }
-    let predicate = q.filter.clone();
-    finish(&Statement::Query(q), g.params, predicate)
+    q
 }
 
-fn count_expr(g: &mut ExprGen<'_>, lo: i64, hi: i64) -> Expr {
+pub(super) fn count_expr(g: &mut ExprGen<'_>, lo: i64, hi: i64) -> Expr {
     let n = g.rng.range(lo, hi);
     if g.rng.chance(20) {
         let name = format!("p{}", g.params.len() + 1);
@@ -155,7 +164,7 @@ fn count_expr(g: &mut ExprGen<'_>, lo: i64, hi: i64) -> Expr {
     }
 }
 
-fn select_items(g: &mut ExprGen<'_>, depth: usize) -> Select {
+pub(super) fn select_items(g: &mut ExprGen<'_>, depth: usize) -> Select {
     if g.rng.chance(15) {
         let items = (0..g.rng.range(1, 2))
             .map(|_| Projection::Exclude {

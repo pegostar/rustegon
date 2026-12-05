@@ -283,24 +283,37 @@ pub fn create_collection(
     database: &DatabaseDescriptor,
     spec: CollectionSpec,
 ) -> CatalogResult<Created<CollectionDescriptor>> {
-    validate_collection_name(&spec.name)?;
-    // A validator is compiled before it is stored, so a stored one always compiles (FR-SCH-002).
-    if let Some(text) = &spec.options.validator {
-        crate::validator::Validator::compile(text)?;
-    }
-    if spec.shard_key.fields.is_empty() {
-        return Err(CatalogError::InvalidArgument(
-            "shard key needs at least one field".into(),
-        ));
-    }
-    ensure_public_database(database)?;
-    if read(r, &keys::name_key(database.id, &spec.name))?.is_some() {
-        return Err(CatalogError::AlreadyExists {
-            kind: ObjectKind::Collection,
-            name: spec.name,
-        });
-    }
+    check_new_collection(r, database, &spec)?;
     let (id, seq) = allocate_id(r)?;
+    let mut created = new_collection(database, spec, id)?;
+    created.mutations.insert(0, seq);
+    Ok(created)
+}
+
+/// As [`create_collection`] with an id the caller allocated earlier ([`allocate_id`] in another
+/// transaction): the bulk import reserves the id of its invisible target first and binds the
+/// name to it in its publish transaction (FR-BLK-002, bulk-import.md §2). The mutations are the
+/// name entry and the descriptor (no sequence bump).
+///
+/// # Errors
+/// As [`create_collection`].
+pub fn create_collection_with_id(
+    r: &impl CatalogRead,
+    database: &DatabaseDescriptor,
+    spec: CollectionSpec,
+    id: u32,
+) -> CatalogResult<Created<CollectionDescriptor>> {
+    check_new_collection(r, database, &spec)?;
+    new_collection(database, spec, id)
+}
+
+/// The descriptor of a new collection `id` and its name and descriptor mutations (checked
+/// by the caller).
+fn new_collection(
+    database: &DatabaseDescriptor,
+    spec: CollectionSpec,
+    id: u32,
+) -> CatalogResult<Created<CollectionDescriptor>> {
     let descriptor = CollectionDescriptor {
         id,
         database_id: database.id,
@@ -311,11 +324,44 @@ pub fn create_collection(
         shard_key: spec.shard_key,
         options: spec.options,
     };
-    let mutations = create_mutations(seq, &Descriptor::Collection(descriptor.clone()))?;
+    let desc = Descriptor::Collection(descriptor.clone());
+    let mutations = vec![
+        Mutation::Put {
+            key: keys::name_key(desc.parent_id(), desc.name()),
+            value: keys::encode_id(desc.id()),
+        },
+        Mutation::Put {
+            key: keys::descriptor_key(desc.id()),
+            value: encode_descriptor(&desc)?,
+        },
+    ];
     Ok(Created {
         descriptor,
         mutations,
     })
+}
+
+/// The checks of a new collection: name, options, shard key, public database, free name.
+fn check_new_collection(
+    r: &impl CatalogRead,
+    database: &DatabaseDescriptor,
+    spec: &CollectionSpec,
+) -> CatalogResult<()> {
+    validate_collection_name(&spec.name)?;
+    crate::alter::check_options(&spec.options)?;
+    if spec.shard_key.fields.is_empty() {
+        return Err(CatalogError::InvalidArgument(
+            "shard key needs at least one field".into(),
+        ));
+    }
+    ensure_public_database(database)?;
+    if read(r, &keys::name_key(database.id, &spec.name))?.is_some() {
+        return Err(CatalogError::AlreadyExists {
+            kind: ObjectKind::Collection,
+            name: spec.name.clone(),
+        });
+    }
+    Ok(())
 }
 
 fn ensure_public_database(database: &DatabaseDescriptor) -> CatalogResult<()> {

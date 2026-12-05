@@ -1,0 +1,1 @@
+{"catalog_format":2,"type":"collection","id":110,"database_id":100,"name":"sessions","kind":"document","version":2,"state":"public","shard_key":{"strategy":"hashed","fields":["_id"]},"options":{"validationLevel":"strict","validationAction":"error","ttl":{"expireAfterSeconds":2592000,"resetOnUpdate":true}}}

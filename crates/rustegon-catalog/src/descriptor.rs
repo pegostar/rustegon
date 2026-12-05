@@ -107,6 +107,44 @@ pub struct CollectionOptions {
     pub validation_level: ValidationLevel,
     /// What a failed validation does.
     pub validation_action: ValidationAction,
+    /// Expiry of documents (FR-TTL-001, data-model.md §8); `None`: TTL off. *Provisional
+    /// (PD-280)*: `_expiresAt` is honoured only in a collection with TTL on.
+    pub ttl: Option<TtlOptions>,
+    /// Document revisions (FR-REV-001, data-model.md §11); `None`: revisions off.
+    pub revisions: Option<RevisionOptions>,
+}
+
+/// TTL of a collection (data-model.md §8): a document expires at the earliest of its
+/// `_expiresAt` (a `datetime`) and, with a default TTL, `_createdAt` (or `_updatedAt` with
+/// `reset_on_update`) + `expire_after_secs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TtlOptions {
+    /// Default TTL in seconds; `None`: only `_expiresAt` expires documents.
+    pub expire_after_secs: Option<u64>,
+    /// Whether the default TTL counts from the last update instead of the creation.
+    pub reset_on_update: bool,
+}
+
+/// Revision configuration of a collection (FR-REV-001, data-model.md §11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionOptions {
+    /// Revisions kept per document (at least 1; default 50).
+    pub max_revisions: u32,
+    /// Revisions older than this many seconds are pruned; `None`: no age limit.
+    pub max_age_secs: Option<u64>,
+    /// Whether deleting a document deletes its revisions (otherwise they stay in the revision
+    /// bin).
+    pub purge_on_delete: bool,
+}
+
+impl Default for RevisionOptions {
+    fn default() -> Self {
+        Self {
+            max_revisions: 50,
+            max_age_secs: None,
+            purge_on_delete: false,
+        }
+    }
 }
 
 /// Database options stored in the descriptor.

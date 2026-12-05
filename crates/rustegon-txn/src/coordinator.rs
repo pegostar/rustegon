@@ -52,15 +52,43 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    /// Takes the range latch for reading.
-    pub(crate) fn read_latch(&self) -> RwLockReadGuard<'_, ()> {
+    /// Takes the range latch for a read at `read_ts`, once the replica may serve it
+    /// ([`Replica::read_fence`]: `RGN-3001` on a replica without a valid lease). With `local`
+    /// a replica without a lease serves the read from its applied state instead; the flag
+    /// returned says whether the read was fenced (replication.md §4 "Local reads").
+    pub(crate) fn read_latch(
+        &self,
+        read_ts: Timestamp,
+        local: bool,
+    ) -> Result<(RwLockReadGuard<'_, ()>, bool), ReplicaError> {
         // The latch guards no data of its own: poison carries no information.
-        self.latch.read().unwrap_or_else(PoisonError::into_inner)
+        let guard = self.latch.read().unwrap_or_else(PoisonError::into_inner);
+        match self.replica.read_fence(read_ts) {
+            Ok(low_water) => {
+                // Reads the previous leaseholder served are below the lease start
+                // (replication.md §4).
+                self.ts_cache().raise_low_water(low_water);
+                Ok((guard, true))
+            }
+            Err(ReplicaError::NotLeader { .. }) if local => Ok((guard, false)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Takes the range latch for evaluating and proposing a write batch.
     pub(crate) fn write_latch(&self) -> RwLockWriteGuard<'_, ()> {
-        self.latch.write().unwrap_or_else(PoisonError::into_inner)
+        self.write_latch_floor().0
+    }
+
+    /// [`Self::write_latch`], with the start of the lease it evaluates under
+    /// ([`Replica::fence`]): nothing may be written at or below it (replication.md §4, §5).
+    pub(crate) fn write_latch_floor(&self) -> (RwLockWriteGuard<'_, ()>, Timestamp) {
+        let guard = self.latch.write().unwrap_or_else(PoisonError::into_inner);
+        // Everything evaluated under this latch is proposed against the leadership and the
+        // lease seen now; no write may land below a read the previous leaseholder served.
+        let low_water = self.replica.fence();
+        self.ts_cache().raise_low_water(low_water);
+        (guard, low_water)
     }
 
     /// The timestamp cache (leaf lock).
@@ -93,7 +121,9 @@ impl Core {
             return Ok(None);
         }
         let cmd = ReplicaCommand::new(self.hlc.now(), writer.into_batch());
-        self.replica.propose(cmd).map(Some)
+        self.replica
+            .propose(cmd, crate::settle::request_deadline())
+            .map(Some)
     }
 
     /// As [`Self::propose`] without its log sync ([`Replica::propose_unsynced`], ADR-040): for
@@ -108,7 +138,9 @@ impl Core {
             return Ok(None);
         }
         let cmd = ReplicaCommand::new(self.hlc.now(), writer.into_batch());
-        self.replica.propose_unsynced(cmd).map(Some)
+        self.replica
+            .propose_unsynced(cmd, crate::settle::request_deadline())
+            .map(Some)
     }
 
     /// As [`Self::propose`] without waiting for durability ([`Replica::propose_deferred`],
@@ -122,7 +154,9 @@ impl Core {
             return Ok(None);
         }
         let cmd = ReplicaCommand::new(self.hlc.now(), writer.into_batch());
-        self.replica.propose_deferred(cmd).map(Some)
+        self.replica
+            .propose_deferred(cmd, crate::settle::request_deadline())
+            .map(Some)
     }
 }
 
@@ -333,6 +367,83 @@ impl TxnCoordinator {
         // reads at T while its engine call is still running.
         self.core.settle_now()?;
         closed
+    }
+
+    /// A resolved timestamp R for change data capture (FR-CDC-004, data-model.md §9, PD-311):
+    /// once it returns, no transaction can commit at or below R any more and every commit at
+    /// or below R is applied and durable. Unlike [`Self::close_timestamp`] it never waits.
+    ///
+    /// Why it holds (the argument of [`Self::close_timestamp`], without the wait):
+    /// 1. Under the exclusive latch, T = HLC now − `lag` (the closed-timestamp target of
+    ///    replication.md §5) and the timestamp cache's low-water mark is raised to T, so every
+    ///    write evaluated afterwards, and every commit of a transaction that writes it, lands
+    ///    above T.
+    /// 2. A transaction already holding an intent at a write timestamp `w <= T` may still commit
+    ///    at `>= w` (a commit timestamp is never below the write timestamp, which only grows).
+    ///    R is therefore `min(T, just_below(w))` over those holders, read after the latch was
+    ///    released: one that committed in between is applied (its status becomes committed
+    ///    under the latch, after its command applied); one still committing or of unknown
+    ///    outcome counts as a holder.
+    /// 3. `settle_now` makes every applied command durable before R is handed out.
+    ///
+    /// Successive calls never go backwards: a holder that bounded an earlier R had `w > R`, and
+    /// every intent written after an earlier call lands above its T. A non-zero `lag` keeps
+    /// long serializable transactions from being pushed by every call; it must exceed the
+    /// maximum clock offset when another node may take the range over (replication.md §5).
+    ///
+    /// # Errors
+    /// [`TxnError::Internal`] / replica errors when the applied commands cannot be made durable.
+    pub fn resolved_timestamp(&self, lag: Duration) -> Result<Timestamp> {
+        let mut resolved = {
+            let _latch = self.core.write_latch();
+            let now = self.core.hlc.now();
+            let lag = u64::try_from(lag.as_nanos()).unwrap_or(u64::MAX);
+            let ts = if lag == 0 {
+                now
+            } else {
+                Timestamp::new(now.wall.saturating_sub(lag), 0)
+            };
+            self.core.ts_cache().raise_low_water(ts);
+            ts
+        };
+        for txn in self.core.registry.all() {
+            let st = txn.lock();
+            if st.has_intents
+                && st.write_ts <= resolved
+                && matches!(
+                    st.status,
+                    Status::Pending | Status::Committing | Status::Ambiguous
+                )
+            {
+                resolved = resolved.min(rustegon_mvcc::just_below(st.write_ts));
+            }
+        }
+        self.core.settle_now()?;
+        Ok(resolved)
+    }
+
+    /// A closed timestamp for the range (replication.md §5, TC-REP-006): the resolved
+    /// timestamp of [`Self::resolved_timestamp`] with `target` as its lag, published through
+    /// the replica to the range's other replicas ([`Replica::publish_closed`]). Returns the
+    /// closed timestamp the replica applied then (the one just published, or a later one a
+    /// predecessor published), which every replica that applies it can treat as final. On a
+    /// replica that publishes nothing (a single node) it is the resolved timestamp itself.
+    ///
+    /// Why the promise holds for this proposer: the resolved timestamp's commits are applied
+    /// before it returns, so they precede the publishing entry in the log, and every later
+    /// write and commit lands above it (the argument of [`Self::resolved_timestamp`]). Later
+    /// leaseholders are the replica's part (`rustegon-cluster` `RaftStore::start_closed`).
+    ///
+    /// # Errors
+    /// As [`Self::resolved_timestamp`]; `RGN-3001` on a replica that holds no lease it may
+    /// publish under; the replica's proposal errors.
+    pub fn publish_closed_timestamp(&self, target: Duration) -> Result<Timestamp> {
+        let resolved = self.resolved_timestamp(target)?;
+        Ok(self
+            .core
+            .replica
+            .publish_closed(resolved, crate::settle::request_deadline())?
+            .unwrap_or(resolved))
     }
 
     fn close_unsettled(

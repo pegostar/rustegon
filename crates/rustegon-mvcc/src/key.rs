@@ -100,6 +100,29 @@ pub fn next_logical_key(key: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The exclusive engine-key upper bound of a scan of the logical keys `< end`: every entry of
+/// every logical key below `end` sorts before it (NFR-PERF-001: the scan iterator then stops
+/// there instead of stepping over the deleted keys that follow the span).
+///
+/// Every entry of a logical key *K* is `K ‖ 0x00 ‖ …` (module docs). For *K* < `end`:
+/// - *K* and `end` differ first at `i` (with `K[i] < end[i]`): the entry is below `end`;
+/// - *K* is a proper prefix of `end` and `end[len K] > 0x00`: the entry is below `end` too;
+/// - `end[len K] == 0x00`: the entry may sort above `end` (`end` = `K ‖ 0x00` is the extreme).
+///
+/// So when `end` holds no `0x00`, `end` itself bounds every entry, and it is the smallest such
+/// key: logical keys below it come arbitrarily close to it. Otherwise, with `p = end[..i]` up to
+/// its first `0x00`, every entry above `end` that the third case allows starts with `p ‖ 0x00`,
+/// and the first two cases stay below `end < p ‖ 0x01`: the bound is `next_logical_key(p)`.
+/// This does not rely on the data-model rule that no logical key continues another one with
+/// `0x00`, so a scan end that is not a valid logical key is safe too.
+#[must_use]
+pub(crate) fn scan_upper_bound(end: &[u8]) -> Vec<u8> {
+    match end.iter().position(|&b| b == SEPARATOR) {
+        None => end.to_vec(),
+        Some(i) => next_logical_key(&end[..i]),
+    }
+}
+
 /// Prefix of the range-local keyspace (data-model.md §3.2); its keys are unversioned.
 pub const LOCAL_PREFIX: u8 = 0x01;
 /// Second byte of transaction record keys: `0x01 'k' …`.
@@ -113,6 +136,20 @@ const TXN_RECORD_SUFFIX: u8 = b't';
 /// stored in the meta slot of this logical key ([`meta_key`]), never versioned.
 #[must_use]
 pub fn txn_record_key(anchor: &[u8], txn_id: &TxnId) -> Vec<u8> {
+    let mut out = txn_record_prefix(anchor);
+    out.extend_from_slice(&[0x00, 0x01, TXN_RECORD_SUFFIX]);
+    out.extend_from_slice(txn_id);
+    out
+}
+
+/// `0x01 'k' ‖ anchor (escaped, without its terminator)`: the lower bound of the transaction
+/// records whose anchor is at or above `anchor`, and the upper bound of those below it. The
+/// escaping keeps the order of anchors and the terminator `0x00 0x01` sorts below every escaped
+/// continuation (`0x00 0xFF`, or a byte above `0x00`), so a record of an anchor below `anchor`
+/// is below this key even when that anchor is a prefix of `anchor`. Used as the bound of a
+/// range's transaction records (replication.md §2 "Static multi-range placement").
+#[must_use]
+pub fn txn_record_prefix(anchor: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(anchor.len() + 21);
     out.push(LOCAL_PREFIX);
     out.push(TXN_RECORD_MARKER);
@@ -122,8 +159,6 @@ pub fn txn_record_key(anchor: &[u8], txn_id: &TxnId) -> Vec<u8> {
             out.push(0xFF);
         }
     }
-    out.extend_from_slice(&[0x00, 0x01, TXN_RECORD_SUFFIX]);
-    out.extend_from_slice(txn_id);
     out
 }
 

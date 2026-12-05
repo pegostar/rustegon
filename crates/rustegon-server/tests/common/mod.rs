@@ -221,6 +221,102 @@ impl rustegon_server::services::admin::NodeControl for RecordingControl {
     }
 }
 
+/// The cluster membership API in tests (PD-380): node 7 leads alone, node 8 is in its peer
+/// list; changes apply at once.
+pub struct RecordingCluster {
+    /// `(node id, role)` of the configuration besides node 7, the voting leader.
+    pub members: Mutex<Vec<(u64, rustegon_server::services::admin::MemberRole)>>,
+}
+
+impl Default for RecordingCluster {
+    fn default() -> Self {
+        Self {
+            members: Mutex::new(vec![(
+                8,
+                rustegon_server::services::admin::MemberRole::None,
+            )]),
+        }
+    }
+}
+
+impl rustegon_server::services::admin::ClusterControl for RecordingCluster {
+    fn members(
+        &self,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        use rustegon_server::services::admin::{ClusterMember, ClusterMembers, MemberRole};
+        let mut members = vec![ClusterMember {
+            node_id: 7,
+            name: None,
+            peer_address: Some("127.0.0.1:7710".into()),
+            role: MemberRole::Voter,
+            leader: true,
+            local: true,
+        }];
+        members.extend(
+            self.members
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, role)| ClusterMember {
+                    node_id: *id,
+                    name: Some(format!("node{id}")),
+                    peer_address: Some("127.0.0.1:7711".into()),
+                    role: *role,
+                    leader: false,
+                    local: false,
+                }),
+        );
+        Ok(ClusterMembers {
+            node_id: 7,
+            leader_id: Some(7),
+            joint: false,
+            members,
+        })
+    }
+
+    fn set_member(
+        &self,
+        node_id: u64,
+        voter: bool,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        use rustegon_server::services::admin::MemberRole;
+        let role = if voter {
+            MemberRole::Voter
+        } else {
+            MemberRole::Learner
+        };
+        let mut members = self.members.lock().unwrap();
+        match members.iter_mut().find(|(id, _)| *id == node_id) {
+            Some(m) => m.1 = role,
+            None => {
+                return Err(rustegon_common::Error::new(
+                    rustegon_common::ErrorCode::InvalidArgument,
+                    format!("node {node_id} is not in cluster.peers"),
+                ));
+            }
+        }
+        drop(members);
+        self.members()
+    }
+
+    fn remove_member(
+        &self,
+        node_id: u64,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        use rustegon_server::services::admin::MemberRole;
+        if let Some(m) = self
+            .members
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(id, _)| *id == node_id)
+        {
+            m.1 = MemberRole::None;
+        }
+        self.members()
+    }
+}
+
 /// The process side of the online restore in tests (ADR-037): records what `RestoreBackup`
 /// scheduled instead of stopping a process, and reports the last one as completed.
 #[derive(Default)]
@@ -385,6 +481,7 @@ impl Harness {
         let restores = Arc::new(RecordingScheduler::default());
         let services = services.with_restore_scheduler(Arc::clone(&restores) as _);
         let services = services.with_node_control(Arc::new(RecordingControl::default()));
+        let services = services.with_cluster_control(Arc::new(RecordingCluster::default()));
         let services = match data {
             Some(config) => services.with_engine(Arc::clone(&engine), config),
             None => services,
@@ -447,6 +544,26 @@ impl Harness {
             stop: Some(stop),
             task: Some(task),
         }
+    }
+
+    /// A plain-text REST listener over the same services (single-node policy, ADR-034), for
+    /// the tests that need a real connection (the WebSocket upgrade). It serves until the
+    /// test's runtime ends.
+    pub async fn rest_listener(&self) -> SocketAddr {
+        let policy =
+            rustegon_net::transport_security(false, rustegon_net::Deployment::SingleNode).unwrap();
+        let server = rustegon_server::rest::RestServer::bind(
+            &TokioNetwork,
+            "127.0.0.1:0".parse().unwrap(),
+            ListenerSecurity::plain_text(policy).unwrap(),
+            &self.services,
+            rustegon_server::rest::RestServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        tokio::spawn(server.serve(std::future::pending()));
+        addr
     }
 
     pub async fn stop(mut self) {

@@ -17,7 +17,8 @@ import { Cursor } from './cursor.ts';
 import { toValue } from './builders.ts';
 import type { RDocument, RValue } from './codec/index.ts';
 import type { DocumentCodec } from './mapping/index.ts';
-import type { CreateCollectionOptions, DropOptions, OperationOptions, QueryOptions } from './options.ts';
+import { ChangeStream } from './changes.ts';
+import type { CreateCollectionOptions, DropOptions, OperationOptions, QueryOptions, WatchOptions } from './options.ts';
 import { InvalidArgumentError } from './errors/errors.ts';
 
 /** Named RGQL parameters (`$name` in the text); values are never interpolated into the text. */
@@ -91,6 +92,19 @@ export class Database {
       this.context.spec('read', options),
     );
     return r.collections.map((c) => c.name).sort(ordinal);
+  }
+
+  /**
+   * Watches every collection of the database (FR-CDC-001), from now or after
+   * `options.resumeAfter`. Resolves once the server accepted the stream. Needs `change_stream`
+   * on the database.
+   *
+   * @throws RGN-1001/1010…1012 (options, filter), RGN-1030 (database), RGN-1032 (expired token),
+   * RGN-4002; `InvalidArgumentError` on a transaction handle.
+   */
+  async watch(options?: WatchOptions): Promise<ChangeStream> {
+    this.context.throwIfTransactional('watch');
+    return ChangeStream.open(this.context.executor, this.name, '', options);
   }
 }
 

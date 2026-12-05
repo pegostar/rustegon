@@ -42,7 +42,8 @@ import org.junit.jupiter.api.Assumptions;
  * accepted count, so debug builds log in quickly) {@code --set tls.client_cert=optional} (client
  * certificates are requested and verified against the cluster CA, so the conformance tests can
  * log in with X.509) and the four {@code rate_limit.*_per_min=0} settings (PD-098: no RGN-4003
- * on the shared test node). The server prints {@code rustegond ready grpc=… http=…} and
+ * on the shared test node) and {@code closed_ts.target_duration_ms=0} (PD-356: a change stream
+ * delivers an event right after its commit). The server prints {@code rustegond ready grpc=… http=…} and
  * stops when its standard input closes. The administrator is {@code admin} with a random
  * password; no secret is printed.
  */
@@ -150,7 +151,10 @@ public final class RustegonTestServer {
                     "--set", "rate_limit.auth_per_ip_per_min=0",
                     "--set", "rate_limit.auth_per_user_per_min=0",
                     "--set", "rate_limit.session_per_user_per_min=0",
-                    "--set", "rate_limit.admin_per_user_per_min=0"));
+                    "--set", "rate_limit.admin_per_user_per_min=0",
+                    // Change events at once: the conformance cases read an event right after
+                    // its write and expect nothing older than the stream (README §5, PD-356).
+                    "--set", "closed_ts.target_duration_ms=0"));
             ProcessBuilder pb = new ProcessBuilder(cmd).directory(root.toFile())
                     .redirectError(root.resolve("rustegond.stderr").toFile());
             scrubEnvironment(pb.environment());

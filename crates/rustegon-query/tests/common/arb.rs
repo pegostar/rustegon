@@ -709,6 +709,14 @@ fn admin() -> BoxedStrategy<Statement> {
     let action = prop_oneof![
         options(1).prop_map(|options| AlterCollectionAction::SetOptions { options }),
         vec(vec(expr(), 1..3), 1..3).prop_map(|points| AlterCollectionAction::SplitAt { points }),
+        (any::<bool>(), opt(expr()), opt(duration()), opt(expr())).prop_map(
+            |(disabled, max, max_age, purge_on_delete)| AlterCollectionAction::SetRevisions {
+                disabled,
+                max,
+                max_age,
+                purge_on_delete,
+            }
+        ),
     ];
     let show = prop_oneof![
         Just(ShowTarget::Collections),
@@ -764,6 +772,53 @@ fn admin() -> BoxedStrategy<Statement> {
     .boxed()
 }
 
+/// Counter and revision statements (data-model §10, §11).
+fn doc_ops() -> BoxedStrategy<Statement> {
+    prop_oneof![
+        (name(), qname(), expr(), expr()).prop_map(|(counter, collection, id, by)| {
+            Statement::IncrementCounter {
+                counter,
+                collection,
+                id,
+                by,
+            }
+        }),
+        (vec(name(), 0..3), qname(), expr()).prop_map(|(names, collection, id)| {
+            Statement::GetCounters {
+                names,
+                collection,
+                id,
+            }
+        }),
+        (qname(), expr(), opt(expr())).prop_map(|(collection, id, limit)| {
+            Statement::GetRevisions {
+                collection,
+                id,
+                limit,
+            }
+        }),
+        (qname(), expr(), expr()).prop_map(|(collection, id, at)| Statement::GetRevision {
+            collection,
+            id,
+            at
+        }),
+        (qname(), expr(), expr()).prop_map(|(collection, id, to)| Statement::Revert {
+            collection,
+            id,
+            to
+        }),
+        qname().prop_map(|collection| Statement::ListDeletedRevisions { collection }),
+        (name(), qname(), expr()).prop_map(|(counter, collection, id)| {
+            Statement::DeleteCounter {
+                counter,
+                collection,
+                id,
+            }
+        }),
+    ]
+    .boxed()
+}
+
 pub fn statement() -> BoxedStrategy<Statement> {
     let explained = prop_oneof![query(1).prop_map(Statement::Query), update(), delete()];
     prop_oneof![
@@ -778,6 +833,7 @@ pub fn statement() -> BoxedStrategy<Statement> {
             .prop_map(|(analyze, s)| Statement::Explain { analyze, statement: Box::new(s) }),
         2 => ddl(),
         2 => admin(),
+        1 => doc_ops(),
     ]
     .boxed()
 }

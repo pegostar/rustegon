@@ -22,6 +22,7 @@ SCRAM runs in a worker thread so the loop never blocks.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import logging
 import os
@@ -41,9 +42,11 @@ from rustegon._pb import (
     admin_pb2_grpc,
     auth_pb2,
     auth_pb2_grpc,
+    change_stream_pb2_grpc,
     common_pb2,
     document_pb2_grpc,
     error_pb2,
+    import_pb2_grpc,
     query_pb2,
     query_pb2_grpc,
     schema_pb2_grpc,
@@ -63,6 +66,8 @@ BACKOFF_CAP_MS: Final = 1000
 DRIVER_NAME: Final = "rustegon-python"
 _MAX_MESSAGE: Final = 64 * 1024 * 1024
 _LOGOUT_TIMEOUT: Final = 2.0
+# Longest wait for the status of a streaming call whose response headers were empty.
+_ACCEPT_GRACE: Final = 0.25
 _STATUS_DETAILS: Final = "grpc-status-details-bin"
 _ERROR_DETAIL_TYPE: Final = "/rustegon.v1.ErrorDetail"
 
@@ -410,6 +415,8 @@ class Stubs:
         self.transaction = transaction_pb2_grpc.TransactionServiceStub(channel)
         self.admin = admin_pb2_grpc.AdminServiceStub(channel)
         self.auth = auth_pb2_grpc.AuthServiceStub(channel)
+        self.import_ = import_pb2_grpc.ImportServiceStub(channel)
+        self.change = change_stream_pb2_grpc.ChangeStreamServiceStub(channel)
 
 
 Attempt = Callable[[Stubs, list[tuple[str, str]], float, list[bool]], Awaitable[T]]
@@ -461,6 +468,62 @@ class Operations:
                 ) from None
 
         return await self.run(Kind.NONE, ctx, attempt)
+
+    async def client_stream(
+        self, call: Callable[[Stubs], Any], send: Callable[[Any], Awaitable[None]], ctx: OpContext
+    ) -> Any:
+        """A client-streaming call driven with ``write()``/``done_writing()`` by ``send``, which
+        consumes its input: never retried and never resent after a re-login (FR-BLK-002). An
+        exception of ``send`` (e.g. a document the codec refuses) cancels the call."""
+        sent = [False]
+
+        async def attempt(stubs: Stubs, metadata: list[tuple[str, str]], timeout: float, delivered: list[bool]) -> Any:
+            if sent[0]:  # R5 would resend: the input is already consumed
+                raise errors.local(4005, "the session expired during a streaming call; run it again")
+            sent[0] = delivered[0] = True
+            stream = call(stubs)(metadata=metadata, timeout=timeout)
+            try:
+                await send(stream)
+            except grpc.aio.AioRpcError:
+                # A write racing the server's early status (e.g. RGN-1031 on the header) fails with
+                # a bare INTERNAL "Internal error from Core"; the call's own status is the real one.
+                pass
+            except BaseException:
+                stream.cancel()
+                raise
+            return await self._observe(stream, ctx)
+
+        return await self.run(Kind.NONE, ctx, attempt)
+
+    async def open_stream(self, call: Callable[[Stubs], Any], request: Any, kind: Kind, *, bidi: bool = False) -> Any:
+        """Starts a long-lived streaming call (change streams, subscription consumers) with the
+        usual metadata and no deadline, and returns it once the server accepted it; a refusal
+        raises like any failed call (and is retried per ``kind``). ``bidi``: ``request`` is the
+        first message of the request stream, which stays open."""
+
+        async def attempt(stubs: Stubs, metadata: list[tuple[str, str]], _timeout: float, _d: list[bool]) -> Any:
+            if bidi:
+                stream = call(stubs)(metadata=metadata)
+                # A write racing an early refusal fails with a bare INTERNAL; the call's own
+                # status, raised below, is the real one.
+                with contextlib.suppress(grpc.aio.AioRpcError):
+                    await stream.write(request)
+            else:
+                stream = call(stubs)(request, metadata=metadata)
+            try:
+                # Headers mean the server accepted the call. A refusal has none (Trailers-Only)
+                # and its status follows at once; a server that sends no headers costs the grace.
+                if not await stream.initial_metadata():
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stream.code(), _ACCEPT_GRACE)
+                if stream.done() and await stream.code() != grpc.StatusCode.OK:
+                    await stream.read()  # raises the status of the refused call
+            except BaseException:
+                stream.cancel()
+                raise
+            return stream
+
+        return await self.run(kind, NO_CONTEXT, attempt)
 
     async def execute(
         self, request: query_pb2.ExecuteRequest, kind: Kind, ctx: OpContext

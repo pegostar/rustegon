@@ -16,10 +16,12 @@ mod admin;
 pub mod ast;
 mod auth;
 mod backup;
+mod change_stream;
 pub mod convert;
 mod data;
 mod document;
 mod gate;
+mod import;
 pub mod metadata;
 mod query;
 mod schema;
@@ -30,8 +32,10 @@ mod transaction;
 pub use admin::{AdminGrpc, grant_to_role_ref, role_ref_to_grant};
 pub use auth::AuthGrpc;
 pub use backup::{BackupGrpc, DumpResponses, backup_info, hlc_to_proto};
+pub use change_stream::{ChangeStreamGrpc, MappedStream, event_to_proto};
 pub use document::DocumentGrpc;
 pub use gate::served_rpcs;
+pub use import::ImportGrpc;
 pub use metadata::{
     ResponseTrailers, context_from_metadata, context_from_request, respond, status_of,
 };

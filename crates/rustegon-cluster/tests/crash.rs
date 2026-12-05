@@ -82,20 +82,24 @@ fn run(fs: &Arc<SimFileSystem>, steps: &[Step], out: &mut Outcome) -> Result<(),
         match step {
             Step::Propose(ops) => {
                 out.in_flight = Some(out.current().after(ops));
-                let state = store.replica.propose(command(ops, i as u64))?;
+                let state = store.replica.propose(command(ops, i as u64), None)?;
                 out.acked = out.in_flight.take().unwrap();
                 out.deferred.clear();
                 assert_eq!(state.applied_index, out.acked.applied);
             }
             Step::Defer(ops) => {
                 let next = out.current().after(ops);
-                let state = store.replica.propose_deferred(command(ops, i as u64))?;
+                let state = store
+                    .replica
+                    .propose_deferred(command(ops, i as u64), None)?;
                 assert_eq!(state.applied_index, next.applied);
                 out.deferred.push(next);
             }
             Step::Unsynced(ops) => {
                 let next = out.current().after(ops);
-                let state = store.replica.propose_unsynced(command(ops, i as u64))?;
+                let state = store
+                    .replica
+                    .propose_unsynced(command(ops, i as u64), None)?;
                 assert_eq!(state.applied_index, next.applied);
                 // Whoever saw this command is told to wait for it.
                 assert_eq!(store.replica.unsynced_index(), Some(next.applied));
@@ -151,7 +155,7 @@ fn check_recovery(fs: &Arc<SimFileSystem>, out: &Outcome, ctx: &str) {
     let next = model.after(&ops);
     store
         .replica
-        .propose(command(&ops, 1_000))
+        .propose(command(&ops, 1_000), None)
         .unwrap_or_else(|e| panic!("{ctx}: proposal after recovery failed: {e}"));
     drop(store);
     fs.crash(0, CrashMode::Clean);

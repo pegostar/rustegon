@@ -237,10 +237,10 @@ Official drivers share one wire contract and one conformance suite ([`drivers/co
 | Release | Scope | Status |
 |---|---|---|
 | **R1** | Complete single-node database: storage engine, ACID transactions, RGQL and indexes, security, backup/PITR, drivers, web console, Docker image, archives and installers | ✅ **Feature-complete preview** |
-| **R2** | Three-node **Raft replication** with automatic failover, linearizable reads by default, mandatory mutual TLS between nodes, aggregation pipeline | 🛠️ Specified |
+| **R2** | Three-node **Raft replication** with automatic failover, linearizable reads by default, mandatory mutual TLS between nodes, aggregation pipeline | ✅ **R2 completed** |
 | **R3** | **Automatic sharding** and distributed transactions across shards, cluster-wide and incremental backups, OIDC sign-in, key management services | 🗺️ Specified |
 
-> **Project status:** R1 is a feature-complete **preview**, not a released product. The six drivers and the Docker image are published as 0.1.0; the archives and installers are unsigned development builds. Replication (R2) and sharding (R3) are designed but not implemented. Until R2, the defence against losing a disk is the built-in backup.
+> **Project status:** R1 is a feature-complete **preview**, not a released product. The six drivers and the Docker image are published as 0.1.0; the archives and installers are unsigned development builds. Replication (R2) is implemented and tested (10⁴ simulated seeds per configuration, a one-hour fault-injection run on three real nodes) but not yet in a published build; sharding (R3) is designed but not implemented. Until an R2 build is published, the defence against losing a disk is the built-in backup.
 
 ## Building from source
 

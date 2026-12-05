@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The Rustegon Authors
+
+syntax = "proto3";
+
+package rustegon.v1;
+
+import "rustegon/v1/backup.proto";
+import "rustegon/v1/common.proto";
+import "rustegon/v1/query_ast.proto";
+import "rustegon/v1/schema.proto";
+
+// Bulk import fast path (FR-BLK-002, bulk-import.md §7, DEC-030): loads a stream of documents
+// into a collection all at once. Nothing is visible until the end, then every document becomes
+// visible at one commit timestamp (`visible_at`); any error, a cancel or a broken stream leaves
+// nothing behind. The target must not exist (`CREATE`) or be empty (`REPLACE_EMPTY`); a
+// non-empty target is refused with RGN-1031 (`hint`: use NON_ATOMIC bulk writes), as is the
+// fast path while PITR archiving is on (`reason=pitr_archiving`); cluster mode refuses it with
+// RGN-2009 (`reason=cluster_mode`).
+//
+// Privileges: `insert` on the target collection, plus `create_collection` (`CREATE`) or
+// `drop_collection` (`REPLACE_EMPTY`), plus `restore` on `cluster` with `skip_validation`.
+service ImportService {
+  // Client streaming: one `ImportHeader`, then any number of `ImportBatch` messages.
+  rpc Import(stream ImportRequest) returns (ImportResponse);
+}
+
+// What the import does with the target name.
+enum ImportTarget {
+  // Not set (`CREATE`).
+  IMPORT_TARGET_UNSPECIFIED = 0;
+  // The collection must not exist; it is created from `ImportHeader.spec`.
+  IMPORT_TARGET_CREATE = 1;
+  // The collection exists and is empty; it is replaced by one with the same options and
+  // indexes, if it is still empty when the import publishes (else RGN-1031 `reason=not_empty`).
+  IMPORT_TARGET_REPLACE_EMPTY = 2;
+}
+
+// The collection an import creates (`IMPORT_TARGET_CREATE`).
+message CollectionSpec {
+  // Options (`WITH` option names of `CREATE COLLECTION`: `ttl`, `ttl_reset_on_update`,
+  // `revisions`).
+  map<string, Value> options = 1;
+  // Optional validator.
+  optional Validator validator = 2;
+  // Indexes, built in the same pass (structured `CREATE INDEX`; `on` must name the target).
+  repeated AstCreateIndex indexes = 3;
+}
+
+// First message of an import, exactly once.
+message ImportHeader {
+  // Database (must exist).
+  string database = 1;
+  // Collection.
+  string collection = 2;
+  // Target mode.
+  ImportTarget target = 3;
+  // The collection to create (`CREATE` only).
+  CollectionSpec spec = 4;
+  // Documents without `_id` get a generated objectId (otherwise they are refused, RGN-1001).
+  bool generate_ids = 5;
+  // Skip the collection's validator (needs `restore` on `cluster`).
+  bool skip_validation = 6;
+}
+
+// Documents of an import (at most 4 MiB per message).
+message ImportBatch {
+  // Each document as RDoc v1.
+  repeated bytes documents = 1;
+}
+
+// One message of the ImportService.Import stream.
+message ImportRequest {
+  // What this message carries.
+  oneof msg {
+    // First message, exactly once.
+    ImportHeader header = 1;
+    // Every later message.
+    ImportBatch batch = 2;
+  }
+}
+
+// Response of ImportService.Import.
+message ImportResponse {
+  // Documents imported.
+  uint64 documents = 1;
+  // Bytes of the stored documents (RDoc).
+  uint64 bytes = 2;
+  // Commit timestamp of the publish: every document is visible at it and above, none below.
+  HlcTimestamp visible_at = 3;
+}

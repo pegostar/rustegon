@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Persisted-format fixtures of catalog format v1 (implementation-rules.md §6; database-engine.md
+//! Persisted-format fixtures of catalog formats v1 and v2 (PD-281) (implementation-rules.md §6; database-engine.md
 //! §2.5; freezes at M2 exit, DEC-018).
 //!
 //! - `catalog/1/<case>.rdoc` + `<case>.json`: the canonical descriptor `RDoc` bytes of a fixed
@@ -23,8 +23,8 @@ use std::{
 
 use rustegon_catalog::{
     CollectionDescriptor, CollectionKind, CollectionOptions, DatabaseDescriptor, DatabaseOptions,
-    Descriptor, DescriptorState, ShardKey, ShardStrategy, ValidationAction, ValidationLevel,
-    decode_descriptor, encode_descriptor, keys,
+    Descriptor, DescriptorState, RevisionOptions, ShardKey, ShardStrategy, TtlOptions,
+    ValidationAction, ValidationLevel, decode_descriptor, encode_descriptor, keys,
 };
 use rustegon_doc::{
     json::{JsonMode, to_json},
@@ -102,6 +102,8 @@ fn cases() -> Vec<(&'static str, Descriptor)> {
                     ),
                     validation_level: ValidationLevel::Moderate,
                     validation_action: ValidationAction::Warn,
+                    ttl: None,
+                    revisions: None,
                 },
             }),
         ),
@@ -119,6 +121,8 @@ fn cases() -> Vec<(&'static str, Descriptor)> {
                     validator: None,
                     validation_level: ValidationLevel::Off,
                     validation_action: ValidationAction::Error,
+                    ttl: None,
+                    revisions: None,
                 },
             }),
         ),
@@ -127,11 +131,88 @@ fn cases() -> Vec<(&'static str, Descriptor)> {
 
 #[test]
 fn catalog_v1_descriptor_fixtures_stable_and_readable() {
-    let dir = dir();
-    if write_mode() {
-        std::fs::create_dir_all(&dir).unwrap();
+    check_fixtures(&dir(), cases());
+}
+
+/// Catalog format 2 (PD-281): collections with TTL or revision options (FR-TTL-001, FR-REV-001).
+fn cases_v2() -> Vec<(&'static str, Descriptor)> {
+    let coll = |id: u32, name: &str, options: CollectionOptions| {
+        Descriptor::Collection(CollectionDescriptor {
+            id,
+            database_id: 100,
+            name: name.into(),
+            kind: CollectionKind::Document,
+            version: 2,
+            state: DescriptorState::Public,
+            shard_key: ShardKey::default(),
+            options,
+        })
+    };
+    vec![
+        (
+            "collection_ttl_default",
+            coll(
+                110,
+                "sessions",
+                CollectionOptions {
+                    ttl: Some(TtlOptions {
+                        expire_after_secs: Some(2_592_000),
+                        reset_on_update: true,
+                    }),
+                    ..CollectionOptions::default()
+                },
+            ),
+        ),
+        (
+            "collection_ttl_revisions",
+            coll(
+                111,
+                "orders",
+                CollectionOptions {
+                    validator: Some(r#"{"$jsonSchema":{"required":["total"]}}"#.into()),
+                    ttl: Some(TtlOptions::default()),
+                    revisions: Some(RevisionOptions {
+                        max_revisions: 10,
+                        max_age_secs: Some(86_400),
+                        purge_on_delete: true,
+                    }),
+                    ..CollectionOptions::default()
+                },
+            ),
+        ),
+        (
+            "collection_revisions_default",
+            coll(
+                112,
+                "docs",
+                CollectionOptions {
+                    revisions: Some(RevisionOptions::default()),
+                    ..CollectionOptions::default()
+                },
+            ),
+        ),
+    ]
+}
+
+#[test]
+fn catalog_v2_descriptor_fixtures_stable_and_readable() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats/catalog/2");
+    check_fixtures(&dir, cases_v2());
+    // A descriptor without the new options keeps format 1 (the v1 fixtures' bytes).
+    for (_, desc) in cases() {
+        let doc = rdoc::decode(&encode_descriptor(&desc).unwrap()).unwrap();
+        assert_eq!(
+            doc.get("catalog_format"),
+            Some(&rustegon_doc::Value::Int64(1))
+        );
     }
-    for (name, desc) in cases() {
+}
+
+fn check_fixtures(dir: &Path, cases: Vec<(&'static str, Descriptor)>) {
+    if write_mode() {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for (name, desc) in cases {
         let bytes = encode_descriptor(&desc).unwrap();
         let json = to_json(&rdoc::decode(&bytes).unwrap(), JsonMode::Canonical);
         let (rdoc_path, json_path) = (
@@ -155,10 +236,7 @@ fn catalog_v1_descriptor_fixtures_stable_and_readable() {
             "{name}: decode"
         );
         // Stability: the encoder reproduces them.
-        assert_eq!(
-            bytes, committed,
-            "{name}: catalog v1 encoder output changed"
-        );
+        assert_eq!(bytes, committed, "{name}: catalog encoder output changed");
         assert_eq!(
             std::fs::read_to_string(&json_path).unwrap(),
             json,

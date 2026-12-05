@@ -10,3 +10,13 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+base64.workspace = true
+rustegon-common.workspace = true
+rustegon-doc.workspace = true
+rustegon-mvcc.workspace = true
+twox-hash.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

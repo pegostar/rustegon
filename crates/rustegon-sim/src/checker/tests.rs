@@ -429,3 +429,39 @@ fn tc_txn_001_checker_rejects_malformed_histories() {
         Err(HistoryError::InvalidInterval(1))
     );
 }
+
+/// PD-352: what the rw-register inference does not see, and the WGL check does. Two
+/// acknowledged blind writes of one register, then a read that returns the older value: not
+/// linearizable (the read began after the second write was acknowledged), but nothing the
+/// transactions observed orders the two writes, so the read gets no anti-dependency on the
+/// second one and the dependency graph has no cycle.
+#[test]
+fn pd_352_stale_read_after_two_blind_writes_is_missed_by_elle_and_flagged_by_wgl() {
+    let history = vec![
+        ok(0, vec![Op::write(X, 10)]).with_time(1, Some(2)),
+        ok(1, vec![Op::write(X, 20)]).with_time(3, Some(4)),
+        ok(2, vec![Op::read_register(X, Some(10))]).with_time(5, Some(6)),
+    ];
+    assert!(run(history.clone(), M::StrictSerializable).is_valid());
+    let wgl = |txns: &[Txn]| {
+        let history = History::new(txns.to_vec());
+        super::check_linearizability(&history, super::DEFAULT_MAX_CONFIGURATIONS).unwrap()
+    };
+    let report = wgl(&history);
+    assert!(report.undecided.is_empty(), "{report:?}");
+    assert_eq!(
+        report.violations,
+        vec![super::NonLinearizable {
+            key: X,
+            linearized: 2,
+            value: Some(20),
+            blocked: vec![2],
+        }]
+    );
+    // With the version order observed (the second writer read the first value), both flag it.
+    let mut observed = history;
+    observed[1] =
+        ok(1, vec![Op::read_register(X, Some(10)), Op::write(X, 20)]).with_time(3, Some(4));
+    assert!(!run(observed.clone(), M::StrictSerializable).is_valid());
+    assert!(!wgl(&observed).is_valid());
+}

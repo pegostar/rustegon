@@ -115,6 +115,20 @@ impl EmbeddedDb {
         })
     }
 
+    /// The [`rustegon_catalog::CollectionOptions`] of `CREATE COLLECTION … WITH (…)` options given as evaluated
+    /// `(name, value)` pairs (`ttl`, `ttl_reset_on_update`, `revisions`), under exactly the
+    /// rules of the RGQL statement: the bulk import header carries them (FR-BLK-002).
+    ///
+    /// # Errors
+    /// `RGN-1001` for unknown options or invalid values.
+    pub fn collection_options(
+        items: &[(String, rustegon_doc::Value)],
+    ) -> Result<rustegon_catalog::CollectionOptions, Error> {
+        let mut options = rustegon_catalog::CollectionOptions::default();
+        ddl::apply_option_values(&mut options, items)?;
+        Ok(options)
+    }
+
     /// The [`IndexSpec`] of a structured `CREATE INDEX`, under exactly the rules of the RGQL
     /// statement (supported index types and options), for a caller that drives the online
     /// build itself ([`EmbeddedDb::start_index_build`] / [`EmbeddedDb::step_index_build`]).

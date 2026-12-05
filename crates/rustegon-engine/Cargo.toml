@@ -12,7 +12,10 @@ publish = false
 workspace = true
 
 [dependencies]
+blake3.workspace = true
+bytes.workspace = true
 rustegon-catalog.workspace = true
+rustegon-cdc.workspace = true
 rustegon-cluster.workspace = true
 rustegon-common.workspace = true
 rustegon-doc.workspace = true

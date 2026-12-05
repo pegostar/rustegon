@@ -30,7 +30,7 @@ use crate::{
     hlc::Timestamp,
     key::{
         LOCAL_PREFIX, MvccKey, MvccPrefixExtractor, TXN_RECORD_MARKER, meta_key, next_logical_key,
-        txn_record_anchor, txn_record_key, version_key,
+        scan_upper_bound, txn_record_anchor, txn_record_key, version_key,
     },
     value::{Intent, IntentValue, SeqRange, TxnId, TxnRecord, VersionValue},
 };
@@ -81,8 +81,8 @@ enum KeyOutcome {
 /// MVCC reader over an engine.
 #[derive(Clone, Copy)]
 pub struct MvccReader<'a> {
-    engine: &'a LsmEngine,
-    gc: Option<&'a GcThreshold>,
+    pub(crate) engine: &'a LsmEngine,
+    pub(crate) gc: Option<&'a GcThreshold>,
 }
 
 impl std::fmt::Debug for MvccReader<'_> {
@@ -100,19 +100,20 @@ impl<'a> MvccReader<'a> {
         Self { engine, gc }
     }
 
-    /// Pins an engine view, then checks the GC threshold (module docs). With `key`, the view
-    /// holds the entries of that logical key only: a point read then touches the files that
-    /// hold the key, not every L0 file and every level (PD-233).
-    fn open(&self, opts: &ReadOptions<'_>, key: Option<&[u8]>) -> Result<DbIterator> {
+    /// Pins an engine view (`make`), then checks the GC threshold (module docs). A point read
+    /// opens [`key_iterator`], a scan [`span_iterator`]: the view then holds only the entries
+    /// of that key or span (PD-233, NFR-PERF-001).
+    fn open(
+        &self,
+        opts: &ReadOptions<'_>,
+        make: impl FnOnce(&LsmEngine) -> Result<DbIterator>,
+    ) -> Result<DbIterator> {
         if opts.uncertainty_limit < opts.read_ts {
             return Err(MvccError::InvalidArgument(
                 "uncertainty limit below read timestamp".into(),
             ));
         }
-        let iter = match key {
-            Some(key) => key_iterator(self.engine, key, &meta_key(key))?,
-            None => self.engine.iterator(None)?,
-        };
+        let iter = make(self.engine)?;
         if let Some(gc) = self.gc {
             gc.check(opts.read_ts)?;
         }
@@ -126,7 +127,7 @@ impl<'a> MvccReader<'a> {
     /// [`MvccError::BelowGcThreshold`] (`RGN-2007`), corruption and storage errors (including
     /// `RGN-1009` from merging).
     pub fn get(&self, key: &[u8], opts: &ReadOptions<'_>) -> Result<Option<Bytes>> {
-        let mut iter = self.open(opts, Some(key))?;
+        let mut iter = self.open(opts, |e| key_iterator(e, key, &meta_key(key)))?;
         let meta = meta_key(key);
         iter.seek(&meta)?;
         // Every entry of `key` starts with `key ‖ 0x00`, and no other logical key does
@@ -153,22 +154,8 @@ impl<'a> MvccReader<'a> {
         opts: &ReadOptions<'_>,
         max_keys: usize,
     ) -> Result<Vec<(Vec<u8>, Bytes)>> {
-        let mut iter = self.open(opts, None)?;
-        let mut out = Vec::new();
-        let mut conflicts = Vec::new();
-        iter.seek(start)?;
-        while iter.valid() && out.len() < max_keys {
-            let key = MvccKey::decode(iter.key())?.logical().to_vec();
-            if key.as_slice() >= end {
-                break;
-            }
-            match resolve_key(&mut iter, &key, opts, false)? {
-                KeyOutcome::Value(Some(v)) => out.push((key.clone(), v)),
-                KeyOutcome::Value(None) => {}
-                KeyOutcome::Conflict(intent) => conflicts.push(intent),
-            }
-            skip_key(&mut iter, &key)?;
-        }
+        let iter = self.open(opts, |e| span_iterator(e, start, end))?;
+        let (out, conflicts) = scan_span(iter, start, end, opts, max_keys, false)?;
         if conflicts.is_empty() {
             Ok(out)
         } else {
@@ -197,20 +184,8 @@ impl<'a> MvccReader<'a> {
         max_keys: usize,
     ) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let opts = ReadOptions::at(read_ts);
-        let mut iter = self.open(&opts, None)?;
-        let mut out = Vec::new();
-        iter.seek(start)?;
-        while iter.valid() && out.len() < max_keys {
-            let key = MvccKey::decode(iter.key())?.logical().to_vec();
-            if key.as_slice() >= end {
-                break;
-            }
-            if let KeyOutcome::Value(Some(v)) = resolve_key(&mut iter, &key, &opts, true)? {
-                out.push((key.clone(), v));
-            }
-            skip_key(&mut iter, &key)?;
-        }
-        Ok(out)
+        let iter = self.open(&opts, |e| span_iterator(e, start, end))?;
+        Ok(scan_span(iter, start, end, &opts, max_keys, true)?.0)
     }
 
     /// The committed value of `key` at the closed timestamp `read_ts` (see
@@ -220,7 +195,7 @@ impl<'a> MvccReader<'a> {
     /// As [`MvccReader::scan_committed`].
     pub fn get_committed(&self, key: &[u8], read_ts: Timestamp) -> Result<Option<Bytes>> {
         let opts = ReadOptions::at(read_ts);
-        let mut iter = self.open(&opts, Some(key))?;
+        let mut iter = self.open(&opts, |e| key_iterator(e, key, &meta_key(key)))?;
         let meta = meta_key(key);
         iter.seek(&meta)?;
         if !iter.valid() || !iter.key().starts_with(&meta) {
@@ -338,6 +313,48 @@ pub(crate) fn key_iterator(engine: &LsmEngine, key: &[u8], lower: &[u8]) -> Resu
     )?)
 }
 
+/// An iterator over the entries of the logical keys in `[start, end)`: the engine keys in
+/// `[start, scan_upper_bound(end))`. `start` is a valid lower bound because every entry of a
+/// logical key `K >= start` is `K ‖ 0x00 ‖ …`, which is `>= start` (a scan seeks `start` and
+/// never looked below it anyway); the upper bound is above every entry of every logical key
+/// below `end` (`scan_upper_bound`), so the scan sees the same entries as an unbounded
+/// iterator up to its first key `>= end`, and no longer steps over the (deleted) keys after
+/// the span (NFR-PERF-001). The span mixes logical keys, so no filter prefix applies.
+pub(crate) fn span_iterator(engine: &LsmEngine, start: &[u8], end: &[u8]) -> Result<DbIterator> {
+    Ok(engine.iterator_within(start, &scan_upper_bound(end), None, None)?)
+}
+
+/// Visible `(key, value)` pairs of a scan and the conflicting intents it met.
+type ScanOutcome = (Vec<(Vec<u8>, Bytes)>, Vec<Intent>);
+
+/// The scan loop of [`MvccReader::scan`] / [`MvccReader::scan_committed`] over `iter`: the
+/// visible pairs of `[start, end)` (at most `max_keys`) and the conflicting intents met.
+fn scan_span(
+    mut iter: DbIterator,
+    start: &[u8],
+    end: &[u8],
+    opts: &ReadOptions<'_>,
+    max_keys: usize,
+    committed_only: bool,
+) -> Result<ScanOutcome> {
+    let mut out = Vec::new();
+    let mut conflicts = Vec::new();
+    iter.seek(start)?;
+    while iter.valid() && out.len() < max_keys {
+        let key = MvccKey::decode(iter.key())?.logical().to_vec();
+        if key.as_slice() >= end {
+            break;
+        }
+        match resolve_key(&mut iter, &key, opts, committed_only)? {
+            KeyOutcome::Value(Some(v)) => out.push((key.clone(), v)),
+            KeyOutcome::Value(None) => {}
+            KeyOutcome::Conflict(intent) => conflicts.push(intent),
+        }
+        skip_key(&mut iter, &key)?;
+    }
+    Ok((out, conflicts))
+}
+
 /// Entries stepped over with `next` before paying for a seek (PD-233). A seek repositions
 /// every source of the iterator (each memtable, L0 file and level) and costs two block
 /// lookups per SST source; a step moves one source inside the block it already holds. A key
@@ -431,4 +448,180 @@ fn resolve_key(
     }
     let merged = full_merge(base.as_deref(), operands.iter().map(Bytes::as_ref))?;
     Ok(KeyOutcome::Value(Some(Bytes::from(merged))))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::{path::Path, sync::Arc};
+
+    use proptest::prelude::*;
+    use rustegon_sim::SimFileSystem;
+    use rustegon_storage::{EngineOptions, WriteBatch};
+
+    use super::*;
+    use crate::{gc::mvcc_engine_options, value::TxnMeta, write::MvccWriter};
+
+    fn engine() -> LsmEngine {
+        let options =
+            mvcc_engine_options(EngineOptions::default(), Arc::new(GcThreshold::default()));
+        LsmEngine::open(Arc::new(SimFileSystem::new()), Path::new("/store"), options).unwrap()
+    }
+
+    /// Short byte strings over an alphabet with `0x00` (the MVCC separator), `0x01`
+    /// (`next_logical_key`), ordinary bytes and `0xFF`: prefixes of each other, ends that are
+    /// meta keys or contain the separator, the empty key.
+    fn bytes() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(
+            prop::sample::select(vec![0x00u8, 0x01, b'a', b'b', 0xFF]),
+            0..4,
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Every entry of every logical key below `end` sorts below `scan_upper_bound(end)`,
+        /// and an end without `0x00` is its own bound.
+        #[test]
+        fn nfr_perf_001_scan_upper_bound_covers_every_entry_below_the_end(
+            key in bytes(),
+            end in bytes(),
+            wall in any::<u64>(),
+            logical in any::<u32>(),
+        ) {
+            let bound = scan_upper_bound(&end);
+            if !end.contains(&0) {
+                prop_assert_eq!(&bound, &end);
+            }
+            if key < end {
+                prop_assert!(meta_key(&key) < bound);
+                prop_assert!(version_key(&key, Timestamp::new(wall, logical)) < bound);
+            }
+        }
+
+        /// Differential: a scan over the bounded span iterator returns exactly what the scan
+        /// loop returns over an unbounded engine iterator (the behaviour before NFR-PERF-001),
+        /// for random keys, versions, intents, spans, limits and readers, transactional and
+        /// committed-only.
+        #[test]
+        fn nfr_perf_001_bounded_scan_matches_unbounded_scan(
+            data in prop::collection::btree_map(
+                bytes(),
+                (
+                    prop::collection::btree_map(1u64..6, any::<Option<u8>>(), 0..3),
+                    prop::option::of((any::<bool>(), 6u64..10)),
+                ),
+                0..10,
+            ),
+            flush_after in 0usize..10,
+            spans in prop::collection::vec(
+                (bytes(), bytes(), 1usize..6, 0u64..11, any::<bool>()),
+                1..8,
+            ),
+        ) {
+            let engine = engine();
+            let txn_id = |own: bool| -> TxnId { [u8::from(own) + 1; 16] };
+            for (i, (key, (versions, intent))) in data.iter().enumerate() {
+                if i == flush_after {
+                    engine.flush().unwrap();
+                }
+                let mut w = MvccWriter::new(&engine, None);
+                for (wall, v) in versions {
+                    let value = v.map_or(VersionValue::Tombstone, |b| {
+                        VersionValue::Value(Bytes::from(vec![b]))
+                    });
+                    w.put_version(key, Timestamp::new(*wall, 0), &value).unwrap();
+                }
+                w.commit().unwrap();
+                if let Some((own, wall)) = intent {
+                    let meta = TxnMeta {
+                        txn_id: txn_id(*own),
+                        epoch: 0,
+                        write_ts: Timestamp::new(*wall, 0),
+                        seq: 1,
+                        anchor_key: b"anchor".to_vec(),
+                        ignored_seq_ranges: Vec::new(),
+                    };
+                    let mut w = MvccWriter::new(&engine, None);
+                    w.put_intent(key, &meta, VersionValue::Value(Bytes::from_static(b"i")))
+                        .unwrap();
+                    w.commit().unwrap();
+                }
+            }
+            let ctx = TxnContext {
+                txn_id: txn_id(true),
+                epoch: 0,
+                seq: 1,
+                ignored_seq_ranges: Vec::new(),
+            };
+            for (start, end, max_keys, wall, transactional) in spans {
+                let ts = Timestamp::new(wall, 0);
+                let opts = ReadOptions {
+                    read_ts: ts,
+                    uncertainty_limit: ts,
+                    txn: transactional.then_some(&ctx),
+                };
+                for committed_only in [false, true] {
+                    let bounded = span_iterator(&engine, &start, &end).unwrap();
+                    let unbounded = engine.iterator(None).unwrap();
+                    let got = scan_span(bounded, &start, &end, &opts, max_keys, committed_only);
+                    let want = scan_span(unbounded, &start, &end, &opts, max_keys, committed_only);
+                    prop_assert_eq!(format!("{got:?}"), format!("{want:?}"));
+                }
+            }
+        }
+    }
+
+    /// The scan of a span ending just before a block of deleted keys does not walk the block
+    /// (PROGRESS Known Issue "large writes slow down sharply after a transaction aborted";
+    /// storage `nfr_perf_001_bounded_read_does_not_walk_deleted_keys_past_its_bound`): 100 000
+    /// deleted intents (an aborted transaction) follow the span. Timed against the same scans
+    /// of a span with nothing after it, with a generous margin: unbounded, every scan steps
+    /// over all of them.
+    #[test]
+    fn nfr_perf_001_bounded_scan_does_not_walk_deleted_keys_past_its_end() {
+        use rustegon_sim_api::Clock as _;
+        let engine = engine();
+        let deleted = |i: u32| meta_key(format!("d{i:06}").as_bytes());
+        let mut batch = WriteBatch::new();
+        for i in 0..100_000 {
+            batch.put(&deleted(i), b"intent".to_vec());
+        }
+        engine.write(&batch).unwrap();
+        let mut batch = WriteBatch::new();
+        for i in 0..100_000 {
+            batch.delete(&deleted(i));
+        }
+        engine.write(&batch).unwrap();
+        let mut w = MvccWriter::new(&engine, None);
+        let live = VersionValue::Value(Bytes::from_static(b"live"));
+        for key in [b"a", b"y", b"z"] {
+            w.put_version(key, Timestamp::new(1, 0), &live).unwrap();
+        }
+        w.commit().unwrap();
+
+        let reader = MvccReader::new(&engine, None);
+        let ts = Timestamp::new(2, 0);
+        let clock = rustegon_sim_api::SystemClock::new();
+        let scans = |start: &[u8], end: &[u8]| {
+            let begin = clock.monotonic();
+            for _ in 0..100 {
+                let rows = reader
+                    .scan(start, end, &ReadOptions::at(ts), usize::MAX)
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                let rows = reader.scan_committed(start, end, ts, usize::MAX).unwrap();
+                assert_eq!(rows.len(), 1);
+            }
+            clock.monotonic().saturating_sub(begin)
+        };
+        let baseline = scans(b"y", b"z");
+        let before_deleted = scans(b"a", b"c");
+        assert!(
+            before_deleted < baseline * 20 + std::time::Duration::from_millis(50),
+            "{before_deleted:?} vs {baseline:?}"
+        );
+    }
 }

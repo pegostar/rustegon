@@ -5977,3 +5977,284 @@ COMMIT;
 {
   "kind": "commit"
 }
+=== spec_dm10_increment_counter: increment_counter
+INCREMENT COUNTER views ON shop.products WHERE _id = 'p1' BY 1
+--- canonical
+INCREMENT COUNTER views ON shop.products WHERE _id = 'p1' BY 1;
+--- json
+{
+  "kind": "increment_counter",
+  "counter": "views",
+  "collection": {
+    "database": "shop",
+    "name": "products"
+  },
+  "id": {
+    "kind": "literal",
+    "value": "p1"
+  },
+  "by": {
+    "kind": "literal",
+    "value": 1
+  }
+}
+=== increment_counter_params: increment_counter
+increment counter `page views` on products where _id = $id by -$n;
+--- canonical
+INCREMENT COUNTER `page views` ON products WHERE _id = $id BY -$n;
+--- json
+{
+  "kind": "increment_counter",
+  "counter": "page views",
+  "collection": {
+    "name": "products"
+  },
+  "id": {
+    "kind": "param",
+    "name": "id"
+  },
+  "by": {
+    "kind": "neg",
+    "expr": {
+      "kind": "param",
+      "name": "n"
+    }
+  }
+}
+=== delete_counter: delete_counter
+DELETE COUNTER views ON shop.products WHERE _id = 'p1'
+--- canonical
+DELETE COUNTER views ON shop.products WHERE _id = 'p1';
+--- json
+{
+  "kind": "delete_counter",
+  "counter": "views",
+  "collection": {
+    "database": "shop",
+    "name": "products"
+  },
+  "id": {
+    "kind": "literal",
+    "value": "p1"
+  }
+}
+=== delete_counter_column_still_parses: delete_columns
+DELETE counter FROM t WHERE k = 1
+--- canonical
+DELETE counter FROM t WHERE k = 1;
+--- json
+{
+  "kind": "delete",
+  "columns": [
+    [
+      "counter"
+    ]
+  ],
+  "target": {
+    "name": "t"
+  },
+  "where": {
+    "kind": "binary",
+    "op": "eq",
+    "left": {
+      "kind": "path",
+      "path": [
+        "k"
+      ]
+    },
+    "right": {
+      "kind": "literal",
+      "value": 1
+    }
+  }
+}
+=== spec_dm10_get_counters: get_counters
+GET COUNTERS (views, likes) FROM shop.products WHERE _id='p1'
+--- canonical
+GET COUNTERS (views, likes) FROM shop.products WHERE _id = 'p1';
+--- json
+{
+  "kind": "get_counters",
+  "names": [
+    "views",
+    "likes"
+  ],
+  "collection": {
+    "database": "shop",
+    "name": "products"
+  },
+  "id": {
+    "kind": "literal",
+    "value": "p1"
+  }
+}
+=== get_counters_all: get_counters_all
+GET COUNTERS FROM products WHERE _id = 42
+--- canonical
+GET COUNTERS FROM products WHERE _id = 42;
+--- json
+{
+  "kind": "get_counters",
+  "collection": {
+    "name": "products"
+  },
+  "id": {
+    "kind": "literal",
+    "value": 42
+  }
+}
+=== spec_dm11_get_revisions: get_revisions
+GET REVISIONS FROM shop.orders WHERE _id = 42 LIMIT 10
+--- canonical
+GET REVISIONS FROM shop.orders WHERE _id = 42 LIMIT 10;
+--- json
+{
+  "kind": "get_revisions",
+  "collection": {
+    "database": "shop",
+    "name": "orders"
+  },
+  "id": {
+    "kind": "literal",
+    "value": 42
+  },
+  "limit": {
+    "kind": "literal",
+    "value": 10
+  }
+}
+=== get_revisions_unlimited: get_revisions
+GET REVISIONS FROM orders WHERE _id = $id
+--- canonical
+GET REVISIONS FROM orders WHERE _id = $id;
+--- json
+{
+  "kind": "get_revisions",
+  "collection": {
+    "name": "orders"
+  },
+  "id": {
+    "kind": "param",
+    "name": "id"
+  }
+}
+=== spec_dm11_get_revision: get_revision
+GET REVISION FROM shop.orders WHERE _id = 42 AT '0123456789ABCDEF0123'
+--- canonical
+GET REVISION FROM shop.orders WHERE _id = 42 AT '0123456789ABCDEF0123';
+--- json
+{
+  "kind": "get_revision",
+  "collection": {
+    "database": "shop",
+    "name": "orders"
+  },
+  "id": {
+    "kind": "literal",
+    "value": 42
+  },
+  "at": {
+    "kind": "literal",
+    "value": "0123456789ABCDEF0123"
+  }
+}
+=== spec_dm11_revert: revert
+REVERT shop.orders WHERE _id = 42 TO $rev
+--- canonical
+REVERT shop.orders WHERE _id = 42 TO $rev;
+--- json
+{
+  "kind": "revert",
+  "collection": {
+    "database": "shop",
+    "name": "orders"
+  },
+  "id": {
+    "kind": "literal",
+    "value": 42
+  },
+  "to": {
+    "kind": "param",
+    "name": "rev"
+  }
+}
+=== spec_dm11_list_deleted_revisions: list_deleted_revisions
+LIST DELETED REVISIONS FROM shop.orders
+--- canonical
+LIST DELETED REVISIONS FROM shop.orders;
+--- json
+{
+  "kind": "list_deleted_revisions",
+  "collection": {
+    "database": "shop",
+    "name": "orders"
+  }
+}
+=== spec_dm11_alter_collection_set_revisions: alter_collection_set_revisions
+ALTER COLLECTION c SET REVISIONS (ENABLED, MAX 50, MAX AGE 30 DAYS, PURGE ON DELETE false)
+--- canonical
+ALTER COLLECTION c SET REVISIONS (ENABLED, MAX 50, MAX AGE 30 DAYS, PURGE ON DELETE FALSE);
+--- json
+{
+  "kind": "alter_collection",
+  "name": {
+    "name": "c"
+  },
+  "action": {
+    "kind": "set_revisions",
+    "max": {
+      "kind": "literal",
+      "value": 50
+    },
+    "max_age": {
+      "amount": {
+        "kind": "literal",
+        "value": 30
+      },
+      "unit": "DAYS"
+    },
+    "purge_on_delete": {
+      "kind": "literal",
+      "value": false
+    }
+  }
+}
+=== alter_collection_set_revisions_partial: alter_collection_set_revisions
+ALTER COLLECTION shop.orders SET REVISIONS (purge on delete true, max 5)
+--- canonical
+ALTER COLLECTION shop.orders SET REVISIONS (ENABLED, MAX 5, PURGE ON DELETE TRUE);
+--- json
+{
+  "kind": "alter_collection",
+  "name": {
+    "database": "shop",
+    "name": "orders"
+  },
+  "action": {
+    "kind": "set_revisions",
+    "max": {
+      "kind": "literal",
+      "value": 5
+    },
+    "purge_on_delete": {
+      "kind": "literal",
+      "value": true
+    }
+  }
+}
+=== alter_collection_set_revisions_disabled: alter_collection_set_revisions
+ALTER COLLECTION shop.orders SET REVISIONS (DISABLED)
+--- canonical
+ALTER COLLECTION shop.orders SET REVISIONS (DISABLED);
+--- json
+{
+  "kind": "alter_collection",
+  "name": {
+    "database": "shop",
+    "name": "orders"
+  },
+  "action": {
+    "kind": "set_revisions",
+    "disabled": true
+  }
+}

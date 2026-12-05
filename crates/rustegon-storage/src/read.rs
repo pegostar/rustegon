@@ -588,6 +588,17 @@ impl DbIterator {
                 return Ok(());
             }
             let user_key = parse(self.inner.key())?.user_key.to_vec();
+            // Past the upper bound nothing is returned (`guard`): stop here instead of stepping
+            // over every deleted key up to the next live one, e.g. the 100 000 aborted
+            // intents a point read of the key before them would otherwise walk (FR-TXN-008).
+            if self
+                .bounds
+                .as_ref()
+                .is_some_and(|(_, upper)| user_key.as_slice() >= upper.as_slice())
+            {
+                self.current = None;
+                return Ok(());
+            }
             let mut resolver = Resolver::with_cutoff(self.tombstones.max_covering(&user_key));
             let mut outcome = None;
             while self.inner.valid() {
@@ -620,6 +631,15 @@ impl DbIterator {
                 return Ok(());
             }
             let user_key = parse(self.inner.key())?.user_key.to_vec();
+            // Below the lower bound nothing is returned: the mirror of `find_forward`'s stop.
+            if self
+                .bounds
+                .as_ref()
+                .is_some_and(|(lower, _)| user_key.as_slice() < lower.as_slice())
+            {
+                self.current = None;
+                return Ok(());
+            }
             // Versions arrive oldest first; collect the visible ones, then resolve newest first.
             let mut versions = Vec::new();
             while self.inner.valid() {

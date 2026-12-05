@@ -73,7 +73,7 @@ pub fn parse_file_name(name: &str) -> Option<FileKind> {
 ///
 /// # Errors
 /// I/O errors.
-pub(crate) fn create_dir_durable(fs: &dyn FileSystem, dir: &Path) -> Result<()> {
+pub fn create_dir_durable(fs: &dyn FileSystem, dir: &Path) -> Result<()> {
     let mut created = Vec::new();
     let mut cur = dir;
     loop {

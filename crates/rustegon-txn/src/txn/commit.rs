@@ -87,10 +87,19 @@ impl Txn {
             self.finish_committed(commit_ts);
             return Ok(CommitInfo { commit_ts });
         }
+        if self.unfenced {
+            // It read without a lease, perhaps before this replica got the lease it has now:
+            // a write based on that read is not serializable (replication.md §4 "Local
+            // reads"). Dropping the transaction rolls its intents back.
+            return Err(TxnError::Replica(rustegon_mvcc::ReplicaError::NotLeader {
+                range_id: self.core.replica.range_id(),
+                leader: None,
+            }));
+        }
         let core = Arc::clone(&self.core);
         let outcome = {
-            let _latch = core.write_latch();
-            self.commit_locked()
+            let (_latch, floor) = core.write_latch_floor();
+            self.commit_locked(floor)
         };
         // Group commit (ADR-040): the latch is free while the log syncs.
         let outcome = outcome.and_then(|(commit_ts, applied)| {
@@ -162,16 +171,33 @@ impl Txn {
             })
     }
 
-    /// Steps 1–4 of the module docs; must hold the exclusive latch. Returns the commit
-    /// timestamp and the applied state of the commit command, to wait for.
-    fn commit_locked(&mut self) -> Result<(Timestamp, Option<RangeAppliedState>), CommitFailure> {
+    /// Steps 1–4 of the module docs; must hold the exclusive latch, taken with the start of the
+    /// lease it commits under (`floor`). Returns the commit timestamp and the applied state of
+    /// the commit command, to wait for.
+    fn commit_locked(
+        &mut self,
+        floor: Timestamp,
+    ) -> Result<(Timestamp, Option<RangeAppliedState>), CommitFailure> {
         let commit_ts = {
             let mut st = self.shared.lock();
             if st.status != Status::Pending {
                 return Err(CommitFailure::Inactive);
             }
+            let commit_ts = st.write_ts.max(self.read_ts);
+            // Every intent written under the current lease is above its start (timestamp
+            // cache): a commit at or below it resolves intents written under an earlier lease
+            // of this replica, and would land below the closed timestamps (TC-REP-006) other
+            // leaseholders published in between, whose coordinators never knew this transaction
+            // (replication.md §5 "Commit floor", PD-371). A restart writes the next epoch above
+            // the floor.
+            if commit_ts <= floor {
+                return Err(CommitFailure::Refresh(format!(
+                    "commit timestamp {commit_ts} at or below the lease start {floor}: the \
+                     transaction wrote under an earlier lease"
+                )));
+            }
             self.shared.set_status(&mut st, Status::Committing);
-            st.write_ts.max(self.read_ts)
+            commit_ts
         };
         let result = self.evaluate_commit(commit_ts);
         let mut st = self.shared.lock();
@@ -227,6 +253,10 @@ impl Txn {
         if let Some(anchor) = &self.anchor {
             writer.delete_txn_record(anchor, &self.shared.id);
         }
+        // Before proposing: the command's `ts` (`hlc.now()` in `Core::propose*`) is then above
+        // every timestamp its batch writes, which a replica merging the applied `max_ts` into
+        // its HLC relies on (linearizability across a leader change, `raft_replica::merge_hlc`).
+        core.hlc.update(commit_ts);
         core.propose_unsynced(writer)
             .map_err(CommitFailure::Ambiguous)
     }

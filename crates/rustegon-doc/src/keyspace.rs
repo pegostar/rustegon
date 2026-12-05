@@ -124,6 +124,32 @@ pub fn document_counter_key(document_key: &[u8], counter: &str) -> Vec<u8> {
     k
 }
 
+/// Suffix of the delete-reason key of a document (§3.2 `E`).
+pub const DELETE_REASON_SUFFIX: u8 = b'E';
+
+/// Delete-reason key of a document: document key ‖ `'E'` (§3.2; data-model.md §9, PD-337).
+/// Only ever written as a tombstone, in the transaction of a TTL delete: its version at the
+/// delete's commit timestamp is what gives the change event `reason: "ttl"`. No read sees a
+/// tombstone, and MVCC GC removes it with the history it annotates.
+#[must_use]
+pub fn delete_reason_key(document_key: &[u8]) -> Vec<u8> {
+    let mut k = document_key.to_vec();
+    k.push(DELETE_REASON_SUFFIX);
+    k
+}
+
+/// Whether `key`, a key of the document family of a collection with shard hashing `shard`, is
+/// a document's own key, not a key nested under one (a counter, §3.2): nothing follows its
+/// `_id` element. Scans of the document span keep only these.
+#[must_use]
+pub fn is_document_key(key: &[u8], shard: ShardHash) -> bool {
+    // ns, tenant, db_id, coll_id, family, then `hash16` when hashed.
+    let offset = 11 + if shard == ShardHash::Hashed { 2 } else { 0 };
+    key.get(offset..)
+        .map(|rest| crate::keyenc::decode_element(rest, Direction::Ascending))
+        .is_some_and(|r| r.is_ok_and(|(_, n)| offset + n == key.len()))
+}
+
 /// Non-unique secondary index entry: prefix `I` ‖ `index_id` (u32 BE) ‖ index key ‖ `_id`.
 ///
 /// # Errors
@@ -182,6 +208,9 @@ mod tests {
         assert_eq!(&h[13..], &k[11..]);
         let c = document_counter_key(&h, "views");
         assert_eq!(c[h.len()], b'C');
+        assert!(is_document_key(&h, ShardHash::Hashed));
+        assert!(is_document_key(&k, ShardHash::Unhashed));
+        assert!(!is_document_key(&c, ShardHash::Hashed));
         let i = index_entry_key(7, 9, 3, &[0x20, b'x', 0, 1], &id).unwrap();
         assert_eq!(&i[10..16], &[b'I', 0, 0, 0, 3, 0x20]);
     }

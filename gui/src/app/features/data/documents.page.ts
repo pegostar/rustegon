@@ -19,6 +19,7 @@ import { EmptyState } from '../../shared/empty-state';
 import { ErrorPanel } from '../../shared/error-panel';
 import { Icon } from '../../shared/icon';
 import { Skeleton } from '../../shared/skeleton';
+import { RevisionBinDialog, RevisionBinData } from './revision-bin.dialog';
 import { ValidatorDialog } from './validator-dialog';
 import { FIELD } from '../../shared/field';
 import { Dialogs } from '../../shared/dialog';
@@ -144,6 +145,20 @@ export class DocumentsPage {
       .then((saved) => {
         if (saved) void this.notify.announce($localize`:@@data.validator.saved:Validator saved.`);
       });
+  }
+
+  /** Revision bin (S08, FR-REV-002): deleted documents that kept revisions, restorable. */
+  protected revisionBin(): void {
+    const data: RevisionBinData = {
+      db: this.db(),
+      coll: this.coll(),
+      canRestore: this.can('update') && this.can('insert'),
+    };
+    // Refresh on every close: Escape or the close button dismiss the dialog without a result
+    // even after a restore.
+    void this.dialog
+      .open<boolean>(RevisionBinDialog, data, { size: 'lg' })
+      .then(() => this.page.reload());
   }
 
   protected async drop(): Promise<void> {

@@ -23,6 +23,9 @@
 //! - writes: `insert` / `update` / `delete` on the target (`UPSERT` and
 //!   `INSERT … ON CONFLICT DO UPDATE` need both `insert` and `update`); `OUT INTO` /
 //!   `MERGE INTO` stages need `aggregate_write` on their target;
+//! - document counters and revisions (PD-282, PD-283): `INCREMENT COUNTER` → `update`,
+//!   `GET COUNTERS`, `GET REVISIONS`, `GET REVISION`, `LIST DELETED REVISIONS` → `find`,
+//!   `REVERT` → `update` and `insert` (it inserts a deleted document again);
 //! - DDL: the matching schema action on the named database or collection (never the session
 //!   database when the statement names another); change subscriptions need
 //!   `subscription_manage` and `change_stream` on the watched collection;
@@ -167,6 +170,58 @@ impl Walk<'_> {
             | Statement::ReleaseSavepoint { name: _ }
             | Statement::Commit
             | Statement::Rollback => {}
+            // Counters (PD-282): an increment changes the document's data without rewriting it.
+            Statement::IncrementCounter {
+                counter: _,
+                collection,
+                id,
+                by,
+            } => {
+                self.on_coll(collection, Action::Update);
+                self.expr(id);
+                self.expr(by);
+            }
+            Statement::DeleteCounter {
+                counter: _,
+                collection,
+                id,
+            } => {
+                self.on_coll(collection, Action::Update);
+                self.expr(id);
+            }
+            Statement::GetCounters {
+                names: _,
+                collection,
+                id,
+            } => {
+                self.on_coll(collection, Action::Find);
+                self.expr(id);
+            }
+            Statement::GetRevisions {
+                collection,
+                id,
+                limit,
+            } => {
+                self.on_coll(collection, Action::Find);
+                self.expr(id);
+                self.opt_expr(limit.as_ref());
+            }
+            Statement::GetRevision { collection, id, at } => {
+                self.on_coll(collection, Action::Find);
+                self.expr(id);
+                self.expr(at);
+            }
+            // A revert replaces the document, or inserts it again when it was deleted (PD-283),
+            // so it needs both, like `UPSERT`.
+            Statement::Revert { collection, id, to } => {
+                self.on_coll(collection, Action::Update);
+                self.on_coll(collection, Action::Insert);
+                self.expr(id);
+                self.expr(to);
+            }
+            Statement::ListDeletedRevisions { collection } => {
+                self.on_coll(collection, Action::Find);
+            }
         }
     }
 
@@ -364,6 +419,18 @@ impl Walk<'_> {
                 for point in points {
                     self.exprs(point);
                 }
+            }
+            AlterCollectionAction::SetRevisions {
+                disabled: _,
+                max,
+                max_age,
+                purge_on_delete,
+            } => {
+                self.opt_expr(max.as_ref());
+                if let Some(Duration { amount, unit: _ }) = max_age {
+                    self.expr(amount);
+                }
+                self.opt_expr(purge_on_delete.as_ref());
             }
         }
     }
@@ -592,6 +659,42 @@ mod tests {
         assert_eq!(
             of("SHOW COLLECTIONS"),
             vec![(Resource::database("shop"), Action::Find)]
+        );
+        assert_eq!(
+            of("ALTER COLLECTION o.b SET REVISIONS (ENABLED, MAX 5)"),
+            vec![on("o", "b", Action::AlterCollection)]
+        );
+    }
+
+    /// Counters and revisions (PD-282, PD-283): `update` to increment, `update` + `insert` to
+    /// revert, `find` to read.
+    #[test]
+    fn tc_sec_001_counter_and_revision_statements() {
+        let on = |db: &str, c: &str, a: Action| (Resource::collection(db, c), a);
+        assert_eq!(
+            of("INCREMENT COUNTER v ON o.p WHERE _id = 1 BY 1"),
+            vec![on("o", "p", Action::Update)]
+        );
+        assert_eq!(
+            of("REVERT p WHERE _id = 1 TO 'r'"),
+            vec![
+                on("shop", "p", Action::Update),
+                on("shop", "p", Action::Insert)
+            ]
+        );
+        for text in [
+            "GET COUNTERS FROM p WHERE _id = 1",
+            "GET COUNTERS (a, b) FROM p WHERE _id = 1",
+            "GET REVISIONS FROM p WHERE _id = 1 LIMIT 3",
+            "GET REVISION FROM p WHERE _id = 1 AT 'r'",
+            "LIST DELETED REVISIONS FROM p",
+        ] {
+            assert_eq!(of(text), vec![find("shop", "p")], "{text}");
+        }
+        // The operands are walked like any expression.
+        assert_eq!(
+            of("INCREMENT COUNTER v ON p WHERE _id = load(1, 'q').k BY 1"),
+            vec![on("shop", "p", Action::Update), find("shop", "q")]
         );
     }
 }

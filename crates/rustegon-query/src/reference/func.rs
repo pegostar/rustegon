@@ -14,8 +14,9 @@
 //! is 0-based, end-exclusive, negative positions count from the end; `range` is capped at
 //! [`MAX_RANGE_LEN`] elements (`null` beyond); `size` counts array elements only; `to_string` of
 //! a `float64` is its canonical JSON number text (`1.0`, `1e300`, `NaN`, `Infinity`).
-//! Aggregates, window, search, geo, vector, date and document/system functions other than
-//! `now()` and `id()` are outside the reference scope.
+//! Aggregates are evaluated in grouped contexts only (the `agg` module). Window, search, geo,
+//! vector, date and document/system functions other than `now()` and `id()` are outside the
+//! reference scope.
 
 use std::cmp::Ordering;
 
@@ -27,42 +28,20 @@ use rustegon_doc::{
 };
 
 use super::{
+    agg,
     arith::{self, abs_decimal, as_f64},
     error::{type_error, unsupported},
     eval::{Env, Tri, Val, eval},
     predicate,
 };
-use crate::ast::{
-    BinaryOp, Expr,
-    literal::{format_datetime, format_uuid},
-};
+use crate::ast::{BinaryOp, Expr, literal::format_datetime, literal::format_uuid};
 
 /// Largest array `range(…)` builds.
 pub const MAX_RANGE_LEN: i64 = 10_000;
 
 /// Functions of §4.2 outside the reference scope (M7 and system functions).
-const UNSUPPORTED: &[&str] = &[
-    "count",
-    "count_distinct",
-    "count_distinct_approx",
-    "sum",
-    "avg",
-    "array_agg",
-    "set_agg",
-    "percentile",
-    "stddev_pop",
-    "stddev_samp",
-    "var_pop",
-    "var_samp",
-    "top_k",
-    "row_number",
-    "rank",
-    "dense_rank",
-    "lag",
-    "lead",
-    "moving_avg",
+pub(super) const UNSUPPORTED: &[&str] = &[
     "rate",
-    "cumulative_sum",
     "derivative",
     "interpolate",
     "gap_fill",
@@ -81,7 +60,6 @@ const UNSUPPORTED: &[&str] = &[
     "geo_box",
     "rev",
     "load",
-    "counter",
     "writetime",
     "ttl",
     "metadata",
@@ -110,9 +88,24 @@ const UNSUPPORTED: &[&str] = &[
 /// the argument expressions.
 pub fn call(name: &str, args: &[Expr], env: &Env<'_>) -> Result<Val, Error> {
     let lname = name.to_ascii_lowercase();
-    // `min`/`max`/`first`/`last` are aggregates only in GROUP BY; with one array argument they are
-    // scalar array functions here except `min`/`max`, which have no scalar meaning in §4.2.
-    if UNSUPPORTED.contains(&lname.as_str()) || matches!(lname.as_str(), "min" | "max") {
+    if agg::NAMES.contains(&lname.as_str()) {
+        if let Some(members) = env.group {
+            return agg::aggregate(&lname, args, members, env);
+        }
+        // Outside a grouped context `first` / `last` are the scalar array functions; the other
+        // aggregate names have no scalar meaning (query-language.md §7.1).
+        if !matches!(lname.as_str(), "first" | "last") {
+            return Err(type_error(format!(
+                "aggregate {lname}() is only valid with GROUP BY or in an AGG list"
+            )));
+        }
+    }
+    if super::stages::WINDOW_FUNCTIONS.contains(&lname.as_str()) {
+        return Err(type_error(format!(
+            "{lname}() is a window function: it is only valid as a COMPUTE item of WINDOW"
+        )));
+    }
+    if UNSUPPORTED.contains(&lname.as_str()) {
         return Err(unsupported(&format!("function {lname}")));
     }
     match lname.as_str() {
@@ -121,6 +114,7 @@ pub fn call(name: &str, args: &[Expr], env: &Env<'_>) -> Result<Val, Error> {
             arity(&lname, args.len(), 0, 0)?;
             return Ok(Some(Value::DateTime(env.ctx.now_ms)));
         }
+        "counter" => return counter(args, env),
         "id" => {
             arity(&lname, args.len(), 0, 0)?;
             return Ok(match env.row {
@@ -135,6 +129,32 @@ pub fn call(name: &str, args: &[Expr], env: &Env<'_>) -> Result<Val, Error> {
         vals.push(eval(a, env)?);
     }
     scalar(&lname, vals)
+}
+
+/// `counter(name)` (data-model §10, PD-321): only in the `SELECT` list of an ungrouped query,
+/// with a constant name of 1 to 1024 bytes; `counter` value, `null` when never incremented.
+fn counter(args: &[Expr], env: &Env<'_>) -> Result<Val, Error> {
+    let Some(counters) = env.counters else {
+        return Err(type_error(
+            "counter() is only valid in the SELECT list of a query without GROUP BY",
+        ));
+    };
+    arity("counter", args.len(), 1, 1)?;
+    let name = match &args[0] {
+        Expr::Literal(_) | Expr::Param { .. } => eval(&args[0], env)?,
+        _ => None,
+    };
+    match name {
+        Some(Value::String(n)) if !n.is_empty() && n.len() <= 1024 => Ok(Some(
+            counters
+                .iter()
+                .find(|(c, _)| *c == n)
+                .map_or(Value::Null, |(_, v)| Value::Counter(*v)),
+        )),
+        _ => Err(type_error(
+            "the argument of counter() is a counter name: a string literal or parameter",
+        )),
+    }
 }
 
 fn arity(name: &str, n: usize, min: usize, max: usize) -> Result<(), Error> {

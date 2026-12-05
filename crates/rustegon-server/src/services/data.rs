@@ -63,6 +63,10 @@ pub struct DataPlaneConfig {
     /// AES-256-GCM key sealing continuation tokens; `None` = a random key per process
     /// (tokens then do not survive a restart; PD-053).
     pub token_key: Option<[u8; 32]>,
+    /// Limits of the bulk import fast path (`import.sort_buffer`, `import.max_staging_bytes`,
+    /// `import.max_duration`, bulk-import.md §4, §6); the per-request flags of these options
+    /// (`generate_ids`, `skip_validation`) come from each request.
+    pub import: rustegon_engine::FastImportOptions,
 }
 
 impl fmt::Debug for DataPlaneConfig {
@@ -95,6 +99,7 @@ impl Default for DataPlaneConfig {
             sweep_interval: Duration::from_secs(1),
             max_bulk_ops: 100_000,
             token_key: None,
+            import: rustegon_engine::FastImportOptions::default(),
         }
     }
 }

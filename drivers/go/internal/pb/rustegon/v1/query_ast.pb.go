@@ -8117,6 +8117,79 @@ func (x *AstSplitAt) GetPoints() []*AstTuple {
 	return nil
 }
 
+// `SET REVISIONS (ENABLED|DISABLED, MAX n, MAX AGE d, PURGE ON DELETE b)` (data-model §11).
+type AstSetRevisions struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// `DISABLED`.
+	Disabled bool `protobuf:"varint,1,opt,name=disabled,proto3" json:"disabled,omitempty"`
+	// `MAX n`.
+	Max *AstExpr `protobuf:"bytes,2,opt,name=max,proto3" json:"max,omitempty"`
+	// `MAX AGE d`.
+	MaxAge *AstDuration `protobuf:"bytes,3,opt,name=max_age,json=maxAge,proto3" json:"max_age,omitempty"`
+	// `PURGE ON DELETE b`.
+	PurgeOnDelete *AstExpr `protobuf:"bytes,4,opt,name=purge_on_delete,json=purgeOnDelete,proto3" json:"purge_on_delete,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AstSetRevisions) Reset() {
+	*x = AstSetRevisions{}
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[104]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AstSetRevisions) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AstSetRevisions) ProtoMessage() {}
+
+func (x *AstSetRevisions) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[104]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AstSetRevisions.ProtoReflect.Descriptor instead.
+func (*AstSetRevisions) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{104}
+}
+
+func (x *AstSetRevisions) GetDisabled() bool {
+	if x != nil {
+		return x.Disabled
+	}
+	return false
+}
+
+func (x *AstSetRevisions) GetMax() *AstExpr {
+	if x != nil {
+		return x.Max
+	}
+	return nil
+}
+
+func (x *AstSetRevisions) GetMaxAge() *AstDuration {
+	if x != nil {
+		return x.MaxAge
+	}
+	return nil
+}
+
+func (x *AstSetRevisions) GetPurgeOnDelete() *AstExpr {
+	if x != nil {
+		return x.PurgeOnDelete
+	}
+	return nil
+}
+
 // ALTER COLLECTION change.
 type AstAlterCollectionAction struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -8126,6 +8199,7 @@ type AstAlterCollectionAction struct {
 	//
 	//	*AstAlterCollectionAction_SetOptions
 	//	*AstAlterCollectionAction_SplitAt
+	//	*AstAlterCollectionAction_SetRevisions
 	Kind          isAstAlterCollectionAction_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -8133,7 +8207,7 @@ type AstAlterCollectionAction struct {
 
 func (x *AstAlterCollectionAction) Reset() {
 	*x = AstAlterCollectionAction{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[104]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8145,7 +8219,7 @@ func (x *AstAlterCollectionAction) String() string {
 func (*AstAlterCollectionAction) ProtoMessage() {}
 
 func (x *AstAlterCollectionAction) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[104]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8158,7 +8232,7 @@ func (x *AstAlterCollectionAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstAlterCollectionAction.ProtoReflect.Descriptor instead.
 func (*AstAlterCollectionAction) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{104}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *AstAlterCollectionAction) GetKind() isAstAlterCollectionAction_Kind {
@@ -8186,6 +8260,15 @@ func (x *AstAlterCollectionAction) GetSplitAt() *AstSplitAt {
 	return nil
 }
 
+func (x *AstAlterCollectionAction) GetSetRevisions() *AstSetRevisions {
+	if x != nil {
+		if x, ok := x.Kind.(*AstAlterCollectionAction_SetRevisions); ok {
+			return x.SetRevisions
+		}
+	}
+	return nil
+}
+
 type isAstAlterCollectionAction_Kind interface {
 	isAstAlterCollectionAction_Kind()
 }
@@ -8200,9 +8283,16 @@ type AstAlterCollectionAction_SplitAt struct {
 	SplitAt *AstSplitAt `protobuf:"bytes,2,opt,name=split_at,json=splitAt,proto3,oneof"`
 }
 
+type AstAlterCollectionAction_SetRevisions struct {
+	// `SET REVISIONS (…)`.
+	SetRevisions *AstSetRevisions `protobuf:"bytes,3,opt,name=set_revisions,json=setRevisions,proto3,oneof"`
+}
+
 func (*AstAlterCollectionAction_SetOptions) isAstAlterCollectionAction_Kind() {}
 
 func (*AstAlterCollectionAction_SplitAt) isAstAlterCollectionAction_Kind() {}
+
+func (*AstAlterCollectionAction_SetRevisions) isAstAlterCollectionAction_Kind() {}
 
 // `ALTER COLLECTION`.
 type AstAlterCollection struct {
@@ -8217,7 +8307,7 @@ type AstAlterCollection struct {
 
 func (x *AstAlterCollection) Reset() {
 	*x = AstAlterCollection{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[105]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8229,7 +8319,7 @@ func (x *AstAlterCollection) String() string {
 func (*AstAlterCollection) ProtoMessage() {}
 
 func (x *AstAlterCollection) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[105]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8242,7 +8332,7 @@ func (x *AstAlterCollection) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstAlterCollection.ProtoReflect.Descriptor instead.
 func (*AstAlterCollection) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{105}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *AstAlterCollection) GetName() *AstQualifiedName {
@@ -8272,7 +8362,7 @@ type AstAlterIndex struct {
 
 func (x *AstAlterIndex) Reset() {
 	*x = AstAlterIndex{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[106]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8284,7 +8374,7 @@ func (x *AstAlterIndex) String() string {
 func (*AstAlterIndex) ProtoMessage() {}
 
 func (x *AstAlterIndex) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[106]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8297,7 +8387,7 @@ func (x *AstAlterIndex) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstAlterIndex.ProtoReflect.Descriptor instead.
 func (*AstAlterIndex) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{106}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *AstAlterIndex) GetName() *AstIndexName {
@@ -8325,7 +8415,7 @@ type AstDropDatabase struct {
 
 func (x *AstDropDatabase) Reset() {
 	*x = AstDropDatabase{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[107]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8337,7 +8427,7 @@ func (x *AstDropDatabase) String() string {
 func (*AstDropDatabase) ProtoMessage() {}
 
 func (x *AstDropDatabase) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[107]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8350,7 +8440,7 @@ func (x *AstDropDatabase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstDropDatabase.ProtoReflect.Descriptor instead.
 func (*AstDropDatabase) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{107}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *AstDropDatabase) GetName() string {
@@ -8371,7 +8461,7 @@ type AstDropCollection struct {
 
 func (x *AstDropCollection) Reset() {
 	*x = AstDropCollection{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[108]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8383,7 +8473,7 @@ func (x *AstDropCollection) String() string {
 func (*AstDropCollection) ProtoMessage() {}
 
 func (x *AstDropCollection) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[108]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8396,7 +8486,7 @@ func (x *AstDropCollection) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstDropCollection.ProtoReflect.Descriptor instead.
 func (*AstDropCollection) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{108}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *AstDropCollection) GetName() *AstQualifiedName {
@@ -8417,7 +8507,7 @@ type AstDropIndex struct {
 
 func (x *AstDropIndex) Reset() {
 	*x = AstDropIndex{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[109]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8429,7 +8519,7 @@ func (x *AstDropIndex) String() string {
 func (*AstDropIndex) ProtoMessage() {}
 
 func (x *AstDropIndex) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[109]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8442,7 +8532,7 @@ func (x *AstDropIndex) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstDropIndex.ProtoReflect.Descriptor instead.
 func (*AstDropIndex) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{109}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *AstDropIndex) GetName() *AstIndexName {
@@ -8461,7 +8551,7 @@ type AstEmpty struct {
 
 func (x *AstEmpty) Reset() {
 	*x = AstEmpty{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[110]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8473,7 +8563,7 @@ func (x *AstEmpty) String() string {
 func (*AstEmpty) ProtoMessage() {}
 
 func (x *AstEmpty) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[110]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8486,7 +8576,7 @@ func (x *AstEmpty) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstEmpty.ProtoReflect.Descriptor instead.
 func (*AstEmpty) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{110}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{111}
 }
 
 // `SHOW INDEXES ON coll`.
@@ -8500,7 +8590,7 @@ type AstShowIndexes struct {
 
 func (x *AstShowIndexes) Reset() {
 	*x = AstShowIndexes{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[111]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8512,7 +8602,7 @@ func (x *AstShowIndexes) String() string {
 func (*AstShowIndexes) ProtoMessage() {}
 
 func (x *AstShowIndexes) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[111]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8525,7 +8615,7 @@ func (x *AstShowIndexes) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstShowIndexes.ProtoReflect.Descriptor instead.
 func (*AstShowIndexes) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{111}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *AstShowIndexes) GetOn() *AstQualifiedName {
@@ -8546,7 +8636,7 @@ type AstShowRanges struct {
 
 func (x *AstShowRanges) Reset() {
 	*x = AstShowRanges{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[112]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8558,7 +8648,7 @@ func (x *AstShowRanges) String() string {
 func (*AstShowRanges) ProtoMessage() {}
 
 func (x *AstShowRanges) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[112]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8571,7 +8661,7 @@ func (x *AstShowRanges) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstShowRanges.ProtoReflect.Descriptor instead.
 func (*AstShowRanges) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{112}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *AstShowRanges) GetCollection() *AstQualifiedName {
@@ -8599,7 +8689,7 @@ type AstShowTarget struct {
 
 func (x *AstShowTarget) Reset() {
 	*x = AstShowTarget{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[113]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8611,7 +8701,7 @@ func (x *AstShowTarget) String() string {
 func (*AstShowTarget) ProtoMessage() {}
 
 func (x *AstShowTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[113]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8624,7 +8714,7 @@ func (x *AstShowTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstShowTarget.ProtoReflect.Descriptor instead.
 func (*AstShowTarget) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{113}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *AstShowTarget) GetKind() isAstShowTarget_Kind {
@@ -8713,7 +8803,7 @@ type AstShow struct {
 
 func (x *AstShow) Reset() {
 	*x = AstShow{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[114]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8725,7 +8815,7 @@ func (x *AstShow) String() string {
 func (*AstShow) ProtoMessage() {}
 
 func (x *AstShow) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[114]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8738,7 +8828,7 @@ func (x *AstShow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstShow.ProtoReflect.Descriptor instead.
 func (*AstShow) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{114}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *AstShow) GetTarget() *AstShowTarget {
@@ -8761,7 +8851,7 @@ type AstKill struct {
 
 func (x *AstKill) Reset() {
 	*x = AstKill{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[115]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8773,7 +8863,7 @@ func (x *AstKill) String() string {
 func (*AstKill) ProtoMessage() {}
 
 func (x *AstKill) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[115]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8786,7 +8876,7 @@ func (x *AstKill) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstKill.ProtoReflect.Descriptor instead.
 func (*AstKill) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{115}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *AstKill) GetTarget() AstKillTarget {
@@ -8820,7 +8910,7 @@ type AstBegin struct {
 
 func (x *AstBegin) Reset() {
 	*x = AstBegin{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[116]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8832,7 +8922,7 @@ func (x *AstBegin) String() string {
 func (*AstBegin) ProtoMessage() {}
 
 func (x *AstBegin) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[116]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8845,7 +8935,7 @@ func (x *AstBegin) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstBegin.ProtoReflect.Descriptor instead.
 func (*AstBegin) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{116}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *AstBegin) GetIsolation() AstIsolation {
@@ -8887,7 +8977,7 @@ type AstSavepointName struct {
 
 func (x *AstSavepointName) Reset() {
 	*x = AstSavepointName{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[117]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8899,7 +8989,7 @@ func (x *AstSavepointName) String() string {
 func (*AstSavepointName) ProtoMessage() {}
 
 func (x *AstSavepointName) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[117]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8912,7 +9002,7 @@ func (x *AstSavepointName) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstSavepointName.ProtoReflect.Descriptor instead.
 func (*AstSavepointName) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{117}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *AstSavepointName) GetName() string {
@@ -8956,6 +9046,13 @@ type AstStatement struct {
 	//	*AstStatement_ReleaseSavepoint
 	//	*AstStatement_Commit
 	//	*AstStatement_Rollback
+	//	*AstStatement_IncrementCounter
+	//	*AstStatement_GetCounters
+	//	*AstStatement_GetRevisions
+	//	*AstStatement_GetRevision
+	//	*AstStatement_Revert
+	//	*AstStatement_ListDeletedRevisions
+	//	*AstStatement_DeleteCounter
 	Kind          isAstStatement_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -8963,7 +9060,7 @@ type AstStatement struct {
 
 func (x *AstStatement) Reset() {
 	*x = AstStatement{}
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[118]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8975,7 +9072,7 @@ func (x *AstStatement) String() string {
 func (*AstStatement) ProtoMessage() {}
 
 func (x *AstStatement) ProtoReflect() protoreflect.Message {
-	mi := &file_rustegon_v1_query_ast_proto_msgTypes[118]
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8988,7 +9085,7 @@ func (x *AstStatement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AstStatement.ProtoReflect.Descriptor instead.
 func (*AstStatement) Descriptor() ([]byte, []int) {
-	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{118}
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *AstStatement) GetKind() isAstStatement_Kind {
@@ -9241,6 +9338,69 @@ func (x *AstStatement) GetRollback() *AstEmpty {
 	return nil
 }
 
+func (x *AstStatement) GetIncrementCounter() *AstIncrementCounter {
+	if x != nil {
+		if x, ok := x.Kind.(*AstStatement_IncrementCounter); ok {
+			return x.IncrementCounter
+		}
+	}
+	return nil
+}
+
+func (x *AstStatement) GetGetCounters() *AstGetCounters {
+	if x != nil {
+		if x, ok := x.Kind.(*AstStatement_GetCounters); ok {
+			return x.GetCounters
+		}
+	}
+	return nil
+}
+
+func (x *AstStatement) GetGetRevisions() *AstGetRevisions {
+	if x != nil {
+		if x, ok := x.Kind.(*AstStatement_GetRevisions); ok {
+			return x.GetRevisions
+		}
+	}
+	return nil
+}
+
+func (x *AstStatement) GetGetRevision() *AstGetRevision {
+	if x != nil {
+		if x, ok := x.Kind.(*AstStatement_GetRevision); ok {
+			return x.GetRevision
+		}
+	}
+	return nil
+}
+
+func (x *AstStatement) GetRevert() *AstRevert {
+	if x != nil {
+		if x, ok := x.Kind.(*AstStatement_Revert); ok {
+			return x.Revert
+		}
+	}
+	return nil
+}
+
+func (x *AstStatement) GetListDeletedRevisions() *AstListDeletedRevisions {
+	if x != nil {
+		if x, ok := x.Kind.(*AstStatement_ListDeletedRevisions); ok {
+			return x.ListDeletedRevisions
+		}
+	}
+	return nil
+}
+
+func (x *AstStatement) GetDeleteCounter() *AstDeleteCounter {
+	if x != nil {
+		if x, ok := x.Kind.(*AstStatement_DeleteCounter); ok {
+			return x.DeleteCounter
+		}
+	}
+	return nil
+}
+
 type isAstStatement_Kind interface {
 	isAstStatement_Kind()
 }
@@ -9380,6 +9540,41 @@ type AstStatement_Rollback struct {
 	Rollback *AstEmpty `protobuf:"bytes,27,opt,name=rollback,proto3,oneof"`
 }
 
+type AstStatement_IncrementCounter struct {
+	// INCREMENT COUNTER (data-model §10).
+	IncrementCounter *AstIncrementCounter `protobuf:"bytes,28,opt,name=increment_counter,json=incrementCounter,proto3,oneof"`
+}
+
+type AstStatement_GetCounters struct {
+	// GET COUNTERS.
+	GetCounters *AstGetCounters `protobuf:"bytes,29,opt,name=get_counters,json=getCounters,proto3,oneof"`
+}
+
+type AstStatement_GetRevisions struct {
+	// GET REVISIONS (data-model §11).
+	GetRevisions *AstGetRevisions `protobuf:"bytes,30,opt,name=get_revisions,json=getRevisions,proto3,oneof"`
+}
+
+type AstStatement_GetRevision struct {
+	// GET REVISION.
+	GetRevision *AstGetRevision `protobuf:"bytes,31,opt,name=get_revision,json=getRevision,proto3,oneof"`
+}
+
+type AstStatement_Revert struct {
+	// REVERT.
+	Revert *AstRevert `protobuf:"bytes,32,opt,name=revert,proto3,oneof"`
+}
+
+type AstStatement_ListDeletedRevisions struct {
+	// LIST DELETED REVISIONS.
+	ListDeletedRevisions *AstListDeletedRevisions `protobuf:"bytes,33,opt,name=list_deleted_revisions,json=listDeletedRevisions,proto3,oneof"`
+}
+
+type AstStatement_DeleteCounter struct {
+	// DELETE COUNTER (PD-320).
+	DeleteCounter *AstDeleteCounter `protobuf:"bytes,34,opt,name=delete_counter,json=deleteCounter,proto3,oneof"`
+}
+
 func (*AstStatement_Query) isAstStatement_Kind() {}
 
 func (*AstStatement_Insert) isAstStatement_Kind() {}
@@ -9433,6 +9628,459 @@ func (*AstStatement_ReleaseSavepoint) isAstStatement_Kind() {}
 func (*AstStatement_Commit) isAstStatement_Kind() {}
 
 func (*AstStatement_Rollback) isAstStatement_Kind() {}
+
+func (*AstStatement_IncrementCounter) isAstStatement_Kind() {}
+
+func (*AstStatement_GetCounters) isAstStatement_Kind() {}
+
+func (*AstStatement_GetRevisions) isAstStatement_Kind() {}
+
+func (*AstStatement_GetRevision) isAstStatement_Kind() {}
+
+func (*AstStatement_Revert) isAstStatement_Kind() {}
+
+func (*AstStatement_ListDeletedRevisions) isAstStatement_Kind() {}
+
+func (*AstStatement_DeleteCounter) isAstStatement_Kind() {}
+
+// `INCREMENT COUNTER name ON coll WHERE _id = id BY delta`.
+type AstIncrementCounter struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Counter name.
+	Counter string `protobuf:"bytes,1,opt,name=counter,proto3" json:"counter,omitempty"`
+	// Collection.
+	Collection *AstQualifiedName `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id.
+	Id *AstExpr `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	// Increment.
+	By            *AstExpr `protobuf:"bytes,4,opt,name=by,proto3" json:"by,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AstIncrementCounter) Reset() {
+	*x = AstIncrementCounter{}
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[120]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AstIncrementCounter) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AstIncrementCounter) ProtoMessage() {}
+
+func (x *AstIncrementCounter) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[120]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AstIncrementCounter.ProtoReflect.Descriptor instead.
+func (*AstIncrementCounter) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{120}
+}
+
+func (x *AstIncrementCounter) GetCounter() string {
+	if x != nil {
+		return x.Counter
+	}
+	return ""
+}
+
+func (x *AstIncrementCounter) GetCollection() *AstQualifiedName {
+	if x != nil {
+		return x.Collection
+	}
+	return nil
+}
+
+func (x *AstIncrementCounter) GetId() *AstExpr {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *AstIncrementCounter) GetBy() *AstExpr {
+	if x != nil {
+		return x.By
+	}
+	return nil
+}
+
+// `GET COUNTERS [(names)] FROM coll WHERE _id = id`.
+type AstGetCounters struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Counter names (empty: every counter).
+	Names []string `protobuf:"bytes,1,rep,name=names,proto3" json:"names,omitempty"`
+	// Collection.
+	Collection *AstQualifiedName `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id.
+	Id            *AstExpr `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AstGetCounters) Reset() {
+	*x = AstGetCounters{}
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[121]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AstGetCounters) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AstGetCounters) ProtoMessage() {}
+
+func (x *AstGetCounters) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[121]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AstGetCounters.ProtoReflect.Descriptor instead.
+func (*AstGetCounters) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{121}
+}
+
+func (x *AstGetCounters) GetNames() []string {
+	if x != nil {
+		return x.Names
+	}
+	return nil
+}
+
+func (x *AstGetCounters) GetCollection() *AstQualifiedName {
+	if x != nil {
+		return x.Collection
+	}
+	return nil
+}
+
+func (x *AstGetCounters) GetId() *AstExpr {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+// `GET REVISIONS FROM coll WHERE _id = id [LIMIT n]`.
+type AstGetRevisions struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Collection.
+	Collection *AstQualifiedName `protobuf:"bytes,1,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id.
+	Id *AstExpr `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	// Maximum revisions.
+	Limit         *AstExpr `protobuf:"bytes,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AstGetRevisions) Reset() {
+	*x = AstGetRevisions{}
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[122]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AstGetRevisions) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AstGetRevisions) ProtoMessage() {}
+
+func (x *AstGetRevisions) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[122]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AstGetRevisions.ProtoReflect.Descriptor instead.
+func (*AstGetRevisions) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{122}
+}
+
+func (x *AstGetRevisions) GetCollection() *AstQualifiedName {
+	if x != nil {
+		return x.Collection
+	}
+	return nil
+}
+
+func (x *AstGetRevisions) GetId() *AstExpr {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *AstGetRevisions) GetLimit() *AstExpr {
+	if x != nil {
+		return x.Limit
+	}
+	return nil
+}
+
+// `GET REVISION FROM coll WHERE _id = id AT rev`.
+type AstGetRevision struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Collection.
+	Collection *AstQualifiedName `protobuf:"bytes,1,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id.
+	Id *AstExpr `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	// The revision's `_rev`.
+	At            *AstExpr `protobuf:"bytes,3,opt,name=at,proto3" json:"at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AstGetRevision) Reset() {
+	*x = AstGetRevision{}
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[123]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AstGetRevision) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AstGetRevision) ProtoMessage() {}
+
+func (x *AstGetRevision) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[123]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AstGetRevision.ProtoReflect.Descriptor instead.
+func (*AstGetRevision) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{123}
+}
+
+func (x *AstGetRevision) GetCollection() *AstQualifiedName {
+	if x != nil {
+		return x.Collection
+	}
+	return nil
+}
+
+func (x *AstGetRevision) GetId() *AstExpr {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *AstGetRevision) GetAt() *AstExpr {
+	if x != nil {
+		return x.At
+	}
+	return nil
+}
+
+// `REVERT coll WHERE _id = id TO rev`.
+type AstRevert struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Collection.
+	Collection *AstQualifiedName `protobuf:"bytes,1,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id.
+	Id *AstExpr `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	// The revision's `_rev`.
+	To            *AstExpr `protobuf:"bytes,3,opt,name=to,proto3" json:"to,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AstRevert) Reset() {
+	*x = AstRevert{}
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[124]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AstRevert) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AstRevert) ProtoMessage() {}
+
+func (x *AstRevert) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[124]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AstRevert.ProtoReflect.Descriptor instead.
+func (*AstRevert) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{124}
+}
+
+func (x *AstRevert) GetCollection() *AstQualifiedName {
+	if x != nil {
+		return x.Collection
+	}
+	return nil
+}
+
+func (x *AstRevert) GetId() *AstExpr {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *AstRevert) GetTo() *AstExpr {
+	if x != nil {
+		return x.To
+	}
+	return nil
+}
+
+// `LIST DELETED REVISIONS FROM coll`.
+type AstListDeletedRevisions struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Collection.
+	Collection    *AstQualifiedName `protobuf:"bytes,1,opt,name=collection,proto3" json:"collection,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AstListDeletedRevisions) Reset() {
+	*x = AstListDeletedRevisions{}
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[125]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AstListDeletedRevisions) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AstListDeletedRevisions) ProtoMessage() {}
+
+func (x *AstListDeletedRevisions) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[125]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AstListDeletedRevisions.ProtoReflect.Descriptor instead.
+func (*AstListDeletedRevisions) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{125}
+}
+
+func (x *AstListDeletedRevisions) GetCollection() *AstQualifiedName {
+	if x != nil {
+		return x.Collection
+	}
+	return nil
+}
+
+// `DELETE COUNTER name ON coll WHERE _id = id` (PD-320).
+type AstDeleteCounter struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Counter name.
+	Counter string `protobuf:"bytes,1,opt,name=counter,proto3" json:"counter,omitempty"`
+	// Collection.
+	Collection *AstQualifiedName `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id.
+	Id            *AstExpr `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AstDeleteCounter) Reset() {
+	*x = AstDeleteCounter{}
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[126]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AstDeleteCounter) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AstDeleteCounter) ProtoMessage() {}
+
+func (x *AstDeleteCounter) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_query_ast_proto_msgTypes[126]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AstDeleteCounter.ProtoReflect.Descriptor instead.
+func (*AstDeleteCounter) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_query_ast_proto_rawDescGZIP(), []int{126}
+}
+
+func (x *AstDeleteCounter) GetCounter() string {
+	if x != nil {
+		return x.Counter
+	}
+	return ""
+}
+
+func (x *AstDeleteCounter) GetCollection() *AstQualifiedName {
+	if x != nil {
+		return x.Collection
+	}
+	return nil
+}
+
+func (x *AstDeleteCounter) GetId() *AstExpr {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
 
 var File_rustegon_v1_query_ast_proto protoreflect.FileDescriptor
 
@@ -9918,11 +10566,17 @@ const file_rustegon_v1_query_ast_proto_rawDesc = "" +
 	"\aoptions\x18\x01 \x03(\v2\x1a.rustegon.v1.AstOptionItemR\aoptions\";\n" +
 	"\n" +
 	"AstSplitAt\x12-\n" +
-	"\x06points\x18\x01 \x03(\v2\x15.rustegon.v1.AstTupleR\x06points\"\x97\x01\n" +
+	"\x06points\x18\x01 \x03(\v2\x15.rustegon.v1.AstTupleR\x06points\"\xc6\x01\n" +
+	"\x0fAstSetRevisions\x12\x1a\n" +
+	"\bdisabled\x18\x01 \x01(\bR\bdisabled\x12&\n" +
+	"\x03max\x18\x02 \x01(\v2\x14.rustegon.v1.AstExprR\x03max\x121\n" +
+	"\amax_age\x18\x03 \x01(\v2\x18.rustegon.v1.AstDurationR\x06maxAge\x12<\n" +
+	"\x0fpurge_on_delete\x18\x04 \x01(\v2\x14.rustegon.v1.AstExprR\rpurgeOnDelete\"\xdc\x01\n" +
 	"\x18AstAlterCollectionAction\x12=\n" +
 	"\vset_options\x18\x01 \x01(\v2\x1a.rustegon.v1.AstSetOptionsH\x00R\n" +
 	"setOptions\x124\n" +
-	"\bsplit_at\x18\x02 \x01(\v2\x17.rustegon.v1.AstSplitAtH\x00R\asplitAtB\x06\n" +
+	"\bsplit_at\x18\x02 \x01(\v2\x17.rustegon.v1.AstSplitAtH\x00R\asplitAt\x12C\n" +
+	"\rset_revisions\x18\x03 \x01(\v2\x1c.rustegon.v1.AstSetRevisionsH\x00R\fsetRevisionsB\x06\n" +
 	"\x04kind\"\x86\x01\n" +
 	"\x12AstAlterCollection\x121\n" +
 	"\x04name\x18\x01 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\x04name\x12=\n" +
@@ -9961,7 +10615,7 @@ const file_rustegon_v1_query_ast_proto_rawDesc = "" +
 	"\bpriority\x18\x03 \x01(\x0e2\x18.rustegon.v1.AstPriorityR\bpriority\x12)\n" +
 	"\x05as_of\x18\x04 \x01(\v2\x14.rustegon.v1.AstExprR\x04asOf\"&\n" +
 	"\x10AstSavepointName\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\"\x90\x0e\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"\x82\x12\n" +
 	"\fAstStatement\x12-\n" +
 	"\x05query\x18\x01 \x01(\v2\x15.rustegon.v1.AstQueryH\x00R\x05query\x120\n" +
 	"\x06insert\x18\x02 \x01(\v2\x16.rustegon.v1.AstInsertH\x00R\x06insert\x120\n" +
@@ -9992,8 +10646,56 @@ const file_rustegon_v1_query_ast_proto_rawDesc = "" +
 	"\x15rollback_to_savepoint\x18\x18 \x01(\v2\x1d.rustegon.v1.AstSavepointNameH\x00R\x13rollbackToSavepoint\x12L\n" +
 	"\x11release_savepoint\x18\x19 \x01(\v2\x1d.rustegon.v1.AstSavepointNameH\x00R\x10releaseSavepoint\x12/\n" +
 	"\x06commit\x18\x1a \x01(\v2\x15.rustegon.v1.AstEmptyH\x00R\x06commit\x123\n" +
-	"\brollback\x18\x1b \x01(\v2\x15.rustegon.v1.AstEmptyH\x00R\brollbackB\x06\n" +
-	"\x04kind*\xb1\x04\n" +
+	"\brollback\x18\x1b \x01(\v2\x15.rustegon.v1.AstEmptyH\x00R\brollback\x12O\n" +
+	"\x11increment_counter\x18\x1c \x01(\v2 .rustegon.v1.AstIncrementCounterH\x00R\x10incrementCounter\x12@\n" +
+	"\fget_counters\x18\x1d \x01(\v2\x1b.rustegon.v1.AstGetCountersH\x00R\vgetCounters\x12C\n" +
+	"\rget_revisions\x18\x1e \x01(\v2\x1c.rustegon.v1.AstGetRevisionsH\x00R\fgetRevisions\x12@\n" +
+	"\fget_revision\x18\x1f \x01(\v2\x1b.rustegon.v1.AstGetRevisionH\x00R\vgetRevision\x120\n" +
+	"\x06revert\x18  \x01(\v2\x16.rustegon.v1.AstRevertH\x00R\x06revert\x12\\\n" +
+	"\x16list_deleted_revisions\x18! \x01(\v2$.rustegon.v1.AstListDeletedRevisionsH\x00R\x14listDeletedRevisions\x12F\n" +
+	"\x0edelete_counter\x18\" \x01(\v2\x1d.rustegon.v1.AstDeleteCounterH\x00R\rdeleteCounterB\x06\n" +
+	"\x04kind\"\xba\x01\n" +
+	"\x13AstIncrementCounter\x12\x18\n" +
+	"\acounter\x18\x01 \x01(\tR\acounter\x12=\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\n" +
+	"collection\x12$\n" +
+	"\x02id\x18\x03 \x01(\v2\x14.rustegon.v1.AstExprR\x02id\x12$\n" +
+	"\x02by\x18\x04 \x01(\v2\x14.rustegon.v1.AstExprR\x02by\"\x8b\x01\n" +
+	"\x0eAstGetCounters\x12\x14\n" +
+	"\x05names\x18\x01 \x03(\tR\x05names\x12=\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\n" +
+	"collection\x12$\n" +
+	"\x02id\x18\x03 \x01(\v2\x14.rustegon.v1.AstExprR\x02id\"\xa2\x01\n" +
+	"\x0fAstGetRevisions\x12=\n" +
+	"\n" +
+	"collection\x18\x01 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\n" +
+	"collection\x12$\n" +
+	"\x02id\x18\x02 \x01(\v2\x14.rustegon.v1.AstExprR\x02id\x12*\n" +
+	"\x05limit\x18\x03 \x01(\v2\x14.rustegon.v1.AstExprR\x05limit\"\x9b\x01\n" +
+	"\x0eAstGetRevision\x12=\n" +
+	"\n" +
+	"collection\x18\x01 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\n" +
+	"collection\x12$\n" +
+	"\x02id\x18\x02 \x01(\v2\x14.rustegon.v1.AstExprR\x02id\x12$\n" +
+	"\x02at\x18\x03 \x01(\v2\x14.rustegon.v1.AstExprR\x02at\"\x96\x01\n" +
+	"\tAstRevert\x12=\n" +
+	"\n" +
+	"collection\x18\x01 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\n" +
+	"collection\x12$\n" +
+	"\x02id\x18\x02 \x01(\v2\x14.rustegon.v1.AstExprR\x02id\x12$\n" +
+	"\x02to\x18\x03 \x01(\v2\x14.rustegon.v1.AstExprR\x02to\"X\n" +
+	"\x17AstListDeletedRevisions\x12=\n" +
+	"\n" +
+	"collection\x18\x01 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\n" +
+	"collection\"\x91\x01\n" +
+	"\x10AstDeleteCounter\x12\x18\n" +
+	"\acounter\x18\x01 \x01(\tR\acounter\x12=\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\n" +
+	"collection\x12$\n" +
+	"\x02id\x18\x03 \x01(\v2\x14.rustegon.v1.AstExprR\x02id*\xb1\x04\n" +
 	"\vAstBinaryOp\x12\x1d\n" +
 	"\x19AST_BINARY_OP_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10AST_BINARY_OP_EQ\x10\x01\x12\x1a\n" +
@@ -10082,7 +10784,7 @@ func file_rustegon_v1_query_ast_proto_rawDescGZIP() []byte {
 }
 
 var file_rustegon_v1_query_ast_proto_enumTypes = make([]protoimpl.EnumInfo, 11)
-var file_rustegon_v1_query_ast_proto_msgTypes = make([]protoimpl.MessageInfo, 119)
+var file_rustegon_v1_query_ast_proto_msgTypes = make([]protoimpl.MessageInfo, 127)
 var file_rustegon_v1_query_ast_proto_goTypes = []any{
 	(AstBinaryOp)(0),                     // 0: rustegon.v1.AstBinaryOp
 	(AstIsTest)(0),                       // 1: rustegon.v1.AstIsTest
@@ -10199,21 +10901,29 @@ var file_rustegon_v1_query_ast_proto_goTypes = []any{
 	(*AstCreateChangeSubscription)(nil),  // 112: rustegon.v1.AstCreateChangeSubscription
 	(*AstSetOptions)(nil),                // 113: rustegon.v1.AstSetOptions
 	(*AstSplitAt)(nil),                   // 114: rustegon.v1.AstSplitAt
-	(*AstAlterCollectionAction)(nil),     // 115: rustegon.v1.AstAlterCollectionAction
-	(*AstAlterCollection)(nil),           // 116: rustegon.v1.AstAlterCollection
-	(*AstAlterIndex)(nil),                // 117: rustegon.v1.AstAlterIndex
-	(*AstDropDatabase)(nil),              // 118: rustegon.v1.AstDropDatabase
-	(*AstDropCollection)(nil),            // 119: rustegon.v1.AstDropCollection
-	(*AstDropIndex)(nil),                 // 120: rustegon.v1.AstDropIndex
-	(*AstEmpty)(nil),                     // 121: rustegon.v1.AstEmpty
-	(*AstShowIndexes)(nil),               // 122: rustegon.v1.AstShowIndexes
-	(*AstShowRanges)(nil),                // 123: rustegon.v1.AstShowRanges
-	(*AstShowTarget)(nil),                // 124: rustegon.v1.AstShowTarget
-	(*AstShow)(nil),                      // 125: rustegon.v1.AstShow
-	(*AstKill)(nil),                      // 126: rustegon.v1.AstKill
-	(*AstBegin)(nil),                     // 127: rustegon.v1.AstBegin
-	(*AstSavepointName)(nil),             // 128: rustegon.v1.AstSavepointName
-	(*AstStatement)(nil),                 // 129: rustegon.v1.AstStatement
+	(*AstSetRevisions)(nil),              // 115: rustegon.v1.AstSetRevisions
+	(*AstAlterCollectionAction)(nil),     // 116: rustegon.v1.AstAlterCollectionAction
+	(*AstAlterCollection)(nil),           // 117: rustegon.v1.AstAlterCollection
+	(*AstAlterIndex)(nil),                // 118: rustegon.v1.AstAlterIndex
+	(*AstDropDatabase)(nil),              // 119: rustegon.v1.AstDropDatabase
+	(*AstDropCollection)(nil),            // 120: rustegon.v1.AstDropCollection
+	(*AstDropIndex)(nil),                 // 121: rustegon.v1.AstDropIndex
+	(*AstEmpty)(nil),                     // 122: rustegon.v1.AstEmpty
+	(*AstShowIndexes)(nil),               // 123: rustegon.v1.AstShowIndexes
+	(*AstShowRanges)(nil),                // 124: rustegon.v1.AstShowRanges
+	(*AstShowTarget)(nil),                // 125: rustegon.v1.AstShowTarget
+	(*AstShow)(nil),                      // 126: rustegon.v1.AstShow
+	(*AstKill)(nil),                      // 127: rustegon.v1.AstKill
+	(*AstBegin)(nil),                     // 128: rustegon.v1.AstBegin
+	(*AstSavepointName)(nil),             // 129: rustegon.v1.AstSavepointName
+	(*AstStatement)(nil),                 // 130: rustegon.v1.AstStatement
+	(*AstIncrementCounter)(nil),          // 131: rustegon.v1.AstIncrementCounter
+	(*AstGetCounters)(nil),               // 132: rustegon.v1.AstGetCounters
+	(*AstGetRevisions)(nil),              // 133: rustegon.v1.AstGetRevisions
+	(*AstGetRevision)(nil),               // 134: rustegon.v1.AstGetRevision
+	(*AstRevert)(nil),                    // 135: rustegon.v1.AstRevert
+	(*AstListDeletedRevisions)(nil),      // 136: rustegon.v1.AstListDeletedRevisions
+	(*AstDeleteCounter)(nil),             // 137: rustegon.v1.AstDeleteCounter
 }
 var file_rustegon_v1_query_ast_proto_depIdxs = []int32{
 	13,  // 0: rustegon.v1.AstExpr.literal:type_name -> rustegon.v1.AstLiteral
@@ -10432,7 +11142,7 @@ var file_rustegon_v1_query_ast_proto_depIdxs = []int32{
 	11,  // 213: rustegon.v1.AstDelete.limit:type_name -> rustegon.v1.AstExpr
 	44,  // 214: rustegon.v1.AstDelete.options:type_name -> rustegon.v1.AstOptionItem
 	87,  // 215: rustegon.v1.AstDelete.returning:type_name -> rustegon.v1.AstReturning
-	129, // 216: rustegon.v1.AstExplain.statement:type_name -> rustegon.v1.AstStatement
+	130, // 216: rustegon.v1.AstExplain.statement:type_name -> rustegon.v1.AstStatement
 	44,  // 217: rustegon.v1.AstCreateDatabase.options:type_name -> rustegon.v1.AstOptionItem
 	35,  // 218: rustegon.v1.AstCreateCollection.name:type_name -> rustegon.v1.AstQualifiedName
 	44,  // 219: rustegon.v1.AstCreateCollection.options:type_name -> rustegon.v1.AstOptionItem
@@ -10467,57 +11177,85 @@ var file_rustegon_v1_query_ast_proto_depIdxs = []int32{
 	11,  // 248: rustegon.v1.AstCreateChangeSubscription.where:type_name -> rustegon.v1.AstExpr
 	44,  // 249: rustegon.v1.AstSetOptions.options:type_name -> rustegon.v1.AstOptionItem
 	90,  // 250: rustegon.v1.AstSplitAt.points:type_name -> rustegon.v1.AstTuple
-	113, // 251: rustegon.v1.AstAlterCollectionAction.set_options:type_name -> rustegon.v1.AstSetOptions
-	114, // 252: rustegon.v1.AstAlterCollectionAction.split_at:type_name -> rustegon.v1.AstSplitAt
-	35,  // 253: rustegon.v1.AstAlterCollection.name:type_name -> rustegon.v1.AstQualifiedName
-	115, // 254: rustegon.v1.AstAlterCollection.action:type_name -> rustegon.v1.AstAlterCollectionAction
-	36,  // 255: rustegon.v1.AstAlterIndex.name:type_name -> rustegon.v1.AstIndexName
-	35,  // 256: rustegon.v1.AstDropCollection.name:type_name -> rustegon.v1.AstQualifiedName
-	36,  // 257: rustegon.v1.AstDropIndex.name:type_name -> rustegon.v1.AstIndexName
-	35,  // 258: rustegon.v1.AstShowIndexes.on:type_name -> rustegon.v1.AstQualifiedName
-	35,  // 259: rustegon.v1.AstShowRanges.collection:type_name -> rustegon.v1.AstQualifiedName
-	121, // 260: rustegon.v1.AstShowTarget.collections:type_name -> rustegon.v1.AstEmpty
-	122, // 261: rustegon.v1.AstShowTarget.indexes:type_name -> rustegon.v1.AstShowIndexes
-	123, // 262: rustegon.v1.AstShowTarget.ranges:type_name -> rustegon.v1.AstShowRanges
-	121, // 263: rustegon.v1.AstShowTarget.transactions:type_name -> rustegon.v1.AstEmpty
-	124, // 264: rustegon.v1.AstShow.target:type_name -> rustegon.v1.AstShowTarget
-	8,   // 265: rustegon.v1.AstKill.target:type_name -> rustegon.v1.AstKillTarget
-	11,  // 266: rustegon.v1.AstKill.id:type_name -> rustegon.v1.AstExpr
-	9,   // 267: rustegon.v1.AstBegin.isolation:type_name -> rustegon.v1.AstIsolation
-	10,  // 268: rustegon.v1.AstBegin.priority:type_name -> rustegon.v1.AstPriority
-	11,  // 269: rustegon.v1.AstBegin.as_of:type_name -> rustegon.v1.AstExpr
-	55,  // 270: rustegon.v1.AstStatement.query:type_name -> rustegon.v1.AstQuery
-	97,  // 271: rustegon.v1.AstStatement.insert:type_name -> rustegon.v1.AstInsert
-	98,  // 272: rustegon.v1.AstStatement.update:type_name -> rustegon.v1.AstUpdate
-	99,  // 273: rustegon.v1.AstStatement.upsert:type_name -> rustegon.v1.AstUpsert
-	100, // 274: rustegon.v1.AstStatement.delete:type_name -> rustegon.v1.AstDelete
-	101, // 275: rustegon.v1.AstStatement.explain:type_name -> rustegon.v1.AstExplain
-	102, // 276: rustegon.v1.AstStatement.create_database:type_name -> rustegon.v1.AstCreateDatabase
-	103, // 277: rustegon.v1.AstStatement.create_collection:type_name -> rustegon.v1.AstCreateCollection
-	105, // 278: rustegon.v1.AstStatement.create_table:type_name -> rustegon.v1.AstCreateTable
-	107, // 279: rustegon.v1.AstStatement.create_timeseries:type_name -> rustegon.v1.AstCreateTimeseries
-	109, // 280: rustegon.v1.AstStatement.create_index:type_name -> rustegon.v1.AstCreateIndex
-	110, // 281: rustegon.v1.AstStatement.create_mapreduce_index:type_name -> rustegon.v1.AstCreateMapreduceIndex
-	111, // 282: rustegon.v1.AstStatement.create_continuous_aggregate:type_name -> rustegon.v1.AstCreateContinuousAggregate
-	112, // 283: rustegon.v1.AstStatement.create_change_subscription:type_name -> rustegon.v1.AstCreateChangeSubscription
-	116, // 284: rustegon.v1.AstStatement.alter_collection:type_name -> rustegon.v1.AstAlterCollection
-	117, // 285: rustegon.v1.AstStatement.alter_index:type_name -> rustegon.v1.AstAlterIndex
-	118, // 286: rustegon.v1.AstStatement.drop_database:type_name -> rustegon.v1.AstDropDatabase
-	119, // 287: rustegon.v1.AstStatement.drop_collection:type_name -> rustegon.v1.AstDropCollection
-	120, // 288: rustegon.v1.AstStatement.drop_index:type_name -> rustegon.v1.AstDropIndex
-	125, // 289: rustegon.v1.AstStatement.show:type_name -> rustegon.v1.AstShow
-	126, // 290: rustegon.v1.AstStatement.kill:type_name -> rustegon.v1.AstKill
-	127, // 291: rustegon.v1.AstStatement.begin:type_name -> rustegon.v1.AstBegin
-	128, // 292: rustegon.v1.AstStatement.savepoint:type_name -> rustegon.v1.AstSavepointName
-	128, // 293: rustegon.v1.AstStatement.rollback_to_savepoint:type_name -> rustegon.v1.AstSavepointName
-	128, // 294: rustegon.v1.AstStatement.release_savepoint:type_name -> rustegon.v1.AstSavepointName
-	121, // 295: rustegon.v1.AstStatement.commit:type_name -> rustegon.v1.AstEmpty
-	121, // 296: rustegon.v1.AstStatement.rollback:type_name -> rustegon.v1.AstEmpty
-	297, // [297:297] is the sub-list for method output_type
-	297, // [297:297] is the sub-list for method input_type
-	297, // [297:297] is the sub-list for extension type_name
-	297, // [297:297] is the sub-list for extension extendee
-	0,   // [0:297] is the sub-list for field type_name
+	11,  // 251: rustegon.v1.AstSetRevisions.max:type_name -> rustegon.v1.AstExpr
+	106, // 252: rustegon.v1.AstSetRevisions.max_age:type_name -> rustegon.v1.AstDuration
+	11,  // 253: rustegon.v1.AstSetRevisions.purge_on_delete:type_name -> rustegon.v1.AstExpr
+	113, // 254: rustegon.v1.AstAlterCollectionAction.set_options:type_name -> rustegon.v1.AstSetOptions
+	114, // 255: rustegon.v1.AstAlterCollectionAction.split_at:type_name -> rustegon.v1.AstSplitAt
+	115, // 256: rustegon.v1.AstAlterCollectionAction.set_revisions:type_name -> rustegon.v1.AstSetRevisions
+	35,  // 257: rustegon.v1.AstAlterCollection.name:type_name -> rustegon.v1.AstQualifiedName
+	116, // 258: rustegon.v1.AstAlterCollection.action:type_name -> rustegon.v1.AstAlterCollectionAction
+	36,  // 259: rustegon.v1.AstAlterIndex.name:type_name -> rustegon.v1.AstIndexName
+	35,  // 260: rustegon.v1.AstDropCollection.name:type_name -> rustegon.v1.AstQualifiedName
+	36,  // 261: rustegon.v1.AstDropIndex.name:type_name -> rustegon.v1.AstIndexName
+	35,  // 262: rustegon.v1.AstShowIndexes.on:type_name -> rustegon.v1.AstQualifiedName
+	35,  // 263: rustegon.v1.AstShowRanges.collection:type_name -> rustegon.v1.AstQualifiedName
+	122, // 264: rustegon.v1.AstShowTarget.collections:type_name -> rustegon.v1.AstEmpty
+	123, // 265: rustegon.v1.AstShowTarget.indexes:type_name -> rustegon.v1.AstShowIndexes
+	124, // 266: rustegon.v1.AstShowTarget.ranges:type_name -> rustegon.v1.AstShowRanges
+	122, // 267: rustegon.v1.AstShowTarget.transactions:type_name -> rustegon.v1.AstEmpty
+	125, // 268: rustegon.v1.AstShow.target:type_name -> rustegon.v1.AstShowTarget
+	8,   // 269: rustegon.v1.AstKill.target:type_name -> rustegon.v1.AstKillTarget
+	11,  // 270: rustegon.v1.AstKill.id:type_name -> rustegon.v1.AstExpr
+	9,   // 271: rustegon.v1.AstBegin.isolation:type_name -> rustegon.v1.AstIsolation
+	10,  // 272: rustegon.v1.AstBegin.priority:type_name -> rustegon.v1.AstPriority
+	11,  // 273: rustegon.v1.AstBegin.as_of:type_name -> rustegon.v1.AstExpr
+	55,  // 274: rustegon.v1.AstStatement.query:type_name -> rustegon.v1.AstQuery
+	97,  // 275: rustegon.v1.AstStatement.insert:type_name -> rustegon.v1.AstInsert
+	98,  // 276: rustegon.v1.AstStatement.update:type_name -> rustegon.v1.AstUpdate
+	99,  // 277: rustegon.v1.AstStatement.upsert:type_name -> rustegon.v1.AstUpsert
+	100, // 278: rustegon.v1.AstStatement.delete:type_name -> rustegon.v1.AstDelete
+	101, // 279: rustegon.v1.AstStatement.explain:type_name -> rustegon.v1.AstExplain
+	102, // 280: rustegon.v1.AstStatement.create_database:type_name -> rustegon.v1.AstCreateDatabase
+	103, // 281: rustegon.v1.AstStatement.create_collection:type_name -> rustegon.v1.AstCreateCollection
+	105, // 282: rustegon.v1.AstStatement.create_table:type_name -> rustegon.v1.AstCreateTable
+	107, // 283: rustegon.v1.AstStatement.create_timeseries:type_name -> rustegon.v1.AstCreateTimeseries
+	109, // 284: rustegon.v1.AstStatement.create_index:type_name -> rustegon.v1.AstCreateIndex
+	110, // 285: rustegon.v1.AstStatement.create_mapreduce_index:type_name -> rustegon.v1.AstCreateMapreduceIndex
+	111, // 286: rustegon.v1.AstStatement.create_continuous_aggregate:type_name -> rustegon.v1.AstCreateContinuousAggregate
+	112, // 287: rustegon.v1.AstStatement.create_change_subscription:type_name -> rustegon.v1.AstCreateChangeSubscription
+	117, // 288: rustegon.v1.AstStatement.alter_collection:type_name -> rustegon.v1.AstAlterCollection
+	118, // 289: rustegon.v1.AstStatement.alter_index:type_name -> rustegon.v1.AstAlterIndex
+	119, // 290: rustegon.v1.AstStatement.drop_database:type_name -> rustegon.v1.AstDropDatabase
+	120, // 291: rustegon.v1.AstStatement.drop_collection:type_name -> rustegon.v1.AstDropCollection
+	121, // 292: rustegon.v1.AstStatement.drop_index:type_name -> rustegon.v1.AstDropIndex
+	126, // 293: rustegon.v1.AstStatement.show:type_name -> rustegon.v1.AstShow
+	127, // 294: rustegon.v1.AstStatement.kill:type_name -> rustegon.v1.AstKill
+	128, // 295: rustegon.v1.AstStatement.begin:type_name -> rustegon.v1.AstBegin
+	129, // 296: rustegon.v1.AstStatement.savepoint:type_name -> rustegon.v1.AstSavepointName
+	129, // 297: rustegon.v1.AstStatement.rollback_to_savepoint:type_name -> rustegon.v1.AstSavepointName
+	129, // 298: rustegon.v1.AstStatement.release_savepoint:type_name -> rustegon.v1.AstSavepointName
+	122, // 299: rustegon.v1.AstStatement.commit:type_name -> rustegon.v1.AstEmpty
+	122, // 300: rustegon.v1.AstStatement.rollback:type_name -> rustegon.v1.AstEmpty
+	131, // 301: rustegon.v1.AstStatement.increment_counter:type_name -> rustegon.v1.AstIncrementCounter
+	132, // 302: rustegon.v1.AstStatement.get_counters:type_name -> rustegon.v1.AstGetCounters
+	133, // 303: rustegon.v1.AstStatement.get_revisions:type_name -> rustegon.v1.AstGetRevisions
+	134, // 304: rustegon.v1.AstStatement.get_revision:type_name -> rustegon.v1.AstGetRevision
+	135, // 305: rustegon.v1.AstStatement.revert:type_name -> rustegon.v1.AstRevert
+	136, // 306: rustegon.v1.AstStatement.list_deleted_revisions:type_name -> rustegon.v1.AstListDeletedRevisions
+	137, // 307: rustegon.v1.AstStatement.delete_counter:type_name -> rustegon.v1.AstDeleteCounter
+	35,  // 308: rustegon.v1.AstIncrementCounter.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 309: rustegon.v1.AstIncrementCounter.id:type_name -> rustegon.v1.AstExpr
+	11,  // 310: rustegon.v1.AstIncrementCounter.by:type_name -> rustegon.v1.AstExpr
+	35,  // 311: rustegon.v1.AstGetCounters.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 312: rustegon.v1.AstGetCounters.id:type_name -> rustegon.v1.AstExpr
+	35,  // 313: rustegon.v1.AstGetRevisions.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 314: rustegon.v1.AstGetRevisions.id:type_name -> rustegon.v1.AstExpr
+	11,  // 315: rustegon.v1.AstGetRevisions.limit:type_name -> rustegon.v1.AstExpr
+	35,  // 316: rustegon.v1.AstGetRevision.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 317: rustegon.v1.AstGetRevision.id:type_name -> rustegon.v1.AstExpr
+	11,  // 318: rustegon.v1.AstGetRevision.at:type_name -> rustegon.v1.AstExpr
+	35,  // 319: rustegon.v1.AstRevert.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 320: rustegon.v1.AstRevert.id:type_name -> rustegon.v1.AstExpr
+	11,  // 321: rustegon.v1.AstRevert.to:type_name -> rustegon.v1.AstExpr
+	35,  // 322: rustegon.v1.AstListDeletedRevisions.collection:type_name -> rustegon.v1.AstQualifiedName
+	35,  // 323: rustegon.v1.AstDeleteCounter.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 324: rustegon.v1.AstDeleteCounter.id:type_name -> rustegon.v1.AstExpr
+	325, // [325:325] is the sub-list for method output_type
+	325, // [325:325] is the sub-list for method input_type
+	325, // [325:325] is the sub-list for extension type_name
+	325, // [325:325] is the sub-list for extension extendee
+	0,   // [0:325] is the sub-list for field type_name
 }
 
 func init() { file_rustegon_v1_query_ast_proto_init() }
@@ -10638,17 +11376,18 @@ func file_rustegon_v1_query_ast_proto_init() {
 	file_rustegon_v1_query_ast_proto_msgTypes[87].OneofWrappers = []any{}
 	file_rustegon_v1_query_ast_proto_msgTypes[94].OneofWrappers = []any{}
 	file_rustegon_v1_query_ast_proto_msgTypes[96].OneofWrappers = []any{}
-	file_rustegon_v1_query_ast_proto_msgTypes[104].OneofWrappers = []any{
+	file_rustegon_v1_query_ast_proto_msgTypes[105].OneofWrappers = []any{
 		(*AstAlterCollectionAction_SetOptions)(nil),
 		(*AstAlterCollectionAction_SplitAt)(nil),
+		(*AstAlterCollectionAction_SetRevisions)(nil),
 	}
-	file_rustegon_v1_query_ast_proto_msgTypes[113].OneofWrappers = []any{
+	file_rustegon_v1_query_ast_proto_msgTypes[114].OneofWrappers = []any{
 		(*AstShowTarget_Collections)(nil),
 		(*AstShowTarget_Indexes)(nil),
 		(*AstShowTarget_Ranges)(nil),
 		(*AstShowTarget_Transactions)(nil),
 	}
-	file_rustegon_v1_query_ast_proto_msgTypes[118].OneofWrappers = []any{
+	file_rustegon_v1_query_ast_proto_msgTypes[119].OneofWrappers = []any{
 		(*AstStatement_Query)(nil),
 		(*AstStatement_Insert)(nil),
 		(*AstStatement_Update)(nil),
@@ -10676,6 +11415,13 @@ func file_rustegon_v1_query_ast_proto_init() {
 		(*AstStatement_ReleaseSavepoint)(nil),
 		(*AstStatement_Commit)(nil),
 		(*AstStatement_Rollback)(nil),
+		(*AstStatement_IncrementCounter)(nil),
+		(*AstStatement_GetCounters)(nil),
+		(*AstStatement_GetRevisions)(nil),
+		(*AstStatement_GetRevision)(nil),
+		(*AstStatement_Revert)(nil),
+		(*AstStatement_ListDeletedRevisions)(nil),
+		(*AstStatement_DeleteCounter)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -10683,7 +11429,7 @@ func file_rustegon_v1_query_ast_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rustegon_v1_query_ast_proto_rawDesc), len(file_rustegon_v1_query_ast_proto_rawDesc)),
 			NumEnums:      11,
-			NumMessages:   119,
+			NumMessages:   127,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

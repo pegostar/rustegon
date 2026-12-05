@@ -5,8 +5,9 @@
 
 export { RustegonClient } from './client.ts';
 export { Database, QueryResult, type QueryParams } from './database.ts';
-export { Collection, FindQuery, BulkOperation } from './collection.ts';
+export { Collection, DocumentCounters, FindQuery, BulkOperation } from './collection.ts';
 export { Cursor } from './cursor.ts';
+export { ChangeStream, SubscriptionConsumer } from './changes.ts';
 export { Transaction } from './transaction.ts';
 export { ClientSession, type SessionOptions } from './session.ts';
 export { Filter, Update, Sort, Projection, IndexKeys } from './builders.ts';

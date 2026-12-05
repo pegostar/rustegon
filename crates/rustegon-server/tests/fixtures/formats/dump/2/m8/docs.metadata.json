@@ -1,0 +1,27 @@
+{
+  "format_version": 2,
+  "database": "m8",
+  "collection": "docs",
+  "kind": "document",
+  "shard_key": {
+    "strategy": "hashed",
+    "fields": [
+      "_id"
+    ]
+  },
+  "options": {
+    "validator": null,
+    "validation_level": "strict",
+    "validation_action": "error",
+    "ttl": {
+      "expire_after_secs": 86400,
+      "reset_on_update": true
+    },
+    "revisions": {
+      "max_revisions": 3,
+      "max_age_secs": 2592000,
+      "purge_on_delete": false
+    }
+  },
+  "indexes": []
+}

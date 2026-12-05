@@ -30,7 +30,9 @@ pub mod scan;
 pub use crate::{
     build::{BuildConfig, BuildProgress, BuildStep, IndexBuild},
     entry::EntryValue,
-    keygen::{DocEntries, NoPartialFilter, PartialFilter, index_entries, key_directions},
+    keygen::{
+        DocEntries, NoPartialFilter, PartialFilter, index_entries, key_directions, path_values,
+    },
     maintain::{IndexChanges, IndexError, apply_changes, maintain, plan_changes},
     scan::{
         IndexHit, IndexPage, document_key_for_element, index_span, scan_index, scan_index_page,

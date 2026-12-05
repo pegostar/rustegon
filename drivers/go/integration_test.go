@@ -243,3 +243,87 @@ func TestTCDrvGo027Reconnect(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// FR-CNT-001 / FR-REV-002 (PD-323): counters of one document — increment, read, delete, the
+// missing-document error — then revisions turned on by RGQL: replace, list, get by _rev, the
+// revision bin, revert.
+func TestFRCnt001FRRev002CountersAndRevisions(t *testing.T) {
+	s := requireServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	c := adminClient(t, s, WithDefaultDatabase("go_cr"))
+	defer func() { _ = c.Close(ctx) }()
+	if _, err := c.CreateDatabase(ctx, "go_cr", IfNotExists()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = c.DropDatabase(context.Background(), "go_cr", IfExists()) }()
+	db := c.Database("")
+	if _, err := db.CreateCollection(ctx, "items", IfNotExists()); err != nil {
+		t.Fatal(err)
+	}
+	items := db.Collection("items")
+	if _, err := items.InsertOne(ctx, rdoc.Document{{Name: "_id", Value: 1}, {Name: "n", Value: 0}}); err != nil {
+		t.Fatal(err)
+	}
+
+	counters := items.Counters(1)
+	for _, delta := range []int64{5, -2} {
+		if err := counters.Increment(ctx, "views", delta); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := counters.Get(ctx, "views", "nope")
+	if err != nil || len(got) != 2 || got[0].Name != "views" || got[0].Value == nil || *got[0].Value != 3 || got[1].Value != nil {
+		t.Fatalf("get = %+v %v", got, err)
+	}
+	if err := counters.Delete(ctx, "views"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := counters.Get(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("after delete = %+v %v", got, err)
+	}
+	var e *Error
+	if err := items.Counters(9).Increment(ctx, "views", 1); !errors.As(err, &e) || e.Code != CodeNotFound || !errors.Is(err, ClassClient) {
+		t.Fatalf("missing document: %v", err)
+	}
+
+	rows, err := db.Query(ctx, "ALTER COLLECTION items SET REVISIONS (ENABLED)", nil)
+	if _, err := (&run{ctx: ctx}).drainCursor(rows, err); err != nil {
+		t.Fatal(err)
+	}
+	v0, _, err := items.FindByID(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev0, _ := v0.Get("_rev")
+	if _, err := items.ReplaceOne(ctx, ID(1), rdoc.Document{{Name: "n", Value: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	revs, err := items.ListRevisions(ctx, 1, 0)
+	if err != nil || len(revs) != 1 {
+		t.Fatalf("revisions = %v %v", revs, err)
+	}
+	if n, _ := revs[0].Get("n"); n != int64(0) {
+		t.Fatalf("revision n = %v", n)
+	}
+	r, found, err := items.GetRevision(ctx, 1, rev0.(string))
+	if err != nil || !found {
+		t.Fatalf("getRevision %v %v", found, err)
+	}
+	if n, _ := r.Get("n"); n != int64(0) {
+		t.Fatalf("getRevision n = %v", n)
+	}
+	if _, err := items.DeleteOne(ctx, ID(1)); err != nil {
+		t.Fatal(err)
+	}
+	if bin, err := items.ListDeletedRevisions(ctx); err != nil || len(bin) != 1 {
+		t.Fatalf("bin = %v %v", bin, err)
+	}
+	res, err := items.Revert(ctx, 1, rev0.(string))
+	if err != nil || !res.Inserted {
+		t.Fatalf("revert %+v %v", res, err)
+	}
+	if n, _ := res.Document.Get("n"); n != int64(0) {
+		t.Fatalf("revert n = %v", n)
+	}
+}

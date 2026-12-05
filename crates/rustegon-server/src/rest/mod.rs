@@ -14,7 +14,8 @@
 //! login, logout, identity, own password), administration (`admin.rs`), backups and
 //! snapshots (`backup.rs`, PD-077), transactions
 //! (`transactions.rs`), queries and cursors (`query.rs`), schema (`schema.rs`) and documents
-//! (`documents.rs`), with the JSON conversions in `wire.rs`. [`REST_ENDPOINTS`] lists each
+//! (`documents.rs`), data subscriptions (`change_stream.rs`) and the WebSocket of the change
+//! streams (`ws.rs`, PD-355), with the JSON conversions in `wire.rs`. [`REST_ENDPOINTS`] lists each
 //! endpoint with the RPC whose access rule the gate (`gate.rs`) applies before the handler
 //! runs, so REST authorizes exactly like gRPC.
 //!
@@ -51,6 +52,7 @@
 mod admin;
 pub(crate) mod auth;
 mod backup;
+mod change_stream;
 mod context;
 pub(crate) mod documents;
 pub mod endpoints;
@@ -58,6 +60,8 @@ mod error;
 mod extract;
 mod gate;
 mod gui;
+mod history;
+mod import;
 mod login;
 mod observability;
 mod openapi;
@@ -68,6 +72,7 @@ mod server;
 mod session;
 mod transactions;
 pub(crate) mod wire;
+mod ws;
 
 use std::sync::Arc;
 
@@ -159,6 +164,10 @@ pub(crate) fn api() -> OpenApiRouter<RestState> {
         .merge(query::routes())
         .merge(schema::routes())
         .merge(documents::routes())
+        .merge(history::routes())
+        .merge(import::routes())
+        .merge(change_stream::routes())
+        .merge(ws::routes())
 }
 
 /// The complete REST router over `services`: documented routes, JSON error fallbacks, body

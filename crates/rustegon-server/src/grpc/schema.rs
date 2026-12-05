@@ -23,7 +23,9 @@ use crate::services::{CollectionInfo, IndexInfo, IndexStatus, ValidatorDef};
 #[derive(Debug, Clone)]
 pub struct SchemaGrpc(pub(crate) DataGrpc);
 
-fn options_from_proto(map: &HashMap<String, pb::Value>) -> Result<Vec<(String, Value)>, Error> {
+pub(crate) fn options_from_proto(
+    map: &HashMap<String, pb::Value>,
+) -> Result<Vec<(String, Value)>, Error> {
     let mut out = map
         .iter()
         .map(|(k, v)| Ok((k.clone(), value_from_proto(Some(v), "options")?)))
@@ -39,7 +41,7 @@ fn options_to_proto(options: &[(String, Value)]) -> Result<HashMap<String, pb::V
         .collect()
 }
 
-fn validator_from_proto(v: &pb::Validator) -> Result<ValidatorDef, Error> {
+pub(crate) fn validator_from_proto(v: &pb::Validator) -> Result<ValidatorDef, Error> {
     let bad = |field: &str| {
         Error::new(
             ErrorCode::InvalidArgument,

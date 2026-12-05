@@ -68,6 +68,6 @@ pub use config::{AccessMode, Isolation, Priority, TxnConfig, TxnOptions};
 pub use conflict::OrphanStatus;
 pub use coordinator::{CommitInfo, TxnCoordinator};
 pub use error::{AbortReason, Result, TxnError};
-pub use settle::{in_settled_scope, settled};
+pub use settle::{in_settled_scope, request_deadline, settled, with_deadline};
 pub use stats::{RestartReason, TxnStatsSnapshot};
 pub use txn::Txn;
