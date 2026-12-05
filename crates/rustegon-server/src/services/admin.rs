@@ -155,11 +155,91 @@ pub trait NodeControl: Send + Sync + 'static {
     fn last_restart_error(&self) -> Option<String>;
 }
 
+/// The role a node has in the cluster's Raft configuration (`GET /cluster/members`, PD-380).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberRole {
+    /// Votes (in the incoming configuration during a joint change).
+    Voter,
+    /// Receives the log without a vote.
+    Learner,
+    /// Votes only in the outgoing configuration of a joint change in progress.
+    Outgoing,
+    /// Known to this node's peer list but not in the configuration (a node waiting to join,
+    /// or one that was removed).
+    None,
+}
+
+/// One node as `GET /cluster/members` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMember {
+    /// Node id (= replica id, PD-300).
+    pub node_id: u64,
+    /// CN of its node certificate, when this node's peer list names it.
+    pub name: Option<String>,
+    /// Its peer address, when this node's peer list names it.
+    pub peer_address: Option<String>,
+    /// Its role in the configuration this node applied.
+    pub role: MemberRole,
+    /// It leads the group in the current term as this node knows it.
+    pub leader: bool,
+    /// It is the node that answered.
+    pub local: bool,
+}
+
+/// The cluster's Raft configuration as the answering node applied it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMembers {
+    /// The answering node.
+    pub node_id: u64,
+    /// The leader as the answering node knows it.
+    pub leader_id: Option<u64>,
+    /// A joint configuration change is in progress.
+    pub joint: bool,
+    /// Every node of the configuration and of the answering node's peer list, by node id.
+    pub members: Vec<ClusterMember>,
+}
+
+/// The process side of the cluster membership API (PD-380), installed by `rustegond` in
+/// cluster mode ([`crate::services::Services::with_cluster_control`]). The changes block until
+/// they are in force or a bounded wait ends: the service runs them on the blocking pool.
+pub trait ClusterControl: Send + Sync + 'static {
+    /// The configuration this node applied, with its peer list.
+    ///
+    /// # Errors
+    /// RGN-3002 when the node's replica is not open.
+    fn members(&self) -> Result<ClusterMembers, Error>;
+
+    /// Makes `node_id` a voter (`voter = true`: added as a learner first, promoted once it
+    /// caught up) or a learner. Idempotent; runs on the leader only.
+    ///
+    /// # Errors
+    /// RGN-3001 on another node than the leader; RGN-1001 for a node missing from the peer
+    /// list; RGN-3002 (retryable) when the change is not in force within the wait.
+    fn set_member(&self, node_id: u64, voter: bool) -> Result<ClusterMembers, Error>;
+
+    /// Removes `node_id` from the configuration. Idempotent; runs on the leader only, which
+    /// does not remove itself.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::set_member`]; RGN-2009 for the leader itself.
+    fn remove_member(&self, node_id: u64) -> Result<ClusterMembers, Error>;
+}
+
+/// Runs a [`ClusterControl`] call on the blocking pool: membership changes wait for Raft.
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .map_err(|e| Error::new(ErrorCode::Internal, format!("cluster task failed: {e}")))?
+}
+
 /// The administration service (module docs).
 #[derive(Clone)]
 pub struct AdminService {
     security: Option<Arc<Security>>,
     control: Option<Arc<dyn NodeControl>>,
+    cluster: Option<Arc<dyn ClusterControl>>,
 }
 
 impl std::fmt::Debug for AdminService {
@@ -167,6 +247,7 @@ impl std::fmt::Debug for AdminService {
         f.debug_struct("AdminService")
             .field("security", &self.security)
             .field("restartable", &self.control.is_some())
+            .field("cluster", &self.cluster.is_some())
             .finish()
     }
 }
@@ -301,12 +382,103 @@ impl AdminService {
         Self {
             security,
             control: None,
+            cluster: None,
         }
     }
 
     pub(crate) fn with_control(mut self, control: Arc<dyn NodeControl>) -> Self {
         self.control = Some(control);
         self
+    }
+
+    pub(crate) fn with_cluster(mut self, cluster: Arc<dyn ClusterControl>) -> Self {
+        self.cluster = Some(cluster);
+        self
+    }
+
+    fn cluster(&self) -> Result<Arc<dyn ClusterControl>, Error> {
+        self.cluster.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::PreconditionFailed,
+                "cluster membership needs cluster mode (cluster.enabled)",
+            )
+            .with_detail("reason", "single_node")
+        })
+    }
+
+    /// The cluster's Raft configuration as this node applied it (PD-380; rule of
+    /// `GetSettings`, `cluster_view`).
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003; RGN-2009 `reason = single_node` outside cluster mode.
+    pub async fn cluster_members(&self, ctx: &RequestContext) -> Result<ClusterMembers, Error> {
+        self.guard(ctx, "GetSettings").await?;
+        let cluster = self.cluster()?;
+        blocking(move || cluster.members()).await
+    }
+
+    /// Makes `node_id` (a decimal node id, as in the REST path) a voter or a learner of the
+    /// cluster (PD-380; rule of `UpdateSettings`, `cluster_manage`). Audited as
+    /// `settings_change` with `details.op = cluster_member`.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::set_member`]; RGN-4001/4002/4003; RGN-1001 for a node id that is
+    /// not a positive integer; RGN-2009 `single_node`.
+    pub async fn set_cluster_member(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+        voter: bool,
+    ) -> Result<ClusterMembers, Error> {
+        let role = if voter { "voter" } else { "learner" };
+        self.change_cluster(ctx, node_id, role, move |c, id| c.set_member(id, voter))
+            .await
+    }
+
+    /// Removes `node_id` (as in [`Self::set_cluster_member`]) from the cluster's configuration
+    /// (PD-380; rule of `UpdateSettings`, `cluster_manage`). Audited as `settings_change` with
+    /// `details.op = cluster_member`.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::remove_member`]; as [`Self::set_cluster_member`].
+    pub async fn remove_cluster_member(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+    ) -> Result<ClusterMembers, Error> {
+        self.change_cluster(ctx, node_id, "removed", ClusterControl::remove_member)
+            .await
+    }
+
+    async fn change_cluster(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+        role: &str,
+        change: impl FnOnce(&dyn ClusterControl, u64) -> Result<ClusterMembers, Error> + Send + 'static,
+    ) -> Result<ClusterMembers, Error> {
+        // Authorization first: the path is looked at only for a caller allowed to change it.
+        let sec = self.guard(ctx, "UpdateSettings").await?;
+        Self::admin_op(sec, ctx)?;
+        let node_id = node_id
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| invalid("node_id must be a positive integer"))?;
+        let cluster = self.cluster()?;
+        let result = blocking(move || change(cluster.as_ref(), node_id)).await;
+        let outcome = if result.is_ok() {
+            AuditOutcome::Success
+        } else {
+            AuditOutcome::Failure
+        };
+        let event = sec
+            .event(ctx, AuditEventKind::SettingsChange, outcome)
+            .detail("op", "cluster_member")
+            .detail("target", node_id.to_string())
+            .detail("role", role);
+        sec.audit_or_log(event).await;
+        result
     }
 
     /// Restarts the node in the same process (PD-230; rule of `UpdateSettings`,

@@ -3,7 +3,7 @@
 
 /**
  * TC-DRV-NODE-020 (FR-DRV-004, AC-DRV-004): the runner of the shared conformance suite
- * (README §5–§7). Every test of `crud/ query/ cursor/ bulk/ txn/ errors/ schema/ auth/ client/`
+ * (README §5–§7). Every test of the categories below (`crud/` … `changes/`)
  * is one case, run against the shared `rustegond` (PD-072) with a fresh database per file and a
  * reset of its collections per test, or without a server when it consists of runner operations
  * only. Every case is recorded in `conformance-results.json` (README §6;
@@ -26,7 +26,7 @@ import { runnerChecks } from '../support/conformance/checks.ts';
 import { Dsl, keysOf } from '../support/conformance/dsl.ts';
 import { Normalizer, isMap } from '../support/conformance/values.ts';
 
-const CATEGORIES = ['crud', 'query', 'cursor', 'bulk', 'txn', 'errors', 'schema', 'auth', 'client'];
+const CATEGORIES = ['crud', 'query', 'cursor', 'bulk', 'txn', 'errors', 'schema', 'auth', 'client', 'counters', 'revisions', 'changes'];
 /** `requires` values this runner provides (README §5). */
 const CAPABILITIES = ['admin', 'api-key', 'x509-client-cert', 'slow', 'fixture-connection-string'];
 

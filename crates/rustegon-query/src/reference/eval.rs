@@ -136,6 +136,12 @@ pub struct Env<'a> {
     pub alias: Option<&'a str>,
     /// Variables, innermost last.
     vars: Vec<(String, Val)>,
+    /// In a grouped context (query-language.md §7.1): the input rows of the group `row` stands
+    /// for, over which aggregate calls are evaluated.
+    pub group: Option<&'a [Value]>,
+    /// In the `SELECT` list of an ungrouped query: the counters of the current document
+    /// (`counter(name)`, PD-321); `None` anywhere else.
+    pub counters: Option<&'a [(String, i64)]>,
 }
 
 impl<'a> Env<'a> {
@@ -147,7 +153,30 @@ impl<'a> Env<'a> {
             row,
             alias,
             vars: Vec::new(),
+            group: None,
+            counters: None,
         }
+    }
+
+    /// This scope as a grouped context over the input rows `members`.
+    #[must_use]
+    pub fn with_group(mut self, members: &'a [Value]) -> Self {
+        self.group = Some(members);
+        self
+    }
+
+    /// This scope in the `SELECT` list of an ungrouped query, over a document whose counters
+    /// are `counters` (`counter(name)`, PD-321).
+    #[must_use]
+    pub fn with_counters(mut self, counters: &'a [(String, i64)]) -> Self {
+        self.counters = Some(counters);
+        self
+    }
+
+    /// Whether a quantifier, lambda or `PULL` variable is bound.
+    #[must_use]
+    pub fn has_vars(&self) -> bool {
+        !self.vars.is_empty()
     }
 
     /// This scope plus variable `name` = `value`.
@@ -166,6 +195,9 @@ impl<'a> Env<'a> {
             row,
             alias: self.alias,
             vars: self.vars.clone(),
+            // An element predicate is not a grouped context.
+            group: None,
+            counters: self.counters,
         }
     }
 

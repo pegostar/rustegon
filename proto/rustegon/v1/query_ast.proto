@@ -1213,6 +1213,18 @@ message AstSplitAt {
   repeated AstTuple points = 1;
 }
 
+// `SET REVISIONS (ENABLED|DISABLED, MAX n, MAX AGE d, PURGE ON DELETE b)` (data-model §11).
+message AstSetRevisions {
+  // `DISABLED`.
+  bool disabled = 1;
+  // `MAX n`.
+  AstExpr max = 2;
+  // `MAX AGE d`.
+  AstDuration max_age = 3;
+  // `PURGE ON DELETE b`.
+  AstExpr purge_on_delete = 4;
+}
+
 // ALTER COLLECTION change.
 message AstAlterCollectionAction {
   // Action kind.
@@ -1221,6 +1233,8 @@ message AstAlterCollectionAction {
     AstSetOptions set_options = 1;
     // `SPLIT AT …`.
     AstSplitAt split_at = 2;
+    // `SET REVISIONS (…)`.
+    AstSetRevisions set_revisions = 3;
   }
 }
 
@@ -1412,5 +1426,87 @@ message AstStatement {
     AstEmpty commit = 26;
     // ROLLBACK.
     AstEmpty rollback = 27;
+    // INCREMENT COUNTER (data-model §10).
+    AstIncrementCounter increment_counter = 28;
+    // GET COUNTERS.
+    AstGetCounters get_counters = 29;
+    // GET REVISIONS (data-model §11).
+    AstGetRevisions get_revisions = 30;
+    // GET REVISION.
+    AstGetRevision get_revision = 31;
+    // REVERT.
+    AstRevert revert = 32;
+    // LIST DELETED REVISIONS.
+    AstListDeletedRevisions list_deleted_revisions = 33;
+    // DELETE COUNTER (PD-320).
+    AstDeleteCounter delete_counter = 34;
   }
+}
+
+// `INCREMENT COUNTER name ON coll WHERE _id = id BY delta`.
+message AstIncrementCounter {
+  // Counter name.
+  string counter = 1;
+  // Collection.
+  AstQualifiedName collection = 2;
+  // Document id.
+  AstExpr id = 3;
+  // Increment.
+  AstExpr by = 4;
+}
+
+// `GET COUNTERS [(names)] FROM coll WHERE _id = id`.
+message AstGetCounters {
+  // Counter names (empty: every counter).
+  repeated string names = 1;
+  // Collection.
+  AstQualifiedName collection = 2;
+  // Document id.
+  AstExpr id = 3;
+}
+
+// `GET REVISIONS FROM coll WHERE _id = id [LIMIT n]`.
+message AstGetRevisions {
+  // Collection.
+  AstQualifiedName collection = 1;
+  // Document id.
+  AstExpr id = 2;
+  // Maximum revisions.
+  AstExpr limit = 3;
+}
+
+// `GET REVISION FROM coll WHERE _id = id AT rev`.
+message AstGetRevision {
+  // Collection.
+  AstQualifiedName collection = 1;
+  // Document id.
+  AstExpr id = 2;
+  // The revision's `_rev`.
+  AstExpr at = 3;
+}
+
+// `REVERT coll WHERE _id = id TO rev`.
+message AstRevert {
+  // Collection.
+  AstQualifiedName collection = 1;
+  // Document id.
+  AstExpr id = 2;
+  // The revision's `_rev`.
+  AstExpr to = 3;
+}
+
+// `LIST DELETED REVISIONS FROM coll`.
+message AstListDeletedRevisions {
+  // Collection.
+  AstQualifiedName collection = 1;
+}
+
+// `DELETE COUNTER name ON coll WHERE _id = id` (PD-320).
+message AstDeleteCounter {
+  // Counter name.
+  string counter = 1;
+  // Collection.
+  AstQualifiedName collection = 2;
+  // Document id.
+  AstExpr id = 3;
 }

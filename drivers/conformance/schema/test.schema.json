@@ -145,6 +145,7 @@
         },
         "retryable": {"type": "boolean"},
         "committed": {"type": "boolean"},
+        "details": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Subset of the exception's details: every listed key present with this value."},
         "applicationError": {"type": "boolean"}
       }
     }

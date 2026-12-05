@@ -113,4 +113,10 @@ internal sealed class RustegonDatabase : IRustegonDatabase
             cancellationToken).ConfigureAwait(false);
         return [.. response.Collections.Select(c => c.Name).Order(StringComparer.Ordinal)];
     }
+
+    public Task<IChangeStream> WatchAsync(ChangeStreamOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        _context.ThrowIfTransactional("Watch");
+        return ChangeStreams.WatchAsync(Executor, Name, string.Empty, options, cancellationToken);
+    }
 }

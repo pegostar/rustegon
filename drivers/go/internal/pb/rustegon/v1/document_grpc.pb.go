@@ -22,14 +22,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	DocumentService_Get_FullMethodName       = "/rustegon.v1.DocumentService/Get"
-	DocumentService_GetMany_FullMethodName   = "/rustegon.v1.DocumentService/GetMany"
-	DocumentService_Insert_FullMethodName    = "/rustegon.v1.DocumentService/Insert"
-	DocumentService_Replace_FullMethodName   = "/rustegon.v1.DocumentService/Replace"
-	DocumentService_Update_FullMethodName    = "/rustegon.v1.DocumentService/Update"
-	DocumentService_Upsert_FullMethodName    = "/rustegon.v1.DocumentService/Upsert"
-	DocumentService_Delete_FullMethodName    = "/rustegon.v1.DocumentService/Delete"
-	DocumentService_BulkWrite_FullMethodName = "/rustegon.v1.DocumentService/BulkWrite"
+	DocumentService_Get_FullMethodName                  = "/rustegon.v1.DocumentService/Get"
+	DocumentService_GetMany_FullMethodName              = "/rustegon.v1.DocumentService/GetMany"
+	DocumentService_Insert_FullMethodName               = "/rustegon.v1.DocumentService/Insert"
+	DocumentService_Replace_FullMethodName              = "/rustegon.v1.DocumentService/Replace"
+	DocumentService_Update_FullMethodName               = "/rustegon.v1.DocumentService/Update"
+	DocumentService_Upsert_FullMethodName               = "/rustegon.v1.DocumentService/Upsert"
+	DocumentService_Delete_FullMethodName               = "/rustegon.v1.DocumentService/Delete"
+	DocumentService_BulkWrite_FullMethodName            = "/rustegon.v1.DocumentService/BulkWrite"
+	DocumentService_Counters_FullMethodName             = "/rustegon.v1.DocumentService/Counters"
+	DocumentService_ListRevisions_FullMethodName        = "/rustegon.v1.DocumentService/ListRevisions"
+	DocumentService_GetRevision_FullMethodName          = "/rustegon.v1.DocumentService/GetRevision"
+	DocumentService_Revert_FullMethodName               = "/rustegon.v1.DocumentService/Revert"
+	DocumentService_ListDeletedRevisions_FullMethodName = "/rustegon.v1.DocumentService/ListDeletedRevisions"
 )
 
 // DocumentServiceClient is the client API for DocumentService service.
@@ -39,8 +44,8 @@ const (
 // Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
 // `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
 // a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-// the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-// version yet: the engine has no document-counter API (PD-045); it will be added additively.
+// the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+// (data-model.md §11, PD-283) were added in M8a.
 type DocumentServiceClient interface {
 	// Reads one document by id.
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetResponse, error)
@@ -58,6 +63,17 @@ type DocumentServiceClient interface {
 	Delete(ctx context.Context, in *DeleteRequest, opts ...grpc.CallOption) (*DeleteResponse, error)
 	// Mixed batch of writes on one collection (≤ 100 000 ops, ≤ 48 MiB; protocol.md §5.4).
 	BulkWrite(ctx context.Context, in *BulkWriteRequest, opts ...grpc.CallOption) (*BulkWriteResponse, error)
+	// Increments and reads the counters of one document (FR-CNT-001; `update` to increment,
+	// `find` to read).
+	Counters(ctx context.Context, in *CountersRequest, opts ...grpc.CallOption) (*CountersResponse, error)
+	// The revisions of one document, newest first (FR-REV-002).
+	ListRevisions(ctx context.Context, in *ListRevisionsRequest, opts ...grpc.CallOption) (*ListRevisionsResponse, error)
+	// One revision of a document by the `_rev` it had.
+	GetRevision(ctx context.Context, in *GetRevisionRequest, opts ...grpc.CallOption) (*GetRevisionResponse, error)
+	// Writes a revision back as the document's new version (`update` and `insert`).
+	Revert(ctx context.Context, in *RevertRequest, opts ...grpc.CallOption) (*RevertResponse, error)
+	// The revision bin: the newest revision of every deleted document that has revisions.
+	ListDeletedRevisions(ctx context.Context, in *ListDeletedRevisionsRequest, opts ...grpc.CallOption) (*ListDeletedRevisionsResponse, error)
 }
 
 type documentServiceClient struct {
@@ -148,6 +164,56 @@ func (c *documentServiceClient) BulkWrite(ctx context.Context, in *BulkWriteRequ
 	return out, nil
 }
 
+func (c *documentServiceClient) Counters(ctx context.Context, in *CountersRequest, opts ...grpc.CallOption) (*CountersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CountersResponse)
+	err := c.cc.Invoke(ctx, DocumentService_Counters_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *documentServiceClient) ListRevisions(ctx context.Context, in *ListRevisionsRequest, opts ...grpc.CallOption) (*ListRevisionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListRevisionsResponse)
+	err := c.cc.Invoke(ctx, DocumentService_ListRevisions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *documentServiceClient) GetRevision(ctx context.Context, in *GetRevisionRequest, opts ...grpc.CallOption) (*GetRevisionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetRevisionResponse)
+	err := c.cc.Invoke(ctx, DocumentService_GetRevision_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *documentServiceClient) Revert(ctx context.Context, in *RevertRequest, opts ...grpc.CallOption) (*RevertResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RevertResponse)
+	err := c.cc.Invoke(ctx, DocumentService_Revert_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *documentServiceClient) ListDeletedRevisions(ctx context.Context, in *ListDeletedRevisionsRequest, opts ...grpc.CallOption) (*ListDeletedRevisionsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListDeletedRevisionsResponse)
+	err := c.cc.Invoke(ctx, DocumentService_ListDeletedRevisions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DocumentServiceServer is the server API for DocumentService service.
 // All implementations should embed UnimplementedDocumentServiceServer
 // for forward compatibility.
@@ -155,8 +221,8 @@ func (c *documentServiceClient) BulkWrite(ctx context.Context, in *BulkWriteRequ
 // Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
 // `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
 // a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-// the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-// version yet: the engine has no document-counter API (PD-045); it will be added additively.
+// the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+// (data-model.md §11, PD-283) were added in M8a.
 type DocumentServiceServer interface {
 	// Reads one document by id.
 	Get(context.Context, *GetRequest) (*GetResponse, error)
@@ -174,6 +240,17 @@ type DocumentServiceServer interface {
 	Delete(context.Context, *DeleteRequest) (*DeleteResponse, error)
 	// Mixed batch of writes on one collection (≤ 100 000 ops, ≤ 48 MiB; protocol.md §5.4).
 	BulkWrite(context.Context, *BulkWriteRequest) (*BulkWriteResponse, error)
+	// Increments and reads the counters of one document (FR-CNT-001; `update` to increment,
+	// `find` to read).
+	Counters(context.Context, *CountersRequest) (*CountersResponse, error)
+	// The revisions of one document, newest first (FR-REV-002).
+	ListRevisions(context.Context, *ListRevisionsRequest) (*ListRevisionsResponse, error)
+	// One revision of a document by the `_rev` it had.
+	GetRevision(context.Context, *GetRevisionRequest) (*GetRevisionResponse, error)
+	// Writes a revision back as the document's new version (`update` and `insert`).
+	Revert(context.Context, *RevertRequest) (*RevertResponse, error)
+	// The revision bin: the newest revision of every deleted document that has revisions.
+	ListDeletedRevisions(context.Context, *ListDeletedRevisionsRequest) (*ListDeletedRevisionsResponse, error)
 }
 
 // UnimplementedDocumentServiceServer should be embedded to have
@@ -206,6 +283,21 @@ func (UnimplementedDocumentServiceServer) Delete(context.Context, *DeleteRequest
 }
 func (UnimplementedDocumentServiceServer) BulkWrite(context.Context, *BulkWriteRequest) (*BulkWriteResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method BulkWrite not implemented")
+}
+func (UnimplementedDocumentServiceServer) Counters(context.Context, *CountersRequest) (*CountersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Counters not implemented")
+}
+func (UnimplementedDocumentServiceServer) ListRevisions(context.Context, *ListRevisionsRequest) (*ListRevisionsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListRevisions not implemented")
+}
+func (UnimplementedDocumentServiceServer) GetRevision(context.Context, *GetRevisionRequest) (*GetRevisionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetRevision not implemented")
+}
+func (UnimplementedDocumentServiceServer) Revert(context.Context, *RevertRequest) (*RevertResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Revert not implemented")
+}
+func (UnimplementedDocumentServiceServer) ListDeletedRevisions(context.Context, *ListDeletedRevisionsRequest) (*ListDeletedRevisionsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListDeletedRevisions not implemented")
 }
 func (UnimplementedDocumentServiceServer) testEmbeddedByValue() {}
 
@@ -371,6 +463,96 @@ func _DocumentService_BulkWrite_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _DocumentService_Counters_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CountersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DocumentServiceServer).Counters(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DocumentService_Counters_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DocumentServiceServer).Counters(ctx, req.(*CountersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DocumentService_ListRevisions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListRevisionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DocumentServiceServer).ListRevisions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DocumentService_ListRevisions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DocumentServiceServer).ListRevisions(ctx, req.(*ListRevisionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DocumentService_GetRevision_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRevisionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DocumentServiceServer).GetRevision(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DocumentService_GetRevision_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DocumentServiceServer).GetRevision(ctx, req.(*GetRevisionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DocumentService_Revert_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RevertRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DocumentServiceServer).Revert(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DocumentService_Revert_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DocumentServiceServer).Revert(ctx, req.(*RevertRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _DocumentService_ListDeletedRevisions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListDeletedRevisionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DocumentServiceServer).ListDeletedRevisions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DocumentService_ListDeletedRevisions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DocumentServiceServer).ListDeletedRevisions(ctx, req.(*ListDeletedRevisionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DocumentService_ServiceDesc is the grpc.ServiceDesc for DocumentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -409,6 +591,26 @@ var DocumentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "BulkWrite",
 			Handler:    _DocumentService_BulkWrite_Handler,
+		},
+		{
+			MethodName: "Counters",
+			Handler:    _DocumentService_Counters_Handler,
+		},
+		{
+			MethodName: "ListRevisions",
+			Handler:    _DocumentService_ListRevisions_Handler,
+		},
+		{
+			MethodName: "GetRevision",
+			Handler:    _DocumentService_GetRevision_Handler,
+		},
+		{
+			MethodName: "Revert",
+			Handler:    _DocumentService_Revert_Handler,
+		},
+		{
+			MethodName: "ListDeletedRevisions",
+			Handler:    _DocumentService_ListDeletedRevisions_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

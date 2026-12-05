@@ -158,7 +158,10 @@ impl RestServer {
                 conn: info,
             });
             Box::pin(async move {
-                let connection = builder.serve_connection(TokioIo::new(io), service);
+                // With upgrades: `/api/v1/ws` switches an HTTP/1.1 connection to WebSocket
+                // (protocol.md §4.1); after the switch the socket belongs to its session
+                // task, which the drain does not wait for.
+                let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
                 if let Err(e) = watcher.watch(connection).await {
                     tracing::debug!(error = %e, "REST connection closed with error");
                 }

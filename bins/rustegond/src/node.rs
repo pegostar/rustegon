@@ -37,6 +37,11 @@
 //!    (`crate::maintenance`, PD-061), and the PITR archiver task (`crate::pitr`), whose
 //!    counters `/metrics` exports.
 //!
+//! Cluster mode (`cluster.enabled`, `crate::cluster`): TLS is mandatory (step 1 refuses plain
+//! text, ADR-034), PITR archiving and the turnkey account are refused, the store opens on a
+//! Raft replica in step 4, the peer transport and the Raft ticker start right after it, and
+//! step 6 runs in the background on whichever node leads (the node serves meanwhile).
+//!
 //! Shutdown (SIGTERM/SIGINT, Windows console events, stdin EOF with `--stop-on-stdin-eof`,
 //! or a stop/shutdown/preshutdown control of the Windows service, `crate::service`): the readiness probe turns 503 (draining) and the node keeps serving
 //! for `listen.drain_delay_secs` (default 0) so load balancers stop routing to it, then it
@@ -44,7 +49,8 @@
 //! `listen.shutdown_grace_secs`, stop the certificate reload loop, roll back open interactive
 //! transactions and close open cursors, stop the storage maintenance loops (a running
 //! compaction is waited for at most 5 s), run the PITR archiver's final pass (a roll, then
-//! every sealed segment archived; at most 30 s), flush the engine's memtables to SSTs (a shutdown
+//! every sealed segment archived; at most 30 s), in cluster mode stop the Raft ticker and the
+//! peer transport, flush the engine's memtables to SSTs (a shutdown
 //! checkpoint, PD-057: not needed for durability, it shortens the next replay and moves the data
 //! out of the log), then drop the services, the audit log and the engine. Audit records are
 //! synced one by one when written, so there is nothing left to flush there; every acknowledged
@@ -67,9 +73,13 @@ use rustegon_common::{
     Error, ErrorCode, Result,
     settings::{Config, NodeSettings, Registry, Sources},
 };
-use rustegon_engine::{EmbeddedDb, embedded::LogStoreOptions};
+use rustegon_engine::{
+    EmbeddedDb,
+    embedded::{ClusterReplication, LogStoreOptions},
+};
 use rustegon_index::BuildConfig;
-use rustegon_net::ReloadableCert;
+use rustegon_net::{Deployment, ReloadableCert};
+use rustegon_raft::RaftSettings;
 use rustegon_security::authn::{
     SecretString,
     bootstrap::{AdminPassword, DEFAULT_ADMIN_USER, has_turnkey_password, is_bootstrapped},
@@ -100,8 +110,9 @@ use tokio::sync::{Notify, oneshot, watch};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::{
-    config::{GuiSettings, ListenSettings, SecuritySettings, TlsFileSettings},
-    maintenance::Maintenance,
+    cluster::{ClusterRuntime, PeerSecurity},
+    config::{ClusterSettings, GuiSettings, ListenSettings, SecuritySettings, TlsFileSettings},
+    maintenance::{GcWindows, Maintenance, TtlPacing},
     pitr::{PitrTask, PreparedPitr},
     signals::Signals,
     tls::{self, Transport},
@@ -155,6 +166,10 @@ struct Node {
     reload_period: Duration,
     /// `gc.ttl_secs` for the MVCC GC loop (PD-232).
     gc_ttl: Duration,
+    /// `cdc.subscription_retention_secs` for the MVCC GC loop (PD-338).
+    subscription_retention: Duration,
+    /// `[ttl]` for the TTL loop (PD-390).
+    ttl_pacing: TtlPacing,
     clock: Arc<dyn Clock>,
     engine: Arc<EmbeddedDb>,
     /// The PITR archiver, started with the maintenance loops (`None`: archiving off).
@@ -164,6 +179,8 @@ struct Node {
     /// Wakes the serving loop when a restart is requested (PD-230).
     restart: oneshot::Receiver<()>,
     control: Arc<RestartControl>,
+    /// Cluster mode: the peer transport, the ticker and the bootstrap task.
+    cluster: Option<ClusterRuntime>,
 }
 
 /// The node restart of `POST /node/restart` (PD-230): wakes the serving loop like an accepted
@@ -366,6 +383,14 @@ fn open(
     let tls_settings: TlsFileSettings = config.section()?;
     let backup_settings: BackupSettings = config.section()?;
     let gc_settings: crate::config::GcSettings = config.section()?;
+    let import_settings: crate::config::ImportSettings = config.section()?;
+    let closed_ts: crate::config::ClosedTsSettings = config.section()?;
+    let cdc_settings: crate::config::CdcSettings = config.section()?;
+    let ttl_settings: crate::config::TtlSettings = config.section()?;
+    let cluster_settings: ClusterSettings = config.section()?;
+    let raft_settings: RaftSettings = config.section()?;
+    // One clock for the engine and the request deadlines: a deadline is an instant of its
+    // monotonic time, compared by the Raft replica (PD-301).
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     // Slow calls are logged (PD-233 stall diagnosis, slow_io.rs).
     let fs: Arc<dyn FileSystem> = Arc::new(crate::slow_io::SlowFs::new(
@@ -378,7 +403,25 @@ fn open(
     // Transport security before the store: a configuration error must not leave a freshly
     // created, bootstrapped store behind.
     let resolved_tls = tls_settings.resolve(&security_settings.certs_dir(&data_dir))?;
-    let transport = tls::setup(security_settings.tls, &resolved_tls, &fs, &clock)?;
+    let deployment = if cluster_settings.enabled {
+        crate::cluster::refuse_unsupported(&backup_settings, &security_settings)?;
+        closed_ts.check_cluster()?;
+        Deployment::Cluster
+    } else {
+        Deployment::SingleNode
+    };
+    let transport = tls::setup(
+        security_settings.tls,
+        deployment,
+        &resolved_tls,
+        &fs,
+        &clock,
+    )?;
+    let node_id = if cluster_settings.enabled {
+        cluster_settings.node_id
+    } else {
+        SINGLE_NODE_ID
+    };
 
     // The KEK, for the same reason before the data directory is touched: a missing, malformed
     // or (Unix) group-readable key refuses the start with RGN-4006 and a reason naming the file
@@ -411,6 +454,16 @@ fn open(
         rng.as_ref(),
         &store_dir,
     )?;
+    let peers = if cluster_settings.enabled {
+        Some(crate::cluster::replication(
+            &cluster_settings,
+            &raft_settings,
+            &data_dir,
+        )?)
+    } else {
+        None
+    };
+    let (peer_transport, replication) = peers.unzip();
     let engine = open_engine(
         &fs,
         &store_dir,
@@ -418,13 +471,47 @@ fn open(
         &rng,
         &storage,
         kek.clone(),
-        pitr.as_ref(),
+        LogStoreOptions {
+            archive_floor: pitr.as_ref().map(PreparedPitr::floor),
+            ..LogStoreOptions::from_settings(&raft_settings)
+        },
+        replication,
     )?;
+    // Before any listener serves a change stream (`closed_ts.target_duration_ms`, PD-335).
+    engine.set_cdc_lag(closed_ts.target_duration());
+    let mut cluster = match (&peer_transport, &transport.cert) {
+        (Some(peer_transport), Some(cert)) => Some(ClusterRuntime::start(
+            &engine,
+            peer_transport,
+            &cluster_settings,
+            &raft_settings,
+            PeerSecurity {
+                tls: &resolved_tls,
+                cert: Arc::clone(cert),
+            },
+            &fs,
+            &clock,
+            &rng,
+        )?),
+        // Cluster mode refuses plain text in `tls::setup`: there is always a certificate.
+        (Some(_), None) => {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "cluster mode without a node certificate",
+            ));
+        }
+        (None, _) => None,
+    };
 
     let timeline = pitr.as_ref().map(|p| p.timeline().to_owned());
-    let (restore_scheduler, restore) =
-        crate::restore::scheduler(Arc::clone(&fs), data_dir.clone(), kek_id.clone());
-    let backup_backend = backup_backend(&engine, &fs, &clock, &rng, &data_dir, kek_id, timeline)?;
+    let (restore_scheduler, restore) = crate::restore::scheduler(
+        Arc::clone(&fs),
+        data_dir.clone(),
+        kek_id.clone(),
+        cluster_settings.enabled,
+    );
+    let backup_backend = backup_backend(&engine, &fs, &clock, &rng, &data_dir, kek_id, timeline)?
+        .with_import_options(import_settings.options());
 
     let deps = ServiceDeps {
         clock: Arc::clone(&clock),
@@ -436,21 +523,46 @@ fn open(
             Arc::clone(&engine),
             Arc::clone(&fs),
             data_dir.clone(),
-            format!("node{SINGLE_NODE_ID}"),
+            format!("node{node_id}"),
             options.registry,
             options.sources,
         )
         .with_config_file(options.config_file),
         &deps,
     )?;
-    bootstrap(
-        &security,
-        &engine,
-        fs.as_ref(),
-        &data_dir,
-        options.admin_password_file.as_deref(),
-        security_settings.turnkey_admin,
-    )?;
+    match &mut cluster {
+        // The leader creates the first administrator once it is elected (crate::cluster).
+        Some(cluster) => {
+            if let Some(interval) = closed_ts.publish_interval() {
+                cluster.spawn_closed_timestamps(Arc::clone(&engine), Arc::clone(&clock), interval);
+            }
+            let (bootstrap_fs, bootstrap_dir) = (Arc::clone(&fs), data_dir.clone());
+            let password_file = options.admin_password_file.clone();
+            cluster.spawn_bootstrap(
+                Arc::clone(&engine),
+                Arc::clone(&security),
+                Arc::clone(&clock),
+                move |security, engine| {
+                    bootstrap(
+                        security,
+                        engine,
+                        bootstrap_fs.as_ref(),
+                        &bootstrap_dir,
+                        password_file.as_deref(),
+                        false,
+                    )
+                },
+            );
+        }
+        None => bootstrap(
+            &security,
+            &engine,
+            fs.as_ref(),
+            &data_dir,
+            options.admin_password_file.as_deref(),
+            security_settings.turnkey_admin,
+        )?,
+    }
     refuse_exposed_turnkey_password(&engine, &listen)?;
     if restored {
         let revoked = security.revoke_all_sessions()?;
@@ -459,24 +571,39 @@ fn open(
 
     let data_plane = DataPlaneConfig {
         token_key: Some(*token_key),
+        import: import_settings.options(),
         ..DataPlaneConfig::default()
     };
     let services = Services::new(
         deps,
         NodeIdentity {
-            node_id: SINGLE_NODE_ID,
+            node_id,
             features: Vec::new(),
             client_addresses: Vec::new(),
         },
     )
     .with_security(security)
     .with_engine(Arc::clone(&engine), data_plane)
-    .with_backup_backend(backup_backend)
+    .with_backup_backend(Arc::new(backup_backend))
     .with_backup_destinations(backup_policy)
     .with_backup_s3(backup_settings.s3)
     .with_dump_spool(data_dir.join(DUMP_SPOOL_DIR))
     .with_restore_scheduler(restore_scheduler)
     .with_node_control(Arc::clone(control) as Arc<dyn NodeControl>);
+    let services = if cluster.is_some() {
+        services.with_cluster_control(Arc::new(crate::cluster::MembershipControl::new(
+            &engine,
+            &cluster_settings,
+            Arc::clone(&clock),
+        )?))
+    } else {
+        services
+    };
+    if let Some(cluster) = &cluster {
+        services
+            .metrics()
+            .register_clock_offsets(cluster.clock_offsets());
+    }
     let restart = control.arm();
     Ok(Node {
         services,
@@ -485,12 +612,15 @@ fn open(
         gui,
         reload_period: tls_settings.reload_period(),
         gc_ttl: gc_settings.ttl(),
+        subscription_retention: cdc_settings.subscription_retention(),
+        ttl_pacing: ttl_settings.pacing(),
         clock,
         engine,
         pitr: pitr.map(|p| (p, kek)),
         restore,
         restart,
         control: Arc::clone(control),
+        cluster,
     })
 }
 
@@ -519,7 +649,9 @@ fn refuse_unfinished_restore(fs: &dyn FileSystem, data_dir: &Path) -> Result<()>
     }
 }
 
-/// Startup step 4 (module docs): the engine, with the PITR archive floor when archiving is on.
+/// Startup step 4 (module docs): the engine, with the PITR archive floor when archiving is on
+/// (in `log_options`), on a Raft replica in cluster mode (`cluster`).
+#[allow(clippy::too_many_arguments)]
 fn open_engine(
     fs: &Arc<dyn FileSystem>,
     store_dir: &Path,
@@ -527,23 +659,30 @@ fn open_engine(
     rng: &Arc<dyn Rng>,
     storage: &StorageSettings,
     kek: Option<Arc<dyn KekProvider>>,
-    pitr: Option<&PreparedPitr>,
+    log_options: LogStoreOptions,
+    cluster: Option<ClusterReplication>,
 ) -> Result<Arc<EmbeddedDb>> {
-    let engine = Arc::new(EmbeddedDb::open_with_log_options(
-        Arc::clone(fs),
-        store_dir,
-        Arc::clone(clock),
-        Arc::clone(rng),
-        EngineOptions::from_settings(storage),
-        kek,
-        LogStoreOptions {
-            archive_floor: pitr.map(PreparedPitr::floor),
-            ..LogStoreOptions::default()
-        },
-    )?);
+    let (fs, clock, rng) = (Arc::clone(fs), Arc::clone(clock), Arc::clone(rng));
+    let options = EngineOptions::from_settings(storage);
+    let engine = Arc::new(match cluster {
+        None => {
+            EmbeddedDb::open_with_log_options(fs, store_dir, clock, rng, options, kek, log_options)?
+        }
+        Some(cluster) => EmbeddedDb::open_cluster(
+            fs,
+            store_dir,
+            clock,
+            rng,
+            options,
+            kek,
+            log_options,
+            cluster,
+        )?,
+    });
     tracing::info!(
         store = %store_dir.display(),
         encrypted = engine.is_encrypted(),
+        cluster = engine.is_cluster(),
         "store opened"
     );
     if let Some(n) = engine.plaintext_sst_count().filter(|&n| n > 0) {
@@ -598,7 +737,7 @@ fn backup_backend(
     data_dir: &Path,
     kek_id: Option<String>,
     pitr_timeline: Option<String>,
-) -> Result<Arc<EngineBackupBackend>> {
+) -> Result<EngineBackupBackend> {
     let mut config = PhysicalConfig::new(
         data_dir.to_path_buf(),
         SourceInfo {
@@ -619,10 +758,7 @@ fn backup_backend(
         Arc::clone(rng),
         config,
     )?;
-    Ok(Arc::new(EngineBackupBackend::new(
-        Arc::clone(engine),
-        physical,
-    )))
+    Ok(EngineBackupBackend::new(Arc::clone(engine), physical))
 }
 
 /// The backup destination allowlist (PD-082): `[backup] allowed_destinations` plus the
@@ -880,12 +1016,15 @@ async fn serve(
         gui,
         reload_period,
         gc_ttl,
+        subscription_retention,
+        ttl_pacing,
         clock,
         engine,
         pitr,
         restore,
         restart,
         control,
+        cluster,
     } = node;
     let grace = listen.shutdown_grace();
     let tls = transport.listener.is_tls();
@@ -939,7 +1078,16 @@ async fn serve(
         None => tokio::spawn(tls::plain_text_warning_loop(Arc::clone(&clock))),
     };
     spawn_index_resume(Arc::clone(&engine));
-    let maintenance = Maintenance::start(&engine, &clock, default_max_subcompactions(), gc_ttl);
+    let maintenance = Maintenance::start(
+        &engine,
+        &clock,
+        default_max_subcompactions(),
+        GcWindows {
+            ttl: gc_ttl,
+            subscription_retention,
+        },
+        ttl_pacing,
+    );
     let pitr = pitr.map(|(prepared, kek)| {
         let (task, metrics) = PitrTask::start(prepared, &engine, &clock, kek);
         services.metrics().register_pitr(metrics);
@@ -964,6 +1112,16 @@ async fn serve(
         on_ready();
     }
 
+    let mut cluster = cluster;
+    // The clock offset monitor's verdict (crate::cluster, PD-410): the store is fenced already,
+    // the node drains like any shutdown and the process then fails with the report.
+    let clock_fault = async {
+        match cluster.as_mut() {
+            Some(c) => c.clock_fault().await,
+            None => std::future::pending().await,
+        }
+    };
+    let mut fault = None;
     let (reason, served) = tokio::select! {
         reason = signals.wait_for_shutdown(Arc::clone(&reload_now), stop) => {
             (reason, Served::Stopped)
@@ -971,6 +1129,10 @@ async fn serve(
         // The same graceful shutdown, without leaving the process (ADR-037).
         Ok(_) = restore => ("online restore", Served::Restore),
         Ok(()) = restart => ("restart", Served::Restart),
+        report = clock_fault => {
+            fault = Some(report);
+            ("clock offset exceeded", Served::Stopped)
+        }
     };
     report_draining(&services, listen.drain_delay(), clock.as_ref(), reason).await;
     tracing::info!(reason, "shutdown requested; draining listeners");
@@ -995,10 +1157,19 @@ async fn serve(
     if let Some(pitr) = pitr {
         pitr.stop(clock.as_ref()).await;
     }
+    if let Some(cluster) = cluster {
+        cluster.stop();
+    }
     shutdown_checkpoint(checkpoint_engine).await;
     // Last references to the security layer (audit log) and, unless a resumed index build is
     // still running, the engine.
     drop(services);
+    if let Some(report) = fault {
+        // A supervisor restarts the node; it stops again until its clock is fixed.
+        return Err(
+            Error::new(ErrorCode::Unavailable, report).with_detail("reason", "clock_offset")
+        );
+    }
     match served {
         Served::Stopped => tracing::info!("rustegond stopped"),
         Served::Restore => tracing::info!("stopped serving for the online restore"),

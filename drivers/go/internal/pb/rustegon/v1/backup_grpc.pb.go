@@ -22,15 +22,17 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	BackupService_CreateBackup_FullMethodName   = "/rustegon.v1.BackupService/CreateBackup"
-	BackupService_ListBackups_FullMethodName    = "/rustegon.v1.BackupService/ListBackups"
-	BackupService_GetBackup_FullMethodName      = "/rustegon.v1.BackupService/GetBackup"
-	BackupService_VerifyBackup_FullMethodName   = "/rustegon.v1.BackupService/VerifyBackup"
-	BackupService_CreateSnapshot_FullMethodName = "/rustegon.v1.BackupService/CreateSnapshot"
-	BackupService_ListSnapshots_FullMethodName  = "/rustegon.v1.BackupService/ListSnapshots"
-	BackupService_DeleteSnapshot_FullMethodName = "/rustegon.v1.BackupService/DeleteSnapshot"
-	BackupService_Dump_FullMethodName           = "/rustegon.v1.BackupService/Dump"
-	BackupService_LogicalRestore_FullMethodName = "/rustegon.v1.BackupService/LogicalRestore"
+	BackupService_CreateBackup_FullMethodName     = "/rustegon.v1.BackupService/CreateBackup"
+	BackupService_ListBackups_FullMethodName      = "/rustegon.v1.BackupService/ListBackups"
+	BackupService_GetBackup_FullMethodName        = "/rustegon.v1.BackupService/GetBackup"
+	BackupService_VerifyBackup_FullMethodName     = "/rustegon.v1.BackupService/VerifyBackup"
+	BackupService_CreateSnapshot_FullMethodName   = "/rustegon.v1.BackupService/CreateSnapshot"
+	BackupService_ListSnapshots_FullMethodName    = "/rustegon.v1.BackupService/ListSnapshots"
+	BackupService_DeleteSnapshot_FullMethodName   = "/rustegon.v1.BackupService/DeleteSnapshot"
+	BackupService_Dump_FullMethodName             = "/rustegon.v1.BackupService/Dump"
+	BackupService_LogicalRestore_FullMethodName   = "/rustegon.v1.BackupService/LogicalRestore"
+	BackupService_RestoreBackup_FullMethodName    = "/rustegon.v1.BackupService/RestoreBackup"
+	BackupService_GetRestoreStatus_FullMethodName = "/rustegon.v1.BackupService/GetRestoreStatus"
 )
 
 // BackupServiceClient is the client API for BackupService service.
@@ -39,12 +41,13 @@ const (
 //
 // Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
 // "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
-// the server; physical and snapshot restores are offline CLI operations on a stopped node and
-// have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
-// additively in M13b.
+// the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+// snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+// stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+// retention are added additively in M13b.
 //
-// Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
-// `restore` on `cluster` (security.md §3.2).
+// Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+// which need `restore` on `cluster` (security.md §3.2).
 type BackupServiceClient interface {
 	// Takes an online backup of the node consistent at one MVCC timestamp T (PD-063) and writes
 	// it to a destination (backup format v1, PD-064). Returns once `COMPLETE` is written.
@@ -66,6 +69,15 @@ type BackupServiceClient interface {
 	Dump(ctx context.Context, in *DumpRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DumpResponse], error)
 	// Imports a logical dump sent as the chunks `Dump` produced (FR-BKP-007, PD-067).
 	LogicalRestore(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[LogicalRestoreRequest, LogicalRestoreResponse], error)
+	// Replaces the whole node with a complete backup at a destination, online (FR-BKP-001,
+	// ADR-037): the backup is deep-verified while the node serves; then the node stops serving
+	// (connections close, open transactions roll back), replaces its store with the backup's
+	// image, keeping the replaced store as `store.pre-restore-<ts>` in the data directory, and
+	// serves again in the same process. Every database, user and role comes from the backup.
+	// Returns once the restore is scheduled; `GetRestoreStatus` reports how it ended.
+	RestoreBackup(ctx context.Context, in *RestoreBackupRequest, opts ...grpc.CallOption) (*RestoreBackupResponse, error)
+	// The outcome of the last online restore of this node (ADR-037).
+	GetRestoreStatus(ctx context.Context, in *GetRestoreStatusRequest, opts ...grpc.CallOption) (*GetRestoreStatusResponse, error)
 }
 
 type backupServiceClient struct {
@@ -178,18 +190,39 @@ func (c *backupServiceClient) LogicalRestore(ctx context.Context, opts ...grpc.C
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type BackupService_LogicalRestoreClient = grpc.ClientStreamingClient[LogicalRestoreRequest, LogicalRestoreResponse]
 
+func (c *backupServiceClient) RestoreBackup(ctx context.Context, in *RestoreBackupRequest, opts ...grpc.CallOption) (*RestoreBackupResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RestoreBackupResponse)
+	err := c.cc.Invoke(ctx, BackupService_RestoreBackup_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *backupServiceClient) GetRestoreStatus(ctx context.Context, in *GetRestoreStatusRequest, opts ...grpc.CallOption) (*GetRestoreStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetRestoreStatusResponse)
+	err := c.cc.Invoke(ctx, BackupService_GetRestoreStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BackupServiceServer is the server API for BackupService service.
 // All implementations should embed UnimplementedBackupServiceServer
 // for forward compatibility.
 //
 // Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
 // "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
-// the server; physical and snapshot restores are offline CLI operations on a stopped node and
-// have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
-// additively in M13b.
+// the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+// snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+// stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+// retention are added additively in M13b.
 //
-// Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
-// `restore` on `cluster` (security.md §3.2).
+// Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+// which need `restore` on `cluster` (security.md §3.2).
 type BackupServiceServer interface {
 	// Takes an online backup of the node consistent at one MVCC timestamp T (PD-063) and writes
 	// it to a destination (backup format v1, PD-064). Returns once `COMPLETE` is written.
@@ -211,6 +244,15 @@ type BackupServiceServer interface {
 	Dump(*DumpRequest, grpc.ServerStreamingServer[DumpResponse]) error
 	// Imports a logical dump sent as the chunks `Dump` produced (FR-BKP-007, PD-067).
 	LogicalRestore(grpc.ClientStreamingServer[LogicalRestoreRequest, LogicalRestoreResponse]) error
+	// Replaces the whole node with a complete backup at a destination, online (FR-BKP-001,
+	// ADR-037): the backup is deep-verified while the node serves; then the node stops serving
+	// (connections close, open transactions roll back), replaces its store with the backup's
+	// image, keeping the replaced store as `store.pre-restore-<ts>` in the data directory, and
+	// serves again in the same process. Every database, user and role comes from the backup.
+	// Returns once the restore is scheduled; `GetRestoreStatus` reports how it ended.
+	RestoreBackup(context.Context, *RestoreBackupRequest) (*RestoreBackupResponse, error)
+	// The outcome of the last online restore of this node (ADR-037).
+	GetRestoreStatus(context.Context, *GetRestoreStatusRequest) (*GetRestoreStatusResponse, error)
 }
 
 // UnimplementedBackupServiceServer should be embedded to have
@@ -246,6 +288,12 @@ func (UnimplementedBackupServiceServer) Dump(*DumpRequest, grpc.ServerStreamingS
 }
 func (UnimplementedBackupServiceServer) LogicalRestore(grpc.ClientStreamingServer[LogicalRestoreRequest, LogicalRestoreResponse]) error {
 	return status.Error(codes.Unimplemented, "method LogicalRestore not implemented")
+}
+func (UnimplementedBackupServiceServer) RestoreBackup(context.Context, *RestoreBackupRequest) (*RestoreBackupResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RestoreBackup not implemented")
+}
+func (UnimplementedBackupServiceServer) GetRestoreStatus(context.Context, *GetRestoreStatusRequest) (*GetRestoreStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetRestoreStatus not implemented")
 }
 func (UnimplementedBackupServiceServer) testEmbeddedByValue() {}
 
@@ -411,6 +459,42 @@ func _BackupService_LogicalRestore_Handler(srv interface{}, stream grpc.ServerSt
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type BackupService_LogicalRestoreServer = grpc.ClientStreamingServer[LogicalRestoreRequest, LogicalRestoreResponse]
 
+func _BackupService_RestoreBackup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RestoreBackupRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BackupServiceServer).RestoreBackup(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BackupService_RestoreBackup_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BackupServiceServer).RestoreBackup(ctx, req.(*RestoreBackupRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BackupService_GetRestoreStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRestoreStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BackupServiceServer).GetRestoreStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BackupService_GetRestoreStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BackupServiceServer).GetRestoreStatus(ctx, req.(*GetRestoreStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // BackupService_ServiceDesc is the grpc.ServiceDesc for BackupService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -445,6 +529,14 @@ var BackupService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteSnapshot",
 			Handler:    _BackupService_DeleteSnapshot_Handler,
+		},
+		{
+			MethodName: "RestoreBackup",
+			Handler:    _BackupService_RestoreBackup_Handler,
+		},
+		{
+			MethodName: "GetRestoreStatus",
+			Handler:    _BackupService_GetRestoreStatus_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

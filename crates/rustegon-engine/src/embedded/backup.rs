@@ -45,7 +45,7 @@ use std::{
 use rustegon_cluster::LocalReplica;
 use rustegon_common::{Error, ErrorCode};
 use rustegon_mvcc::{
-    GcPin, MvccKey, Replica, ReplicaCommand, Timestamp, gc_batch_limited, key::LOCAL_PREFIX,
+    GcPin, MvccKey, ReplicaCommand, Timestamp, gc_batch_limited, key::LOCAL_PREFIX,
 };
 use rustegon_raft::{LogStore, LogStoreOptions};
 use rustegon_sim_api::{Clock, FileSystem, OpenMode, Rng};
@@ -244,7 +244,7 @@ impl EmbeddedDb {
         if !self.is_healthy() {
             return Err(unhealthy());
         }
-        let cp = self.replica.checkpoint(target)?;
+        let cp = self.replica()?.checkpoint(target)?;
         Ok(ConsistentCheckpoint {
             ts: snapshot.ts(),
             applied_index: cp.applied.applied_index,
@@ -308,7 +308,7 @@ impl EmbeddedDb {
             }
             if !batch.is_empty() {
                 let cmd = ReplicaCommand::new(self.coord.hlc().now(), batch);
-                self.replica.propose(cmd)?;
+                self.replica.propose(cmd, None)?;
             }
             match resume {
                 Some(key) => start = key,
@@ -444,6 +444,7 @@ impl EmbeddedDb {
             options,
             kek,
             LogStoreOptions::default(),
+            None,
         )?;
         replay(&db)?;
         // Every later timestamp must be above every version the image keeps (<= ts); the
@@ -484,7 +485,7 @@ impl EmbeddedDb {
             ));
         }
         let cmd = ReplicaCommand::decode(payload)?;
-        let state = self.replica.propose(cmd)?;
+        let state = self.replica.propose(cmd, None)?;
         if state.applied_index != index {
             return Err(Error::new(
                 ErrorCode::Internal,
@@ -545,7 +546,21 @@ impl EmbeddedDb {
     /// # Errors
     /// Storage and replica errors.
     pub fn collect_garbage(&self, threshold: Timestamp) -> Result<GcOutcome, Error> {
-        let used = self.gc.advance(threshold);
+        let used = self.advance_gc_threshold(threshold);
+        self.delete_garbage(used)
+    }
+
+    /// Advances the GC threshold to `threshold` (never past a pin) and returns the result.
+    /// Under the subscription lock, so that a subscription being created sees either the old
+    /// threshold and is in the store before the next advance reads the frontiers, or the new
+    /// one (`embedded/cdc.rs`, "Protected timestamps").
+    pub(super) fn advance_gc_threshold(&self, threshold: Timestamp) -> Timestamp {
+        let _held = self.cdc_gc_lock();
+        self.gc.advance(threshold)
+    }
+
+    /// Deletes what the threshold `used` (already advanced to) makes garbage.
+    pub(super) fn delete_garbage(&self, used: Timestamp) -> Result<GcOutcome, Error> {
         let end = [0xFF_u8];
         let mut start: Vec<u8> = Vec::new();
         let mut removed = 0u64;
@@ -555,7 +570,7 @@ impl EmbeddedDb {
             if !batch.is_empty() {
                 removed += batch.len() as u64;
                 let cmd = ReplicaCommand::new(self.coord.hlc().now(), batch);
-                self.replica.propose(cmd)?;
+                self.replica.propose(cmd, None)?;
             }
             match resume {
                 Some(key) => start = key,

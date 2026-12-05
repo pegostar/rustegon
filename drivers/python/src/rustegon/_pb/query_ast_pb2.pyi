@@ -3987,6 +3987,46 @@ class AstSplitAt(_message.Message):
 Global___AstSplitAt: _TypeAlias = AstSplitAt  # noqa: Y015
 
 @_typing.final
+class AstSetRevisions(_message.Message):
+    """`SET REVISIONS (ENABLED|DISABLED, MAX n, MAX AGE d, PURGE ON DELETE b)` (data-model §11)."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DISABLED_FIELD_NUMBER: _builtins.int
+    MAX_FIELD_NUMBER: _builtins.int
+    MAX_AGE_FIELD_NUMBER: _builtins.int
+    PURGE_ON_DELETE_FIELD_NUMBER: _builtins.int
+    disabled: _builtins.bool
+    """`DISABLED`."""
+    @_builtins.property
+    def max(self) -> Global___AstExpr:
+        """`MAX n`."""
+
+    @_builtins.property
+    def max_age(self) -> Global___AstDuration:
+        """`MAX AGE d`."""
+
+    @_builtins.property
+    def purge_on_delete(self) -> Global___AstExpr:
+        """`PURGE ON DELETE b`."""
+
+    def __init__(
+        self,
+        *,
+        disabled: _builtins.bool = ...,
+        max: Global___AstExpr | None = ...,
+        max_age: Global___AstDuration | None = ...,
+        purge_on_delete: Global___AstExpr | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["max", b"max", "max_age", b"max_age", "purge_on_delete", b"purge_on_delete"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["disabled", b"disabled", "max", b"max", "max_age", b"max_age", "purge_on_delete", b"purge_on_delete"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstSetRevisions: _TypeAlias = AstSetRevisions  # noqa: Y015
+
+@_typing.final
 class AstAlterCollectionAction(_message.Message):
     """ALTER COLLECTION change."""
 
@@ -3994,6 +4034,7 @@ class AstAlterCollectionAction(_message.Message):
 
     SET_OPTIONS_FIELD_NUMBER: _builtins.int
     SPLIT_AT_FIELD_NUMBER: _builtins.int
+    SET_REVISIONS_FIELD_NUMBER: _builtins.int
     @_builtins.property
     def set_options(self) -> Global___AstSetOptions:
         """`SET (…)`."""
@@ -4002,17 +4043,22 @@ class AstAlterCollectionAction(_message.Message):
     def split_at(self) -> Global___AstSplitAt:
         """`SPLIT AT …`."""
 
+    @_builtins.property
+    def set_revisions(self) -> Global___AstSetRevisions:
+        """`SET REVISIONS (…)`."""
+
     def __init__(
         self,
         *,
         set_options: Global___AstSetOptions | None = ...,
         split_at: Global___AstSplitAt | None = ...,
+        set_revisions: Global___AstSetRevisions | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["kind", b"kind", "set_options", b"set_options", "split_at", b"split_at"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["kind", b"kind", "set_options", b"set_options", "set_revisions", b"set_revisions", "split_at", b"split_at"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["kind", b"kind", "set_options", b"set_options", "split_at", b"split_at"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["kind", b"kind", "set_options", b"set_options", "set_revisions", b"set_revisions", "split_at", b"split_at"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
-    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["set_options", "split_at"]  # noqa: Y015
+    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["set_options", "split_at", "set_revisions"]  # noqa: Y015
     _WhichOneofArgType_kind: _TypeAlias = _typing.Literal["kind", b"kind"]  # noqa: Y015
     def WhichOneof(self, oneof_group: _WhichOneofArgType_kind) -> _WhichOneofReturnType_kind | None: ...
 
@@ -4398,6 +4444,13 @@ class AstStatement(_message.Message):
     RELEASE_SAVEPOINT_FIELD_NUMBER: _builtins.int
     COMMIT_FIELD_NUMBER: _builtins.int
     ROLLBACK_FIELD_NUMBER: _builtins.int
+    INCREMENT_COUNTER_FIELD_NUMBER: _builtins.int
+    GET_COUNTERS_FIELD_NUMBER: _builtins.int
+    GET_REVISIONS_FIELD_NUMBER: _builtins.int
+    GET_REVISION_FIELD_NUMBER: _builtins.int
+    REVERT_FIELD_NUMBER: _builtins.int
+    LIST_DELETED_REVISIONS_FIELD_NUMBER: _builtins.int
+    DELETE_COUNTER_FIELD_NUMBER: _builtins.int
     @_builtins.property
     def query(self) -> Global___AstQuery:
         """Read query (JSON: query fields inline)."""
@@ -4506,6 +4559,34 @@ class AstStatement(_message.Message):
     def rollback(self) -> Global___AstEmpty:
         """ROLLBACK."""
 
+    @_builtins.property
+    def increment_counter(self) -> Global___AstIncrementCounter:
+        """INCREMENT COUNTER (data-model §10)."""
+
+    @_builtins.property
+    def get_counters(self) -> Global___AstGetCounters:
+        """GET COUNTERS."""
+
+    @_builtins.property
+    def get_revisions(self) -> Global___AstGetRevisions:
+        """GET REVISIONS (data-model §11)."""
+
+    @_builtins.property
+    def get_revision(self) -> Global___AstGetRevision:
+        """GET REVISION."""
+
+    @_builtins.property
+    def revert(self) -> Global___AstRevert:
+        """REVERT."""
+
+    @_builtins.property
+    def list_deleted_revisions(self) -> Global___AstListDeletedRevisions:
+        """LIST DELETED REVISIONS."""
+
+    @_builtins.property
+    def delete_counter(self) -> Global___AstDeleteCounter:
+        """DELETE COUNTER (PD-320)."""
+
     def __init__(
         self,
         *,
@@ -4536,13 +4617,262 @@ class AstStatement(_message.Message):
         release_savepoint: Global___AstSavepointName | None = ...,
         commit: Global___AstEmpty | None = ...,
         rollback: Global___AstEmpty | None = ...,
+        increment_counter: Global___AstIncrementCounter | None = ...,
+        get_counters: Global___AstGetCounters | None = ...,
+        get_revisions: Global___AstGetRevisions | None = ...,
+        get_revision: Global___AstGetRevision | None = ...,
+        revert: Global___AstRevert | None = ...,
+        list_deleted_revisions: Global___AstListDeletedRevisions | None = ...,
+        delete_counter: Global___AstDeleteCounter | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["alter_collection", b"alter_collection", "alter_index", b"alter_index", "begin", b"begin", "commit", b"commit", "create_change_subscription", b"create_change_subscription", "create_collection", b"create_collection", "create_continuous_aggregate", b"create_continuous_aggregate", "create_database", b"create_database", "create_index", b"create_index", "create_mapreduce_index", b"create_mapreduce_index", "create_table", b"create_table", "create_timeseries", b"create_timeseries", "delete", b"delete", "drop_collection", b"drop_collection", "drop_database", b"drop_database", "drop_index", b"drop_index", "explain", b"explain", "insert", b"insert", "kill", b"kill", "kind", b"kind", "query", b"query", "release_savepoint", b"release_savepoint", "rollback", b"rollback", "rollback_to_savepoint", b"rollback_to_savepoint", "savepoint", b"savepoint", "show", b"show", "update", b"update", "upsert", b"upsert"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["alter_collection", b"alter_collection", "alter_index", b"alter_index", "begin", b"begin", "commit", b"commit", "create_change_subscription", b"create_change_subscription", "create_collection", b"create_collection", "create_continuous_aggregate", b"create_continuous_aggregate", "create_database", b"create_database", "create_index", b"create_index", "create_mapreduce_index", b"create_mapreduce_index", "create_table", b"create_table", "create_timeseries", b"create_timeseries", "delete", b"delete", "delete_counter", b"delete_counter", "drop_collection", b"drop_collection", "drop_database", b"drop_database", "drop_index", b"drop_index", "explain", b"explain", "get_counters", b"get_counters", "get_revision", b"get_revision", "get_revisions", b"get_revisions", "increment_counter", b"increment_counter", "insert", b"insert", "kill", b"kill", "kind", b"kind", "list_deleted_revisions", b"list_deleted_revisions", "query", b"query", "release_savepoint", b"release_savepoint", "revert", b"revert", "rollback", b"rollback", "rollback_to_savepoint", b"rollback_to_savepoint", "savepoint", b"savepoint", "show", b"show", "update", b"update", "upsert", b"upsert"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["alter_collection", b"alter_collection", "alter_index", b"alter_index", "begin", b"begin", "commit", b"commit", "create_change_subscription", b"create_change_subscription", "create_collection", b"create_collection", "create_continuous_aggregate", b"create_continuous_aggregate", "create_database", b"create_database", "create_index", b"create_index", "create_mapreduce_index", b"create_mapreduce_index", "create_table", b"create_table", "create_timeseries", b"create_timeseries", "delete", b"delete", "drop_collection", b"drop_collection", "drop_database", b"drop_database", "drop_index", b"drop_index", "explain", b"explain", "insert", b"insert", "kill", b"kill", "kind", b"kind", "query", b"query", "release_savepoint", b"release_savepoint", "rollback", b"rollback", "rollback_to_savepoint", b"rollback_to_savepoint", "savepoint", b"savepoint", "show", b"show", "update", b"update", "upsert", b"upsert"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["alter_collection", b"alter_collection", "alter_index", b"alter_index", "begin", b"begin", "commit", b"commit", "create_change_subscription", b"create_change_subscription", "create_collection", b"create_collection", "create_continuous_aggregate", b"create_continuous_aggregate", "create_database", b"create_database", "create_index", b"create_index", "create_mapreduce_index", b"create_mapreduce_index", "create_table", b"create_table", "create_timeseries", b"create_timeseries", "delete", b"delete", "delete_counter", b"delete_counter", "drop_collection", b"drop_collection", "drop_database", b"drop_database", "drop_index", b"drop_index", "explain", b"explain", "get_counters", b"get_counters", "get_revision", b"get_revision", "get_revisions", b"get_revisions", "increment_counter", b"increment_counter", "insert", b"insert", "kill", b"kill", "kind", b"kind", "list_deleted_revisions", b"list_deleted_revisions", "query", b"query", "release_savepoint", b"release_savepoint", "revert", b"revert", "rollback", b"rollback", "rollback_to_savepoint", b"rollback_to_savepoint", "savepoint", b"savepoint", "show", b"show", "update", b"update", "upsert", b"upsert"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
-    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["query", "insert", "update", "upsert", "delete", "explain", "create_database", "create_collection", "create_table", "create_timeseries", "create_index", "create_mapreduce_index", "create_continuous_aggregate", "create_change_subscription", "alter_collection", "alter_index", "drop_database", "drop_collection", "drop_index", "show", "kill", "begin", "savepoint", "rollback_to_savepoint", "release_savepoint", "commit", "rollback"]  # noqa: Y015
+    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["query", "insert", "update", "upsert", "delete", "explain", "create_database", "create_collection", "create_table", "create_timeseries", "create_index", "create_mapreduce_index", "create_continuous_aggregate", "create_change_subscription", "alter_collection", "alter_index", "drop_database", "drop_collection", "drop_index", "show", "kill", "begin", "savepoint", "rollback_to_savepoint", "release_savepoint", "commit", "rollback", "increment_counter", "get_counters", "get_revisions", "get_revision", "revert", "list_deleted_revisions", "delete_counter"]  # noqa: Y015
     _WhichOneofArgType_kind: _TypeAlias = _typing.Literal["kind", b"kind"]  # noqa: Y015
     def WhichOneof(self, oneof_group: _WhichOneofArgType_kind) -> _WhichOneofReturnType_kind | None: ...
 
 Global___AstStatement: _TypeAlias = AstStatement  # noqa: Y015
+
+@_typing.final
+class AstIncrementCounter(_message.Message):
+    """`INCREMENT COUNTER name ON coll WHERE _id = id BY delta`."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    COUNTER_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    BY_FIELD_NUMBER: _builtins.int
+    counter: _builtins.str
+    """Counter name."""
+    @_builtins.property
+    def collection(self) -> Global___AstQualifiedName:
+        """Collection."""
+
+    @_builtins.property
+    def id(self) -> Global___AstExpr:
+        """Document id."""
+
+    @_builtins.property
+    def by(self) -> Global___AstExpr:
+        """Increment."""
+
+    def __init__(
+        self,
+        *,
+        counter: _builtins.str = ...,
+        collection: Global___AstQualifiedName | None = ...,
+        id: Global___AstExpr | None = ...,
+        by: Global___AstExpr | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["by", b"by", "collection", b"collection", "id", b"id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["by", b"by", "collection", b"collection", "counter", b"counter", "id", b"id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstIncrementCounter: _TypeAlias = AstIncrementCounter  # noqa: Y015
+
+@_typing.final
+class AstGetCounters(_message.Message):
+    """`GET COUNTERS [(names)] FROM coll WHERE _id = id`."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    NAMES_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def names(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Counter names (empty: every counter)."""
+
+    @_builtins.property
+    def collection(self) -> Global___AstQualifiedName:
+        """Collection."""
+
+    @_builtins.property
+    def id(self) -> Global___AstExpr:
+        """Document id."""
+
+    def __init__(
+        self,
+        *,
+        names: _abc.Iterable[_builtins.str] | None = ...,
+        collection: Global___AstQualifiedName | None = ...,
+        id: Global___AstExpr | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "id", b"id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "id", b"id", "names", b"names"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstGetCounters: _TypeAlias = AstGetCounters  # noqa: Y015
+
+@_typing.final
+class AstGetRevisions(_message.Message):
+    """`GET REVISIONS FROM coll WHERE _id = id [LIMIT n]`."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    LIMIT_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def collection(self) -> Global___AstQualifiedName:
+        """Collection."""
+
+    @_builtins.property
+    def id(self) -> Global___AstExpr:
+        """Document id."""
+
+    @_builtins.property
+    def limit(self) -> Global___AstExpr:
+        """Maximum revisions."""
+
+    def __init__(
+        self,
+        *,
+        collection: Global___AstQualifiedName | None = ...,
+        id: Global___AstExpr | None = ...,
+        limit: Global___AstExpr | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "id", b"id", "limit", b"limit"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "id", b"id", "limit", b"limit"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstGetRevisions: _TypeAlias = AstGetRevisions  # noqa: Y015
+
+@_typing.final
+class AstGetRevision(_message.Message):
+    """`GET REVISION FROM coll WHERE _id = id AT rev`."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    AT_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def collection(self) -> Global___AstQualifiedName:
+        """Collection."""
+
+    @_builtins.property
+    def id(self) -> Global___AstExpr:
+        """Document id."""
+
+    @_builtins.property
+    def at(self) -> Global___AstExpr:
+        """The revision's `_rev`."""
+
+    def __init__(
+        self,
+        *,
+        collection: Global___AstQualifiedName | None = ...,
+        id: Global___AstExpr | None = ...,
+        at: Global___AstExpr | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["at", b"at", "collection", b"collection", "id", b"id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["at", b"at", "collection", b"collection", "id", b"id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstGetRevision: _TypeAlias = AstGetRevision  # noqa: Y015
+
+@_typing.final
+class AstRevert(_message.Message):
+    """`REVERT coll WHERE _id = id TO rev`."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    TO_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def collection(self) -> Global___AstQualifiedName:
+        """Collection."""
+
+    @_builtins.property
+    def id(self) -> Global___AstExpr:
+        """Document id."""
+
+    @_builtins.property
+    def to(self) -> Global___AstExpr:
+        """The revision's `_rev`."""
+
+    def __init__(
+        self,
+        *,
+        collection: Global___AstQualifiedName | None = ...,
+        id: Global___AstExpr | None = ...,
+        to: Global___AstExpr | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "id", b"id", "to", b"to"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "id", b"id", "to", b"to"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstRevert: _TypeAlias = AstRevert  # noqa: Y015
+
+@_typing.final
+class AstListDeletedRevisions(_message.Message):
+    """`LIST DELETED REVISIONS FROM coll`."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def collection(self) -> Global___AstQualifiedName:
+        """Collection."""
+
+    def __init__(
+        self,
+        *,
+        collection: Global___AstQualifiedName | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstListDeletedRevisions: _TypeAlias = AstListDeletedRevisions  # noqa: Y015
+
+@_typing.final
+class AstDeleteCounter(_message.Message):
+    """`DELETE COUNTER name ON coll WHERE _id = id` (PD-320)."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    COUNTER_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    counter: _builtins.str
+    """Counter name."""
+    @_builtins.property
+    def collection(self) -> Global___AstQualifiedName:
+        """Collection."""
+
+    @_builtins.property
+    def id(self) -> Global___AstExpr:
+        """Document id."""
+
+    def __init__(
+        self,
+        *,
+        counter: _builtins.str = ...,
+        collection: Global___AstQualifiedName | None = ...,
+        id: Global___AstExpr | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "id", b"id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "counter", b"counter", "id", b"id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstDeleteCounter: _TypeAlias = AstDeleteCounter  # noqa: Y015

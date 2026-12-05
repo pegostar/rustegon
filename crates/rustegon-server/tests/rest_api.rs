@@ -1348,6 +1348,29 @@ async fn tc_api_006_schema_and_document_parity() {
     );
     assert_eq!(errors[1]["error"]["code"], 2009);
 
+    // FR-BLK-001 (PD-272): `atomic: "atomic"` is all or nothing; `non_atomic` commits chunks
+    // and reports failures at their request index; an unknown mode is a bad request.
+    let bulk_path = "/api/v1/databases/shop/collections/items/bulk";
+    let two = |mode: &str| {
+        json!({"atomic": mode, "chunkSize": 1, "operations": [
+            {"op": "insert", "document": {"_id": 200}},
+            {"op": "insert", "document": {"_id": 1}}
+        ]})
+    };
+    let r = api.post(bulk_path, &a, two("atomic")).await;
+    assert_eq!((r.status.as_u16(), r.code()), (409, 1005), "{:?}", r.body);
+    assert_eq!(r.body["error"]["details"]["index"], "1");
+    assert_eq!(api.get(&format!("{docs}/200"), &a).await.code(), 1030);
+    let r = api.post(bulk_path, &a, two("non_atomic")).await.ok();
+    assert_eq!(r.body["inserted"], 1);
+    assert_eq!(r.body["errors"][0]["index"], 1);
+    api.get(&format!("{docs}/200"), &a).await.ok();
+    assert_eq!(api.post(bulk_path, &a, two("sometimes")).await.code(), 1001);
+    // Out of the way of the listing below.
+    api.call(Method::DELETE, &format!("{docs}/200"), &a, None)
+        .await
+        .ok();
+
     // List: pages with a continuation token, filter and sort.
     let page = api.get(&format!("{docs}?limit=2&sort=-n"), &a).await.ok();
     let ns: Vec<i64> = page.body["documents"]

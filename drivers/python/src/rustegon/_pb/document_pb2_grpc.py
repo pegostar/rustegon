@@ -29,8 +29,8 @@ class DocumentServiceStub:
     """Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
     `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
     a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-    the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-    version yet: the engine has no document-counter API (PD-045); it will be added additively.
+    the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+    (data-model.md §11, PD-283) were added in M8a.
     """
 
     def __init__(self, channel):
@@ -79,14 +79,39 @@ class DocumentServiceStub:
                 request_serializer=rustegon_dot_v1_dot_document__pb2.BulkWriteRequest.SerializeToString,
                 response_deserializer=rustegon_dot_v1_dot_document__pb2.BulkWriteResponse.FromString,
                 _registered_method=True)
+        self.Counters = channel.unary_unary(
+                '/rustegon.v1.DocumentService/Counters',
+                request_serializer=rustegon_dot_v1_dot_document__pb2.CountersRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_document__pb2.CountersResponse.FromString,
+                _registered_method=True)
+        self.ListRevisions = channel.unary_unary(
+                '/rustegon.v1.DocumentService/ListRevisions',
+                request_serializer=rustegon_dot_v1_dot_document__pb2.ListRevisionsRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_document__pb2.ListRevisionsResponse.FromString,
+                _registered_method=True)
+        self.GetRevision = channel.unary_unary(
+                '/rustegon.v1.DocumentService/GetRevision',
+                request_serializer=rustegon_dot_v1_dot_document__pb2.GetRevisionRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_document__pb2.GetRevisionResponse.FromString,
+                _registered_method=True)
+        self.Revert = channel.unary_unary(
+                '/rustegon.v1.DocumentService/Revert',
+                request_serializer=rustegon_dot_v1_dot_document__pb2.RevertRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_document__pb2.RevertResponse.FromString,
+                _registered_method=True)
+        self.ListDeletedRevisions = channel.unary_unary(
+                '/rustegon.v1.DocumentService/ListDeletedRevisions',
+                request_serializer=rustegon_dot_v1_dot_document__pb2.ListDeletedRevisionsRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_document__pb2.ListDeletedRevisionsResponse.FromString,
+                _registered_method=True)
 
 
 class DocumentServiceServicer:
     """Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
     `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
     a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-    the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-    version yet: the engine has no document-counter API (PD-045); it will be added additively.
+    the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+    (data-model.md §11, PD-283) were added in M8a.
     """
 
     def Get(self, request, context):
@@ -145,6 +170,42 @@ class DocumentServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Counters(self, request, context):
+        """Increments and reads the counters of one document (FR-CNT-001; `update` to increment,
+        `find` to read).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListRevisions(self, request, context):
+        """The revisions of one document, newest first (FR-REV-002).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetRevision(self, request, context):
+        """One revision of a document by the `_rev` it had.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def Revert(self, request, context):
+        """Writes a revision back as the document's new version (`update` and `insert`).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListDeletedRevisions(self, request, context):
+        """The revision bin: the newest revision of every deleted document that has revisions.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_DocumentServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -188,6 +249,31 @@ def add_DocumentServiceServicer_to_server(servicer, server):
                     request_deserializer=rustegon_dot_v1_dot_document__pb2.BulkWriteRequest.FromString,
                     response_serializer=rustegon_dot_v1_dot_document__pb2.BulkWriteResponse.SerializeToString,
             ),
+            'Counters': grpc.unary_unary_rpc_method_handler(
+                    servicer.Counters,
+                    request_deserializer=rustegon_dot_v1_dot_document__pb2.CountersRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_document__pb2.CountersResponse.SerializeToString,
+            ),
+            'ListRevisions': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListRevisions,
+                    request_deserializer=rustegon_dot_v1_dot_document__pb2.ListRevisionsRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_document__pb2.ListRevisionsResponse.SerializeToString,
+            ),
+            'GetRevision': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetRevision,
+                    request_deserializer=rustegon_dot_v1_dot_document__pb2.GetRevisionRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_document__pb2.GetRevisionResponse.SerializeToString,
+            ),
+            'Revert': grpc.unary_unary_rpc_method_handler(
+                    servicer.Revert,
+                    request_deserializer=rustegon_dot_v1_dot_document__pb2.RevertRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_document__pb2.RevertResponse.SerializeToString,
+            ),
+            'ListDeletedRevisions': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListDeletedRevisions,
+                    request_deserializer=rustegon_dot_v1_dot_document__pb2.ListDeletedRevisionsRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_document__pb2.ListDeletedRevisionsResponse.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'rustegon.v1.DocumentService', rpc_method_handlers)
@@ -200,8 +286,8 @@ class DocumentService:
     """Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
     `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
     a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-    the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-    version yet: the engine has no document-counter API (PD-045); it will be added additively.
+    the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+    (data-model.md §11, PD-283) were added in M8a.
     """
 
     @staticmethod
@@ -410,6 +496,141 @@ class DocumentService:
             '/rustegon.v1.DocumentService/BulkWrite',
             rustegon_dot_v1_dot_document__pb2.BulkWriteRequest.SerializeToString,
             rustegon_dot_v1_dot_document__pb2.BulkWriteResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Counters(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.DocumentService/Counters',
+            rustegon_dot_v1_dot_document__pb2.CountersRequest.SerializeToString,
+            rustegon_dot_v1_dot_document__pb2.CountersResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListRevisions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.DocumentService/ListRevisions',
+            rustegon_dot_v1_dot_document__pb2.ListRevisionsRequest.SerializeToString,
+            rustegon_dot_v1_dot_document__pb2.ListRevisionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetRevision(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.DocumentService/GetRevision',
+            rustegon_dot_v1_dot_document__pb2.GetRevisionRequest.SerializeToString,
+            rustegon_dot_v1_dot_document__pb2.GetRevisionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Revert(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.DocumentService/Revert',
+            rustegon_dot_v1_dot_document__pb2.RevertRequest.SerializeToString,
+            rustegon_dot_v1_dot_document__pb2.RevertResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListDeletedRevisions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.DocumentService/ListDeletedRevisions',
+            rustegon_dot_v1_dot_document__pb2.ListDeletedRevisionsRequest.SerializeToString,
+            rustegon_dot_v1_dot_document__pb2.ListDeletedRevisionsResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -22,6 +22,37 @@ use crate::{
     validator::Validator,
 };
 
+/// Checks options before they are stored: a validator compiles (so a stored one always compiles,
+/// FR-SCH-002), a revision limit is at least 1 and durations fit the catalog's `int64` (FR-TTL-001,
+/// FR-REV-001).
+///
+/// # Errors
+/// [`CatalogError::InvalidArgument`] otherwise.
+pub fn check_options(options: &CollectionOptions) -> CatalogResult<()> {
+    if let Some(text) = &options.validator {
+        Validator::compile(text)?;
+    }
+    let too_long = |s: Option<u64>| s.is_some_and(|s| i64::try_from(s).is_err());
+    if let Some(t) = &options.ttl
+        && too_long(t.expire_after_secs)
+    {
+        return Err(CatalogError::InvalidArgument("TTL too long".into()));
+    }
+    if let Some(r) = &options.revisions {
+        if r.max_revisions == 0 {
+            return Err(CatalogError::InvalidArgument(
+                "revisions: MAX must be at least 1".into(),
+            ));
+        }
+        if too_long(r.max_age_secs) {
+            return Err(CatalogError::InvalidArgument(
+                "revisions: MAX AGE too long".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Prepares replacing the options of `collection` by `options`. The descriptor is re-read at
 /// the caller's snapshot, so a stale cached copy cannot write an older version back.
 ///
@@ -37,9 +68,7 @@ pub fn set_collection_options(
     collection: &CollectionDescriptor,
     options: CollectionOptions,
 ) -> CatalogResult<Created<CollectionDescriptor>> {
-    if let Some(text) = &options.validator {
-        Validator::compile(text)?;
-    }
+    check_options(&options)?;
     let mut current = match get_descriptor(r, collection.id)? {
         Some(Descriptor::Collection(c)) if c.state == DescriptorState::Public => c,
         _ => {

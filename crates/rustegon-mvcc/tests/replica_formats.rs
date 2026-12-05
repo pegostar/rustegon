@@ -110,6 +110,47 @@ fn replica_v1_bytes_are_as_specified() {
     assert_eq!(RangeAppliedState::engine_key(5), key);
 }
 
+/// Command format v2 (FR-BLK-002, bulk-import.md §4.1): fixture `formats/replica/2/`, written
+/// like the v1 fixtures (never overwritten). The v1 fixture keeps decoding unchanged.
+fn sample_command_v2() -> ReplicaCommand {
+    ReplicaCommand::ingest(
+        Timestamp::new(0x0102_0304_0506_0708, 0x090A_0B0C),
+        vec![rustegon_mvcc::replica::IngestSst {
+            file_id: *b"0123456789abcdef",
+            len: 0x0102_0304,
+            blake3: [0xB3; 32],
+            span_start: b"\x03\x00\x00\x00\x00\x64\x00\x00\x00\x65".to_vec(),
+            span_end: b"\x03\x00\x00\x00\x00\x64\x00\x00\x00\x66".to_vec(),
+        }],
+    )
+}
+
+#[test]
+fn tc_blk_002_replica_v2_command_fixture_is_stable_and_readable() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats/replica/2");
+    let path = dir.join("command.bin");
+    let bytes = sample_command_v2().encode().unwrap();
+    if !path.exists() && std::env::var_os("RUSTEGON_WRITE_FIXTURES").is_some() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    let fixture =
+        std::fs::read(&path).unwrap_or_else(|e| panic!("fixture {} missing ({e})", path.display()));
+    assert_eq!(fixture, bytes, "command v2: encoder output changed");
+    assert_eq!(
+        ReplicaCommand::decode(&fixture).unwrap(),
+        sample_command_v2()
+    );
+    // Layout: version 2 ‖ ts ‖ count 1 ‖ 6 ‖ file_id ‖ len ‖ blake3 ‖ span_start ‖ span_end.
+    assert_eq!(fixture[0], 2);
+    assert_eq!(&fixture[13..17], &1u32.to_be_bytes());
+    assert_eq!(fixture[17], 6);
+    assert_eq!(&fixture[18..34], b"0123456789abcdef");
+    // The v1 fixture still decodes: a v1 log replays under a v2 binary.
+    let v1 = std::fs::read(dir.parent().unwrap().join("1/command.bin")).unwrap();
+    assert_eq!(ReplicaCommand::decode(&v1).unwrap(), sample_command());
+}
+
 proptest! {
     #[test]
     fn replica_decoders_never_panic_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..256)) {

@@ -48,7 +48,7 @@ import org.junit.jupiter.api.TestMethodOrder;
 import org.opentest4j.TestAbortedException;
 
 /**
- * The conformance runner of the Java driver (TC-DRV-JAVA-011…020, TC-DRV-CONF-*; FR-DRV-003,
+ * The conformance runner of the Java driver (TC-DRV-JAVA-011…020, 035 and 036, TC-DRV-CONF-*; FR-DRV-003,
  * AC-DRV-003): every test file of {@code drivers/conformance} runs per README §5–§7 against the
  * {@code rustegond} fixture (PD-072) — a fresh database per file, collections, indexes, data
  * and users per test, then the operations and the {@code outcome} — and the results are
@@ -120,8 +120,20 @@ class ConformanceSuiteTest {
         return files("client/vectors.yaml", "errors/errors.yaml");
     }
 
-    @Test
+    @TestFactory
     @Order(9)
+    Stream<DynamicNode> tc_drv_java_035_conformance_counters_and_revisions() throws IOException {
+        return files("counters/counters.yaml", "revisions/revisions.yaml");
+    }
+
+    @TestFactory
+    @Order(10)
+    Stream<DynamicNode> tc_drv_java_036_conformance_changes() throws IOException {
+        return files("changes/changes.yaml");
+    }
+
+    @Test
+    @Order(11)
     @SuppressWarnings("unchecked")
     void tc_drv_java_020_every_r1_operation_is_covered_and_results_are_written()
             throws IOException {
@@ -588,7 +600,8 @@ class ConformanceSuiteTest {
                 return text.contains(inner) ? iso : "\"<datetime>\"";
             }
             if (v instanceof RustegonClient || v instanceof Cursor || v instanceof ClientSession
-                    || v instanceof Transaction) {
+                    || v instanceof Transaction || v instanceof ChangeStream
+                    || v instanceof SubscriptionConsumer) {
                 return "\"<handle>\"";
             }
             try {

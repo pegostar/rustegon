@@ -123,6 +123,15 @@ impl IndexChanges {
     pub fn put_count(&self) -> usize {
         self.puts.len()
     }
+
+    /// The entry puts as `(key, value)` pairs, for a writer that does not go through a
+    /// transaction: the bulk import fast path stages them into SSTs (FR-BLK-002) and checks
+    /// unique keys itself (a duplicate is an equal key in its sorted stream).
+    pub fn put_entries(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.puts
+            .iter()
+            .map(|p| (p.key.as_slice(), p.value.as_slice()))
+    }
 }
 
 /// Computes the index changes of replacing `old` by `new` (`None` = absent) for the document

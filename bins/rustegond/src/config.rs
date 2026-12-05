@@ -9,8 +9,17 @@
 //!   key file sealing cursor continuation tokens;
 //! - `[gui]`: whether the REST listener serves the embedded GUI under `/ui` (ADR-027, PD-130);
 //! - `[gc]`: how much MVCC history the background GC keeps (`ttl_secs`, PD-232);
+//! - `[closed_ts]`: how far resolved (closed) timestamps trail the clock
+//!   (`target_duration_ms`, replication.md §5, PD-335);
+//! - `[cdc]`: how long a data subscription holds MVCC GC back
+//!   (`subscription_retention_secs`, PD-338);
+//! - `[ttl]`: pacing of the TTL sweeper (`interval_secs`, `rate`, `max_lag_secs`; PD-390);
+//! - `[import]`: limits of the bulk import fast path and of the logical restore that uses it
+//!   (FR-BLK-002, bulk-import.md §4, §6; PD-326);
 //! - `[tls]`: certificate, key and CA paths (defaulting to files in `security.certs_dir`), the
-//!   client-certificate policy, the minimum TLS version and the reload intervals.
+//!   client-certificate policy, the minimum TLS version and the reload intervals;
+//! - `[cluster]`: cluster mode over Raft replicas (M5 lane WR): this node's id, the peer
+//!   listener and the static peer list (`[raft]` comes from `rustegon-raft`).
 //!
 //! Every value here is static: listeners, certificates paths and keys are read at startup.
 //! Certificate *contents* are reloaded at runtime (FR-TLS-003), their paths are not.
@@ -46,6 +55,12 @@ pub fn registry() -> Result<Registry> {
         .register::<TlsFileSettings>()?
         .register::<GuiSettings>()?
         .register::<GcSettings>()?
+        .register::<ClosedTsSettings>()?
+        .register::<CdcSettings>()?
+        .register::<TtlSettings>()?
+        .register::<ImportSettings>()?
+        .register::<ClusterSettings>()?
+        .register::<rustegon_raft::RaftSettings>()?
         .register::<rustegon_backup::BackupSettings>()?;
     register_security_settings(&mut registry)?;
     Ok(registry)
@@ -231,6 +246,343 @@ impl Settings for GcSettings {
         "Seconds of MVCC history kept (600..2592000): older overwritten or deleted versions \
          are removed, and reads further in the past fail with RGN-2007.",
     )];
+}
+
+/// Largest `closed_ts.target_duration_ms`: 1 min, far below the smallest `gc.ttl_secs`, so a
+/// resolved timestamp is never below the GC threshold.
+const MAX_CLOSED_TS_TARGET_MS: i64 = 60_000;
+/// Smallest `closed_ts.target_duration_ms` in cluster mode: twice `max_clock_offset` (500 ms,
+/// consistency.md §6). A new leader's clock may be that far behind the old one's; its writes
+/// must still land above every timestamp the old leader resolved (PD-311).
+pub const MIN_CLUSTER_CLOSED_TS_TARGET_MS: u64 = 1000;
+/// Default `closed_ts.publish_interval_ms` (replication.md §5).
+pub const DEFAULT_CLOSED_TS_PUBLISH_INTERVAL_MS: u64 = 200;
+
+/// `[closed_ts]`: closed timestamps (replication.md §5; PD-335). Today the one consumer is
+/// change data capture: a resolved timestamp is `now − target_duration`, held below open
+/// intents (data-model.md §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClosedTsSettings {
+    /// How far resolved timestamps trail the clock, in milliseconds: the delay of change
+    /// events, and the age above which a serializable transaction is pushed by an open
+    /// change stream or subscription.
+    pub target_duration_ms: u64,
+    /// How often the leaseholder of a range publishes its closed timestamp in cluster mode, in
+    /// milliseconds (replication.md §5); 0: only change streams publish one, at each poll.
+    pub publish_interval_ms: u64,
+}
+
+impl Default for ClosedTsSettings {
+    fn default() -> Self {
+        Self {
+            target_duration_ms: u64::try_from(
+                rustegon_engine::embedded::DEFAULT_CDC_LAG.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            publish_interval_ms: DEFAULT_CLOSED_TS_PUBLISH_INTERVAL_MS,
+        }
+    }
+}
+
+impl ClosedTsSettings {
+    /// The publication interval; `None` when periodic publication is off.
+    #[must_use]
+    pub fn publish_interval(&self) -> Option<Duration> {
+        (self.publish_interval_ms > 0).then(|| Duration::from_millis(self.publish_interval_ms))
+    }
+
+    /// The target as a duration.
+    #[must_use]
+    pub fn target_duration(&self) -> Duration {
+        Duration::from_millis(self.target_duration_ms)
+    }
+
+    /// Cluster mode: the target must cover the clock offset between leaders.
+    ///
+    /// # Errors
+    /// `RGN-1001` below [`MIN_CLUSTER_CLOSED_TS_TARGET_MS`].
+    pub fn check_cluster(&self) -> Result<()> {
+        if self.target_duration_ms < MIN_CLUSTER_CLOSED_TS_TARGET_MS {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "closed_ts.target_duration_ms = {} is below {MIN_CLUSTER_CLOSED_TS_TARGET_MS} \
+                     (twice the maximum clock offset), the minimum in cluster mode",
+                    self.target_duration_ms
+                ),
+            )
+            .with_detail("field", "closed_ts.target_duration_ms"));
+        }
+        Ok(())
+    }
+}
+
+impl Settings for ClosedTsSettings {
+    const SECTION: &'static str = "closed_ts";
+    const FIELDS: &'static [FieldSpec] = &[
+        spec(
+            "target_duration_ms",
+            Kind::Integer {
+                min: 0,
+                max: MAX_CLOSED_TS_TARGET_MS,
+            },
+            "Milliseconds resolved timestamps trail the clock (0..60000, default 3000; at least \
+             1000 in cluster mode): change events are delivered that much after their commit, \
+             and an open change stream pushes serializable transactions older than this.",
+        ),
+        spec(
+            "publish_interval_ms",
+            Kind::Integer {
+                min: 0,
+                max: MAX_CLOSED_TS_TARGET_MS,
+            },
+            "Cluster mode: milliseconds between two closed timestamps the leaseholder of a \
+             range publishes (0..60000, default 200; each one is a log entry; 0 = only change \
+             streams publish one).",
+        ),
+    ];
+}
+
+/// Default `cdc.subscription_retention_secs`: 24 h.
+pub const DEFAULT_SUBSCRIPTION_RETENTION_SECS: u64 = 86_400;
+
+/// `[cdc]`: change data capture (data-model.md §9; PD-338).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CdcSettings {
+    /// How long a data subscription that acknowledges nothing holds MVCC GC back at its
+    /// oldest acknowledged frontier, in seconds; past it (and past `gc.ttl_secs`) the history
+    /// is collected and the subscription fails with `RGN-1032`.
+    pub subscription_retention_secs: u64,
+}
+
+impl Default for CdcSettings {
+    fn default() -> Self {
+        Self {
+            subscription_retention_secs: DEFAULT_SUBSCRIPTION_RETENTION_SECS,
+        }
+    }
+}
+
+impl CdcSettings {
+    /// The retention as a duration.
+    #[must_use]
+    pub fn subscription_retention(&self) -> Duration {
+        Duration::from_secs(self.subscription_retention_secs)
+    }
+}
+
+impl Settings for CdcSettings {
+    const SECTION: &'static str = "cdc";
+    const FIELDS: &'static [FieldSpec] = &[spec(
+        "subscription_retention_secs",
+        Kind::Integer {
+            min: 0,
+            max: MAX_GC_TTL_SECS,
+        },
+        "Seconds a data subscription holds MVCC history back at its oldest acknowledged \
+         position (0..2592000, default 86400; values up to gc.ttl_secs change nothing): a \
+         subscription idle for longer fails with RGN-1032, and until then its history uses disk.",
+    )];
+}
+
+/// `[ttl]`: pacing of the `ttl_delete` job (FR-TTL-002, AC-TTL-001; indexing.md §5.4,
+/// database-engine.md §7; PD-390).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtlSettings {
+    /// Seconds between two sweeper passes when nothing due is left.
+    pub interval_secs: u64,
+    /// Documents the sweeper deletes per second at most while the backlog is younger than
+    /// half of `max_lag_secs`.
+    pub rate: u64,
+    /// Seconds within which an expired document is physically deleted: past half of it the
+    /// sweeper stops pausing for `rate` until the backlog is gone.
+    pub max_lag_secs: u64,
+}
+
+impl Default for TtlSettings {
+    fn default() -> Self {
+        Self {
+            interval_secs: 60,
+            rate: 10_000,
+            max_lag_secs: 600,
+        }
+    }
+}
+
+impl TtlSettings {
+    /// The sweeper's pacing.
+    #[must_use]
+    pub fn pacing(&self) -> crate::maintenance::TtlPacing {
+        crate::maintenance::TtlPacing {
+            interval: Duration::from_secs(self.interval_secs),
+            rate: self.rate,
+            max_lag: Duration::from_secs(self.max_lag_secs),
+        }
+    }
+}
+
+impl Settings for TtlSettings {
+    const SECTION: &'static str = "ttl";
+    const FIELDS: &'static [FieldSpec] = &[
+        spec(
+            "interval_secs",
+            Kind::Integer { min: 1, max: 3600 },
+            "Seconds between two passes of the TTL sweeper when no expired document is left \
+             (1..3600, default 60; at most half of max_lag_secs).",
+        ),
+        spec(
+            "rate",
+            Kind::Integer {
+                min: 1,
+                max: 10_000_000,
+            },
+            "Expired documents the TTL sweeper deletes per second at most while its backlog is \
+             younger than half of max_lag_secs (1..10000000, default 10000).",
+        ),
+        spec(
+            "max_lag_secs",
+            Kind::Integer {
+                min: 2,
+                max: 604_800,
+            },
+            "Seconds within which an expired document is physically deleted (2..604800, \
+             default 600): past half of it the sweeper ignores rate until its backlog is gone.",
+        ),
+    ];
+
+    fn validate(&self) -> std::result::Result<(), String> {
+        // A due document can wait one interval for the next pass; the other half of the bound
+        // is the catch-up time.
+        if self.interval_secs.saturating_mul(2) > self.max_lag_secs {
+            return Err(format!(
+                "interval_secs = {} must be at most half of max_lag_secs = {}",
+                self.interval_secs, self.max_lag_secs
+            ));
+        }
+        Ok(())
+    }
+}
+
+const MIB: i64 = 1 << 20;
+
+/// `[import]`: limits of the bulk import fast path (FR-BLK-002, bulk-import.md §4, §6;
+/// PD-326). They apply to every `ImportService.Import` and to the logical restore, which loads
+/// through the same path; the per-request flags (`generate_ids`, `skip_validation`) come from
+/// each request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImportSettings {
+    /// Bytes of index and document entries sorted in memory before a run is spilled to disk.
+    pub sort_buffer: u64,
+    /// Bytes of staging runs and sideloaded files one import may hold (`RGN-5004` beyond).
+    pub max_staging_bytes: u64,
+    /// Longest import, start to publish, in seconds (`RGN-5006` beyond).
+    pub max_duration_secs: u64,
+    /// Size at which a sideloaded SST is closed and the next one started.
+    pub target_file_size: u64,
+    /// Sideloaded bytes ingested per replicated command.
+    pub ingest_group_bytes: u64,
+}
+
+impl Default for ImportSettings {
+    fn default() -> Self {
+        Self::from_options(&rustegon_engine::FastImportOptions::default())
+    }
+}
+
+impl ImportSettings {
+    fn from_options(o: &rustegon_engine::FastImportOptions) -> Self {
+        Self {
+            sort_buffer: o.sort_buffer as u64,
+            max_staging_bytes: o.max_staging_bytes,
+            max_duration_secs: o.max_duration.as_secs(),
+            target_file_size: o.target_file_size,
+            ingest_group_bytes: o.ingest_group_bytes,
+        }
+    }
+
+    /// The engine options these settings give (the per-request flags at their defaults).
+    #[must_use]
+    pub fn options(&self) -> rustegon_engine::FastImportOptions {
+        rustegon_engine::FastImportOptions {
+            // Bounded by `FIELDS` (64 GiB), which fits the address space of every supported
+            // (64-bit) target.
+            sort_buffer: usize::try_from(self.sort_buffer).unwrap_or(usize::MAX),
+            max_staging_bytes: self.max_staging_bytes,
+            max_duration: Duration::from_secs(self.max_duration_secs),
+            target_file_size: self.target_file_size,
+            ingest_group_bytes: self.ingest_group_bytes,
+            ..rustegon_engine::FastImportOptions::default()
+        }
+    }
+}
+
+impl Settings for ImportSettings {
+    const SECTION: &'static str = "import";
+    const FIELDS: &'static [FieldSpec] = &[
+        spec(
+            "sort_buffer",
+            Kind::Integer {
+                min: MIB,
+                max: 64 << 30,
+            },
+            "Bytes of entries one bulk import sorts in memory before spilling a run              (1 MiB..64 GiB, default 256 MiB).",
+        ),
+        spec(
+            "max_staging_bytes",
+            Kind::Integer {
+                min: MIB,
+                max: 1 << 50,
+            },
+            "Disk bytes of staging and sideloaded files one bulk import may hold; beyond it              the import fails with RGN-5004 (default 256 GiB, at least sort_buffer).",
+        ),
+        spec(
+            "max_duration_secs",
+            Kind::Integer {
+                min: 60,
+                max: 7 * 86_400,
+            },
+            "Longest bulk import, start to publish, in seconds; beyond it the import fails              with RGN-5006 (60..604800, default 21600).",
+        ),
+        spec(
+            "target_file_size",
+            Kind::Integer {
+                min: MIB,
+                max: 4 << 30,
+            },
+            "Size of the SST files a bulk import ingests (1 MiB..4 GiB, default 64 MiB).",
+        ),
+        spec(
+            "ingest_group_bytes",
+            Kind::Integer {
+                min: MIB,
+                max: 16 << 30,
+            },
+            "Bytes of SST files ingested per replicated command (1 MiB..16 GiB, default              256 MiB, at least target_file_size).",
+        ),
+    ];
+
+    fn validate(&self) -> std::result::Result<(), String> {
+        // A full sort buffer is spilled as one run: a quota below it fails every large import
+        // at its first spill.
+        if self.max_staging_bytes < self.sort_buffer {
+            return Err(format!(
+                "max_staging_bytes ({}) must be at least sort_buffer ({})",
+                self.max_staging_bytes, self.sort_buffer
+            ));
+        }
+        // A group holds at least one file; a smaller group size would be ignored silently.
+        if self.ingest_group_bytes < self.target_file_size {
+            return Err(format!(
+                "ingest_group_bytes ({}) must be at least target_file_size ({})",
+                self.ingest_group_bytes, self.target_file_size
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `[security]`: transport policy and key files of the node.
@@ -447,6 +799,206 @@ impl Settings for TlsFileSettings {
     }
 }
 
+/// `[cluster]`: cluster mode (replication.md §2 "Raft replica", cluster-deployment.md §3;
+/// FR-REP-001). Until the join protocol (T10, PD-299) the members are a static list: every
+/// node lists the others, and a peer's node id is bound to the CN of its node certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusterSettings {
+    /// Cluster mode: the store's range is a replica of a Raft group of this node and `peers`;
+    /// TLS is mandatory (ADR-034); backup, PITR and restore are refused (M13b).
+    pub enabled: bool,
+    /// This node's id (its replica id in the group, PD-300).
+    pub node_id: u64,
+    /// Peer listener, `ip:port` (protocol.md §1: 7710).
+    pub listen: String,
+    /// The other members, each `ID=NAME@IP:PORT[/SERVER_NAME]` (see [`PeerSpec`]).
+    pub peers: Vec<String>,
+    /// The bound, in milliseconds, the operator guarantees on the offset between the clocks of
+    /// any two nodes (consistency.md §6, NTP/chrony/PTP): a leaseholder stops serving this
+    /// long before its lease expires (replication.md §4 "Clocks").
+    pub max_clock_offset_ms: u64,
+    /// How the Raft group's first configuration comes about (PD-380).
+    pub bootstrap: ClusterBootstrap,
+}
+
+/// `cluster.bootstrap` (replication.md §2 "Cluster init and join", PD-380).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterBootstrap {
+    /// This node and `peers` are the first voters; every node lists the same set. Such a
+    /// cluster cannot be joined.
+    #[default]
+    Static,
+    /// This node creates a new cluster as its single voter (on a new store; nothing happens on
+    /// a store that already has a log). Other nodes join it through the membership API.
+    Init,
+    /// This node waits, without a configuration, until the leader of a cluster created by
+    /// `init` adds it.
+    Join,
+}
+
+impl Default for ClusterSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: 1,
+            listen: "127.0.0.1:7710".into(),
+            peers: Vec::new(),
+            max_clock_offset_ms: DEFAULT_MAX_CLOCK_OFFSET_MS,
+            bootstrap: ClusterBootstrap::Static,
+        }
+    }
+}
+
+/// One entry of `cluster.peers`: `ID=NAME@IP:PORT[/SERVER_NAME]`, e.g.
+/// `2=node2@10.0.0.12:7710/n2.db.internal`. `NAME` is the CN of the peer's node certificate
+/// (the identity it proves), `SERVER_NAME` the name its certificate's SAN must match when this
+/// node dials it (default: the IP).
+// shortcut: an IP address, no DNS name (resolving and re-resolving names comes with the join
+// protocol, T10); one string per peer so that the list also fits an environment variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSpec {
+    /// The peer's node id.
+    pub node_id: u64,
+    /// The CN of its node certificate.
+    pub name: String,
+    /// Its peer address.
+    pub address: SocketAddr,
+    /// The name its certificate must carry.
+    pub server_name: String,
+}
+
+impl PeerSpec {
+    /// Parses one `cluster.peers` entry.
+    ///
+    /// # Errors
+    /// A message naming what is wrong.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let bad =
+            |why: &str| format!("peer {text:?}: {why} (expected ID=NAME@IP:PORT[/SERVER_NAME])");
+        let (id, rest) = text.split_once('=').ok_or_else(|| bad("no '='"))?;
+        let node_id: u64 = id
+            .trim()
+            .parse()
+            .map_err(|_| bad("the id is not a number"))?;
+        if node_id == 0 {
+            return Err(bad("node id 0 is reserved"));
+        }
+        let (name, rest) = rest.split_once('@').ok_or_else(|| bad("no '@'"))?;
+        if name.is_empty() {
+            return Err(bad("empty certificate name"));
+        }
+        let (address, server_name) = match rest.split_once('/') {
+            Some((a, s)) if !s.is_empty() => (a, Some(s)),
+            Some(_) => return Err(bad("empty server name")),
+            None => (rest, None),
+        };
+        let address: SocketAddr = address.parse().map_err(|_| bad("not an IP:PORT address"))?;
+        Ok(Self {
+            node_id,
+            name: name.to_owned(),
+            address,
+            server_name: server_name.map_or_else(|| address.ip().to_string(), str::to_owned),
+        })
+    }
+}
+
+impl ClusterSettings {
+    /// The peer listener address.
+    ///
+    /// # Errors
+    /// `RGN-1001` for a value that is not `ip:port` (checked on load already).
+    pub fn listen_addr(&self) -> Result<SocketAddr> {
+        parse_addr("cluster.listen", &self.listen)
+    }
+
+    /// The parsed peer list.
+    ///
+    /// # Errors
+    /// `RGN-1001` for an invalid entry (checked on load already).
+    pub fn peer_specs(&self) -> Result<Vec<PeerSpec>> {
+        self.peers
+            .iter()
+            .map(|p| PeerSpec::parse(p).map_err(|e| Error::new(ErrorCode::InvalidArgument, e)))
+            .collect()
+    }
+}
+
+impl Settings for ClusterSettings {
+    const SECTION: &'static str = "cluster";
+    const FIELDS: &'static [FieldSpec] = &[
+        spec(
+            "enabled",
+            Kind::Bool,
+            "Cluster mode over Raft replicas with the peers below; TLS is mandatory (ADR-034).",
+        ),
+        spec(
+            "node_id",
+            Kind::Integer {
+                min: 1,
+                max: MAX_NODE_ID,
+            },
+            "This node's id in the cluster (unique; its replica id in the Raft group).",
+        ),
+        spec(
+            "listen",
+            Kind::String,
+            "Peer listener address (ip:port) for Raft traffic between nodes (mutual TLS).",
+        ),
+        spec(
+            "peers",
+            Kind::StringList,
+            "The other members, each ID=NAME@IP:PORT[/SERVER_NAME]: node id, CN of its node \
+             certificate, peer address, and the name its certificate must match (default: IP).",
+        ),
+        spec(
+            "max_clock_offset_ms",
+            Kind::Integer {
+                min: 0,
+                max: MAX_CLOCK_OFFSET_MS,
+            },
+            "Largest offset in milliseconds between the clocks of any two nodes, which the              deployment must guarantee (NTP/chrony/PTP): linearizable reads rely on it. At most              a quarter of raft.lease_duration_ms.",
+        ),
+        spec(
+            "bootstrap",
+            Kind::Enum(&["static", "init", "join"]),
+            "First configuration: static (this node and peers vote from the start), init (this \
+             node creates a new cluster as its only voter) or join (wait until the leader of a \
+             cluster created by init adds this node).",
+        ),
+    ];
+
+    fn validate(&self) -> std::result::Result<(), String> {
+        parse_addr("listen", &self.listen).map_err(|e| e.message().to_owned())?;
+        if self.bootstrap == ClusterBootstrap::Join && self.peers.is_empty() {
+            return Err(
+                "bootstrap = \"join\" needs the cluster's members in peers (the leader must be \
+                 reachable)"
+                    .to_owned(),
+            );
+        }
+        let mut ids = vec![self.node_id];
+        for text in &self.peers {
+            let peer = PeerSpec::parse(text)?;
+            if ids.contains(&peer.node_id) {
+                return Err(format!("peers: node id {} appears twice", peer.node_id));
+            }
+            ids.push(peer.node_id);
+        }
+        Ok(())
+    }
+}
+
+/// Default `cluster.max_clock_offset_ms`: 500 ms (consistency.md §6).
+pub const DEFAULT_MAX_CLOCK_OFFSET_MS: u64 = 500;
+/// Largest `cluster.max_clock_offset_ms`: a quarter of the largest lease duration.
+const MAX_CLOCK_OFFSET_MS: i64 = 150_000;
+
+/// Largest node id: ids are small integers in practice; the bound keeps them printable and
+/// within the settings' integer range.
+const MAX_NODE_ID: i64 = u32::MAX as i64;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -517,6 +1069,226 @@ mod tests {
         assert!(err.message().contains("outside"), "{err}");
         let gc: GcSettings = load(&["gc.ttl_secs=600"]).unwrap().section().unwrap();
         assert_eq!(gc.ttl_secs, 600);
+    }
+
+    /// FR-REP-004 (PD-360, PD-361, PD-363): the lease lasts 3 s and the clocks are assumed within
+    /// 500 ms of each other by default (replication.md §4); both are range-checked.
+    #[test]
+    fn fr_rep_004_lease_duration_and_clock_offset_defaults_and_ranges() {
+        let config = load(&[]).unwrap();
+        let cluster: ClusterSettings = config.section().unwrap();
+        let raft: rustegon_raft::RaftSettings = config.section().unwrap();
+        assert_eq!(cluster.max_clock_offset_ms, 500);
+        assert_eq!(raft.lease_duration_ms, 3000);
+        for flag in [
+            "raft.lease_duration_ms=99",
+            "raft.lease_duration_ms=600001",
+            "cluster.max_clock_offset_ms=150001",
+        ] {
+            let err = load(&[flag]).unwrap_err();
+            assert!(err.message().contains("outside"), "{flag}: {err}");
+        }
+        let cluster: ClusterSettings = load(&["cluster.max_clock_offset_ms=0"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(cluster.max_clock_offset_ms, 0);
+    }
+
+    /// FR-CDC-004 / FR-CDC-005 (PD-335, PD-338): resolved timestamps trail the clock by 3 s by
+    /// default, 0 stays allowed on a single node and is refused in cluster mode; a subscription
+    /// holds GC back for a day by default.
+    #[test]
+    fn fr_cdc_004_closed_ts_and_cdc_sections_defaults_and_validation() {
+        let closed: ClosedTsSettings = load(&[]).unwrap().section().unwrap();
+        assert_eq!(closed.target_duration(), Duration::from_secs(3));
+        assert_eq!(
+            closed.target_duration(),
+            rustegon_engine::embedded::DEFAULT_CDC_LAG
+        );
+        closed.check_cluster().unwrap();
+        assert_eq!(closed.publish_interval(), Some(Duration::from_millis(200)));
+        let off: ClosedTsSettings = load(&["closed_ts.publish_interval_ms=0"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(off.publish_interval(), None);
+        let zero: ClosedTsSettings = load(&["closed_ts.target_duration_ms=0"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(zero.target_duration(), Duration::ZERO);
+        let err = zero.check_cluster().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(err.message().contains("cluster mode"), "{err}");
+        let edge: ClosedTsSettings = load(&["closed_ts.target_duration_ms=1000"])
+            .unwrap()
+            .section()
+            .unwrap();
+        edge.check_cluster().unwrap();
+        let err = load(&["closed_ts.target_duration_ms=60001"]).unwrap_err();
+        assert!(err.message().contains("outside"), "{err}");
+
+        let cdc: CdcSettings = load(&[]).unwrap().section().unwrap();
+        assert_eq!(cdc.subscription_retention(), Duration::from_hours(24));
+        let cdc: CdcSettings = load(&["cdc.subscription_retention_secs=0"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(cdc.subscription_retention(), Duration::ZERO);
+        let err = load(&["cdc.subscription_retention_secs=2592001"]).unwrap_err();
+        assert!(err.message().contains("outside"), "{err}");
+    }
+
+    /// FR-TTL-002 / AC-TTL-001 (PD-390): the sweeper runs every 60 s at ≤ 10 000 docs/s and
+    /// deletes within 10 min by default; ranges are checked and the interval must leave half
+    /// of `max_lag` for the catch-up.
+    #[test]
+    fn fr_ttl_002_ttl_section_defaults_and_ranges() {
+        let ttl: TtlSettings = load(&[]).unwrap().section().unwrap();
+        let pacing = ttl.pacing();
+        assert_eq!(pacing.interval, Duration::from_mins(1));
+        assert_eq!(pacing.rate, 10_000);
+        assert_eq!(pacing.max_lag, Duration::from_mins(10));
+        for flag in [
+            "ttl.interval_secs=0",
+            "ttl.interval_secs=3601",
+            "ttl.rate=0",
+            "ttl.rate=10000001",
+            "ttl.max_lag_secs=1",
+            "ttl.max_lag_secs=604801",
+        ] {
+            let err = load(&[flag]).unwrap_err();
+            assert!(err.message().contains("outside"), "{flag}: {err}");
+        }
+        let err = load(&["ttl.max_lag_secs=119"]).unwrap_err();
+        assert!(err.message().contains("at most half"), "{err}");
+        let edge: TtlSettings = load(&["ttl.interval_secs=1", "ttl.max_lag_secs=2"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(edge.pacing().max_lag, Duration::from_secs(2));
+    }
+
+    /// FR-BLK-002 (bulk-import.md §4, §6; PD-326): `[import]` defaults equal the engine's,
+    /// values reach the engine options, and out-of-range or inconsistent values are refused.
+    #[test]
+    fn fr_blk_002_import_section_defaults_overrides_and_validation() {
+        let import: ImportSettings = load(&[]).unwrap().section().unwrap();
+        assert_eq!(
+            import.options(),
+            rustegon_engine::FastImportOptions::default()
+        );
+        let import: ImportSettings = load(&[
+            "import.sort_buffer=16777216",
+            "import.max_staging_bytes=1073741824",
+            "import.max_duration_secs=3600",
+            "import.target_file_size=8388608",
+            "import.ingest_group_bytes=33554432",
+        ])
+        .unwrap()
+        .section()
+        .unwrap();
+        let o = import.options();
+        assert_eq!(o.sort_buffer, 16 << 20);
+        assert_eq!(o.max_staging_bytes, 1 << 30);
+        assert_eq!(o.max_duration, Duration::from_hours(1));
+        assert_eq!(o.target_file_size, 8 << 20);
+        assert_eq!(o.ingest_group_bytes, 32 << 20);
+        assert!(o.generate_ids && !o.skip_validation && !o.keep_timestamps);
+        for bad in [
+            "import.sort_buffer=1024",
+            "import.max_duration_secs=59",
+            "import.target_file_size=0",
+            "import.ingest_group_bytes=17179869185",
+        ] {
+            let err = load(&[bad]).unwrap_err();
+            assert!(err.message().contains("outside"), "{bad}: {err}");
+        }
+        let err = load(&[
+            "import.sort_buffer=1073741824",
+            "import.max_staging_bytes=1048576",
+        ])
+        .unwrap_err();
+        assert!(err.message().contains("at least sort_buffer"), "{err}");
+        let err = load(&[
+            "import.target_file_size=268435456",
+            "import.ingest_group_bytes=1048576",
+        ])
+        .unwrap_err();
+        assert!(err.message().contains("at least target_file_size"), "{err}");
+        let err = load(&["import.max_duration=60"]).unwrap_err();
+        assert!(err.message().contains("unknown setting"), "{err}");
+    }
+
+    #[test]
+    fn fr_rep_001_cluster_section_parses_and_checks_the_peer_list() {
+        let cluster: ClusterSettings = load(&[]).unwrap().section().unwrap();
+        assert!(!cluster.enabled, "single node by default");
+        assert_eq!(cluster.bootstrap, ClusterBootstrap::Static);
+        let cluster: ClusterSettings = load(&[
+            "cluster.bootstrap=join",
+            "cluster.peers=1=node1@10.0.0.1:7710",
+            "cluster.node_id=2",
+        ])
+        .unwrap()
+        .section()
+        .unwrap();
+        assert_eq!(cluster.bootstrap, ClusterBootstrap::Join);
+        let cluster: ClusterSettings = load(&[
+            "cluster.enabled=true",
+            "cluster.node_id=1",
+            "cluster.listen=0.0.0.0:7710",
+            "cluster.peers=2=node2@10.0.0.2:7710, 3=node3@[::1]:7711/n3.db.internal",
+        ])
+        .unwrap()
+        .section()
+        .unwrap();
+        assert_eq!(
+            cluster.peer_specs().unwrap(),
+            [
+                PeerSpec {
+                    node_id: 2,
+                    name: "node2".into(),
+                    address: "10.0.0.2:7710".parse().unwrap(),
+                    server_name: "10.0.0.2".into(),
+                },
+                PeerSpec {
+                    node_id: 3,
+                    name: "node3".into(),
+                    address: "[::1]:7711".parse().unwrap(),
+                    server_name: "n3.db.internal".into(),
+                },
+            ]
+        );
+        for (flags, why) in [
+            (
+                &["cluster.peers=1=node1@10.0.0.1:7710"][..],
+                "appears twice",
+            ),
+            (&["cluster.peers=2=node2@db2:7710"][..], "not an IP:PORT"),
+            (&["cluster.peers=x=node2@10.0.0.2:7710"][..], "not a number"),
+            (
+                &["cluster.peers=2=@10.0.0.2:7710"][..],
+                "empty certificate name",
+            ),
+            (&["cluster.listen=db:7710"][..], "not an ip:port"),
+            (&["cluster.node_id=0"][..], "outside"),
+            (
+                &["cluster.bootstrap=join"][..],
+                "needs the cluster's members",
+            ),
+            (&["cluster.bootstrap=auto"][..], "bootstrap"),
+        ] {
+            let err = load(flags).unwrap_err();
+            assert!(err.message().contains(why), "{flags:?}: {err}");
+        }
+        // `[raft]` is registered with the server's sections.
+        let raft: rustegon_raft::RaftSettings = load(&["raft.tick_interval_ms=50"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(raft.tick_interval_ms, 50);
     }
 
     #[test]

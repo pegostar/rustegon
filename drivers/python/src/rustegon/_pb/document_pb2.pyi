@@ -48,6 +48,42 @@ RETURN_DOCUMENT_AFTER: ReturnDocument.ValueType  # 2
 """The document after the write."""
 Global___ReturnDocument: _TypeAlias = ReturnDocument  # noqa: Y015
 
+class _BulkAtomicMode:
+    ValueType = _typing.NewType("ValueType", _builtins.int)
+    V: _TypeAlias = ValueType  # noqa: Y015
+
+class _BulkAtomicModeEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_BulkAtomicMode.ValueType], _builtins.type):
+    DESCRIPTOR: _descriptor.EnumDescriptor
+    BULK_ATOMIC_MODE_UNSPECIFIED: _BulkAtomicMode.ValueType  # 0
+    """Not set: AUTO."""
+    BULK_ATOMIC_MODE_AUTO: _BulkAtomicMode.ValueType  # 1
+    """One transaction: a failed operation is rolled back alone and reported in `errors`, the
+    others commit together; over the transaction limits the call fails with RGN-2004.
+    """
+    BULK_ATOMIC_MODE_ATOMIC: _BulkAtomicMode.ValueType  # 2
+    """All or nothing: one transaction, and any failed operation fails the call (detail `index`)."""
+    BULK_ATOMIC_MODE_NON_ATOMIC: _BulkAtomicMode.ValueType  # 3
+    """Chunks of `chunk_size` operations committed independently; failures reported in `errors`.
+    A call failing as a whole after a chunk committed is RGN-2006 (detail `chunks_committed`).
+    """
+
+class BulkAtomicMode(_BulkAtomicMode, metaclass=_BulkAtomicModeEnumTypeWrapper):
+    """Atomicity of a BulkWrite (transactions.md §6, PD-272)."""
+
+BULK_ATOMIC_MODE_UNSPECIFIED: BulkAtomicMode.ValueType  # 0
+"""Not set: AUTO."""
+BULK_ATOMIC_MODE_AUTO: BulkAtomicMode.ValueType  # 1
+"""One transaction: a failed operation is rolled back alone and reported in `errors`, the
+others commit together; over the transaction limits the call fails with RGN-2004.
+"""
+BULK_ATOMIC_MODE_ATOMIC: BulkAtomicMode.ValueType  # 2
+"""All or nothing: one transaction, and any failed operation fails the call (detail `index`)."""
+BULK_ATOMIC_MODE_NON_ATOMIC: BulkAtomicMode.ValueType  # 3
+"""Chunks of `chunk_size` operations committed independently; failures reported in `errors`.
+A call failing as a whole after a chunk committed is RGN-2006 (detail `chunks_committed`).
+"""
+Global___BulkAtomicMode: _TypeAlias = BulkAtomicMode  # noqa: Y015
+
 @_typing.final
 class WriteOptions(_message.Message):
     """Options shared by write RPCs."""
@@ -973,6 +1009,8 @@ class BulkWriteRequest(_message.Message):
     TXN_ID_FIELD_NUMBER: _builtins.int
     OPTIONS_FIELD_NUMBER: _builtins.int
     PARAMS_FIELD_NUMBER: _builtins.int
+    ATOMIC_FIELD_NUMBER: _builtins.int
+    CHUNK_SIZE_FIELD_NUMBER: _builtins.int
     database: _builtins.str
     """Database."""
     collection: _builtins.str
@@ -983,6 +1021,10 @@ class BulkWriteRequest(_message.Message):
     """
     txn_id: _builtins.str
     """Transaction."""
+    atomic: Global___BulkAtomicMode.ValueType
+    """Atomicity (transactions.md §6, PD-272). Ignored inside a transaction, which is atomic."""
+    chunk_size: _builtins.int
+    """Operations per committed chunk with BULK_ATOMIC_MODE_NON_ATOMIC (0: 1000)."""
     @_builtins.property
     def operations(self) -> _containers.RepeatedCompositeFieldContainer[Global___BulkOperation]:
         """Operations."""
@@ -1005,10 +1047,12 @@ class BulkWriteRequest(_message.Message):
         txn_id: _builtins.str | None = ...,
         options: Global___WriteOptions | None = ...,
         params: _abc.Mapping[_builtins.str, _common_pb2.Value] | None = ...,
+        atomic: Global___BulkAtomicMode.ValueType = ...,
+        chunk_size: _builtins.int = ...,
     ) -> None: ...
     _HasFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "options", b"options", "txn_id", b"txn_id"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "collection", b"collection", "database", b"database", "operations", b"operations", "options", b"options", "ordered", b"ordered", "params", b"params", "txn_id", b"txn_id"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "atomic", b"atomic", "chunk_size", b"chunk_size", "collection", b"collection", "database", b"database", "operations", b"operations", "options", b"options", "ordered", b"ordered", "params", b"params", "txn_id", b"txn_id"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__txn_id: _TypeAlias = _typing.Literal["txn_id"]  # noqa: Y015
     _WhichOneofArgType__txn_id: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id"]  # noqa: Y015
@@ -1093,3 +1137,411 @@ class BulkWriteResponse(_message.Message):
     def WhichOneof(self, oneof_group: _Never) -> None: ...
 
 Global___BulkWriteResponse: _TypeAlias = BulkWriteResponse  # noqa: Y015
+
+@_typing.final
+class CounterIncrement(_message.Message):
+    """One counter increment."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: _builtins.int
+    DELTA_FIELD_NUMBER: _builtins.int
+    name: _builtins.str
+    """Counter name (1–1024 bytes)."""
+    delta: _builtins.int
+    """Delta (negative decrements)."""
+    def __init__(
+        self,
+        *,
+        name: _builtins.str = ...,
+        delta: _builtins.int = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["delta", b"delta", "name", b"name"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___CounterIncrement: _TypeAlias = CounterIncrement  # noqa: Y015
+
+@_typing.final
+class CountersRequest(_message.Message):
+    """Request of DocumentService.Counters: the deletes, then the increments are applied in order,
+    then the counters named in `names` are read in the same transaction. Without increments and
+    deletes, empty `names` reads every counter of the document.
+    """
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DATABASE_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    INCREMENTS_FIELD_NUMBER: _builtins.int
+    NAMES_FIELD_NUMBER: _builtins.int
+    TXN_ID_FIELD_NUMBER: _builtins.int
+    DELETES_FIELD_NUMBER: _builtins.int
+    database: _builtins.str
+    """Database."""
+    collection: _builtins.str
+    """Collection."""
+    txn_id: _builtins.str
+    """Transaction."""
+    @_builtins.property
+    def id(self) -> _common_pb2.Value:
+        """Document id (the document must exist: RGN-1030)."""
+
+    @_builtins.property
+    def increments(self) -> _containers.RepeatedCompositeFieldContainer[Global___CounterIncrement]:
+        """Increments."""
+
+    @_builtins.property
+    def names(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Counters to read."""
+
+    @_builtins.property
+    def deletes(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Counters deleted before the increments are applied (PD-320; a later increment restarts at 0)."""
+
+    def __init__(
+        self,
+        *,
+        database: _builtins.str = ...,
+        collection: _builtins.str = ...,
+        id: _common_pb2.Value | None = ...,
+        increments: _abc.Iterable[Global___CounterIncrement] | None = ...,
+        names: _abc.Iterable[_builtins.str] | None = ...,
+        txn_id: _builtins.str | None = ...,
+        deletes: _abc.Iterable[_builtins.str] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "id", b"id", "txn_id", b"txn_id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "collection", b"collection", "database", b"database", "deletes", b"deletes", "id", b"id", "increments", b"increments", "names", b"names", "txn_id", b"txn_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__txn_id: _TypeAlias = _typing.Literal["txn_id"]  # noqa: Y015
+    _WhichOneofArgType__txn_id: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__txn_id) -> _WhichOneofReturnType__txn_id | None: ...
+
+Global___CountersRequest: _TypeAlias = CountersRequest  # noqa: Y015
+
+@_typing.final
+class CounterValue(_message.Message):
+    """A counter value."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: _builtins.int
+    VALUE_FIELD_NUMBER: _builtins.int
+    name: _builtins.str
+    """Counter name."""
+    value: _builtins.int
+    """Value; absent for a counter never incremented (or deleted)."""
+    def __init__(
+        self,
+        *,
+        name: _builtins.str = ...,
+        value: _builtins.int | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_value", b"_value", "value", b"value"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_value", b"_value", "name", b"name", "value", b"value"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__value: _TypeAlias = _typing.Literal["value"]  # noqa: Y015
+    _WhichOneofArgType__value: _TypeAlias = _typing.Literal["_value", b"_value"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__value) -> _WhichOneofReturnType__value | None: ...
+
+Global___CounterValue: _TypeAlias = CounterValue  # noqa: Y015
+
+@_typing.final
+class CountersResponse(_message.Message):
+    """Response of DocumentService.Counters."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    COUNTERS_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def counters(self) -> _containers.RepeatedCompositeFieldContainer[Global___CounterValue]:
+        """The counters read, in request order (every counter: name order)."""
+
+    def __init__(
+        self,
+        *,
+        counters: _abc.Iterable[Global___CounterValue] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["counters", b"counters"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___CountersResponse: _TypeAlias = CountersResponse  # noqa: Y015
+
+@_typing.final
+class ListRevisionsRequest(_message.Message):
+    """Request of DocumentService.ListRevisions."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DATABASE_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    LIMIT_FIELD_NUMBER: _builtins.int
+    TXN_ID_FIELD_NUMBER: _builtins.int
+    database: _builtins.str
+    """Database."""
+    collection: _builtins.str
+    """Collection."""
+    limit: _builtins.int
+    """Maximum revisions returned."""
+    txn_id: _builtins.str
+    """Transaction."""
+    @_builtins.property
+    def id(self) -> _common_pb2.Value:
+        """Document id (also of a deleted document whose revisions are kept)."""
+
+    def __init__(
+        self,
+        *,
+        database: _builtins.str = ...,
+        collection: _builtins.str = ...,
+        id: _common_pb2.Value | None = ...,
+        limit: _builtins.int | None = ...,
+        txn_id: _builtins.str | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_limit", b"_limit", "_txn_id", b"_txn_id", "id", b"id", "limit", b"limit", "txn_id", b"txn_id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_limit", b"_limit", "_txn_id", b"_txn_id", "collection", b"collection", "database", b"database", "id", b"id", "limit", b"limit", "txn_id", b"txn_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__limit: _TypeAlias = _typing.Literal["limit"]  # noqa: Y015
+    _WhichOneofArgType__limit: _TypeAlias = _typing.Literal["_limit", b"_limit"]  # noqa: Y015
+    _WhichOneofReturnType__txn_id: _TypeAlias = _typing.Literal["txn_id"]  # noqa: Y015
+    _WhichOneofArgType__txn_id: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__limit) -> _WhichOneofReturnType__limit | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__txn_id) -> _WhichOneofReturnType__txn_id | None: ...
+
+Global___ListRevisionsRequest: _TypeAlias = ListRevisionsRequest  # noqa: Y015
+
+@_typing.final
+class ListRevisionsResponse(_message.Message):
+    """Response of DocumentService.ListRevisions."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    REVISIONS_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def revisions(self) -> _containers.RepeatedCompositeFieldContainer[_common_pb2.Document]:
+        """Revisions, newest first; the current version is not a revision."""
+
+    def __init__(
+        self,
+        *,
+        revisions: _abc.Iterable[_common_pb2.Document] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["revisions", b"revisions"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___ListRevisionsResponse: _TypeAlias = ListRevisionsResponse  # noqa: Y015
+
+@_typing.final
+class GetRevisionRequest(_message.Message):
+    """Request of DocumentService.GetRevision."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DATABASE_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    REV_FIELD_NUMBER: _builtins.int
+    TXN_ID_FIELD_NUMBER: _builtins.int
+    database: _builtins.str
+    """Database."""
+    collection: _builtins.str
+    """Collection."""
+    rev: _builtins.str
+    """The `_rev` the revision had (RGN-1001 if it is not a `_rev`)."""
+    txn_id: _builtins.str
+    """Transaction."""
+    @_builtins.property
+    def id(self) -> _common_pb2.Value:
+        """Document id."""
+
+    def __init__(
+        self,
+        *,
+        database: _builtins.str = ...,
+        collection: _builtins.str = ...,
+        id: _common_pb2.Value | None = ...,
+        rev: _builtins.str = ...,
+        txn_id: _builtins.str | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "id", b"id", "txn_id", b"txn_id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "collection", b"collection", "database", b"database", "id", b"id", "rev", b"rev", "txn_id", b"txn_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__txn_id: _TypeAlias = _typing.Literal["txn_id"]  # noqa: Y015
+    _WhichOneofArgType__txn_id: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__txn_id) -> _WhichOneofReturnType__txn_id | None: ...
+
+Global___GetRevisionRequest: _TypeAlias = GetRevisionRequest  # noqa: Y015
+
+@_typing.final
+class GetRevisionResponse(_message.Message):
+    """Response of DocumentService.GetRevision."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    REVISION_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def revision(self) -> _common_pb2.Document:
+        """The revision; absent when there is none (not an error)."""
+
+    def __init__(
+        self,
+        *,
+        revision: _common_pb2.Document | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_revision", b"_revision", "revision", b"revision"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_revision", b"_revision", "revision", b"revision"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__revision: _TypeAlias = _typing.Literal["revision"]  # noqa: Y015
+    _WhichOneofArgType__revision: _TypeAlias = _typing.Literal["_revision", b"_revision"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__revision) -> _WhichOneofReturnType__revision | None: ...
+
+Global___GetRevisionResponse: _TypeAlias = GetRevisionResponse  # noqa: Y015
+
+@_typing.final
+class RevertRequest(_message.Message):
+    """Request of DocumentService.Revert."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DATABASE_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    ID_FIELD_NUMBER: _builtins.int
+    REV_FIELD_NUMBER: _builtins.int
+    TXN_ID_FIELD_NUMBER: _builtins.int
+    OPTIONS_FIELD_NUMBER: _builtins.int
+    database: _builtins.str
+    """Database."""
+    collection: _builtins.str
+    """Collection."""
+    rev: _builtins.str
+    """The `_rev` of the revision written back (RGN-1030 when there is none)."""
+    txn_id: _builtins.str
+    """Transaction."""
+    @_builtins.property
+    def id(self) -> _common_pb2.Value:
+        """Document id."""
+
+    @_builtins.property
+    def options(self) -> Global___WriteOptions:
+        """Write concern outside transactions."""
+
+    def __init__(
+        self,
+        *,
+        database: _builtins.str = ...,
+        collection: _builtins.str = ...,
+        id: _common_pb2.Value | None = ...,
+        rev: _builtins.str = ...,
+        txn_id: _builtins.str | None = ...,
+        options: Global___WriteOptions | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "id", b"id", "options", b"options", "txn_id", b"txn_id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "collection", b"collection", "database", b"database", "id", b"id", "options", b"options", "rev", b"rev", "txn_id", b"txn_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__txn_id: _TypeAlias = _typing.Literal["txn_id"]  # noqa: Y015
+    _WhichOneofArgType__txn_id: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__txn_id) -> _WhichOneofReturnType__txn_id | None: ...
+
+Global___RevertRequest: _TypeAlias = RevertRequest  # noqa: Y015
+
+@_typing.final
+class RevertResponse(_message.Message):
+    """Response of DocumentService.Revert."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DOCUMENT_FIELD_NUMBER: _builtins.int
+    INSERTED_FIELD_NUMBER: _builtins.int
+    inserted: _builtins.bool
+    """The document was deleted and has been inserted again."""
+    @_builtins.property
+    def document(self) -> _common_pb2.Document:
+        """The new version (a new `_rev`)."""
+
+    def __init__(
+        self,
+        *,
+        document: _common_pb2.Document | None = ...,
+        inserted: _builtins.bool = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["document", b"document"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["document", b"document", "inserted", b"inserted"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___RevertResponse: _TypeAlias = RevertResponse  # noqa: Y015
+
+@_typing.final
+class ListDeletedRevisionsRequest(_message.Message):
+    """Request of DocumentService.ListDeletedRevisions."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DATABASE_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    TXN_ID_FIELD_NUMBER: _builtins.int
+    database: _builtins.str
+    """Database."""
+    collection: _builtins.str
+    """Collection."""
+    txn_id: _builtins.str
+    """Transaction."""
+    def __init__(
+        self,
+        *,
+        database: _builtins.str = ...,
+        collection: _builtins.str = ...,
+        txn_id: _builtins.str | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "txn_id", b"txn_id"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id", "collection", b"collection", "database", b"database", "txn_id", b"txn_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__txn_id: _TypeAlias = _typing.Literal["txn_id"]  # noqa: Y015
+    _WhichOneofArgType__txn_id: _TypeAlias = _typing.Literal["_txn_id", b"_txn_id"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__txn_id) -> _WhichOneofReturnType__txn_id | None: ...
+
+Global___ListDeletedRevisionsRequest: _TypeAlias = ListDeletedRevisionsRequest  # noqa: Y015
+
+@_typing.final
+class ListDeletedRevisionsResponse(_message.Message):
+    """Response of DocumentService.ListDeletedRevisions."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DOCUMENTS_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def documents(self) -> _containers.RepeatedCompositeFieldContainer[_common_pb2.Document]:
+        """The newest revision of each deleted document, in `_id` order."""
+
+    def __init__(
+        self,
+        *,
+        documents: _abc.Iterable[_common_pb2.Document] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["documents", b"documents"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___ListDeletedRevisionsResponse: _TypeAlias = ListDeletedRevisionsResponse  # noqa: Y015

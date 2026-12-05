@@ -6,7 +6,8 @@
 //!
 //! [`dump`] and [`logical_restore`] are what a [`super::BackupBackend`] delegates its `dump` and
 //! `logical_restore` operations to: they speak the service's [`DumpSink`] / [`DumpSource`] and
-//! the engine's backup primitives (lane BD), and own the **dump format v1**.
+//! the engine's backup primitives (lane BD), and own the **dump format** (written: v2; read: v1
+//! and v2).
 //!
 //! # Why here
 //! The sink/source traits and the chunk types live in `rustegon-server` (`services::backup`),
@@ -34,6 +35,20 @@
 //! `_rev`** (a revision names a write of the source store; the restore regenerates it). It
 //! equals for the source at T and for the restored collection, whatever their key order.
 //!
+//! # Format v2 (PD-340; backup-restore.md "Logical dump format v2")
+//! What M8a added to a collection, so that a restore gives it back as stored at T:
+//! ```text
+//! <db>/<coll>.metadata.json       + options.ttl, options.revisions, index kind (TTL indexes)
+//! <db>/<coll>.records.jsonl       counters and revisions, only when the collection has any
+//! ```
+//! A records line is `{"counter": {"_id", "name", "value"}}` (the counter's value at T) or
+//! `{"revision": <stored previous version>}` (revision bin included). `dump.json` names the
+//! records file of a collection and counts both kinds. The data file holds every stored
+//! document, also those expired at T and not swept yet: with the TTL options and the kept
+//! `_expiresAt` / `_createdAt` / `_updatedAt` they are hidden and swept again after a restore.
+//! A v1 dump has none of this and restores as before; an older server refuses a v2 dump with
+//! `RGN-5007` at its first file.
+//!
 //! # Dump
 //! One [`PinnedSnapshot`] for the whole dump: T is closed (no transaction can commit at or below
 //! it any more) and protected from GC, every collection is read at T with committed-only reads
@@ -43,12 +58,24 @@
 //! starting with `system.` are skipped as well.
 //!
 //! # Restore
-//! Streaming, in the order of PD-067: for each collection, create it **without** validator
-//! (an existing target is refused with `RGN-1031` unless `drop_existing`, which drops it at that
-//! point) → bulk load ([`EmbeddedDb::import_documents`]: keeps `_id`, `_createdAt`, `_updatedAt`,
-//! regenerates `_rev`, skips validators) → once `dump.json` arrived and every file, count and
-//! checksum matched → set the validator → build the indexes. Per-file hashes are computed while
-//! the bytes stream, so nothing is buffered beyond one import batch.
+//! Streaming. An existing target is refused with `RGN-1031` unless `drop_existing`, which drops
+//! it when its metadata arrives. Each collection then loads through the **bulk import fast
+//! path** (FR-BLK-002, bulk-import.md §8): [`EmbeddedDb::start_fast_import`] with `CREATE` from
+//! the dumped spec (options, validator, indexes), `keep_timestamps` (`_id`, `_createdAt`,
+//! `_updatedAt` kept, `_rev` regenerated) and `skip_validation`; its documents, counters and
+//! revisions are staged as they stream and the collection, its validator and its indexes are
+//! published at once when its **last file** has arrived: its records file, or, since that file
+//! is optional and only `dump.json` says whether it exists, the first file whose path sorts
+//! after it (path order then rules it out), at the latest `dump.json`. A collection is
+//! therefore never visible half loaded, not even after a crash (the open-time undo of the fast
+//! path removes an unpublished one). Where the fast path
+//! is refused (cluster mode, PITR archiving: `reason` `cluster_mode` / `pitr_archiving`), the
+//! order of PD-067 is kept: create the collection **without** options → bulk load
+//! ([`EmbeddedDb::import_documents`], same field rules; [`EmbeddedDb::import_counters`],
+//! [`EmbeddedDb::import_revisions`]) → once `dump.json` arrived and every file, count and
+//! checksum matched → set the options (validator, TTL, revisions) → build the indexes. Per-file hashes
+//! are computed while the bytes stream, so nothing is buffered beyond one import batch (and the
+//! fast path's sort buffer).
 //!
 //! **A failed restore is undone, a replaced collection is not restored (PD-084):** on any error
 //! (malformed or corrupt stream, checksum mismatch, cancellation, engine error) every collection
@@ -57,25 +84,26 @@
 //! dropped when their metadata arrived and stay dropped: `--drop` means "replace", take a
 //! snapshot first if the old contents matter.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rustegon_backup::{HlcTimestamp, validate_key};
 use rustegon_catalog::{
     CollectionDescriptor, CollectionKind, CollectionOptions, CollectionSpec, DatabaseOptions,
-    IndexDescriptor, IndexField, IndexOrder, IndexOrigin, IndexScope, IndexSpec, ShardKey,
-    ShardStrategy, ValidationAction, ValidationLevel,
+    IndexDescriptor, IndexField, IndexKind, IndexOrder, IndexOrigin, IndexScope, IndexSpec,
+    RevisionOptions, ShardKey, ShardStrategy, TtlOptions, ValidationAction, ValidationLevel,
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
-    Document,
+    Document, Value,
     json::{JsonMode, parse_document, to_json},
 };
 use rustegon_engine::{
-    EmbeddedDb,
-    embedded::{FenceOptions, ImportOptions, PinnedSnapshot, ScanOptions},
+    EmbeddedDb, FastImport, FastImportOptions,
+    embedded::{
+        COUNTER_NAME, COUNTER_VALUE, DumpedCounter, FenceOptions, ImportOptions, ImportTarget,
+        PinnedSnapshot, ScanOptions, SnapshotScan,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -86,8 +114,9 @@ use super::backup::{
 use crate::CancelToken;
 
 /// Version of the logical dump format written by [`dump`]; [`logical_restore`] reads it and
-/// refuses newer ones with `RGN-5007`.
-pub const DUMP_FORMAT_VERSION: u32 = 1;
+/// every older one, and refuses newer ones with `RGN-5007`. Version 2 (PD-340) added the TTL
+/// and revision options, the index kind and the records file.
+pub const DUMP_FORMAT_VERSION: u32 = 2;
 /// The `format` field of `dump.json`.
 pub const DUMP_FORMAT_NAME: &str = "rustegon-dump";
 /// Name of the dump's own manifest, the last file of a dump.
@@ -98,6 +127,14 @@ pub const DATABASE_SUFFIX: &str = ".database.json";
 pub const METADATA_SUFFIX: &str = ".metadata.json";
 /// Suffix of a collection data file.
 pub const DATA_SUFFIX: &str = ".ndjson";
+/// Suffix of a collection records file (format 2: counters and revisions). It sorts after the
+/// data file, and no path ends with it and with another suffix, so it never names another
+/// collection's file (a collection may be called `x.records`).
+pub const RECORDS_SUFFIX: &str = ".records.jsonl";
+/// The field of a records line that holds a counter.
+const RECORD_COUNTER: &str = "counter";
+/// The field of a records line that holds a revision.
+const RECORD_REVISION: &str = "revision";
 /// Largest JSON file (manifest, metadata) a restore accepts: guards the buffer of an untrusted
 /// stream. A manifest of 64 MiB lists far more collections than a node holds.
 const MAX_JSON_FILE_BYTES: usize = 64 << 20;
@@ -168,6 +205,15 @@ pub struct DumpedCollection {
     pub documents: u64,
     /// Order-independent equality checksum without `_rev` (module docs), 64 hex digits.
     pub checksum: String,
+    /// Its records file (format 2); absent when the collection has no counter and no revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records: Option<String>,
+    /// Counter records in the records file.
+    #[serde(default)]
+    pub counters: u64,
+    /// Revision records in the records file.
+    #[serde(default)]
+    pub revisions: u64,
 }
 
 /// One file of a [`DumpManifest`].
@@ -263,6 +309,25 @@ struct CollectionOptionsV1 {
     validator: Option<String>,
     validation_level: LevelV1,
     validation_action: ActionV1,
+    /// Format 2; absent (v1) or `null`: TTL off.
+    #[serde(default)]
+    ttl: Option<TtlV2>,
+    /// Format 2; absent (v1) or `null`: revisions off.
+    #[serde(default)]
+    revisions: Option<RevisionsV2>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct TtlV2 {
+    expire_after_secs: Option<u64>,
+    reset_on_update: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct RevisionsV2 {
+    max_revisions: u32,
+    max_age_secs: Option<u64>,
+    purge_on_delete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +357,20 @@ struct IndexV1 {
     origin: OriginV1,
     include: Vec<String>,
     created_at_ms: i64,
+    /// Format 2; absent (v1): a secondary index.
+    #[serde(default)]
+    kind: IndexKindV2,
+    /// Format 2: the `EXPIRE AFTER` of a TTL index.
+    #[serde(default)]
+    expire_after_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum IndexKindV2 {
+    #[default]
+    Secondary,
+    Ttl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +426,15 @@ impl MetadataFile {
                     ValidationAction::Error => ActionV1::Error,
                     ValidationAction::Warn => ActionV1::Warn,
                 },
+                ttl: o.ttl.map(|t| TtlV2 {
+                    expire_after_secs: t.expire_after_secs,
+                    reset_on_update: t.reset_on_update,
+                }),
+                revisions: o.revisions.map(|r| RevisionsV2 {
+                    max_revisions: r.max_revisions,
+                    max_age_secs: r.max_age_secs,
+                    purge_on_delete: r.purge_on_delete,
+                }),
             },
             indexes: indexes.iter().map(IndexV1::from_descriptor).collect(),
         }
@@ -375,6 +463,15 @@ impl MetadataFile {
                 ActionV1::Error => ValidationAction::Error,
                 ActionV1::Warn => ValidationAction::Warn,
             },
+            ttl: o.ttl.map(|t| TtlOptions {
+                expire_after_secs: t.expire_after_secs,
+                reset_on_update: t.reset_on_update,
+            }),
+            revisions: o.revisions.map(|r| RevisionOptions {
+                max_revisions: r.max_revisions,
+                max_age_secs: r.max_age_secs,
+                purge_on_delete: r.purge_on_delete,
+            }),
         }
     }
 }
@@ -408,12 +505,35 @@ impl IndexV1 {
             },
             include: d.include.clone(),
             created_at_ms: d.created_at_ms,
+            kind: match d.kind {
+                IndexKind::Secondary => IndexKindV2::Secondary,
+                IndexKind::Ttl { .. } => IndexKindV2::Ttl,
+            },
+            expire_after_secs: match d.kind {
+                IndexKind::Secondary => None,
+                IndexKind::Ttl { expire_after_secs } => Some(expire_after_secs),
+            },
         }
     }
 
-    fn spec(&self) -> IndexSpec {
-        IndexSpec {
+    /// The index to create.
+    ///
+    /// # Errors
+    /// `RGN-5002` for a TTL index without its `expire_after_secs`.
+    fn spec(&self) -> Result<IndexSpec, Error> {
+        let kind = match (self.kind, self.expire_after_secs) {
+            (IndexKindV2::Secondary, _) => IndexKind::Secondary,
+            (IndexKindV2::Ttl, Some(expire_after_secs)) => IndexKind::Ttl { expire_after_secs },
+            (IndexKindV2::Ttl, None) => {
+                return Err(Error::new(
+                    ErrorCode::StorageCorruption,
+                    format!("dump: TTL index {} has no expire_after_secs", self.name),
+                ));
+            }
+        };
+        Ok(IndexSpec {
             name: self.name.clone(),
+            kind,
             fields: self
                 .fields
                 .iter()
@@ -439,6 +559,52 @@ impl IndexV1 {
             },
             include: self.include.clone(),
             created_at_ms: self.created_at_ms,
+        })
+    }
+}
+
+/// One line of a records file (module docs, format 2).
+enum Record {
+    Counter(DumpedCounter),
+    Revision(Document),
+}
+
+impl Record {
+    /// The line `{kind: body}` of a record read by the engine's counter or revision scan.
+    fn line(kind: &str, body: Document) -> Result<Vec<u8>, Error> {
+        let record = Document::try_from_fields(vec![(kind.to_owned(), Value::Object(body))])?;
+        let mut line = to_json(&record, JsonMode::Canonical);
+        line.push('\n');
+        Ok(line.into_bytes())
+    }
+
+    /// # Errors
+    /// `RGN-1001` for a line that is neither record.
+    fn parse(path: &str, line: &Document) -> Result<Self, Error> {
+        let mut fields = line.iter();
+        match (fields.next(), fields.next()) {
+            (Some((RECORD_COUNTER, Value::Object(c))), None) => {
+                match (c.get("_id"), c.get(COUNTER_NAME), c.get(COUNTER_VALUE)) {
+                    (Some(id), Some(Value::String(name)), Some(Value::Int64(value)))
+                        if c.len() == 3 =>
+                    {
+                        Ok(Self::Counter(DumpedCounter {
+                            id: id.clone(),
+                            name: name.clone(),
+                            value: *value,
+                        }))
+                    }
+                    _ => Err(malformed(
+                        path,
+                        format!("{path}: a counter record holds _id, name and an int64 value"),
+                    )),
+                }
+            }
+            (Some((RECORD_REVISION, Value::Object(r))), None) => Ok(Self::Revision(r.clone())),
+            _ => Err(malformed(
+                path,
+                format!("{path}: a line is neither a counter nor a revision record"),
+            )),
         }
     }
 }
@@ -552,8 +718,9 @@ impl Default for DumpOptions {
 ///
 /// # Errors
 /// `RGN-1030` for a database or collection of `scope` that does not exist at T; `RGN-5007` for
-/// a collection kind format v1 cannot hold; the fence's errors (`RGN-5006`); `RGN-5005` when
-/// `cancel` fires or the sink's client went away; storage errors.
+/// a collection kind the format cannot hold; `RGN-1009` for a counter whose value at T is
+/// outside int64; the fence's errors (`RGN-5006`); `RGN-5005` when `cancel` fires or the
+/// sink's client went away; storage errors.
 pub fn dump(
     db: &Arc<EmbeddedDb>,
     scope: &DumpScope,
@@ -588,7 +755,7 @@ pub fn dump_with(
 
     let chunk_bytes = options.chunk_bytes.clamp(1, MAX_DUMP_CHUNK_BYTES);
     let mut files = Vec::new();
-    let mut stats: BTreeMap<(usize, usize), (u64, Sum256)> = BTreeMap::new();
+    let mut stats: BTreeMap<(usize, usize), CollectionStats> = BTreeMap::new();
     for (path, file) in plan.files() {
         cancel.check()?;
         let mut out = FileOut::new(&mut *sink, path, chunk_bytes);
@@ -628,39 +795,35 @@ pub fn dump_with(
                         count += 1;
                     }
                 }
-                stats.insert((i, j), (count, sum));
+                let stats = stats.entry((i, j)).or_default();
+                stats.documents = count;
+                stats.checksum = sum;
+                stats.has_counters = scan.saw_counters();
+            }
+            // After the collection's data file in path order, so its statistics are there.
+            PlannedFile::Records(i, j) => {
+                let d = &plan.databases[i];
+                let name = d.collections[j].descriptor.name.as_str();
+                let stats = stats.entry((i, j)).or_default();
+                // Counters share the document span: read it again only when the data pass
+                // met one.
+                if stats.has_counters {
+                    let scan = db.scan_counters_at(&snapshot, &d.name, name, options.scan)?;
+                    stats.counters = write_records(scan, RECORD_COUNTER, &mut out, cancel)?;
+                }
+                let scan = db.scan_revisions_at(&snapshot, &d.name, name, options.scan)?;
+                stats.revisions = write_records(scan, RECORD_REVISION, &mut out, cancel)?;
+                if stats.counters + stats.revisions == 0 {
+                    // No records, no file: nothing was sent for it.
+                    continue;
+                }
+                stats.records = true;
             }
         }
         files.push(out.finish()?);
     }
 
-    let mut summary = DumpSummary::default();
-    let databases = plan
-        .databases
-        .iter()
-        .enumerate()
-        .map(|(i, d)| DumpedDatabase {
-            name: d.name.clone(),
-            file: database_file(&d.name),
-            collections: d
-                .collections
-                .iter()
-                .enumerate()
-                .map(|(j, c)| {
-                    let (documents, sum) = stats.get(&(i, j)).copied().unwrap_or_default();
-                    summary.collections += 1;
-                    summary.documents += documents;
-                    DumpedCollection {
-                        name: c.descriptor.name.clone(),
-                        metadata: format!("{}{METADATA_SUFFIX}", c.stem),
-                        data: format!("{}{DATA_SUFFIX}", c.stem),
-                        documents,
-                        checksum: sum.to_hex(),
-                    }
-                })
-                .collect(),
-        })
-        .collect();
+    let (databases, summary) = dumped_databases(&plan, &stats);
     let manifest = DumpManifest {
         format: DUMP_FORMAT_NAME.to_owned(),
         format_version: DUMP_FORMAT_VERSION,
@@ -677,6 +840,75 @@ pub fn dump_with(
 
 fn database_file(db: &str) -> String {
     format!("{db}{DATABASE_SUFFIX}")
+}
+
+/// What the dump learnt about one collection while writing its files.
+#[derive(Clone, Copy, Default)]
+struct CollectionStats {
+    documents: u64,
+    checksum: Sum256,
+    /// The data pass met a counter key.
+    has_counters: bool,
+    counters: u64,
+    revisions: u64,
+    /// A records file was written.
+    records: bool,
+}
+
+/// The `databases` of `dump.json` and the dump's summary, from what was written.
+fn dumped_databases(
+    plan: &DumpPlan,
+    stats: &BTreeMap<(usize, usize), CollectionStats>,
+) -> (Vec<DumpedDatabase>, DumpSummary) {
+    let mut summary = DumpSummary::default();
+    let databases = plan
+        .databases
+        .iter()
+        .enumerate()
+        .map(|(i, d)| DumpedDatabase {
+            name: d.name.clone(),
+            file: database_file(&d.name),
+            collections: d
+                .collections
+                .iter()
+                .enumerate()
+                .map(|(j, c)| {
+                    let stats = stats.get(&(i, j)).copied().unwrap_or_default();
+                    summary.collections += 1;
+                    summary.documents += stats.documents;
+                    DumpedCollection {
+                        name: c.descriptor.name.clone(),
+                        metadata: format!("{}{METADATA_SUFFIX}", c.stem),
+                        data: format!("{}{DATA_SUFFIX}", c.stem),
+                        documents: stats.documents,
+                        checksum: stats.checksum.to_hex(),
+                        records: stats.records.then(|| format!("{}{RECORDS_SUFFIX}", c.stem)),
+                        counters: stats.counters,
+                        revisions: stats.revisions,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    (databases, summary)
+}
+
+/// Writes every record of `scan` as a `kind` line of the records file `out`; returns how many.
+fn write_records(
+    mut scan: SnapshotScan,
+    kind: &str,
+    out: &mut FileOut<'_>,
+    cancel: &dyn CancelCheck,
+) -> Result<u64, Error> {
+    let mut count = 0u64;
+    while let Some(batch) = scan.next_batch()? {
+        cancel.check()?;
+        for record in batch {
+            out.write(&Record::line(kind, record)?)?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// What one dump writes, resolved at T.
@@ -702,6 +934,8 @@ enum PlannedFile {
     Database(usize),
     Metadata(usize, usize),
     Data(usize, usize),
+    /// Written only when the collection has counters or revisions at T.
+    Records(usize, usize),
 }
 
 impl DumpPlan {
@@ -717,6 +951,10 @@ impl DumpPlan {
                     PlannedFile::Metadata(i, j),
                 );
                 files.insert(format!("{}{DATA_SUFFIX}", c.stem), PlannedFile::Data(i, j));
+                files.insert(
+                    format!("{}{RECORDS_SUFFIX}", c.stem),
+                    PlannedFile::Records(i, j),
+                );
             }
         }
         files.into_iter().collect()
@@ -928,10 +1166,19 @@ pub fn logical_restore(
     source: &mut dyn DumpSource,
     cancel: &dyn CancelCheck,
 ) -> Result<LogicalRestoreSummary, Error> {
-    logical_restore_with(db, options, source, cancel, &ImportOptions::default())
+    logical_restore_with(
+        db,
+        options,
+        source,
+        cancel,
+        &ImportOptions::default(),
+        &FastImportOptions::default(),
+    )
 }
 
-/// [`logical_restore`] with explicit import transaction bounds.
+/// [`logical_restore`] with explicit import transaction bounds (`import`: the fallback path
+/// and the batching of the stream) and fast path limits (`fast`: its `import.*` settings; the
+/// per-collection flags are set by the restore).
 ///
 /// # Errors
 /// As [`logical_restore`].
@@ -941,11 +1188,19 @@ pub fn logical_restore_with(
     source: &mut dyn DumpSource,
     cancel: &dyn CancelCheck,
     import: &ImportOptions,
+    fast: &FastImportOptions,
 ) -> Result<LogicalRestoreSummary, Error> {
     let mut restorer = Restorer {
         db,
         options,
         import: *import,
+        fast: FastImportOptions {
+            // The dump holds what the source accepted, with its ids and times (PD-067, PD-325).
+            generate_ids: false,
+            skip_validation: true,
+            keep_timestamps: true,
+            ..fast.clone()
+        },
         cancel,
         last_path: None,
         open: None,
@@ -969,6 +1224,7 @@ enum FileKind {
     Database(String),
     Metadata(String),
     Data(String),
+    Records(String),
 }
 
 fn classify(path: &str) -> Result<FileKind, Error> {
@@ -987,6 +1243,9 @@ fn classify(path: &str) -> Result<FileKind, Error> {
         }
         if let Some(stem) = path.strip_suffix(DATA_SUFFIX) {
             return Ok(FileKind::Data(stem.to_owned()));
+        }
+        if let Some(stem) = path.strip_suffix(RECORDS_SUFFIX) {
+            return Ok(FileKind::Records(stem.to_owned()));
         }
     }
     Err(malformed(path, format!("{path} is not a file of a dump")))
@@ -1010,7 +1269,8 @@ fn corrupt(path: &str, msg: impl Into<String>) -> Error {
 enum Body {
     /// A JSON file, kept until it is complete.
     Json(Vec<u8>),
-    /// A data file: the unfinished last line and the documents not yet imported.
+    /// A data or records file: the unfinished last line and the documents (or record lines)
+    /// not yet imported.
     Lines {
         pending: Vec<u8>,
         batch: Vec<Document>,
@@ -1028,19 +1288,31 @@ struct IncomingFile {
 }
 
 /// A collection whose metadata arrived.
+// Independent facts about the stream, not the states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 struct CollectionState {
     meta: MetadataFile,
     in_scope: bool,
     data_seen: bool,
+    records_seen: bool,
     documents: u64,
     checksum: Sum256,
+    /// Record lines received, by kind.
+    counters: u64,
+    revisions: u64,
     imported: u64,
+    /// The fast import loading this collection, until its last file has arrived
+    /// ([`Restorer::publish_passed`]).
+    fast: Option<FastImport>,
+    /// Loaded by the fast path: published with its validator and indexes already.
+    published: bool,
 }
 
 struct Restorer<'a> {
     db: &'a Arc<EmbeddedDb>,
     options: &'a LogicalRestoreOptions,
     import: ImportOptions,
+    fast: FastImportOptions,
     cancel: &'a dyn CancelCheck,
     /// The last file started (path order check; `dump.json` excluded).
     last_path: Option<String>,
@@ -1130,7 +1402,9 @@ impl Restorer<'_> {
             return Err(malformed(path, format!("file {path} was already complete")));
         }
         let kind = classify(path)?;
-        if kind != FileKind::Manifest {
+        if kind == FileKind::Manifest {
+            self.publish_passed(None)?;
+        } else {
             // Path order (module docs): it also guarantees that a database file precedes the
             // directory of its collections and a metadata file precedes its data file.
             if let Some(last) = &self.last_path
@@ -1142,17 +1416,27 @@ impl Restorer<'_> {
                 ));
             }
             self.last_path = Some(path.to_owned());
+            self.publish_passed(Some(path))?;
         }
         let body = match &kind {
-            FileKind::Data(stem) => {
+            FileKind::Data(stem) | FileKind::Records(stem) => {
                 let Some(state) = self.collections.get(stem) else {
                     return Err(malformed(
                         path,
                         format!("file {path} arrived before {stem}{METADATA_SUFFIX}"),
                     ));
                 };
-                if state.data_seen {
-                    return Err(malformed(path, format!("second data file for {stem}")));
+                let records = matches!(kind, FileKind::Records(_));
+                if (records && state.records_seen) || (!records && state.data_seen) {
+                    return Err(malformed(path, format!("second file {path} for {stem}")));
+                }
+                // Path order puts the data file first; a stream without it is refused here
+                // rather than loading records of documents that never came.
+                if records && !state.data_seen {
+                    return Err(malformed(
+                        path,
+                        format!("file {path} arrived before {stem}{DATA_SUFFIX}"),
+                    ));
                 }
                 Body::Lines {
                     pending: Vec::new(),
@@ -1173,7 +1457,42 @@ impl Restorer<'_> {
         Ok(())
     }
 
-    /// Splits `data` into document lines (the open file is a data file).
+    /// Publishes the collection of `stem` if a fast import is loading it: its documents,
+    /// counters, revisions, validator and indexes become visible at once.
+    fn publish(&mut self, stem: &str) -> Result<(), Error> {
+        if let Some(state) = self.collections.get_mut(stem)
+            && let Some(fast) = state.fast.take()
+        {
+            fast.finish()?;
+            state.published = true;
+            self.created_collections
+                .push((state.meta.database.clone(), state.meta.collection.clone()));
+        }
+        Ok(())
+    }
+
+    /// Publishes every fast-loaded collection whose last file has arrived, now that a file
+    /// starts at `path` (`None`: `dump.json`, after which nothing comes): its data file is
+    /// complete and its optional records file, which only `dump.json` announces, can no longer
+    /// come because files arrive in path order (module docs).
+    fn publish_passed(&mut self, path: Option<&str>) -> Result<(), Error> {
+        let ready: Vec<String> = self
+            .collections
+            .iter()
+            .filter(|(stem, state)| {
+                state.fast.is_some()
+                    && state.data_seen
+                    && path.is_none_or(|p| p > format!("{stem}{RECORDS_SUFFIX}").as_str())
+            })
+            .map(|(stem, _)| stem.clone())
+            .collect();
+        for stem in ready {
+            self.publish(&stem)?;
+        }
+        Ok(())
+    }
+
+    /// Splits `data` into lines (the open file is a data or a records file).
     fn lines(&mut self, data: &[u8]) -> Result<(), Error> {
         let mut start = 0;
         while let Some(pos) = data[start..].iter().position(|&b| b == b'\n') {
@@ -1214,12 +1533,13 @@ impl Restorer<'_> {
         Ok(())
     }
 
-    /// One complete line of the open data file: parse, count, checksum, import in batches.
+    /// One complete line of the open data or records file: parse, count, checksum (documents),
+    /// import in batches.
     fn document_line(&mut self, line: &[u8]) -> Result<(), Error> {
         let flush = {
             let Some(IncomingFile {
                 path,
-                kind: FileKind::Data(stem),
+                kind: kind @ (FileKind::Data(_) | FileKind::Records(_)),
                 body:
                     Body::Lines {
                         batch,
@@ -1232,6 +1552,10 @@ impl Restorer<'_> {
             else {
                 return Err(Error::new(ErrorCode::Internal, "no open data file"));
             };
+            let (FileKind::Data(stem) | FileKind::Records(stem)) = &*kind else {
+                return Err(Error::new(ErrorCode::Internal, "no open data file"));
+            };
+            let records = matches!(kind, FileKind::Records(_));
             *number += 1;
             let number = *number;
             let path = path.as_str();
@@ -1248,8 +1572,15 @@ impl Restorer<'_> {
                     "data file without metadata",
                 ));
             };
-            state.documents += 1;
-            state.checksum.add(&document_hash(&doc));
+            if records {
+                match Record::parse(path, &doc).map_err(at)? {
+                    Record::Counter(_) => state.counters += 1,
+                    Record::Revision(_) => state.revisions += 1,
+                }
+            } else {
+                state.documents += 1;
+                state.checksum.add(&document_hash(&doc));
+            }
             if !state.in_scope {
                 return Ok(());
             }
@@ -1263,16 +1594,20 @@ impl Restorer<'_> {
         Ok(())
     }
 
-    /// Imports the buffered documents of the open data file.
+    /// Imports the buffered documents (or records) of the open data (or records) file.
     fn flush_batch(&mut self) -> Result<(), Error> {
         let Some(IncomingFile {
-            kind: FileKind::Data(stem),
+            path,
+            kind: kind @ (FileKind::Data(_) | FileKind::Records(_)),
             body: Body::Lines {
                 batch, batch_bytes, ..
             },
             ..
         }) = self.open.as_mut()
         else {
+            return Err(Error::new(ErrorCode::Internal, "no open data file"));
+        };
+        let (FileKind::Data(stem) | FileKind::Records(stem)) = &*kind else {
             return Err(Error::new(ErrorCode::Internal, "no open data file"));
         };
         if batch.is_empty() {
@@ -1287,6 +1622,46 @@ impl Restorer<'_> {
                 "data file without metadata",
             ));
         };
+        if matches!(kind, FileKind::Records(_)) {
+            let (mut counters, mut revisions) = (Vec::new(), Vec::new());
+            for line in &docs {
+                match Record::parse(path, line)? {
+                    Record::Counter(c) => counters.push(c),
+                    Record::Revision(r) => revisions.push(r),
+                }
+            }
+            // Staged into the ingest that publishes the collection (module docs) ...
+            if let Some(fast) = state.fast.as_mut() {
+                for counter in &counters {
+                    fast.add_counter(counter)?;
+                }
+                for revision in &revisions {
+                    fast.add_revision(revision)?;
+                }
+                return Ok(());
+            }
+            if state.published {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "records after their collection was published",
+                ));
+            }
+            // ... or, on the fallback path, written by one transaction per batch and kind.
+            let (database, collection) = (&state.meta.database, &state.meta.collection);
+            if !counters.is_empty() {
+                self.db.import_counters(database, collection, &counters)?;
+            }
+            if !revisions.is_empty() {
+                self.db.import_revisions(database, collection, &revisions)?;
+            }
+            return Ok(());
+        }
+        if let Some(fast) = state.fast.as_mut() {
+            let n = docs.len() as u64;
+            fast.add_all(docs)?;
+            state.imported += n;
+            return Ok(());
+        }
         let outcome = self.db.import_documents(
             &state.meta.database,
             &state.meta.collection,
@@ -1347,10 +1722,18 @@ impl Restorer<'_> {
                 let meta: MetadataFile = parse_versioned(&file.path, &bytes)?;
                 self.collection_metadata(&file.path, stem, meta)?;
             }
+            // Not published yet: its records file may follow (`publish_passed`).
             (FileKind::Data(stem), _) => {
                 if let Some(state) = self.collections.get_mut(&stem) {
                     state.data_seen = true;
                 }
+            }
+            (FileKind::Records(stem), _) => {
+                if let Some(state) = self.collections.get_mut(&stem) {
+                    state.records_seen = true;
+                }
+                // The collection's last file.
+                self.publish(&stem)?;
             }
             _ => return Err(Error::new(ErrorCode::Internal, "dump file body mismatch")),
         }
@@ -1415,6 +1798,7 @@ impl Restorer<'_> {
             ));
         }
         let in_scope = self.collection_in_scope(&meta.database, &meta.collection);
+        let mut fast = None;
         if in_scope {
             self.cancel.check()?;
             self.ensure_database(&meta.database)?;
@@ -1428,17 +1812,20 @@ impl Restorer<'_> {
                 )
                 .with_detail("kind", "collection"));
             }
-            let spec = CollectionSpec {
-                name: name.to_owned(),
-                kind: CollectionKind::Document,
-                shard_key: meta.shard_key(),
-                // Without validator: the dump holds what the source accepted (PD-067).
-                options: CollectionOptions::default(),
-            };
-            self.db
-                .prepare_import_target(database, &spec, self.options.drop_existing)?;
-            self.created_collections
-                .push((database.to_owned(), name.to_owned()));
+            fast = self.start_fast(&meta)?;
+            if fast.is_none() {
+                let spec = CollectionSpec {
+                    name: name.to_owned(),
+                    kind: CollectionKind::Document,
+                    shard_key: meta.shard_key(),
+                    // Without validator: the dump holds what the source accepted (PD-067).
+                    options: CollectionOptions::default(),
+                };
+                self.db
+                    .prepare_import_target(database, &spec, self.options.drop_existing)?;
+                self.created_collections
+                    .push((database.to_owned(), name.to_owned()));
+            }
         }
         self.collections.insert(
             stem,
@@ -1446,12 +1833,55 @@ impl Restorer<'_> {
                 meta,
                 in_scope,
                 data_seen: false,
+                records_seen: false,
                 documents: 0,
                 checksum: Sum256::default(),
+                counters: 0,
+                revisions: 0,
                 imported: 0,
+                fast,
+                published: false,
             },
         );
         Ok(())
+    }
+
+    /// Starts the fast import of a collection in scope (module docs), after dropping an
+    /// existing target when `drop_existing` (its absence otherwise was checked by the caller);
+    /// `None` where the fast path is refused and the restore falls back to `import_documents`.
+    fn start_fast(&mut self, meta: &MetadataFile) -> Result<Option<FastImport>, Error> {
+        let (database, name) = (meta.database.as_str(), meta.collection.as_str());
+        if self.options.drop_existing && self.db.collection(database, name)?.is_some() {
+            self.db.drop_collection(database, name)?;
+        }
+        let target = ImportTarget::Create {
+            spec: CollectionSpec {
+                name: name.to_owned(),
+                kind: CollectionKind::Document,
+                shard_key: meta.shard_key(),
+                options: meta.options(),
+            },
+            indexes: meta
+                .indexes
+                .iter()
+                .map(IndexV1::spec)
+                .collect::<Result<_, _>>()?,
+        };
+        match self
+            .db
+            .start_fast_import(database, name, &target, self.fast.clone())
+        {
+            Ok(import) => Ok(Some(import)),
+            Err(e)
+                if matches!(
+                    e.details().get("reason").map(String::as_str),
+                    Some("cluster_mode" | "pitr_archiving")
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Every file listed in `dump.json` arrived with its size and hash, and nothing else did.
@@ -1538,6 +1968,32 @@ impl Restorer<'_> {
                 if state.checksum.to_hex() != c.checksum {
                     return Err(corrupt(&c.data, "collection checksum mismatch".to_owned()));
                 }
+                let records = format!("{stem}{RECORDS_SUFFIX}");
+                if c.records.as_ref().is_some_and(|p| *p != records) {
+                    return Err(corrupt(
+                        DUMP_MANIFEST,
+                        format!("collection {}.{}: inconsistent file names", d.name, c.name),
+                    ));
+                }
+                if c.records.is_some() != state.records_seen {
+                    return Err(corrupt(
+                        &records,
+                        if state.records_seen {
+                            format!("received but not the records file of {}.{}", d.name, c.name)
+                        } else {
+                            "missing from the stream".to_owned()
+                        },
+                    ));
+                }
+                if (state.counters, state.revisions) != (c.counters, c.revisions) {
+                    return Err(corrupt(
+                        &records,
+                        format!(
+                            "{} counters and {} revisions received, {} and {} expected",
+                            state.counters, state.revisions, c.counters, c.revisions
+                        ),
+                    ));
+                }
                 described.insert(stem.to_owned());
                 order.push(stem.to_owned());
             }
@@ -1568,7 +2024,8 @@ impl Restorer<'_> {
         Ok(order)
     }
 
-    /// After verification: validators, then indexes (PD-067), per collection in scope.
+    /// After verification: options (validator, TTL, revisions), then indexes (PD-067), per
+    /// collection in scope that the fast path did not publish complete already.
     fn finalize(
         &mut self,
         manifest: &DumpManifest,
@@ -1584,6 +2041,15 @@ impl Restorer<'_> {
             }
             self.cancel.check()?;
             let (database, name) = (&state.meta.database, &state.meta.collection);
+            if state.published {
+                collections.push(RestoredCollection {
+                    database: database.clone(),
+                    collection: name.clone(),
+                    documents: state.imported,
+                    indexes: u32::try_from(state.meta.indexes.len()).unwrap_or(u32::MAX),
+                });
+                continue;
+            }
             let options = state.meta.options();
             if options != CollectionOptions::default() {
                 self.db.set_collection_options(database, name, &options)?;
@@ -1591,7 +2057,7 @@ impl Restorer<'_> {
             let mut indexes = 0u32;
             for index in &state.meta.indexes {
                 self.cancel.check()?;
-                self.db.create_index(database, name, &index.spec())?;
+                self.db.create_index(database, name, &index.spec()?)?;
                 indexes += 1;
             }
             collections.push(RestoredCollection {
@@ -1611,6 +2077,18 @@ impl Restorer<'_> {
     /// outcome of the cleanup in `details.cleanup`.
     fn undo(&mut self, error: Error) -> Error {
         let mut clean = true;
+        // An unpublished fast import leaves nothing visible once undone.
+        for state in self.collections.values_mut() {
+            if let Some(fast) = state.fast.take()
+                && let Err(e) = fast.abort()
+            {
+                clean = false;
+                tracing::warn!(
+                    error = %e,
+                    "logical restore: could not undo a fast import; finished at the next open"
+                );
+            }
+        }
         for (database, collection) in self.created_collections.drain(..).rev() {
             if let Err(e) = self.db.drop_collection(&database, &collection) {
                 clean = false;
@@ -1682,6 +2160,15 @@ mod tests {
             classify("shop/case-1/A.ndjson").unwrap(),
             FileKind::Data("shop/case-1/A".into())
         );
+        // A collection may be called `x.records`: its data file is not a records file.
+        assert_eq!(
+            classify("shop/x.records.ndjson").unwrap(),
+            FileKind::Data("shop/x.records".into())
+        );
+        assert_eq!(
+            classify("shop/x.records.jsonl").unwrap(),
+            FileKind::Records("shop/x".into())
+        );
         for bad in [
             "shop/x.json",
             "other.json",
@@ -1715,7 +2202,7 @@ mod tests {
 
     #[test]
     fn fr_bkp_007_newer_dump_files_are_rgn_5007() {
-        let e = DumpManifest::parse(br#"{"format_version": 2, "anything": true}"#).unwrap_err();
+        let e = DumpManifest::parse(br#"{"format_version": 3, "anything": true}"#).unwrap_err();
         assert_eq!(e.code(), ErrorCode::VersionIncompatible);
         let e = DumpManifest::parse(b"not json").unwrap_err();
         assert_eq!(e.code(), ErrorCode::StorageCorruption);

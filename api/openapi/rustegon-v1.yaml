@@ -130,6 +130,13 @@ components:
       required:
         - keys
       type: object
+    AtomicModeName:
+      description: Atomicity of a bulk write.
+      enum:
+        - auto
+        - atomic
+        - non_atomic
+      type: string
     BackupEncryptionName:
       description: Encryption scope of a backup (PD-064).
       enum:
@@ -382,6 +389,18 @@ components:
       additionalProperties: false
       description: "`POST …/bulk` body."
       properties:
+        atomic:
+          oneOf:
+            - $ref: "#/components/schemas/AtomicModeName"
+              description: "Atomicity (default `auto`; transactions.md §6, PD-272)."
+            - type: "null"
+        chunkSize:
+          description: "Operations per committed chunk with `non_atomic` (default 1000)."
+          format: int32
+          minimum: 0
+          type:
+            - integer
+            - "null"
         operations:
           description: Operations (≤ 100 000).
           items:
@@ -440,6 +459,54 @@ components:
         - errors
         - warnings
       type: object
+    ChangeEventJson:
+      description: "A change event (data-model.md §9), the JSON form of `rustegon.v1.ChangeEvent`."
+      properties:
+        collection:
+          description: Collection.
+          type: string
+        commitTs:
+          $ref: "#/components/schemas/HlcJson"
+          description: Commit timestamp of the change.
+        database:
+          description: Database.
+          type: string
+        fullDocument:
+          description: "The document after the change, when asked for (extended JSON)."
+          type:
+            - object
+            - "null"
+        fullDocumentBeforeChange:
+          description: "The document before the change, when asked for (extended JSON)."
+          type:
+            - object
+            - "null"
+        key:
+          description: "The document's `_id` (extended JSON value)."
+          type: object
+        op:
+          description: "`insert`, `update` or `delete`."
+          type: string
+        reason:
+          description: "`user` or `ttl`."
+          type: string
+        resumeToken:
+          description: Resumes after this event (base64url).
+          type: string
+        updateDescription:
+          oneOf:
+            - $ref: "#/components/schemas/UpdateDescriptionJson"
+              description: "`update` only."
+            - type: "null"
+      required:
+        - op
+        - database
+        - collection
+        - key
+        - commitTs
+        - reason
+        - resumeToken
+      type: object
     ChangePasswordRequest:
       additionalProperties: false
       description: "`POST /auth/password` body."
@@ -467,6 +534,67 @@ components:
         driverVersion:
           description: Driver version.
           type: string
+      type: object
+    ClusterMemberJson:
+      description: "One node of `GET /cluster/members`."
+      properties:
+        leader:
+          description: "It leads the Raft group, as the answering node knows."
+          type: boolean
+        local:
+          description: It is the answering node.
+          type: boolean
+        name:
+          description: "CN of its node certificate (from the answering node's `cluster.peers`)."
+          type:
+            - string
+            - "null"
+        nodeId:
+          description: Node id.
+          format: int64
+          minimum: 0
+          type: integer
+        peerAddress:
+          description: "Its peer address (from the answering node's `cluster.peers`)."
+          type:
+            - string
+            - "null"
+        role:
+          $ref: "#/components/schemas/MemberRoleJson"
+          description: Its role in the configuration the answering node applied.
+      required:
+        - nodeId
+        - role
+        - leader
+        - local
+      type: object
+    ClusterMembersResponse:
+      description: "The cluster's Raft configuration as the answering node applied it (PD-380)."
+      properties:
+        joint:
+          description: A joint configuration change is in progress.
+          type: boolean
+        leaderId:
+          description: The leader as the answering node knows it.
+          format: int64
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        members:
+          description: "The configuration and the answering node's peer list, by node id."
+          items:
+            $ref: "#/components/schemas/ClusterMemberJson"
+          type: array
+        nodeId:
+          description: The answering node.
+          format: int64
+          minimum: 0
+          type: integer
+      required:
+        - nodeId
+        - joint
+        - members
       type: object
     CollectionJson:
       description: A collection.
@@ -548,6 +676,67 @@ components:
         - bounded_staleness
         - follower
       type: string
+    CounterIncrementJson:
+      additionalProperties: false
+      description: One increment.
+      properties:
+        delta:
+          description: Delta (negative decrements).
+          format: int64
+          type: integer
+        name:
+          description: Counter name (1–1024 bytes).
+          type: string
+      required:
+        - name
+        - delta
+      type: object
+    CounterJson:
+      description: A counter value.
+      properties:
+        name:
+          description: Counter name.
+          type: string
+        value:
+          description: Value; absent for a counter never incremented (or deleted).
+          format: int64
+          type:
+            - integer
+            - "null"
+      required:
+        - name
+      type: object
+    CountersRequest:
+      additionalProperties: false
+      description: "`POST …/counters` body."
+      properties:
+        deletes:
+          description: Counters deleted before the increments (PD-320).
+          items:
+            type: string
+          type: array
+        increments:
+          description: "Increments, applied in order."
+          items:
+            $ref: "#/components/schemas/CounterIncrementJson"
+          type: array
+        names:
+          description: "Counters read after the increments, in the same transaction."
+          items:
+            type: string
+          type: array
+      type: object
+    CountersResponse:
+      description: Counters response.
+      properties:
+        counters:
+          description: The counters read.
+          items:
+            $ref: "#/components/schemas/CounterJson"
+          type: array
+      required:
+        - counters
+      type: object
     CreateApiKeyRequest:
       additionalProperties: false
       description: "`POST /api-keys` body."
@@ -704,6 +893,60 @@ components:
       required:
         - name
       type: object
+    CreateSubscriptionRequest:
+      additionalProperties: false
+      description: "`POST /subscriptions` body."
+      properties:
+        ackTimeoutMs:
+          description: Milliseconds before an unacknowledged batch is delivered again (default 60000).
+          format: int32
+          minimum: 0
+          type: integer
+        batchMax:
+          description: Events per batch (default and maximum 4096).
+          format: int32
+          minimum: 0
+          type: integer
+        collection:
+          description: "Collection of the scope; absent: the whole database."
+          type:
+            - string
+            - "null"
+        database:
+          description: "Database of the scope; absent: the whole cluster."
+          type:
+            - string
+            - "null"
+        filter:
+          description: RGQL predicate over the event document.
+          type:
+            - string
+            - "null"
+        fullDocument:
+          description: Deliver the document after the change.
+          type: boolean
+        fullDocumentBeforeChange:
+          description: Deliver the document before the change.
+          type: boolean
+        mode:
+          $ref: "#/components/schemas/SubscriptionModeName"
+          description: "Delivery mode (default `single`)."
+        name:
+          description: Subscription name (unique).
+          type: string
+        partitions:
+          description: "Partitions of a `concurrent` subscription (default 8, at most 256)."
+          format: int32
+          minimum: 0
+          type: integer
+        startFrom:
+          description: "Resume token to start after (base64url); absent: from now."
+          type:
+            - string
+            - "null"
+      required:
+        - name
+      type: object
     CreateUserRequest:
       additionalProperties: false
       description: "`POST /users` body."
@@ -787,6 +1030,26 @@ components:
           type: boolean
       required:
         - deleted
+      type: object
+    DeleteSubscriptionResponse:
+      description: "`DELETE /subscriptions/{name}` response."
+      properties:
+        deleted:
+          description: The subscription existed and was deleted.
+          type: boolean
+      required:
+        - deleted
+      type: object
+    DeletedRevisionsResponse:
+      description: The revision bin.
+      properties:
+        documents:
+          description: "The newest revision of each deleted document (extended JSON), in `_id` order."
+          items:
+            type: object
+          type: array
+      required:
+        - documents
       type: object
     Delivery:
       description: How the session reaches the client (module docs).
@@ -1009,6 +1272,19 @@ components:
       required:
         - plan
       type: object
+    FrontierJson:
+      description: The acknowledged position of one partition of a subscription.
+      properties:
+        resumeToken:
+          description: The position as a resume token (base64url).
+          type: string
+        timestamp:
+          $ref: "#/components/schemas/HlcJson"
+          description: "Every change at or below this timestamp was acknowledged (up to the token's key at it)."
+      required:
+        - timestamp
+        - resumeToken
+      type: object
     GetManyRequest:
       additionalProperties: false
       description: "`POST …/get-many` body."
@@ -1061,6 +1337,27 @@ components:
       required:
         - wallNs
         - logical
+      type: object
+    ImportResponseJson:
+      description: "`POST …/import` response."
+      properties:
+        bytes:
+          description: "Bytes of the stored documents (`RDoc`)."
+          format: int64
+          minimum: 0
+          type: integer
+        documents:
+          description: Documents imported.
+          format: int64
+          minimum: 0
+          type: integer
+        visibleAt:
+          $ref: "#/components/schemas/HlcJson"
+          description: "Commit timestamp of the publish: every document is visible at it and above."
+      required:
+        - documents
+        - bytes
+        - visibleAt
       type: object
     IndexJson:
       description: An index.
@@ -1278,6 +1575,14 @@ components:
         - scram
         - x509
         - api_key
+      type: string
+    MemberRoleJson:
+      description: "A node's role in the cluster's Raft configuration (PD-380)."
+      enum:
+        - voter
+        - learner
+        - outgoing
+        - none
       type: string
     PingResponse:
       description: "`GET /api/v1/ping` response (empty object, like gRPC `PingResponse`)."
@@ -1511,6 +1816,30 @@ components:
         - before
         - after
       type: string
+    RevertResponse:
+      description: "`POST …/revert` response."
+      properties:
+        document:
+          description: "The new version (extended JSON, new `_rev`)."
+          type: object
+        inserted:
+          description: The document was deleted and has been inserted again.
+          type: boolean
+      required:
+        - document
+        - inserted
+      type: object
+    RevisionsResponse:
+      description: Revisions of a document.
+      properties:
+        revisions:
+          description: "Revisions (extended JSON), newest first."
+          items:
+            type: object
+          type: array
+      required:
+        - revisions
+      type: object
     RoleGrantJson:
       additionalProperties: false
       description: "A role granted on a resource (protocol.md §8: `{r, \"database:db\"}` = `r@db`,\n`{r, \"collection:db.c\"}` = `r@db.c`, `{r, \"\" | \"cluster\" | \"database:*\"}` = `r`)."
@@ -1638,6 +1967,16 @@ components:
         - protocolVersion
         - features
         - nodeAddresses
+      type: object
+    SetClusterMemberRequest:
+      additionalProperties: false
+      description: "`PUT /cluster/members/{node_id}` body."
+      properties:
+        role:
+          $ref: "#/components/schemas/MemberRoleJson"
+          description: "`voter` (added as a learner first, promoted once caught up) or `learner`."
+      required:
+        - role
       type: object
     SettingJson:
       description: A runtime setting.
@@ -1775,6 +2114,97 @@ components:
       required:
         - state
       type: object
+    SubscriptionJson:
+      description: A subscription and its acknowledged positions.
+      properties:
+        ackTimeoutMs:
+          description: Milliseconds before an unacknowledged batch is delivered again.
+          format: int64
+          minimum: 0
+          type: integer
+        batchMax:
+          description: Events per batch.
+          format: int64
+          minimum: 0
+          type: integer
+        collection:
+          description: "Collection of the scope; absent: the whole database."
+          type:
+            - string
+            - "null"
+        createdAtUnixMs:
+          description: Creation time (Unix milliseconds).
+          format: int64
+          type: integer
+        database:
+          description: "Database of the scope; absent: the whole cluster."
+          type:
+            - string
+            - "null"
+        filter:
+          description: RGQL predicate over the event document.
+          type:
+            - string
+            - "null"
+        frontiers:
+          description: One acknowledged position per partition; the oldest bounds the backlog.
+          items:
+            $ref: "#/components/schemas/FrontierJson"
+          type: array
+        fullDocument:
+          description: Delivers the document after the change.
+          type: boolean
+        fullDocumentBeforeChange:
+          description: Delivers the document before the change.
+          type: boolean
+        mode:
+          $ref: "#/components/schemas/SubscriptionModeName"
+          description: Delivery mode.
+        name:
+          description: Name.
+          type: string
+        partitions:
+          description: "Partitions (1 for `single`)."
+          format: int32
+          minimum: 0
+          type: integer
+      required:
+        - name
+        - fullDocument
+        - fullDocumentBeforeChange
+        - mode
+        - partitions
+        - ackTimeoutMs
+        - batchMax
+        - frontiers
+        - createdAtUnixMs
+      type: object
+    SubscriptionModeName:
+      description: How a subscription hands out its batches.
+      enum:
+        - single
+        - concurrent
+      type: string
+    SubscriptionResponse:
+      description: "`POST /subscriptions` response."
+      properties:
+        subscription:
+          $ref: "#/components/schemas/SubscriptionJson"
+          description: The subscription created.
+      required:
+        - subscription
+      type: object
+    SubscriptionsResponse:
+      description: "`GET /subscriptions` response."
+      properties:
+        subscriptions:
+          description: "The subscriptions whose scope the caller can see, in name order."
+          items:
+            $ref: "#/components/schemas/SubscriptionJson"
+          type: array
+      required:
+        - subscriptions
+      type: object
     TransactionState:
       description: Transaction state.
       enum:
@@ -1808,6 +2238,21 @@ components:
       required:
         - dumpId
         - error
+      type: object
+    UpdateDescriptionJson:
+      description: "What an `update` changed."
+      properties:
+        removed:
+          description: The paths removed.
+          items:
+            type: string
+          type: array
+        updated:
+          description: "The fields set, with their new values (extended JSON)."
+          type: object
+      required:
+        - updated
+        - removed
       type: object
     UpdateRequest:
       additionalProperties: false
@@ -2099,6 +2544,140 @@ components:
             - "null"
       required:
         - id
+      type: object
+    WsClientFrame:
+      additionalProperties: false
+      description: A frame sent by the client (JSON text).
+      properties:
+        csrf:
+          description: "The session's CSRF token: required in the first frame of a connection authenticated\nby the session cookie."
+          type:
+            - string
+            - "null"
+        id:
+          description: Client-chosen id of the stream on this connection (1–64 characters).
+          type: string
+        payload:
+          oneOf:
+            - $ref: "#/components/schemas/WsWatchOptions"
+              description: "`subscribe`: the topic's options."
+            - type: "null"
+        topic:
+          description: "`subscribe`: `changes:{db}.{coll}`, `changes:{db}` or `changes:*` (the cluster)."
+          type:
+            - string
+            - "null"
+        type:
+          $ref: "#/components/schemas/WsClientFrameType"
+          description: The request.
+      required:
+        - id
+        - type
+      type: object
+    WsClientFrameType:
+      description: What a client frame asks for.
+      enum:
+        - subscribe
+        - unsubscribe
+      type: string
+    WsResolvedCheckpoint:
+      description: "A resolved checkpoint: every change up to `resolvedTs` was delivered."
+      properties:
+        resolvedTs:
+          $ref: "#/components/schemas/HlcJson"
+          description: The resolved timestamp.
+        resumeToken:
+          description: Resumes after the checkpoint (base64url).
+          type: string
+      required:
+        - resolvedTs
+        - resumeToken
+      type: object
+    WsServerFrame:
+      description: A frame sent by the server (JSON text).
+      properties:
+        id:
+          description: The stream the frame belongs to; absent for a frame that could not be read.
+          type:
+            - string
+            - "null"
+        payload:
+          oneOf:
+            - $ref: "#/components/schemas/WsServerPayload"
+              description: "`event` and `error` frames."
+            - type: "null"
+        topic:
+          description: "The stream's topic."
+          type:
+            - string
+            - "null"
+        type:
+          $ref: "#/components/schemas/WsServerFrameType"
+          description: What the frame carries.
+      required:
+        - type
+      type: object
+    WsServerFrameType:
+      description: What a server frame carries.
+      enum:
+        - subscribed
+        - unsubscribed
+        - event
+        - error
+      type: string
+    WsServerPayload:
+      description: "The payload of an `event` (exactly one of `event`, `resolved`) or `error` frame."
+      properties:
+        error:
+          oneOf:
+            - $ref: "#/components/schemas/ErrorInfo"
+              description: "The error (the REST error body's `error` member)."
+            - type: "null"
+        event:
+          oneOf:
+            - $ref: "#/components/schemas/ChangeEventJson"
+              description: A change.
+            - type: "null"
+        resolved:
+          oneOf:
+            - $ref: "#/components/schemas/WsResolvedCheckpoint"
+              description: A checkpoint (also the idle heartbeat).
+            - type: "null"
+      type: object
+    WsWatchOptions:
+      additionalProperties: false
+      description: "Options of a `changes:` topic (the fields of `rustegon.v1.WatchRequest`)."
+      properties:
+        filter:
+          description: RGQL predicate over the event document.
+          type:
+            - string
+            - "null"
+        fullDocument:
+          description: Include the document after the change.
+          type: boolean
+        fullDocumentBeforeChange:
+          description: Include the document before the change.
+          type: boolean
+        maxEventsPerPoll:
+          description: "Events per poll (default 1000, at most 4096)."
+          format: int32
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        resolvedIntervalMs:
+          description: "Checkpoint interval in milliseconds (default 1000, at most 60000)."
+          format: int32
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        resumeToken:
+          description: "Resume after this token (base64url); absent: from now."
+          type:
+            - string
+            - "null"
       type: object
   securitySchemes:
     apiKey:
@@ -2648,6 +3227,123 @@ paths:
       summary: "Verifies a backup (`BackupService.VerifyBackup`; `backup`). A failed verification is\nRGN-5002."
       tags:
         - backup
+  /api/v1/cluster/members:
+    get:
+      operationId: listClusterMembers
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterMembersResponse"
+          description: The configuration.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "The cluster's Raft configuration as the answering node applied it, with the nodes of its\npeer list (PD-380; rule of `GetSettings`, `cluster_view`). RGN-2009 `single_node` outside\ncluster mode."
+      tags:
+        - admin
+  "/api/v1/cluster/members/{node_id}":
+    delete:
+      operationId: removeClusterMember
+      parameters:
+        - description: Node id.
+          in: path
+          name: node_id
+          required: true
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterMembersResponse"
+          description: The configuration with the node removed.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Removes a node from the cluster's configuration (PD-380; rule of `UpdateSettings`,\n`cluster_manage`). On the leader only (RGN-3001 elsewhere), which does not remove itself\n(RGN-2009 `reason = leader`). Removing a voter while another one is down can leave the\ngroup without a quorum. A removed node id must never be added again (replication.md §9)."
+      tags:
+        - admin
+    put:
+      operationId: setClusterMember
+      parameters:
+        - description: Node id.
+          in: path
+          name: node_id
+          required: true
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetClusterMemberRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterMembersResponse"
+          description: The configuration with the change in force.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Makes a node a voter or a learner of the cluster (PD-380; rule of `UpdateSettings`,\n`cluster_manage`). On the leader only (RGN-3001 elsewhere). A new voter is added as a\nlearner and promoted once it caught up; the call waits for that up to 30 s and answers\nRGN-3002 (retryable: call again) if the change is not in force by then. The node must be in\nthe peer list (`cluster.peers`) of every member."
+      tags:
+        - admin
   "/api/v1/cursors/{cursor_id}":
     delete:
       operationId: killCursor
@@ -3152,7 +3848,51 @@ paths:
         - bearer: []
         - apiKey: []
         - sessionCookie: []
-      summary: "Runs many writes in one call (`DocumentService.BulkWrite`; PD-053 atomicity rules)."
+      summary: "Runs many writes in one call (`DocumentService.BulkWrite`; atomicity modes of transactions.md §6, PD-272)."
+      tags:
+        - documents
+  "/api/v1/databases/{db}/collections/{coll}/deleted-revisions":
+    get:
+      operationId: listDeletedRevisions
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeletedRevisionsResponse"
+          description: The newest revision of each deleted document that has revisions.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "The revision bin of a collection (`DocumentService.ListDeletedRevisions`)."
       tags:
         - documents
   "/api/v1/databases/{db}/collections/{coll}/documents":
@@ -3596,6 +4336,293 @@ paths:
       summary: "Replaces a document (`DocumentService.Replace`), or with `?upsert=true` replaces or inserts\nit (`DocumentService.Upsert`). The body is the new document; its `_id`, when present, must\nequal the path id."
       tags:
         - documents
+  "/api/v1/databases/{db}/collections/{coll}/documents/{id}/counters":
+    get:
+      operationId: getCounters
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - description: "Document id (as in `…/documents/{id}`)."
+          in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - description: Comma-separated counter names; every counter when absent.
+          in: query
+          name: names
+          required: false
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CountersResponse"
+          description: "The counters, in request order (every counter: name order)."
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Reads counters of a document (`DocumentService.Counters` without increments)."
+      tags:
+        - documents
+    post:
+      operationId: updateCounters
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - description: "Document id (as in `…/documents/{id}`)."
+          in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CountersRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CountersResponse"
+          description: "The counters named in `names`, read after the deletes and increments."
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Deletes, increments and reads counters of a document (`DocumentService.Counters`)."
+      tags:
+        - documents
+  "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions":
+    get:
+      operationId: listRevisions
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - description: "Document id (as in `…/documents/{id}`)."
+          in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - description: Maximum revisions returned.
+          in: query
+          name: limit
+          required: false
+          schema:
+            format: int32
+            minimum: 0
+            type: integer
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevisionsResponse"
+          description: The revisions; the current version is not one.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Lists the revisions of a document, newest first (`DocumentService.ListRevisions`)."
+      tags:
+        - documents
+  "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}":
+    get:
+      operationId: getRevision
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - description: "Document id (as in `…/documents/{id}`)."
+          in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - description: "The revision's `_rev`."
+          in: path
+          name: rev
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentResponse"
+          description: The revision.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Reads one revision by the `_rev` it had (`DocumentService.GetRevision`); 404 when none."
+      tags:
+        - documents
+  "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}/revert":
+    post:
+      operationId: revertRevision
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - description: "Document id (as in `…/documents/{id}`)."
+          in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - description: "The `_rev` of the revision written back."
+          in: path
+          name: rev
+          required: true
+          schema:
+            type: string
+        - description: Write concern (default majority).
+          in: query
+          name: writeConcern
+          required: false
+          schema:
+            $ref: "#/components/schemas/WriteConcernName"
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevertResponse"
+          description: The new version.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Writes a revision back as the document's new version (`DocumentService.Revert`)."
+      tags:
+        - documents
   "/api/v1/databases/{db}/collections/{coll}/get-many":
     post:
       operationId: getManyDocuments
@@ -3644,6 +4671,79 @@ paths:
         - apiKey: []
         - sessionCookie: []
       summary: "Reads several documents at one snapshot (`DocumentService.GetMany`)."
+      tags:
+        - documents
+  "/api/v1/databases/{db}/collections/{coll}/import":
+    post:
+      operationId: importDocuments
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - description: "Target mode (default `create`)."
+          in: query
+          name: target
+          required: false
+          schema:
+            description: Target mode of an import.
+            enum:
+              - create
+              - replace_empty
+            type: string
+        - description: "Documents without `_id` get a generated objectId (otherwise RGN-1001)."
+          in: query
+          name: generateIds
+          required: false
+          schema:
+            type: boolean
+        - description: "Skip the collection's validator (needs `restore` on `cluster`)."
+          in: query
+          name: skipValidation
+          required: false
+          schema:
+            type: boolean
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      requestBody:
+        content:
+          application/x-ndjson:
+            schema:
+              type: string
+        description: "For `create`: the collection spec (`ImportSpecJson`) as the first line; then one extended-JSON document per line."
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportResponseJson"
+          description: "What became visible, and when."
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Imports a stream of documents all at once (`ImportService.Import`, FR-BLK-002): nothing is\nvisible until the end, then every document at one commit timestamp; any error leaves\nnothing behind."
       tags:
         - documents
   "/api/v1/databases/{db}/collections/{coll}/indexes":
@@ -4822,6 +5922,113 @@ paths:
       summary: "Deletes a local snapshot (`BackupService.DeleteSnapshot`; `backup`)."
       tags:
         - backup
+  /api/v1/subscriptions:
+    get:
+      operationId: listSubscriptions
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubscriptionsResponse"
+          description: The subscriptions whose scope the caller can see.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Lists the data subscriptions (`ChangeStreamService.ListSubscriptions`)."
+      tags:
+        - changeStreams
+    post:
+      operationId: createSubscription
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSubscriptionRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubscriptionResponse"
+          description: "The subscription, with its starting positions."
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Creates a data subscription (`ChangeStreamService.CreateSubscription`)."
+      tags:
+        - changeStreams
+  "/api/v1/subscriptions/{name}":
+    delete:
+      operationId: deleteSubscription
+      parameters:
+        - description: Subscription name.
+          in: path
+          name: name
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteSubscriptionResponse"
+          description: Deleted; an unknown name is RGN-1030.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Deletes a data subscription (`ChangeStreamService.DeleteSubscription`)."
+      tags:
+        - changeStreams
   /api/v1/transactions:
     post:
       operationId: beginTransaction
@@ -5199,6 +6406,32 @@ paths:
       summary: "Changes a user (`AdminService.UpdateUser`; `user_manage`)."
       tags:
         - admin
+  /api/v1/ws:
+    get:
+      operationId: openWebSocket
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "101":
+          description: Switching protocols; a request that is not a WebSocket upgrade is RGN-1001.
+          headers:
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Opens the WebSocket (HTTP/1.1 upgrade): change streams as JSON text frames,\n`WsClientFrame` from the client and `WsServerFrame` from the server (protocol.md §4.1)."
+      tags:
+        - changeStreams
   /metrics:
     get:
       operationId: getMetrics
@@ -5252,3 +6485,5 @@ tags:
     name: schema
   - description: "Document reads and writes (DocumentService); `If-Match`/`ETag` carry `_rev`."
     name: documents
+  - description: Data subscriptions and the WebSocket of the change streams (ChangeStreamService); batches are consumed with acknowledgements over gRPC.
+    name: changeStreams

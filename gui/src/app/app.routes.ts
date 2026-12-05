@@ -50,6 +50,11 @@ export const routes: Routes = [
           import('./features/indexes/indexes.routes').then((m) => m.INDEXES_ROUTES),
       },
       {
+        path: 'changes',
+        loadChildren: () =>
+          import('./features/changes/changes.routes').then((m) => m.CHANGES_ROUTES),
+      },
+      {
         path: 'security',
         canActivate: [privilegeGuard('user_manage', 'cluster')],
         loadChildren: () =>

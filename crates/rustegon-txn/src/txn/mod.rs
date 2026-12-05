@@ -82,6 +82,12 @@ pub struct Txn {
     heartbeat_persisted: Duration,
     restarts: u32,
     phase: Phase,
+    /// Reads may come from this replica's applied state when it holds no lease
+    /// ([`Txn::allow_local_reads`]).
+    local_reads: bool,
+    /// A read was served without a lease: the transaction saw a possibly stale state and must
+    /// not commit writes (replication.md §4 "Local reads").
+    unfenced: bool,
 }
 
 impl fmt::Debug for Txn {
@@ -125,7 +131,19 @@ impl Txn {
             heartbeat_persisted: started,
             restarts,
             phase: Phase::Active,
+            local_reads: false,
+            unfenced: false,
         }
+    }
+
+    /// Lets this transaction read from the replica's applied state when the replica holds no
+    /// lease, instead of failing with `RGN-3001`: what it reads may then be stale (anything
+    /// acknowledged elsewhere since may be missing), so it is for internal reads that accept
+    /// that, such as checking a session on a follower. A transaction that read this way
+    /// refuses to commit writes (`RGN-3001`): the leaseholder alone decides what a write is
+    /// based on (replication.md §4 "Local reads", PD-362).
+    pub fn allow_local_reads(&mut self) {
+        self.local_reads = true;
     }
 
     /// Transaction id.

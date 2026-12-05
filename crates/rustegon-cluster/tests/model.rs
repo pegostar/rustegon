@@ -59,7 +59,7 @@ proptest! {
         for (i, action) in actions.iter().enumerate() {
             match action {
                 Action::Propose(ops) => {
-                    let state = store.replica.propose(command(ops, i as u64)).unwrap();
+                    let state = store.replica.propose(command(ops, i as u64), None).unwrap();
                     model = model.after(ops);
                     prop_assert_eq!(state.applied_index, model.applied);
                 }

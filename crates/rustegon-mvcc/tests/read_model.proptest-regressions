@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b40bed314e35b6ae335557a4a4d1e370f30b52eeef2c50c4e25cc9ba84e9b9e6 # shrinks to keys = [KeyGen { counter: false, versions: {}, intent: None }, KeyGen { counter: false, versions: {}, intent: None }, KeyGen { counter: false, versions: {}, intent: None }, KeyGen { counter: false, versions: {}, intent: None }, KeyGen { counter: true, versions: {}, intent: Some(IntentGen { txn: 2, epoch: 0, ts_delta: 0, writes: [(1, Merge(1)), (2, Merge(0))] }) }, KeyGen { counter: false, versions: {(6, 0): Value(0)}, intent: None }], flush_after = [false, false, false, false, false, false], compact = false, queries = [(1, 0, Some(ReaderGen { txn: 2, epoch: 0, seq: 2, ignored: None }), Scan(0, 5))]

@@ -180,6 +180,18 @@ fn covered(index: &IndexDescriptor, doc: &Document) -> Result<Option<Document>, 
     Ok(Some(inc))
 }
 
+/// The values a non-wildcard index field on `path` indexes for `doc` (module docs, "Value
+/// extraction": fan-out, one value per array element), without `missing`. A TTL index takes
+/// its expiry from these, so the expiry and the entries the sweeper scans always agree.
+#[must_use]
+pub fn path_values(doc: &Document, path: &FieldPath) -> Vec<Value> {
+    let mut arr = false;
+    extract(doc, path.segments(), &mut arr)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 /// Every key part (without prefix and `_id`) of `doc` in `index`.
 fn key_parts(
     index: &IndexDescriptor,

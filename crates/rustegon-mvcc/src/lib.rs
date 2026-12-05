@@ -14,6 +14,7 @@
 //! (the replica's concurrency manager, M3) — two writers never evaluate against the same key at
 //! once. The crate itself holds no locks except the HLC state and the GC threshold.
 
+pub mod changes;
 pub mod error;
 pub mod gc;
 pub mod hlc;
@@ -23,6 +24,7 @@ pub mod replica;
 pub mod value;
 pub mod write;
 
+pub use changes::{KeyChange, just_below};
 pub use error::{MvccError, Result};
 pub use gc::{
     GcPin, GcThreshold, MvccGcFilter, gc_batch, gc_batch_limited, mvcc_engine_options,
@@ -31,7 +33,7 @@ pub use gc::{
 pub use hlc::{Hlc, HlcBoundStore, Timestamp};
 pub use key::{MvccKey, MvccPrefixExtractor, meta_key, txn_record_key, version_key};
 pub use read::{MvccReader, ReadOptions, TxnContext};
-pub use replica::{RangeAppliedState, Replica, ReplicaCommand, ReplicaError};
+pub use replica::{IngestSst, RangeAppliedState, Replica, ReplicaCommand, ReplicaError, Sideload};
 pub use value::{
     Intent, IntentValue, SeqRange, TxnId, TxnMeta, TxnRecord, TxnStatus, VersionValue,
 };

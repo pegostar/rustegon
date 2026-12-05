@@ -77,6 +77,65 @@ func (ReturnDocument) EnumDescriptor() ([]byte, []int) {
 	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{0}
 }
 
+// Atomicity of a BulkWrite (transactions.md §6, PD-272).
+type BulkAtomicMode int32
+
+const (
+	// Not set: AUTO.
+	BulkAtomicMode_BULK_ATOMIC_MODE_UNSPECIFIED BulkAtomicMode = 0
+	// One transaction: a failed operation is rolled back alone and reported in `errors`, the
+	// others commit together; over the transaction limits the call fails with RGN-2004.
+	BulkAtomicMode_BULK_ATOMIC_MODE_AUTO BulkAtomicMode = 1
+	// All or nothing: one transaction, and any failed operation fails the call (detail `index`).
+	BulkAtomicMode_BULK_ATOMIC_MODE_ATOMIC BulkAtomicMode = 2
+	// Chunks of `chunk_size` operations committed independently; failures reported in `errors`.
+	// A call failing as a whole after a chunk committed is RGN-2006 (detail `chunks_committed`).
+	BulkAtomicMode_BULK_ATOMIC_MODE_NON_ATOMIC BulkAtomicMode = 3
+)
+
+// Enum value maps for BulkAtomicMode.
+var (
+	BulkAtomicMode_name = map[int32]string{
+		0: "BULK_ATOMIC_MODE_UNSPECIFIED",
+		1: "BULK_ATOMIC_MODE_AUTO",
+		2: "BULK_ATOMIC_MODE_ATOMIC",
+		3: "BULK_ATOMIC_MODE_NON_ATOMIC",
+	}
+	BulkAtomicMode_value = map[string]int32{
+		"BULK_ATOMIC_MODE_UNSPECIFIED": 0,
+		"BULK_ATOMIC_MODE_AUTO":        1,
+		"BULK_ATOMIC_MODE_ATOMIC":      2,
+		"BULK_ATOMIC_MODE_NON_ATOMIC":  3,
+	}
+)
+
+func (x BulkAtomicMode) Enum() *BulkAtomicMode {
+	p := new(BulkAtomicMode)
+	*p = x
+	return p
+}
+
+func (x BulkAtomicMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (BulkAtomicMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_rustegon_v1_document_proto_enumTypes[1].Descriptor()
+}
+
+func (BulkAtomicMode) Type() protoreflect.EnumType {
+	return &file_rustegon_v1_document_proto_enumTypes[1]
+}
+
+func (x BulkAtomicMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use BulkAtomicMode.Descriptor instead.
+func (BulkAtomicMode) EnumDescriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{1}
+}
+
 // Options shared by write RPCs.
 type WriteOptions struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1711,7 +1770,11 @@ type BulkWriteRequest struct {
 	// Options.
 	Options *WriteOptions `protobuf:"bytes,6,opt,name=options,proto3" json:"options,omitempty"`
 	// Parameters referenced by update operators.
-	Params        map[string]*Value `protobuf:"bytes,7,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Params map[string]*Value `protobuf:"bytes,7,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Atomicity (transactions.md §6, PD-272). Ignored inside a transaction, which is atomic.
+	Atomic BulkAtomicMode `protobuf:"varint,8,opt,name=atomic,proto3,enum=rustegon.v1.BulkAtomicMode" json:"atomic,omitempty"`
+	// Operations per committed chunk with BULK_ATOMIC_MODE_NON_ATOMIC (0: 1000).
+	ChunkSize     uint32 `protobuf:"varint,9,opt,name=chunk_size,json=chunkSize,proto3" json:"chunk_size,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1793,6 +1856,20 @@ func (x *BulkWriteRequest) GetParams() map[string]*Value {
 		return x.Params
 	}
 	return nil
+}
+
+func (x *BulkWriteRequest) GetAtomic() BulkAtomicMode {
+	if x != nil {
+		return x.Atomic
+	}
+	return BulkAtomicMode_BULK_ATOMIC_MODE_UNSPECIFIED
+}
+
+func (x *BulkWriteRequest) GetChunkSize() uint32 {
+	if x != nil {
+		return x.ChunkSize
+	}
+	return 0
 }
 
 // Failure of one bulk operation.
@@ -1946,6 +2023,776 @@ func (x *BulkWriteResponse) GetErrors() []*BulkWriteError {
 func (x *BulkWriteResponse) GetWarnings() []*Warning {
 	if x != nil {
 		return x.Warnings
+	}
+	return nil
+}
+
+// One counter increment.
+type CounterIncrement struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Counter name (1–1024 bytes).
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Delta (negative decrements).
+	Delta         int64 `protobuf:"varint,2,opt,name=delta,proto3" json:"delta,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CounterIncrement) Reset() {
+	*x = CounterIncrement{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CounterIncrement) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CounterIncrement) ProtoMessage() {}
+
+func (x *CounterIncrement) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CounterIncrement.ProtoReflect.Descriptor instead.
+func (*CounterIncrement) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *CounterIncrement) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CounterIncrement) GetDelta() int64 {
+	if x != nil {
+		return x.Delta
+	}
+	return 0
+}
+
+// Request of DocumentService.Counters: the deletes, then the increments are applied in order,
+// then the counters named in `names` are read in the same transaction. Without increments and
+// deletes, empty `names` reads every counter of the document.
+type CountersRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Collection.
+	Collection string `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id (the document must exist: RGN-1030).
+	Id *Value `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	// Increments.
+	Increments []*CounterIncrement `protobuf:"bytes,4,rep,name=increments,proto3" json:"increments,omitempty"`
+	// Counters to read.
+	Names []string `protobuf:"bytes,5,rep,name=names,proto3" json:"names,omitempty"`
+	// Transaction.
+	TxnId *string `protobuf:"bytes,6,opt,name=txn_id,json=txnId,proto3,oneof" json:"txn_id,omitempty"`
+	// Counters deleted before the increments are applied (PD-320; a later increment restarts at 0).
+	Deletes       []string `protobuf:"bytes,7,rep,name=deletes,proto3" json:"deletes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CountersRequest) Reset() {
+	*x = CountersRequest{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CountersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CountersRequest) ProtoMessage() {}
+
+func (x *CountersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CountersRequest.ProtoReflect.Descriptor instead.
+func (*CountersRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *CountersRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *CountersRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *CountersRequest) GetId() *Value {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *CountersRequest) GetIncrements() []*CounterIncrement {
+	if x != nil {
+		return x.Increments
+	}
+	return nil
+}
+
+func (x *CountersRequest) GetNames() []string {
+	if x != nil {
+		return x.Names
+	}
+	return nil
+}
+
+func (x *CountersRequest) GetTxnId() string {
+	if x != nil && x.TxnId != nil {
+		return *x.TxnId
+	}
+	return ""
+}
+
+func (x *CountersRequest) GetDeletes() []string {
+	if x != nil {
+		return x.Deletes
+	}
+	return nil
+}
+
+// A counter value.
+type CounterValue struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Counter name.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Value; absent for a counter never incremented (or deleted).
+	Value         *int64 `protobuf:"varint,2,opt,name=value,proto3,oneof" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CounterValue) Reset() {
+	*x = CounterValue{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CounterValue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CounterValue) ProtoMessage() {}
+
+func (x *CounterValue) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CounterValue.ProtoReflect.Descriptor instead.
+func (*CounterValue) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *CounterValue) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *CounterValue) GetValue() int64 {
+	if x != nil && x.Value != nil {
+		return *x.Value
+	}
+	return 0
+}
+
+// Response of DocumentService.Counters.
+type CountersResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The counters read, in request order (every counter: name order).
+	Counters      []*CounterValue `protobuf:"bytes,1,rep,name=counters,proto3" json:"counters,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CountersResponse) Reset() {
+	*x = CountersResponse{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CountersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CountersResponse) ProtoMessage() {}
+
+func (x *CountersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CountersResponse.ProtoReflect.Descriptor instead.
+func (*CountersResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *CountersResponse) GetCounters() []*CounterValue {
+	if x != nil {
+		return x.Counters
+	}
+	return nil
+}
+
+// Request of DocumentService.ListRevisions.
+type ListRevisionsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Collection.
+	Collection string `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id (also of a deleted document whose revisions are kept).
+	Id *Value `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	// Maximum revisions returned.
+	Limit *uint32 `protobuf:"varint,4,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
+	// Transaction.
+	TxnId         *string `protobuf:"bytes,5,opt,name=txn_id,json=txnId,proto3,oneof" json:"txn_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRevisionsRequest) Reset() {
+	*x = ListRevisionsRequest{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRevisionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRevisionsRequest) ProtoMessage() {}
+
+func (x *ListRevisionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRevisionsRequest.ProtoReflect.Descriptor instead.
+func (*ListRevisionsRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *ListRevisionsRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *ListRevisionsRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *ListRevisionsRequest) GetId() *Value {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *ListRevisionsRequest) GetLimit() uint32 {
+	if x != nil && x.Limit != nil {
+		return *x.Limit
+	}
+	return 0
+}
+
+func (x *ListRevisionsRequest) GetTxnId() string {
+	if x != nil && x.TxnId != nil {
+		return *x.TxnId
+	}
+	return ""
+}
+
+// Response of DocumentService.ListRevisions.
+type ListRevisionsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Revisions, newest first; the current version is not a revision.
+	Revisions     []*Document `protobuf:"bytes,1,rep,name=revisions,proto3" json:"revisions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRevisionsResponse) Reset() {
+	*x = ListRevisionsResponse{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRevisionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRevisionsResponse) ProtoMessage() {}
+
+func (x *ListRevisionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRevisionsResponse.ProtoReflect.Descriptor instead.
+func (*ListRevisionsResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *ListRevisionsResponse) GetRevisions() []*Document {
+	if x != nil {
+		return x.Revisions
+	}
+	return nil
+}
+
+// Request of DocumentService.GetRevision.
+type GetRevisionRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Collection.
+	Collection string `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id.
+	Id *Value `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	// The `_rev` the revision had (RGN-1001 if it is not a `_rev`).
+	Rev string `protobuf:"bytes,4,opt,name=rev,proto3" json:"rev,omitempty"`
+	// Transaction.
+	TxnId         *string `protobuf:"bytes,5,opt,name=txn_id,json=txnId,proto3,oneof" json:"txn_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRevisionRequest) Reset() {
+	*x = GetRevisionRequest{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRevisionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRevisionRequest) ProtoMessage() {}
+
+func (x *GetRevisionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRevisionRequest.ProtoReflect.Descriptor instead.
+func (*GetRevisionRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *GetRevisionRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *GetRevisionRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *GetRevisionRequest) GetId() *Value {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *GetRevisionRequest) GetRev() string {
+	if x != nil {
+		return x.Rev
+	}
+	return ""
+}
+
+func (x *GetRevisionRequest) GetTxnId() string {
+	if x != nil && x.TxnId != nil {
+		return *x.TxnId
+	}
+	return ""
+}
+
+// Response of DocumentService.GetRevision.
+type GetRevisionResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The revision; absent when there is none (not an error).
+	Revision      *Document `protobuf:"bytes,1,opt,name=revision,proto3,oneof" json:"revision,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRevisionResponse) Reset() {
+	*x = GetRevisionResponse{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRevisionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRevisionResponse) ProtoMessage() {}
+
+func (x *GetRevisionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRevisionResponse.ProtoReflect.Descriptor instead.
+func (*GetRevisionResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *GetRevisionResponse) GetRevision() *Document {
+	if x != nil {
+		return x.Revision
+	}
+	return nil
+}
+
+// Request of DocumentService.Revert.
+type RevertRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Collection.
+	Collection string `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Document id.
+	Id *Value `protobuf:"bytes,3,opt,name=id,proto3" json:"id,omitempty"`
+	// The `_rev` of the revision written back (RGN-1030 when there is none).
+	Rev string `protobuf:"bytes,4,opt,name=rev,proto3" json:"rev,omitempty"`
+	// Transaction.
+	TxnId *string `protobuf:"bytes,5,opt,name=txn_id,json=txnId,proto3,oneof" json:"txn_id,omitempty"`
+	// Write concern outside transactions.
+	Options       *WriteOptions `protobuf:"bytes,6,opt,name=options,proto3" json:"options,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RevertRequest) Reset() {
+	*x = RevertRequest{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RevertRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevertRequest) ProtoMessage() {}
+
+func (x *RevertRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevertRequest.ProtoReflect.Descriptor instead.
+func (*RevertRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *RevertRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *RevertRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *RevertRequest) GetId() *Value {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *RevertRequest) GetRev() string {
+	if x != nil {
+		return x.Rev
+	}
+	return ""
+}
+
+func (x *RevertRequest) GetTxnId() string {
+	if x != nil && x.TxnId != nil {
+		return *x.TxnId
+	}
+	return ""
+}
+
+func (x *RevertRequest) GetOptions() *WriteOptions {
+	if x != nil {
+		return x.Options
+	}
+	return nil
+}
+
+// Response of DocumentService.Revert.
+type RevertResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The new version (a new `_rev`).
+	Document *Document `protobuf:"bytes,1,opt,name=document,proto3" json:"document,omitempty"`
+	// The document was deleted and has been inserted again.
+	Inserted      bool `protobuf:"varint,2,opt,name=inserted,proto3" json:"inserted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RevertResponse) Reset() {
+	*x = RevertResponse{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RevertResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevertResponse) ProtoMessage() {}
+
+func (x *RevertResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevertResponse.ProtoReflect.Descriptor instead.
+func (*RevertResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *RevertResponse) GetDocument() *Document {
+	if x != nil {
+		return x.Document
+	}
+	return nil
+}
+
+func (x *RevertResponse) GetInserted() bool {
+	if x != nil {
+		return x.Inserted
+	}
+	return false
+}
+
+// Request of DocumentService.ListDeletedRevisions.
+type ListDeletedRevisionsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Collection.
+	Collection string `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	// Transaction.
+	TxnId         *string `protobuf:"bytes,3,opt,name=txn_id,json=txnId,proto3,oneof" json:"txn_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDeletedRevisionsRequest) Reset() {
+	*x = ListDeletedRevisionsRequest{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDeletedRevisionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDeletedRevisionsRequest) ProtoMessage() {}
+
+func (x *ListDeletedRevisionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDeletedRevisionsRequest.ProtoReflect.Descriptor instead.
+func (*ListDeletedRevisionsRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *ListDeletedRevisionsRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *ListDeletedRevisionsRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+func (x *ListDeletedRevisionsRequest) GetTxnId() string {
+	if x != nil && x.TxnId != nil {
+		return *x.TxnId
+	}
+	return ""
+}
+
+// Response of DocumentService.ListDeletedRevisions.
+type ListDeletedRevisionsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The newest revision of each deleted document, in `_id` order.
+	Documents     []*Document `protobuf:"bytes,1,rep,name=documents,proto3" json:"documents,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDeletedRevisionsResponse) Reset() {
+	*x = ListDeletedRevisionsResponse{}
+	mi := &file_rustegon_v1_document_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDeletedRevisionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDeletedRevisionsResponse) ProtoMessage() {}
+
+func (x *ListDeletedRevisionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_document_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDeletedRevisionsResponse.ProtoReflect.Descriptor instead.
+func (*ListDeletedRevisionsResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_document_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *ListDeletedRevisionsResponse) GetDocuments() []*Document {
+	if x != nil {
+		return x.Documents
 	}
 	return nil
 }
@@ -2106,7 +2953,7 @@ const file_rustegon_v1_document_proto_rawDesc = "" +
 	"BulkDelete\x12\"\n" +
 	"\x02id\x18\x01 \x01(\v2\x12.rustegon.v1.ValueR\x02id\x12\x1a\n" +
 	"\x06if_rev\x18\x02 \x01(\tH\x00R\x05ifRev\x88\x01\x01B\t\n" +
-	"\a_if_rev\"\x92\x03\n" +
+	"\a_if_rev\"\xe6\x03\n" +
 	"\x10BulkWriteRequest\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x1e\n" +
 	"\n" +
@@ -2118,7 +2965,10 @@ const file_rustegon_v1_document_proto_rawDesc = "" +
 	"\aordered\x18\x04 \x01(\bR\aordered\x12\x1a\n" +
 	"\x06txn_id\x18\x05 \x01(\tH\x00R\x05txnId\x88\x01\x01\x123\n" +
 	"\aoptions\x18\x06 \x01(\v2\x19.rustegon.v1.WriteOptionsR\aoptions\x12A\n" +
-	"\x06params\x18\a \x03(\v2).rustegon.v1.BulkWriteRequest.ParamsEntryR\x06params\x1aM\n" +
+	"\x06params\x18\a \x03(\v2).rustegon.v1.BulkWriteRequest.ParamsEntryR\x06params\x123\n" +
+	"\x06atomic\x18\b \x01(\x0e2\x1b.rustegon.v1.BulkAtomicModeR\x06atomic\x12\x1d\n" +
+	"\n" +
+	"chunk_size\x18\t \x01(\rR\tchunkSize\x1aM\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12(\n" +
 	"\x05value\x18\x02 \x01(\v2\x12.rustegon.v1.ValueR\x05value:\x028\x01B\t\n" +
@@ -2133,11 +2983,84 @@ const file_rustegon_v1_document_proto_rawDesc = "" +
 	"\bmodified\x18\x03 \x01(\x04R\bmodified\x12\x18\n" +
 	"\adeleted\x18\x04 \x01(\x04R\adeleted\x123\n" +
 	"\x06errors\x18\x05 \x03(\v2\x1b.rustegon.v1.BulkWriteErrorR\x06errors\x120\n" +
-	"\bwarnings\x18\x06 \x03(\v2\x14.rustegon.v1.WarningR\bwarnings*h\n" +
+	"\bwarnings\x18\x06 \x03(\v2\x14.rustegon.v1.WarningR\bwarnings\"<\n" +
+	"\x10CounterIncrement\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
+	"\x05delta\x18\x02 \x01(\x03R\x05delta\"\x87\x02\n" +
+	"\x0fCountersRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\tR\n" +
+	"collection\x12\"\n" +
+	"\x02id\x18\x03 \x01(\v2\x12.rustegon.v1.ValueR\x02id\x12=\n" +
+	"\n" +
+	"increments\x18\x04 \x03(\v2\x1d.rustegon.v1.CounterIncrementR\n" +
+	"increments\x12\x14\n" +
+	"\x05names\x18\x05 \x03(\tR\x05names\x12\x1a\n" +
+	"\x06txn_id\x18\x06 \x01(\tH\x00R\x05txnId\x88\x01\x01\x12\x18\n" +
+	"\adeletes\x18\a \x03(\tR\adeletesB\t\n" +
+	"\a_txn_id\"G\n" +
+	"\fCounterValue\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
+	"\x05value\x18\x02 \x01(\x03H\x00R\x05value\x88\x01\x01B\b\n" +
+	"\x06_value\"I\n" +
+	"\x10CountersResponse\x125\n" +
+	"\bcounters\x18\x01 \x03(\v2\x19.rustegon.v1.CounterValueR\bcounters\"\xc2\x01\n" +
+	"\x14ListRevisionsRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\tR\n" +
+	"collection\x12\"\n" +
+	"\x02id\x18\x03 \x01(\v2\x12.rustegon.v1.ValueR\x02id\x12\x19\n" +
+	"\x05limit\x18\x04 \x01(\rH\x00R\x05limit\x88\x01\x01\x12\x1a\n" +
+	"\x06txn_id\x18\x05 \x01(\tH\x01R\x05txnId\x88\x01\x01B\b\n" +
+	"\x06_limitB\t\n" +
+	"\a_txn_id\"L\n" +
+	"\x15ListRevisionsResponse\x123\n" +
+	"\trevisions\x18\x01 \x03(\v2\x15.rustegon.v1.DocumentR\trevisions\"\xad\x01\n" +
+	"\x12GetRevisionRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\tR\n" +
+	"collection\x12\"\n" +
+	"\x02id\x18\x03 \x01(\v2\x12.rustegon.v1.ValueR\x02id\x12\x10\n" +
+	"\x03rev\x18\x04 \x01(\tR\x03rev\x12\x1a\n" +
+	"\x06txn_id\x18\x05 \x01(\tH\x00R\x05txnId\x88\x01\x01B\t\n" +
+	"\a_txn_id\"Z\n" +
+	"\x13GetRevisionResponse\x126\n" +
+	"\brevision\x18\x01 \x01(\v2\x15.rustegon.v1.DocumentH\x00R\brevision\x88\x01\x01B\v\n" +
+	"\t_revision\"\xdd\x01\n" +
+	"\rRevertRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\tR\n" +
+	"collection\x12\"\n" +
+	"\x02id\x18\x03 \x01(\v2\x12.rustegon.v1.ValueR\x02id\x12\x10\n" +
+	"\x03rev\x18\x04 \x01(\tR\x03rev\x12\x1a\n" +
+	"\x06txn_id\x18\x05 \x01(\tH\x00R\x05txnId\x88\x01\x01\x123\n" +
+	"\aoptions\x18\x06 \x01(\v2\x19.rustegon.v1.WriteOptionsR\aoptionsB\t\n" +
+	"\a_txn_id\"_\n" +
+	"\x0eRevertResponse\x121\n" +
+	"\bdocument\x18\x01 \x01(\v2\x15.rustegon.v1.DocumentR\bdocument\x12\x1a\n" +
+	"\binserted\x18\x02 \x01(\bR\binserted\"\x80\x01\n" +
+	"\x1bListDeletedRevisionsRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\tR\n" +
+	"collection\x12\x1a\n" +
+	"\x06txn_id\x18\x03 \x01(\tH\x00R\x05txnId\x88\x01\x01B\t\n" +
+	"\a_txn_id\"S\n" +
+	"\x1cListDeletedRevisionsResponse\x123\n" +
+	"\tdocuments\x18\x01 \x03(\v2\x15.rustegon.v1.DocumentR\tdocuments*h\n" +
 	"\x0eReturnDocument\x12\x1f\n" +
 	"\x1bRETURN_DOCUMENT_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16RETURN_DOCUMENT_BEFORE\x10\x01\x12\x19\n" +
-	"\x15RETURN_DOCUMENT_AFTER\x10\x022\xaf\x04\n" +
+	"\x15RETURN_DOCUMENT_AFTER\x10\x02*\x8b\x01\n" +
+	"\x0eBulkAtomicMode\x12 \n" +
+	"\x1cBULK_ATOMIC_MODE_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15BULK_ATOMIC_MODE_AUTO\x10\x01\x12\x1b\n" +
+	"\x17BULK_ATOMIC_MODE_ATOMIC\x10\x02\x12\x1f\n" +
+	"\x1bBULK_ATOMIC_MODE_NON_ATOMIC\x10\x032\xd2\a\n" +
 	"\x0fDocumentService\x128\n" +
 	"\x03Get\x12\x17.rustegon.v1.GetRequest\x1a\x18.rustegon.v1.GetResponse\x12D\n" +
 	"\aGetMany\x12\x1b.rustegon.v1.GetManyRequest\x1a\x1c.rustegon.v1.GetManyResponse\x12A\n" +
@@ -2146,7 +3069,12 @@ const file_rustegon_v1_document_proto_rawDesc = "" +
 	"\x06Update\x12\x1a.rustegon.v1.UpdateRequest\x1a\x1b.rustegon.v1.UpdateResponse\x12A\n" +
 	"\x06Upsert\x12\x1a.rustegon.v1.UpsertRequest\x1a\x1b.rustegon.v1.UpsertResponse\x12A\n" +
 	"\x06Delete\x12\x1a.rustegon.v1.DeleteRequest\x1a\x1b.rustegon.v1.DeleteResponse\x12J\n" +
-	"\tBulkWrite\x12\x1d.rustegon.v1.BulkWriteRequest\x1a\x1e.rustegon.v1.BulkWriteResponseB\xb9\x01\n" +
+	"\tBulkWrite\x12\x1d.rustegon.v1.BulkWriteRequest\x1a\x1e.rustegon.v1.BulkWriteResponse\x12G\n" +
+	"\bCounters\x12\x1c.rustegon.v1.CountersRequest\x1a\x1d.rustegon.v1.CountersResponse\x12V\n" +
+	"\rListRevisions\x12!.rustegon.v1.ListRevisionsRequest\x1a\".rustegon.v1.ListRevisionsResponse\x12P\n" +
+	"\vGetRevision\x12\x1f.rustegon.v1.GetRevisionRequest\x1a .rustegon.v1.GetRevisionResponse\x12A\n" +
+	"\x06Revert\x12\x1a.rustegon.v1.RevertRequest\x1a\x1b.rustegon.v1.RevertResponse\x12k\n" +
+	"\x14ListDeletedRevisions\x12(.rustegon.v1.ListDeletedRevisionsRequest\x1a).rustegon.v1.ListDeletedRevisionsResponseB\xb9\x01\n" +
 	"\x0fcom.rustegon.v1B\rDocumentProtoP\x01ZJgithub.com/pegostar/rustegon/drivers/go/internal/pb/rustegon/v1;rustegonv1\xa2\x02\x03RXX\xaa\x02\vRustegon.V1\xca\x02\vRustegon\\V1\xe2\x02\x17Rustegon\\V1\\GPBMetadata\xea\x02\fRustegon::V1b\x06proto3"
 
 var (
@@ -2161,123 +3089,158 @@ func file_rustegon_v1_document_proto_rawDescGZIP() []byte {
 	return file_rustegon_v1_document_proto_rawDescData
 }
 
-var file_rustegon_v1_document_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_rustegon_v1_document_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_rustegon_v1_document_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_rustegon_v1_document_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
 var file_rustegon_v1_document_proto_goTypes = []any{
-	(ReturnDocument)(0),       // 0: rustegon.v1.ReturnDocument
-	(*WriteOptions)(nil),      // 1: rustegon.v1.WriteOptions
-	(*WriteResult)(nil),       // 2: rustegon.v1.WriteResult
-	(*GetRequest)(nil),        // 3: rustegon.v1.GetRequest
-	(*GetResponse)(nil),       // 4: rustegon.v1.GetResponse
-	(*GetManyRequest)(nil),    // 5: rustegon.v1.GetManyRequest
-	(*GetManyResponse)(nil),   // 6: rustegon.v1.GetManyResponse
-	(*InsertRequest)(nil),     // 7: rustegon.v1.InsertRequest
-	(*InsertResponse)(nil),    // 8: rustegon.v1.InsertResponse
-	(*ReplaceRequest)(nil),    // 9: rustegon.v1.ReplaceRequest
-	(*ReplaceResponse)(nil),   // 10: rustegon.v1.ReplaceResponse
-	(*UpdateRequest)(nil),     // 11: rustegon.v1.UpdateRequest
-	(*UpdateResponse)(nil),    // 12: rustegon.v1.UpdateResponse
-	(*UpsertRequest)(nil),     // 13: rustegon.v1.UpsertRequest
-	(*UpsertResponse)(nil),    // 14: rustegon.v1.UpsertResponse
-	(*DeleteRequest)(nil),     // 15: rustegon.v1.DeleteRequest
-	(*DeleteResponse)(nil),    // 16: rustegon.v1.DeleteResponse
-	(*BulkOperation)(nil),     // 17: rustegon.v1.BulkOperation
-	(*BulkInsert)(nil),        // 18: rustegon.v1.BulkInsert
-	(*BulkReplace)(nil),       // 19: rustegon.v1.BulkReplace
-	(*BulkUpdate)(nil),        // 20: rustegon.v1.BulkUpdate
-	(*BulkUpsert)(nil),        // 21: rustegon.v1.BulkUpsert
-	(*BulkDelete)(nil),        // 22: rustegon.v1.BulkDelete
-	(*BulkWriteRequest)(nil),  // 23: rustegon.v1.BulkWriteRequest
-	(*BulkWriteError)(nil),    // 24: rustegon.v1.BulkWriteError
-	(*BulkWriteResponse)(nil), // 25: rustegon.v1.BulkWriteResponse
-	nil,                       // 26: rustegon.v1.UpdateRequest.ParamsEntry
-	nil,                       // 27: rustegon.v1.BulkWriteRequest.ParamsEntry
-	(WriteConcern)(0),         // 28: rustegon.v1.WriteConcern
-	(*Value)(nil),             // 29: rustegon.v1.Value
-	(*ReadConsistency)(nil),   // 30: rustegon.v1.ReadConsistency
-	(*Document)(nil),          // 31: rustegon.v1.Document
-	(*Warning)(nil),           // 32: rustegon.v1.Warning
-	(*AstUpdateOp)(nil),       // 33: rustegon.v1.AstUpdateOp
-	(*ErrorDetail)(nil),       // 34: rustegon.v1.ErrorDetail
+	(ReturnDocument)(0),                  // 0: rustegon.v1.ReturnDocument
+	(BulkAtomicMode)(0),                  // 1: rustegon.v1.BulkAtomicMode
+	(*WriteOptions)(nil),                 // 2: rustegon.v1.WriteOptions
+	(*WriteResult)(nil),                  // 3: rustegon.v1.WriteResult
+	(*GetRequest)(nil),                   // 4: rustegon.v1.GetRequest
+	(*GetResponse)(nil),                  // 5: rustegon.v1.GetResponse
+	(*GetManyRequest)(nil),               // 6: rustegon.v1.GetManyRequest
+	(*GetManyResponse)(nil),              // 7: rustegon.v1.GetManyResponse
+	(*InsertRequest)(nil),                // 8: rustegon.v1.InsertRequest
+	(*InsertResponse)(nil),               // 9: rustegon.v1.InsertResponse
+	(*ReplaceRequest)(nil),               // 10: rustegon.v1.ReplaceRequest
+	(*ReplaceResponse)(nil),              // 11: rustegon.v1.ReplaceResponse
+	(*UpdateRequest)(nil),                // 12: rustegon.v1.UpdateRequest
+	(*UpdateResponse)(nil),               // 13: rustegon.v1.UpdateResponse
+	(*UpsertRequest)(nil),                // 14: rustegon.v1.UpsertRequest
+	(*UpsertResponse)(nil),               // 15: rustegon.v1.UpsertResponse
+	(*DeleteRequest)(nil),                // 16: rustegon.v1.DeleteRequest
+	(*DeleteResponse)(nil),               // 17: rustegon.v1.DeleteResponse
+	(*BulkOperation)(nil),                // 18: rustegon.v1.BulkOperation
+	(*BulkInsert)(nil),                   // 19: rustegon.v1.BulkInsert
+	(*BulkReplace)(nil),                  // 20: rustegon.v1.BulkReplace
+	(*BulkUpdate)(nil),                   // 21: rustegon.v1.BulkUpdate
+	(*BulkUpsert)(nil),                   // 22: rustegon.v1.BulkUpsert
+	(*BulkDelete)(nil),                   // 23: rustegon.v1.BulkDelete
+	(*BulkWriteRequest)(nil),             // 24: rustegon.v1.BulkWriteRequest
+	(*BulkWriteError)(nil),               // 25: rustegon.v1.BulkWriteError
+	(*BulkWriteResponse)(nil),            // 26: rustegon.v1.BulkWriteResponse
+	(*CounterIncrement)(nil),             // 27: rustegon.v1.CounterIncrement
+	(*CountersRequest)(nil),              // 28: rustegon.v1.CountersRequest
+	(*CounterValue)(nil),                 // 29: rustegon.v1.CounterValue
+	(*CountersResponse)(nil),             // 30: rustegon.v1.CountersResponse
+	(*ListRevisionsRequest)(nil),         // 31: rustegon.v1.ListRevisionsRequest
+	(*ListRevisionsResponse)(nil),        // 32: rustegon.v1.ListRevisionsResponse
+	(*GetRevisionRequest)(nil),           // 33: rustegon.v1.GetRevisionRequest
+	(*GetRevisionResponse)(nil),          // 34: rustegon.v1.GetRevisionResponse
+	(*RevertRequest)(nil),                // 35: rustegon.v1.RevertRequest
+	(*RevertResponse)(nil),               // 36: rustegon.v1.RevertResponse
+	(*ListDeletedRevisionsRequest)(nil),  // 37: rustegon.v1.ListDeletedRevisionsRequest
+	(*ListDeletedRevisionsResponse)(nil), // 38: rustegon.v1.ListDeletedRevisionsResponse
+	nil,                                  // 39: rustegon.v1.UpdateRequest.ParamsEntry
+	nil,                                  // 40: rustegon.v1.BulkWriteRequest.ParamsEntry
+	(WriteConcern)(0),                    // 41: rustegon.v1.WriteConcern
+	(*Value)(nil),                        // 42: rustegon.v1.Value
+	(*ReadConsistency)(nil),              // 43: rustegon.v1.ReadConsistency
+	(*Document)(nil),                     // 44: rustegon.v1.Document
+	(*Warning)(nil),                      // 45: rustegon.v1.Warning
+	(*AstUpdateOp)(nil),                  // 46: rustegon.v1.AstUpdateOp
+	(*ErrorDetail)(nil),                  // 47: rustegon.v1.ErrorDetail
 }
 var file_rustegon_v1_document_proto_depIdxs = []int32{
-	28, // 0: rustegon.v1.WriteOptions.write_concern:type_name -> rustegon.v1.WriteConcern
-	29, // 1: rustegon.v1.WriteResult.id:type_name -> rustegon.v1.Value
-	29, // 2: rustegon.v1.GetRequest.id:type_name -> rustegon.v1.Value
-	30, // 3: rustegon.v1.GetRequest.consistency:type_name -> rustegon.v1.ReadConsistency
-	31, // 4: rustegon.v1.GetResponse.document:type_name -> rustegon.v1.Document
-	29, // 5: rustegon.v1.GetManyRequest.ids:type_name -> rustegon.v1.Value
-	30, // 6: rustegon.v1.GetManyRequest.consistency:type_name -> rustegon.v1.ReadConsistency
-	31, // 7: rustegon.v1.GetManyResponse.documents:type_name -> rustegon.v1.Document
-	31, // 8: rustegon.v1.InsertRequest.documents:type_name -> rustegon.v1.Document
-	1,  // 9: rustegon.v1.InsertRequest.options:type_name -> rustegon.v1.WriteOptions
-	2,  // 10: rustegon.v1.InsertResponse.results:type_name -> rustegon.v1.WriteResult
-	32, // 11: rustegon.v1.InsertResponse.warnings:type_name -> rustegon.v1.Warning
-	29, // 12: rustegon.v1.ReplaceRequest.id:type_name -> rustegon.v1.Value
-	31, // 13: rustegon.v1.ReplaceRequest.document:type_name -> rustegon.v1.Document
-	1,  // 14: rustegon.v1.ReplaceRequest.options:type_name -> rustegon.v1.WriteOptions
+	41, // 0: rustegon.v1.WriteOptions.write_concern:type_name -> rustegon.v1.WriteConcern
+	42, // 1: rustegon.v1.WriteResult.id:type_name -> rustegon.v1.Value
+	42, // 2: rustegon.v1.GetRequest.id:type_name -> rustegon.v1.Value
+	43, // 3: rustegon.v1.GetRequest.consistency:type_name -> rustegon.v1.ReadConsistency
+	44, // 4: rustegon.v1.GetResponse.document:type_name -> rustegon.v1.Document
+	42, // 5: rustegon.v1.GetManyRequest.ids:type_name -> rustegon.v1.Value
+	43, // 6: rustegon.v1.GetManyRequest.consistency:type_name -> rustegon.v1.ReadConsistency
+	44, // 7: rustegon.v1.GetManyResponse.documents:type_name -> rustegon.v1.Document
+	44, // 8: rustegon.v1.InsertRequest.documents:type_name -> rustegon.v1.Document
+	2,  // 9: rustegon.v1.InsertRequest.options:type_name -> rustegon.v1.WriteOptions
+	3,  // 10: rustegon.v1.InsertResponse.results:type_name -> rustegon.v1.WriteResult
+	45, // 11: rustegon.v1.InsertResponse.warnings:type_name -> rustegon.v1.Warning
+	42, // 12: rustegon.v1.ReplaceRequest.id:type_name -> rustegon.v1.Value
+	44, // 13: rustegon.v1.ReplaceRequest.document:type_name -> rustegon.v1.Document
+	2,  // 14: rustegon.v1.ReplaceRequest.options:type_name -> rustegon.v1.WriteOptions
 	0,  // 15: rustegon.v1.ReplaceRequest.return_document:type_name -> rustegon.v1.ReturnDocument
-	2,  // 16: rustegon.v1.ReplaceResponse.result:type_name -> rustegon.v1.WriteResult
-	31, // 17: rustegon.v1.ReplaceResponse.document:type_name -> rustegon.v1.Document
-	32, // 18: rustegon.v1.ReplaceResponse.warnings:type_name -> rustegon.v1.Warning
-	29, // 19: rustegon.v1.UpdateRequest.id:type_name -> rustegon.v1.Value
-	33, // 20: rustegon.v1.UpdateRequest.operations:type_name -> rustegon.v1.AstUpdateOp
-	1,  // 21: rustegon.v1.UpdateRequest.options:type_name -> rustegon.v1.WriteOptions
+	3,  // 16: rustegon.v1.ReplaceResponse.result:type_name -> rustegon.v1.WriteResult
+	44, // 17: rustegon.v1.ReplaceResponse.document:type_name -> rustegon.v1.Document
+	45, // 18: rustegon.v1.ReplaceResponse.warnings:type_name -> rustegon.v1.Warning
+	42, // 19: rustegon.v1.UpdateRequest.id:type_name -> rustegon.v1.Value
+	46, // 20: rustegon.v1.UpdateRequest.operations:type_name -> rustegon.v1.AstUpdateOp
+	2,  // 21: rustegon.v1.UpdateRequest.options:type_name -> rustegon.v1.WriteOptions
 	0,  // 22: rustegon.v1.UpdateRequest.return_document:type_name -> rustegon.v1.ReturnDocument
-	26, // 23: rustegon.v1.UpdateRequest.params:type_name -> rustegon.v1.UpdateRequest.ParamsEntry
-	2,  // 24: rustegon.v1.UpdateResponse.result:type_name -> rustegon.v1.WriteResult
-	31, // 25: rustegon.v1.UpdateResponse.document:type_name -> rustegon.v1.Document
-	32, // 26: rustegon.v1.UpdateResponse.warnings:type_name -> rustegon.v1.Warning
-	31, // 27: rustegon.v1.UpsertRequest.document:type_name -> rustegon.v1.Document
-	1,  // 28: rustegon.v1.UpsertRequest.options:type_name -> rustegon.v1.WriteOptions
+	39, // 23: rustegon.v1.UpdateRequest.params:type_name -> rustegon.v1.UpdateRequest.ParamsEntry
+	3,  // 24: rustegon.v1.UpdateResponse.result:type_name -> rustegon.v1.WriteResult
+	44, // 25: rustegon.v1.UpdateResponse.document:type_name -> rustegon.v1.Document
+	45, // 26: rustegon.v1.UpdateResponse.warnings:type_name -> rustegon.v1.Warning
+	44, // 27: rustegon.v1.UpsertRequest.document:type_name -> rustegon.v1.Document
+	2,  // 28: rustegon.v1.UpsertRequest.options:type_name -> rustegon.v1.WriteOptions
 	0,  // 29: rustegon.v1.UpsertRequest.return_document:type_name -> rustegon.v1.ReturnDocument
-	2,  // 30: rustegon.v1.UpsertResponse.result:type_name -> rustegon.v1.WriteResult
-	31, // 31: rustegon.v1.UpsertResponse.document:type_name -> rustegon.v1.Document
-	32, // 32: rustegon.v1.UpsertResponse.warnings:type_name -> rustegon.v1.Warning
-	29, // 33: rustegon.v1.DeleteRequest.id:type_name -> rustegon.v1.Value
-	1,  // 34: rustegon.v1.DeleteRequest.options:type_name -> rustegon.v1.WriteOptions
-	31, // 35: rustegon.v1.DeleteResponse.document:type_name -> rustegon.v1.Document
-	18, // 36: rustegon.v1.BulkOperation.insert:type_name -> rustegon.v1.BulkInsert
-	19, // 37: rustegon.v1.BulkOperation.replace:type_name -> rustegon.v1.BulkReplace
-	20, // 38: rustegon.v1.BulkOperation.update:type_name -> rustegon.v1.BulkUpdate
-	21, // 39: rustegon.v1.BulkOperation.upsert:type_name -> rustegon.v1.BulkUpsert
-	22, // 40: rustegon.v1.BulkOperation.delete:type_name -> rustegon.v1.BulkDelete
-	31, // 41: rustegon.v1.BulkInsert.document:type_name -> rustegon.v1.Document
-	29, // 42: rustegon.v1.BulkReplace.id:type_name -> rustegon.v1.Value
-	31, // 43: rustegon.v1.BulkReplace.document:type_name -> rustegon.v1.Document
-	29, // 44: rustegon.v1.BulkUpdate.id:type_name -> rustegon.v1.Value
-	33, // 45: rustegon.v1.BulkUpdate.operations:type_name -> rustegon.v1.AstUpdateOp
-	31, // 46: rustegon.v1.BulkUpsert.document:type_name -> rustegon.v1.Document
-	29, // 47: rustegon.v1.BulkDelete.id:type_name -> rustegon.v1.Value
-	17, // 48: rustegon.v1.BulkWriteRequest.operations:type_name -> rustegon.v1.BulkOperation
-	1,  // 49: rustegon.v1.BulkWriteRequest.options:type_name -> rustegon.v1.WriteOptions
-	27, // 50: rustegon.v1.BulkWriteRequest.params:type_name -> rustegon.v1.BulkWriteRequest.ParamsEntry
-	34, // 51: rustegon.v1.BulkWriteError.error:type_name -> rustegon.v1.ErrorDetail
-	24, // 52: rustegon.v1.BulkWriteResponse.errors:type_name -> rustegon.v1.BulkWriteError
-	32, // 53: rustegon.v1.BulkWriteResponse.warnings:type_name -> rustegon.v1.Warning
-	29, // 54: rustegon.v1.UpdateRequest.ParamsEntry.value:type_name -> rustegon.v1.Value
-	29, // 55: rustegon.v1.BulkWriteRequest.ParamsEntry.value:type_name -> rustegon.v1.Value
-	3,  // 56: rustegon.v1.DocumentService.Get:input_type -> rustegon.v1.GetRequest
-	5,  // 57: rustegon.v1.DocumentService.GetMany:input_type -> rustegon.v1.GetManyRequest
-	7,  // 58: rustegon.v1.DocumentService.Insert:input_type -> rustegon.v1.InsertRequest
-	9,  // 59: rustegon.v1.DocumentService.Replace:input_type -> rustegon.v1.ReplaceRequest
-	11, // 60: rustegon.v1.DocumentService.Update:input_type -> rustegon.v1.UpdateRequest
-	13, // 61: rustegon.v1.DocumentService.Upsert:input_type -> rustegon.v1.UpsertRequest
-	15, // 62: rustegon.v1.DocumentService.Delete:input_type -> rustegon.v1.DeleteRequest
-	23, // 63: rustegon.v1.DocumentService.BulkWrite:input_type -> rustegon.v1.BulkWriteRequest
-	4,  // 64: rustegon.v1.DocumentService.Get:output_type -> rustegon.v1.GetResponse
-	6,  // 65: rustegon.v1.DocumentService.GetMany:output_type -> rustegon.v1.GetManyResponse
-	8,  // 66: rustegon.v1.DocumentService.Insert:output_type -> rustegon.v1.InsertResponse
-	10, // 67: rustegon.v1.DocumentService.Replace:output_type -> rustegon.v1.ReplaceResponse
-	12, // 68: rustegon.v1.DocumentService.Update:output_type -> rustegon.v1.UpdateResponse
-	14, // 69: rustegon.v1.DocumentService.Upsert:output_type -> rustegon.v1.UpsertResponse
-	16, // 70: rustegon.v1.DocumentService.Delete:output_type -> rustegon.v1.DeleteResponse
-	25, // 71: rustegon.v1.DocumentService.BulkWrite:output_type -> rustegon.v1.BulkWriteResponse
-	64, // [64:72] is the sub-list for method output_type
-	56, // [56:64] is the sub-list for method input_type
-	56, // [56:56] is the sub-list for extension type_name
-	56, // [56:56] is the sub-list for extension extendee
-	0,  // [0:56] is the sub-list for field type_name
+	3,  // 30: rustegon.v1.UpsertResponse.result:type_name -> rustegon.v1.WriteResult
+	44, // 31: rustegon.v1.UpsertResponse.document:type_name -> rustegon.v1.Document
+	45, // 32: rustegon.v1.UpsertResponse.warnings:type_name -> rustegon.v1.Warning
+	42, // 33: rustegon.v1.DeleteRequest.id:type_name -> rustegon.v1.Value
+	2,  // 34: rustegon.v1.DeleteRequest.options:type_name -> rustegon.v1.WriteOptions
+	44, // 35: rustegon.v1.DeleteResponse.document:type_name -> rustegon.v1.Document
+	19, // 36: rustegon.v1.BulkOperation.insert:type_name -> rustegon.v1.BulkInsert
+	20, // 37: rustegon.v1.BulkOperation.replace:type_name -> rustegon.v1.BulkReplace
+	21, // 38: rustegon.v1.BulkOperation.update:type_name -> rustegon.v1.BulkUpdate
+	22, // 39: rustegon.v1.BulkOperation.upsert:type_name -> rustegon.v1.BulkUpsert
+	23, // 40: rustegon.v1.BulkOperation.delete:type_name -> rustegon.v1.BulkDelete
+	44, // 41: rustegon.v1.BulkInsert.document:type_name -> rustegon.v1.Document
+	42, // 42: rustegon.v1.BulkReplace.id:type_name -> rustegon.v1.Value
+	44, // 43: rustegon.v1.BulkReplace.document:type_name -> rustegon.v1.Document
+	42, // 44: rustegon.v1.BulkUpdate.id:type_name -> rustegon.v1.Value
+	46, // 45: rustegon.v1.BulkUpdate.operations:type_name -> rustegon.v1.AstUpdateOp
+	44, // 46: rustegon.v1.BulkUpsert.document:type_name -> rustegon.v1.Document
+	42, // 47: rustegon.v1.BulkDelete.id:type_name -> rustegon.v1.Value
+	18, // 48: rustegon.v1.BulkWriteRequest.operations:type_name -> rustegon.v1.BulkOperation
+	2,  // 49: rustegon.v1.BulkWriteRequest.options:type_name -> rustegon.v1.WriteOptions
+	40, // 50: rustegon.v1.BulkWriteRequest.params:type_name -> rustegon.v1.BulkWriteRequest.ParamsEntry
+	1,  // 51: rustegon.v1.BulkWriteRequest.atomic:type_name -> rustegon.v1.BulkAtomicMode
+	47, // 52: rustegon.v1.BulkWriteError.error:type_name -> rustegon.v1.ErrorDetail
+	25, // 53: rustegon.v1.BulkWriteResponse.errors:type_name -> rustegon.v1.BulkWriteError
+	45, // 54: rustegon.v1.BulkWriteResponse.warnings:type_name -> rustegon.v1.Warning
+	42, // 55: rustegon.v1.CountersRequest.id:type_name -> rustegon.v1.Value
+	27, // 56: rustegon.v1.CountersRequest.increments:type_name -> rustegon.v1.CounterIncrement
+	29, // 57: rustegon.v1.CountersResponse.counters:type_name -> rustegon.v1.CounterValue
+	42, // 58: rustegon.v1.ListRevisionsRequest.id:type_name -> rustegon.v1.Value
+	44, // 59: rustegon.v1.ListRevisionsResponse.revisions:type_name -> rustegon.v1.Document
+	42, // 60: rustegon.v1.GetRevisionRequest.id:type_name -> rustegon.v1.Value
+	44, // 61: rustegon.v1.GetRevisionResponse.revision:type_name -> rustegon.v1.Document
+	42, // 62: rustegon.v1.RevertRequest.id:type_name -> rustegon.v1.Value
+	2,  // 63: rustegon.v1.RevertRequest.options:type_name -> rustegon.v1.WriteOptions
+	44, // 64: rustegon.v1.RevertResponse.document:type_name -> rustegon.v1.Document
+	44, // 65: rustegon.v1.ListDeletedRevisionsResponse.documents:type_name -> rustegon.v1.Document
+	42, // 66: rustegon.v1.UpdateRequest.ParamsEntry.value:type_name -> rustegon.v1.Value
+	42, // 67: rustegon.v1.BulkWriteRequest.ParamsEntry.value:type_name -> rustegon.v1.Value
+	4,  // 68: rustegon.v1.DocumentService.Get:input_type -> rustegon.v1.GetRequest
+	6,  // 69: rustegon.v1.DocumentService.GetMany:input_type -> rustegon.v1.GetManyRequest
+	8,  // 70: rustegon.v1.DocumentService.Insert:input_type -> rustegon.v1.InsertRequest
+	10, // 71: rustegon.v1.DocumentService.Replace:input_type -> rustegon.v1.ReplaceRequest
+	12, // 72: rustegon.v1.DocumentService.Update:input_type -> rustegon.v1.UpdateRequest
+	14, // 73: rustegon.v1.DocumentService.Upsert:input_type -> rustegon.v1.UpsertRequest
+	16, // 74: rustegon.v1.DocumentService.Delete:input_type -> rustegon.v1.DeleteRequest
+	24, // 75: rustegon.v1.DocumentService.BulkWrite:input_type -> rustegon.v1.BulkWriteRequest
+	28, // 76: rustegon.v1.DocumentService.Counters:input_type -> rustegon.v1.CountersRequest
+	31, // 77: rustegon.v1.DocumentService.ListRevisions:input_type -> rustegon.v1.ListRevisionsRequest
+	33, // 78: rustegon.v1.DocumentService.GetRevision:input_type -> rustegon.v1.GetRevisionRequest
+	35, // 79: rustegon.v1.DocumentService.Revert:input_type -> rustegon.v1.RevertRequest
+	37, // 80: rustegon.v1.DocumentService.ListDeletedRevisions:input_type -> rustegon.v1.ListDeletedRevisionsRequest
+	5,  // 81: rustegon.v1.DocumentService.Get:output_type -> rustegon.v1.GetResponse
+	7,  // 82: rustegon.v1.DocumentService.GetMany:output_type -> rustegon.v1.GetManyResponse
+	9,  // 83: rustegon.v1.DocumentService.Insert:output_type -> rustegon.v1.InsertResponse
+	11, // 84: rustegon.v1.DocumentService.Replace:output_type -> rustegon.v1.ReplaceResponse
+	13, // 85: rustegon.v1.DocumentService.Update:output_type -> rustegon.v1.UpdateResponse
+	15, // 86: rustegon.v1.DocumentService.Upsert:output_type -> rustegon.v1.UpsertResponse
+	17, // 87: rustegon.v1.DocumentService.Delete:output_type -> rustegon.v1.DeleteResponse
+	26, // 88: rustegon.v1.DocumentService.BulkWrite:output_type -> rustegon.v1.BulkWriteResponse
+	30, // 89: rustegon.v1.DocumentService.Counters:output_type -> rustegon.v1.CountersResponse
+	32, // 90: rustegon.v1.DocumentService.ListRevisions:output_type -> rustegon.v1.ListRevisionsResponse
+	34, // 91: rustegon.v1.DocumentService.GetRevision:output_type -> rustegon.v1.GetRevisionResponse
+	36, // 92: rustegon.v1.DocumentService.Revert:output_type -> rustegon.v1.RevertResponse
+	38, // 93: rustegon.v1.DocumentService.ListDeletedRevisions:output_type -> rustegon.v1.ListDeletedRevisionsResponse
+	81, // [81:94] is the sub-list for method output_type
+	68, // [68:81] is the sub-list for method input_type
+	68, // [68:68] is the sub-list for extension type_name
+	68, // [68:68] is the sub-list for extension extendee
+	0,  // [0:68] is the sub-list for field type_name
 }
 
 func init() { file_rustegon_v1_document_proto_init() }
@@ -2312,13 +3275,20 @@ func file_rustegon_v1_document_proto_init() {
 	file_rustegon_v1_document_proto_msgTypes[19].OneofWrappers = []any{}
 	file_rustegon_v1_document_proto_msgTypes[21].OneofWrappers = []any{}
 	file_rustegon_v1_document_proto_msgTypes[22].OneofWrappers = []any{}
+	file_rustegon_v1_document_proto_msgTypes[26].OneofWrappers = []any{}
+	file_rustegon_v1_document_proto_msgTypes[27].OneofWrappers = []any{}
+	file_rustegon_v1_document_proto_msgTypes[29].OneofWrappers = []any{}
+	file_rustegon_v1_document_proto_msgTypes[31].OneofWrappers = []any{}
+	file_rustegon_v1_document_proto_msgTypes[32].OneofWrappers = []any{}
+	file_rustegon_v1_document_proto_msgTypes[33].OneofWrappers = []any{}
+	file_rustegon_v1_document_proto_msgTypes[35].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rustegon_v1_document_proto_rawDesc), len(file_rustegon_v1_document_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   27,
+			NumEnums:      2,
+			NumMessages:   39,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

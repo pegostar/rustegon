@@ -277,6 +277,12 @@ fn tc_ql_010_delete_and_upsert() {
         code(&db, "UPSERT INTO items VALUE {k: null} ON k"),
         ErrorCode::InvalidArgument
     );
+    // … also while the collection does not exist yet (the key is checked before the lookup;
+    // the engine used to insert there, the reference did not).
+    assert_eq!(
+        code(&db, "UPSERT INTO fresh VALUE {x: 1} ON k"),
+        ErrorCode::InvalidArgument
+    );
     // UPSERT into a missing collection creates it.
     q(&db, "UPSERT INTO fresh VALUE {_id: 1}");
     assert_eq!(rows_of(&db, "FROM fresh SELECT VALUE _id"), "1");

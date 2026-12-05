@@ -19,7 +19,7 @@ use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     Document, Value,
     json::{JsonMode, value_to_json},
-    keyspace::{Family, family_prefix},
+    keyspace::{Family, family_prefix, is_document_key},
     rdoc,
 };
 use rustegon_txn::{Txn, TxnError};
@@ -321,6 +321,11 @@ fn backfill_batch(
             cut = true;
             break;
         }
+        // Counter keys share the document span (data-model.md §3.2): not documents.
+        if !is_document_key(key, coll.shard_key.shard_hash()) {
+            rec.cursor = Some(key.clone());
+            continue;
+        }
         let doc = req!(rdoc::decode(value).map_err(Error::from));
         let id = req!(doc_id(&doc));
         let planned = plan_changes(std::slice::from_ref(&ix), &id, None, Some(&doc), filter);
@@ -383,7 +388,10 @@ fn validate(
     let mut expected: BTreeMap<Vec<u8>, (Vec<u8>, String)> = BTreeMap::new();
     let mut offending: Vec<String> = Vec::new();
     let mut saw_array = false;
-    for (_, value) in txn.scan(&start, &end, usize::MAX)? {
+    for (key, value) in txn.scan(&start, &end, usize::MAX)? {
+        if !is_document_key(&key, coll.shard_key.shard_hash()) {
+            continue;
+        }
         let doc = req!(rdoc::decode(&value).map_err(Error::from));
         let id = req!(doc_id(&doc));
         let entries = match index_entries(&ix, &id, &doc, filter) {

@@ -12,8 +12,10 @@
 //! - **pulled** at scrape time from the components that already count: executor gauges
 //!   ([`crate::Executor`]), security counters ([`crate::security::SecurityCounters`]), active
 //!   sessions (a read of the session records), the data plane's transaction and cursor
-//!   registries, the transaction coordinator's outcome counters and the storage engine's
-//!   statistics, plus the certificate expiry, build information and the PITR log archiver's
+//!   registries, the transaction coordinator's outcome counters, the change stream service
+//!   and its subscriptions (`rustegon_cdc_*`, PD-339), the storage engine's statistics and
+//!   the replication lag of the followers of the ranges this node leads (replication.md §7),
+//!   plus the certificate expiry, build information and the PITR log archiver's
 //!   counters ([`rustegon_backup::pitr::PitrMetrics`], FR-BKP-002) registered by the binary.
 //!
 //! Pulling keeps the hot paths free of metric plumbing and avoids a global recorder: every
@@ -26,7 +28,9 @@
 //! ([`crate::rest::REST_ENDPOINTS`]), anything else is `unknown`/`unmatched`; `code` is `ok`, a
 //! catalog code (`ErrorCode::from_code`), `grpc_<0..16>` for statuses produced outside the
 //! service layer, or `cancelled`; `reason` and `class` are enum names. Request paths, user
-//! names, database names and ids are never labels.
+//! names, database names and ids are never labels, with one exception: the replication lag
+//! gauges carry `range` and `replica`, bounded by the replicas of the ranges this node leads
+//! (one range per store until M6; PD-350 flags the cardinality for many ranges).
 //!
 //! # Format
 //! `OpenMetrics` 1.0 text (`application/openmetrics-text; version=1.0.0`), accepted by Prometheus
@@ -43,7 +47,9 @@ use std::{
 };
 
 use rustegon_backup::pitr::PitrMetrics;
+
 use rustegon_common::ErrorCode;
+use rustegon_engine::replication_lag::{self, LagSample};
 use rustegon_sim_api::Clock;
 
 use crate::{
@@ -225,12 +231,27 @@ impl RequestMetrics {
 /// Seconds until a certificate expires (negative once expired).
 pub type CertExpiry = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// One peer's clock as the offset monitor measured it last (consistency.md §6, PD-410).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeerClock {
+    /// The peer's node id.
+    pub peer: u64,
+    /// The peer's physical clock minus this node's, in seconds.
+    pub offset_seconds: f64,
+    /// The round trip of the measurement, in seconds (twice its error bound).
+    pub rtt_seconds: f64,
+}
+
+/// The fresh clock measurements of a node's peers.
+pub type ClockOffsets = Arc<dyn Fn() -> Vec<PeerClock> + Send + Sync>;
+
 /// Everything `/metrics` exports besides what it pulls from the services (module docs).
 #[derive(Default)]
 pub struct ServerMetrics {
     requests: RequestMetrics,
     certs: Mutex<Vec<(&'static str, CertExpiry)>>,
     pitr: Mutex<Option<Arc<PitrMetrics>>>,
+    clocks: Mutex<Option<ClockOffsets>>,
 }
 
 impl fmt::Debug for ServerMetrics {
@@ -261,6 +282,13 @@ impl ServerMetrics {
     /// nothing and exports no PITR family.
     pub fn register_pitr(&self, metrics: Arc<PitrMetrics>) {
         *self.pitr.lock().unwrap_or_else(PoisonError::into_inner) = Some(metrics);
+    }
+
+    /// Exports the clock offset monitor's measurements as `rustegon_clock_offset_seconds{peer}`
+    /// and `rustegon_clock_rtt_seconds{peer}` (system-overview.md §7); the families are always
+    /// declared, with samples only in cluster mode.
+    pub fn register_clock_offsets(&self, offsets: ClockOffsets) {
+        *self.clocks.lock().unwrap_or_else(PoisonError::into_inner) = Some(offsets);
     }
 
     /// Starts timing a request on `route`; the returned guard records it when finished, or as
@@ -396,6 +424,7 @@ pub async fn render(services: &Services) -> String {
     }
     write_certs(&mut out, services.metrics());
     write_pitr(&mut out, services.metrics());
+    write_clocks(&mut out, services.metrics());
     out.0.push_str("# EOF\n");
     out.0
 }
@@ -526,6 +555,7 @@ async fn write_data(out: &mut Exposition, services: &Services, data: &DataServic
             "1 while the store accepts writes, 0 after a failed apply (reopen required).",
             u8::from(engine.is_healthy()),
         );
+        write_cdc(out, services, data).await;
         // The engine's statistics take its in-memory locks: read them on the executor, never
         // on an async worker.
         let engine = Arc::clone(engine);
@@ -533,11 +563,16 @@ async fn write_data(out: &mut Exposition, services: &Services, data: &DataServic
             .deps()
             .executor
             .run(&scrape_ctx(services), Completion::Abandon, move |_| {
-                Ok(engine.storage_metrics().families())
+                // The lag gauges take the Raft store's lock.
+                Ok((
+                    engine.storage_metrics().families(),
+                    engine.replication_lag_samples(),
+                ))
             })
             .await;
         match storage {
-            Ok(families) => {
+            Ok((families, lag)) => {
+                write_replication_lag(out, &lag);
                 for (name, value) in families {
                     match name.strip_suffix("_total") {
                         Some(base) => out.family(base, "counter", "Storage engine statistic."),
@@ -548,6 +583,168 @@ async fn write_data(out: &mut Exposition, services: &Services, data: &DataServic
             }
             // Omitted families make a failing source visible without failing the scrape.
             Err(e) => tracing::warn!(error = %e, "cannot read storage statistics for /metrics"),
+        }
+    }
+}
+
+/// Change data capture (system-overview.md §7, PD-339): open streams, delivered events, the
+/// lag of resolved timestamps, and what the subscriptions hold. No label: subscription names
+/// are user data.
+async fn write_cdc(out: &mut Exposition, services: &Services, data: &DataServices) {
+    let stats = data.change_stream.stats();
+    out.gauge(
+        "rustegon_cdc_open_streams",
+        "Open change streams (Watch).",
+        stats.open_streams,
+    );
+    out.counter(
+        "rustegon_cdc_events_delivered",
+        "Change events sent to Watch streams and subscription workers (redeliveries included).",
+        stats.events_delivered,
+    );
+    let svc = data.change_stream.clone();
+    let subs = services
+        .deps()
+        .executor
+        .run(&scrape_ctx(services), Completion::Abandon, move |_| {
+            svc.subscription_stats_blocking()
+        })
+        .await;
+    let now = services
+        .deps()
+        .clock
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    // Precision loss above 2^53 ns is irrelevant for an age.
+    #[allow(clippy::cast_precision_loss)]
+    let age = |ts: rustegon_mvcc::Timestamp| {
+        Float(now.saturating_sub(Duration::from_nanos(ts.wall)).as_nanos() as f64 / 1e9)
+    };
+    let workers = subs.as_ref().map_or(0, |s| s.workers);
+    out.family(
+        "rustegon_cdc_resolved_lag_seconds",
+        "gauge",
+        "Seconds the last resolved timestamp handed to a change stream or subscription trails \
+         the clock (closed_ts.target_duration_ms plus the polling interval; more when an open \
+         transaction holds it back). No sample while nothing is streaming.",
+    );
+    // Without a consumer nobody asks for resolved timestamps: the last one only grows old.
+    if stats.open_streams + workers > 0
+        && let Some(resolved) = data.engine().cdc_last_resolved()
+    {
+        out.sample("rustegon_cdc_resolved_lag_seconds", &[], age(resolved));
+    }
+    match subs {
+        Ok(s) => {
+            out.gauge(
+                "rustegon_cdc_subscriptions",
+                "Durable data subscriptions.",
+                s.subscriptions,
+            );
+            out.gauge(
+                "rustegon_cdc_subscription_workers",
+                "Workers attached to data subscriptions (Consume).",
+                s.workers,
+            );
+            out.gauge(
+                "rustegon_cdc_subscription_queued_events",
+                "Events read for subscription partitions and not yet handed to a worker.",
+                s.queued_events,
+            );
+            out.gauge(
+                "rustegon_cdc_subscription_unacked_batches",
+                "Batches handed to workers and not yet acknowledged.",
+                s.unacked_batches,
+            );
+            out.family(
+                "rustegon_cdc_protected_timestamp_age_seconds",
+                "gauge",
+                "Age of the oldest acknowledged frontier of any subscription partition: the \
+                 history MVCC GC keeps for subscriptions, up to cdc.subscription_retention_secs \
+                 (beyond it the subscription fails with RGN-1032). No sample without \
+                 subscriptions.",
+            );
+            if let Some(oldest) = s.oldest_frontier {
+                out.sample(
+                    "rustegon_cdc_protected_timestamp_age_seconds",
+                    &[],
+                    age(oldest),
+                );
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot read subscription statistics for /metrics"),
+    }
+}
+
+/// The clock offset monitor's last fresh measurement of each peer (PD-410). Declared on every
+/// node, so a scraper sees the families on a single node too, without samples.
+fn write_clocks(out: &mut Exposition, metrics: &ServerMetrics) {
+    let clocks = metrics
+        .clocks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|f| f())
+        .unwrap_or_default();
+    out.family(
+        "rustegon_clock_offset_seconds",
+        "gauge",
+        "The peer's physical clock minus this node's, as the clock offset monitor measured it \
+         last (error bound: half the round trip). A node beyond 0.8 x cluster.max_clock_offset_ms \
+         from most of its peers shuts down.",
+    );
+    for c in &clocks {
+        let peer = c.peer.to_string();
+        out.sample(
+            "rustegon_clock_offset_seconds",
+            &[("peer", &peer)],
+            Float(c.offset_seconds),
+        );
+    }
+    out.family(
+        "rustegon_clock_rtt_seconds",
+        "gauge",
+        "Round trip of the clock offset monitor's last measurement of the peer.",
+    );
+    for c in &clocks {
+        let peer = c.peer.to_string();
+        out.sample(
+            "rustegon_clock_rtt_seconds",
+            &[("peer", &peer)],
+            Float(c.rtt_seconds),
+        );
+    }
+}
+
+/// One family per kind of replication lag, a sample per follower of each range this node leads
+/// (replication.md §7). The families are always declared, so a scraper sees them on a single
+/// node and on a follower too, without samples.
+fn write_replication_lag(out: &mut Exposition, samples: &[LagSample]) {
+    for (name, help) in [
+        (
+            replication_lag::LAG_SECONDS,
+            "HLC time between the last command the range's leader applied and the last one the follower holds.",
+        ),
+        (
+            replication_lag::MATCH_LAG_ENTRIES,
+            "Entries of the leader's log the follower does not hold.",
+        ),
+        (
+            replication_lag::APPLIED_LAG_ENTRIES,
+            "Entries the leader applied that the follower does not hold.",
+        ),
+    ] {
+        out.family(name, "gauge", help);
+        for sample in samples.iter().filter(|s| s.name == name) {
+            out.sample(
+                name,
+                &[
+                    ("range", &sample.range_id.to_string()),
+                    ("replica", &sample.replica.to_string()),
+                ],
+                Float(sample.value),
+            );
         }
     }
 }
@@ -707,6 +904,80 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// TC-REP-013: the three lag families are always declared, with one sample per follower
+    /// labelled by range and replica on a leader, and none elsewhere.
+    #[test]
+    fn tc_rep_013_replication_lag_families_are_declared_with_range_and_replica_labels() {
+        let mut out = Exposition(String::new());
+        write_replication_lag(&mut out, &[]);
+        assert_eq!(out.0.matches("# TYPE ").count(), 3);
+        assert!(
+            !out.0.contains('{'),
+            "no sample without a leader: {}",
+            out.0
+        );
+
+        let mut out = Exposition(String::new());
+        let sample = |name, replica, value| LagSample {
+            name,
+            range_id: 3,
+            replica,
+            value,
+        };
+        write_replication_lag(
+            &mut out,
+            &[
+                sample(replication_lag::LAG_SECONDS, 2, 1.5),
+                sample(replication_lag::MATCH_LAG_ENTRIES, 2, 7.0),
+                sample(replication_lag::APPLIED_LAG_ENTRIES, 2, 5.0),
+            ],
+        );
+        for line in [
+            "# TYPE rustegon_range_replication_lag_seconds gauge",
+            "rustegon_range_replication_lag_seconds{range=\"3\",replica=\"2\"} 1.5",
+            "rustegon_range_replication_match_lag_entries{range=\"3\",replica=\"2\"} 7",
+            "rustegon_range_replication_applied_lag_entries{range=\"3\",replica=\"2\"} 5",
+        ] {
+            assert!(
+                out.0.lines().any(|l| l == line),
+                "{line} not in:\n{}",
+                out.0
+            );
+        }
+    }
+
+    /// TC-TXN-009 (PD-410): the clock offset families are declared without a monitor and carry
+    /// one sample per measured peer with one.
+    #[test]
+    fn tc_txn_009_clock_offset_families_are_declared_with_peer_labels() {
+        let metrics = ServerMetrics::default();
+        let mut out = Exposition(String::new());
+        write_clocks(&mut out, &metrics);
+        assert_eq!(out.0.matches("# TYPE ").count(), 2);
+        assert!(!out.0.contains('{'), "no sample without a monitor");
+
+        metrics.register_clock_offsets(Arc::new(|| {
+            vec![PeerClock {
+                peer: 2,
+                offset_seconds: -0.25,
+                rtt_seconds: 0.002,
+            }]
+        }));
+        let mut out = Exposition(String::new());
+        write_clocks(&mut out, &metrics);
+        for line in [
+            "# TYPE rustegon_clock_offset_seconds gauge",
+            "rustegon_clock_offset_seconds{peer=\"2\"} -0.25",
+            "rustegon_clock_rtt_seconds{peer=\"2\"} 0.002",
+        ] {
+            assert!(
+                out.0.lines().any(|l| l == line),
+                "{line} not in:\n{}",
+                out.0
+            );
+        }
+    }
 
     #[test]
     fn fr_ops_001_routes_are_bounded_to_declared_endpoints() {

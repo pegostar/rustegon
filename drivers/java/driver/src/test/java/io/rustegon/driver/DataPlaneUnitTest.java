@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.rustegon.driver.internal.proto.BeginRequest;
+import io.rustegon.driver.internal.proto.BulkAtomicMode;
 import io.rustegon.driver.internal.proto.BulkWriteRequest;
 import io.rustegon.driver.internal.proto.DeleteRequest;
 import io.rustegon.driver.internal.proto.ExecuteRequest;
@@ -108,6 +109,20 @@ class DataPlaneUnitTest {
             BulkWriteRequest bulk = last(server, "DocumentService.BulkWrite");
             assertEquals(io.rustegon.driver.internal.proto.WriteConcern.WRITE_CONCERN_ALL,
                     bulk.getOptions().getWriteConcern());
+            // FR-BLK-001, PD-071: AUTO leaves the field unset, chunkSize 0 = server default.
+            assertEquals(BulkAtomicMode.BULK_ATOMIC_MODE_UNSPECIFIED, bulk.getAtomic());
+            assertEquals(0, bulk.getChunkSize());
+            c.bulkWrite(List.of(BulkOperation.delete(1)),
+                    BulkWriteOptions.unordered().atomic(AtomicMode.ATOMIC));
+            assertEquals(BulkAtomicMode.BULK_ATOMIC_MODE_ATOMIC,
+                    ((BulkWriteRequest) last(server, "DocumentService.BulkWrite")).getAtomic());
+            c.bulkWrite(List.of(BulkOperation.delete(1)),
+                    BulkWriteOptions.defaults().atomic(AtomicMode.NON_ATOMIC).chunkSize(7));
+            BulkWriteRequest chunked = last(server, "DocumentService.BulkWrite");
+            assertEquals(BulkAtomicMode.BULK_ATOMIC_MODE_NON_ATOMIC, chunked.getAtomic());
+            assertEquals(7, chunked.getChunkSize());
+            assertThrows(IllegalArgumentException.class,
+                    () -> BulkWriteOptions.defaults().chunkSize(0));
 
             // Per-handle overrides win over the client settings.
             c.withReadConsistency(ReadConsistency.LINEARIZABLE).findById(1);

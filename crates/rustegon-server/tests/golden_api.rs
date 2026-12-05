@@ -23,10 +23,17 @@
 //!   member names in `volatile` (e.g. the consistency point of a backup the step takes, the
 //!   bytes of a dump chunk): their values become `<volatile>` in that step's response only.
 //! - A client-streaming RPC sends the messages of `requests` (an array) instead of `request`.
+//!   A server stream that does not end by itself (`ChangeStreamService.Watch`) is read up to
+//!   `maxMessages` responses and then cancelled.
 //! - A REST step may send the bytes of a local file as an `application/octet-stream` body:
-//!   `bodyFile` (interpolated, e.g. `${backup_dest}/${dump}.dbck`) instead of `body`.
+//!   `bodyFile` (interpolated, e.g. `${backup_dest}/${dump}.dbck`) instead of `body`, or a
+//!   text body of another type: `bodyText` with its `contentType` (e.g. the NDJSON of
+//!   `POST …/import`).
 //! - An `OpenMetrics` body (`GET /metrics`) is recorded as its metadata lines only
 //!   ([`openmetrics_shape`]): the family set is the contract, sample values are volatile.
+//! - A `ws` step (`{headers, send: [frames], maxFrames}`) is a WebSocket exchange on
+//!   `/api/v1/ws` over a real plain-text listener: the frames of `send` are written, then
+//!   `maxFrames` server frames are recorded (a refused upgrade: its HTTP status).
 //! - Steps carry either a gRPC `rpc` or a REST `method` + `path`. The SCRAM login is a
 //!   challenge/response with random nonces, so it is a `scram` step driven by the test client
 //!   (`Authenticate` on gRPC, `/auth/scram/start` + `/auth/scram/finish` on REST) whose
@@ -379,6 +386,9 @@ impl Node {
         // The engine backup backend (M13a lane BE): backup and snapshot fixtures record real
         // outcomes.
         let h = Harness::start_with_engine_backup(base_flags()).await;
+        // The change stream fixture reads its own writes back at once: no resolved-timestamp
+        // lag (the default of 3 s, PD-335, is TC-CDC-013).
+        h.engine.set_cdc_lag(std::time::Duration::ZERO);
         let conn = h.channel().await;
         let rest = router(&h.services, LIMIT);
         // As `rustegond` does once both listeners are bound: the readiness fixture records a
@@ -424,6 +434,8 @@ impl Node {
         loop {
             let actual = if step.get("rpc").is_some() {
                 self.grpc(step, vars).await
+            } else if let Some(ws) = step.get("ws") {
+                self.ws(ws, vars).await
             } else {
                 self.rest(step, vars).await
             };
@@ -442,6 +454,53 @@ impl Node {
             )
             .await;
         }
+    }
+
+    /// A WebSocket exchange on `/api/v1/ws` over a real plain-text REST listener (the upgrade
+    /// needs a connection): the text frames of `send` are written in order, then `maxFrames`
+    /// frames are read and recorded. A refused upgrade is recorded as its HTTP status.
+    async fn ws(&self, ws: &Json, vars: &Vars) -> Json {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest as _};
+        let addr = self.h.rest_listener().await;
+        let mut request = format!("ws://{addr}/api/v1/ws")
+            .into_client_request()
+            .unwrap();
+        if let Some(headers) = ws.get("headers").and_then(Json::as_object) {
+            for (k, v) in headers {
+                request.headers_mut().insert(
+                    http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    vars.interpolate(v.as_str().unwrap()).parse().unwrap(),
+                );
+            }
+        }
+        let mut socket = match tokio_tungstenite::connect_async(request).await {
+            Ok((socket, _)) => socket,
+            Err(tungstenite::Error::Http(response)) => {
+                return json!({"status": response.status().as_u16()});
+            }
+            Err(e) => panic!("WebSocket connect: {e}"),
+        };
+        for frame in ws["send"].as_array().into_iter().flatten() {
+            let mut frame = frame.clone();
+            vars.substitute(&mut frame);
+            socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let max = usize::try_from(ws["maxFrames"].as_u64().unwrap()).unwrap();
+        let mut frames = Vec::new();
+        while frames.len() < max {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    frames.push(serde_json::from_str::<Json>(&text).unwrap());
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => break,
+            }
+        }
+        json!({"frames": frames})
     }
 
     async fn grpc(&self, step: &Json, vars: &Vars) -> Json {
@@ -497,6 +556,14 @@ impl Node {
                 .collect();
             let mut request = tonic::Request::new(tonic::codegen::tokio_stream::iter(messages));
             *request.metadata_mut() = metadata;
+            if method.is_server_streaming() {
+                // Bidirectional (`ChangeStreamService.Consume`): the client stream ends after
+                // `requests`; the responses are read like a server stream.
+                return match grpc.streaming(request, path, codec).await {
+                    Err(s) => json!({"error": status_json(&s)}),
+                    Ok(response) => read_messages(response.into_inner(), max_messages(step)).await,
+                };
+            }
             return match grpc.client_streaming(request, path, codec).await {
                 Ok(r) => json!({"ok": message_json(r.get_ref())}),
                 Err(s) => json!({"error": status_json(&s)}),
@@ -505,19 +572,7 @@ impl Node {
         if method.is_server_streaming() {
             match grpc.server_streaming(request, path, codec).await {
                 Err(s) => json!({"error": status_json(&s)}),
-                Ok(response) => {
-                    let mut stream = response.into_inner();
-                    let mut messages = Vec::new();
-                    loop {
-                        match stream.message().await {
-                            Ok(Some(m)) => messages.push(message_json(&m)),
-                            Ok(None) => break json!({"messages": messages}),
-                            Err(s) => {
-                                break json!({"messages": messages, "error": status_json(&s)});
-                            }
-                        }
-                    }
-                }
+                Ok(response) => read_messages(response.into_inner(), max_messages(step)).await,
             }
         } else {
             match grpc.unary(request, path, codec).await {
@@ -557,15 +612,15 @@ impl Node {
         path: &str,
         headers: &[(String, String)],
         body: Option<&Json>,
-        raw: Option<Vec<u8>>,
+        raw: Option<(Vec<u8>, String)>,
     ) -> Json {
         let mut b = http::Request::builder().method(method).uri(path);
         for (k, v) in headers {
             b = b.header(k.as_str(), v.as_str());
         }
         let request = match (body, raw) {
-            (_, Some(bytes)) => b
-                .header("content-type", "application/octet-stream")
+            (_, Some((bytes, content_type))) => b
+                .header("content-type", content_type)
                 .body(Body::from(bytes))
                 .unwrap(),
             (Some(j), None) => b
@@ -640,7 +695,18 @@ impl Node {
         let raw = step
             .get("bodyFile")
             .and_then(Json::as_str)
-            .map(|f| std::fs::read(vars.interpolate(f)).unwrap());
+            .map(|f| {
+                (
+                    std::fs::read(vars.interpolate(f)).unwrap(),
+                    "application/octet-stream".to_owned(),
+                )
+            })
+            .or_else(|| {
+                step.get("bodyText").and_then(Json::as_str).map(|t| {
+                    let content_type = step["contentType"].as_str().unwrap().to_owned();
+                    (vars.interpolate(t).into_bytes(), content_type)
+                })
+            });
         self.rest_call(method, &path, &headers, body.as_ref(), raw)
             .await
     }
@@ -834,6 +900,7 @@ fixture_tests! {
     tc_api_003_grpc_query => "grpc-query.json",
     tc_api_003_grpc_transaction => "grpc-transaction.json",
     tc_api_003_grpc_backup => "grpc-backup.json",
+    tc_api_003_grpc_change_stream => "grpc-change-stream.json",
     tc_api_003_rest_session => "rest-session.json",
     tc_api_003_rest_auth => "rest-auth.json",
     tc_api_003_rest_admin => "rest-admin.json",
@@ -842,6 +909,7 @@ fixture_tests! {
     tc_api_003_rest_query => "rest-query.json",
     tc_api_003_rest_transactions => "rest-transactions.json",
     tc_api_003_rest_backup => "rest-backup.json",
+    tc_api_003_rest_change_stream => "rest-change-stream.json",
 }
 
 /// RPCs and REST endpoints whose operation needs a backend this build does not install yet
@@ -861,6 +929,32 @@ fn pending_backend(step: &Json) -> bool {
     detail["code"] == 5007 && detail["details"]["reason"] == "not_implemented"
 }
 
+/// A step's `maxMessages`: read at most that many responses of a stream that does not end by
+/// itself (`ChangeStreamService.Watch`), then cancel it.
+fn max_messages(step: &Json) -> Option<usize> {
+    step.get("maxMessages")
+        .and_then(Json::as_u64)
+        .map(|n| usize::try_from(n).unwrap())
+}
+
+/// The responses of a server stream, until its end, an error or `max` messages.
+async fn read_messages(
+    mut stream: tonic::codec::Streaming<DynamicMessage>,
+    max: Option<usize>,
+) -> Json {
+    let mut messages = Vec::new();
+    loop {
+        if max.is_some_and(|m| messages.len() >= m) {
+            break json!({"messages": messages});
+        }
+        match stream.message().await {
+            Ok(Some(m)) => messages.push(message_json(&m)),
+            Ok(None) => break json!({"messages": messages}),
+            Err(s) => break json!({"messages": messages, "error": status_json(&s)}),
+        }
+    }
+}
+
 /// Whether a recorded outcome is a success.
 fn succeeded(step: &Json) -> bool {
     let e = &step["expect"];
@@ -868,6 +962,8 @@ fn succeeded(step: &Json) -> bool {
         e.get("ok").is_some() || (e.get("messages").is_some() && e.get("error").is_none())
     } else if step.get("scram").is_some() {
         e["finish"]["status"] == 200
+    } else if step.get("ws").is_some() {
+        e.get("frames").is_some()
     } else {
         e["status"] == 200
     }
@@ -927,6 +1023,8 @@ fn tc_api_003_fixtures_cover_every_rpc_and_rest_endpoint() {
             } else if step.get("scram").is_some() {
                 rest.insert(("POST", "/api/v1/auth/scram/start"));
                 rest.insert(("POST", "/api/v1/auth/scram/finish"));
+            } else if step.get("ws").is_some() {
+                rest.insert(("GET", "/api/v1/ws"));
             } else {
                 let method = step["method"].as_str().unwrap();
                 let path = step["path"].as_str().unwrap();

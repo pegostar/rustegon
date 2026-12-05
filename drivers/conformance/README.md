@@ -54,7 +54,7 @@ test**; operation names valid for the object they are called on; `saveAs` names 
 use; data files of runner operations present; `model.yaml`, `connstring.yaml`, `retry.yaml` well
 formed. `driver_tables.rs` checks that `errors-map.yaml` maps every catalog code.
 
-Current figures (printed by the test): 107 tests, 109 `r1` operations, all covered; 13 deferred.
+Current figures: printed by the test (`driver_conformance`).
 
 ## 3. Codec vectors (`codec/`)
 
@@ -169,7 +169,7 @@ tests:
         match: exact | subset            # default exact
         ordered: true                    # lists compared in order (default true)
         fieldOrder: false                # documents compared with field order (default false)
-        expect: {result: …} | {error: {code, name, exception, retryable, committed}}
+        expect: {result: …} | {error: {code, name, exception, retryable, committed, details}}
     outcome:
       items: [{…}]                       # collection content afterwards, by _id
 ```
@@ -177,7 +177,9 @@ tests:
 **Fixture and lifecycle (PD-072).** One server per test run, started from `RUSTEGON_BIN_DIR`
 (default `<repo>/target/debug`: `rustegon init`, then `rustegond --stop-on-stdin-eof` with
 `rate_limit.auth_per_ip_per_min`, `auth_per_user_per_min`, `session_per_user_per_min` and
-`admin_per_user_per_min` set to 0, so the many logins of a run never meet RGN-4003, PD-098); without
+`admin_per_user_per_min` set to 0, so the many logins of a run never meet RGN-4003, PD-098, and
+`closed_ts.target_duration_ms=0`, so a change stream delivers an event right after its commit and
+nothing committed before the stream was opened, PD-356); without
 the binaries the runner skips with a message, and fails under `CI=true`. The default client is
 the fixture's admin (SCRAM). Per file: a fresh database `${database}` =
 `conf_<category>_<file stem>_<8 random hex>`, dropped at the end. Per test: drop every collection
@@ -220,8 +222,17 @@ available on a saved client (`object: <client>`, with `collection`) and on a tra
 | collection | `updateOne` / `updateMany` | `filter`, `update`, `options?: {ifRev?}` | `{matchedCount, modifiedCount}` |
 | collection | `replaceOne` | `filter`, `replacement`, `options?: {upsert?, ifRev?}` | `{matchedCount, modifiedCount, upsertedId?}` |
 | collection | `deleteOne` / `deleteMany` | `filter`, `options?: {ifRev?}` | `{deletedCount}` |
-| collection | `bulkWrite` | `operations: [{insert: {document}} \| {replace: {id, document, ifRev?}} \| {update: {id, update, ifRev?}} \| {upsert: {document}} \| {delete: {id, ifRev?}}]`, `ordered?` (default true) | `{insertedCount, matchedCount, modifiedCount, deletedCount, errors: [{index, code}]}` |
+| collection | `bulkWrite` | `operations: [{insert: {document}} \| {replace: {id, document, ifRev?}} \| {update: {id, update, ifRev?}} \| {upsert: {document}} \| {delete: {id, ifRev?}}]`, `ordered?` (default true), `atomic?: auto \| atomic \| non_atomic` (default: not set = `auto`), `chunkSize?` (`non_atomic` only; default: not set = 1000) | `{insertedCount, matchedCount, modifiedCount, deletedCount, errors: [{index, code}]}` |
 | collection | `createIndex` / `dropIndex` / `listIndexes` | `name`, `keys`, `unique?` / `name`, `ifExists?` / — | `{name, state}` / `{dropped}` / `[{name, keys, unique, state}]` |
+| collection | `incrementCounter` / `deleteCounter` (Counters.Increment / Counters.Delete on `Collection.Counters(id)`) | `id`, `name`, `delta` / `id`, `name` | `null` |
+| collection | `getCounters` (Counters.Get) | `id`, `names?` (absent: every counter) | `[{name, value}]` (`value` null = never incremented) |
+| collection | `listRevisions` / `getRevision` | `id`, `limit?` / `id`, `rev` | `[docs]` newest first / doc or `null` |
+| collection | `revert` / `listDeletedRevisions` | `id`, `rev` / — | `{document, inserted}` / `[docs]` |
+| collection / database / client | `watch` (Collection.Watch / Database.Watch / Client.Watch; on `client` without `collection`) | `filter?` (RGQL text), `fullDocument?`, `fullDocumentBeforeChange?`, `resumeAfter?` (a saved `resumeToken`) | saved change stream |
+| change stream | `next` / `resumeToken` / `close` | — | event (below) / token as lowercase hex / `null` (idempotent; a later `next` → `InvalidState`) |
+| client | `createSubscription` | `name`, `database?`, `collection?`, `filter?`, `fullDocument?`, `fullDocumentBeforeChange?`, `mode?: single \| concurrent`, `partitions?` | `{name, mode, partitions}` |
+| client | `deleteSubscription` / `listSubscriptions` / `consume` | `name` / — / `name` | `{deleted}` / `[names]` starting with `${database}`, in name order / saved consumer |
+| consumer | `nextEvents` (SubscriptionConsumer.Next + Ack) / `close` | `count`, `ack?` (default true): reads batches until `count` events were read, acknowledging each batch unless `ack: false` | `[events]` / `null` (idempotent) |
 | cursor | `next` / `close` | — | document, or `null` at the end / `null` |
 | session | `causalityToken` / `close` | — | token or `null` / `null` (idempotent) |
 | transaction | `query`, `commit`, `rollback`, `close`, `resolve` | `rgql`, `params?` (query) | rows / `null` / `null` / `null` / `committed \| aborted \| unknown` |
@@ -231,7 +242,7 @@ Result conventions: `UpdateResult` of a statement (non-id filter) reports the se
 `docs_affected` as both `matchedCount` and `modifiedCount` (the server rewrites every matched
 document; see the spec gap in the M11 report); by-id updates report `UpdateResponse.matched` /
 `modified`. `bulkWrite` reports per-operation failures in `errors` (it does not throw) unless the
-call itself fails (inside a transaction any failure fails the call). Index `state` is
+call itself fails (with `atomic: atomic`, or inside a transaction, any failure fails the call with detail `index`). Index `state` is
 `building | ready | failed | hidden`.
 
 **Values and matching.** YAML uses only its JSON-compatible subset; a value is canonical
@@ -244,6 +255,14 @@ value saved by `saveAs: <name>` (a dotted path selects a field of it, e.g. `$$re
 
 - Before comparing, documents returned by the server lose `_rev`, `_createdAt`, `_updatedAt`
   unless the expected document names that field.
+  The `document` of a `revert` result is a returned document (same rule); `getCounters` values
+  are `int64` or `null` (counters and revisions: M8a lane CR, PD-323).
+- A change **event** is `{op, collection, id, reason}` plus, for `op: update`, `updatedFields`
+  (a document) and `removedFields` (a list of names), and `fullDocument` /
+  `fullDocumentBeforeChange` when the event carries them; the system fields are always removed
+  from the three documents and from `removedFields` (every update changes `_rev` and
+  `_updatedAt`). The database, the commit timestamp and the resume token are not part of it.
+  `next` and `nextEvents` fail the test when nothing arrives within 30 s (PD-356).
 - `exact`: same fields (field order ignored unless `fieldOrder: true`), same values **and types**
   (`1` int64 ≠ `1.0` float64 ≠ `{"$decimal":"1"}`; NaN equals NaN; `-0.0` ≠ `0.0`), arrays
   element by element. `subset`: every expected field is present and matches (recursively);
@@ -255,7 +274,7 @@ value saved by `saveAs: <name>` (a dotted path selects a field of it, e.g. `$$re
   `Name`/`name()`, `exception` names a class id of `errors-map.yaml` and the thrown exception must
   be an **instance** of that class in the driver (`Argument` = the language argument exception,
   `InvalidState` = `ObjectDisposedException` / `IllegalStateException`), `retryable` / `committed`
-  equal the exception's flags. `applicationError: true` = the exception thrown by
+  equal the exception's flags, `details` (a map of strings) is a subset of the exception's details. `applicationError: true` = the exception thrown by
   `runner.throwApplicationError` propagated unchanged.
 - An operation without `expect` must not throw; its result is not checked.
 - `outcome`: for each collection, all documents sorted by `_id`, compared `exact`.
@@ -277,7 +296,9 @@ normalisation of §5 with system fields (`_rev`, `_createdAt`, `_updatedAt`) alw
 written as canonical extended JSON with sorted object keys, with volatile values replaced by
 tokens in order of first appearance: generated objectIds → `"<oid:1>"`, `"<oid:2>"`, …;
 datetimes produced by the server (`currentDate`) → `"<datetime>"`; session and causality tokens,
-trace ids → `"<volatile>"`; saved clients, sessions, cursors and transactions → `"<handle>"`;
+trace ids, resume tokens → `"<volatile>"`; saved clients, sessions, cursors, transactions, change
+streams and consumers → `"<handle>"`; subscription names (`createSubscription`,
+`listSubscriptions`) are written with `${database}` replaced by `"<database>"`;
 `listDatabaseNames` keeps only the names starting with `${database}` (other files and runners
 share the server), written with `${database}` replaced by `"<database>"`.
 

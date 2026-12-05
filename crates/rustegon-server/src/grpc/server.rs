@@ -44,7 +44,9 @@ use hyper_util::{
 };
 use rustegon_proto::v1::{
     admin_service_server::AdminServiceServer, auth_service_server::AuthServiceServer,
-    backup_service_server::BackupServiceServer, document_service_server::DocumentServiceServer,
+    backup_service_server::BackupServiceServer,
+    change_stream_service_server::ChangeStreamServiceServer,
+    document_service_server::DocumentServiceServer, import_service_server::ImportServiceServer,
     query_service_server::QueryServiceServer, schema_service_server::SchemaServiceServer,
     session_service_server::SessionServiceServer,
     transaction_service_server::TransactionServiceServer,
@@ -53,8 +55,8 @@ use rustegon_sim_api::{BoxFuture, Clock, Network};
 use tonic::service::Routes;
 
 use super::{
-    AdminGrpc, AuthGrpc, BackupGrpc, DocumentGrpc, QueryGrpc, SchemaGrpc, SessionGrpc,
-    TransactionGrpc,
+    AdminGrpc, AuthGrpc, BackupGrpc, ChangeStreamGrpc, DocumentGrpc, ImportGrpc, QueryGrpc,
+    SchemaGrpc, SessionGrpc, TransactionGrpc,
     data::DataGrpc,
     gate,
     metadata::{CAUSALITY_TOKEN, NODE_ID, ResponseTrailers, SERVER_TIME},
@@ -168,7 +170,19 @@ fn routes(services: &Services, options: &GrpcServerOptions) -> Routes {
                         .max_encoding_message_size(max),
                 )
                 .add_service(
-                    SchemaServiceServer::new(SchemaGrpc(data))
+                    SchemaServiceServer::new(SchemaGrpc(data.clone()))
+                        .max_decoding_message_size(max)
+                        .max_encoding_message_size(max),
+                )
+                // Bulk import fast path (FR-BLK-002).
+                .add_service(
+                    ImportServiceServer::new(ImportGrpc(data.clone()))
+                        .max_decoding_message_size(max)
+                        .max_encoding_message_size(max),
+                )
+                // Change streams and subscriptions (FR-CDC-001…005).
+                .add_service(
+                    ChangeStreamServiceServer::new(ChangeStreamGrpc(data))
                         .max_decoding_message_size(max)
                         .max_encoding_message_size(max),
                 );

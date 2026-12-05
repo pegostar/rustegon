@@ -425,3 +425,20 @@ fn tc_ql_008_deadline_and_cancel_hooks() {
     q(&db, "FROM orders OPTIONS (max_time_ms = 60000)");
     assert_eq!(js(&Value::Int64(1)), "1");
 }
+
+/// Regression (found by TC-AGG-001, seed 5074): `float64 - int64` was computed as
+/// `float64 + (-int64)`, which is not IEEE subtraction when the result is a zero
+/// (`-0.0 - 0` gave `0.0`) and was `null` for `x - int64::MIN` (the negation overflows).
+/// query-language.md §4.3: mixed `int64` / `float64` arithmetic is `float64` (IEEE).
+#[test]
+fn tc_ql_009_float_minus_int_is_ieee_subtraction() {
+    let db = orders();
+    assert_eq!(
+        rows_of(
+            &db,
+            "FROM orders WHERE _id = 1 SELECT VALUE [to_string(-0.0 - 0), to_string(0.0 - 0), \
+             to_string(0 - 0.0), (0.5 - -9223372036854775808) > 0, 2.5 - 1, 1 - 2.5]"
+        ),
+        r#"["-0.0","0.0","0.0",true,1.5,-1.5]"#
+    );
+}

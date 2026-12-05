@@ -348,7 +348,10 @@ fn build_binaries(root: &Path, spec: &Spec, version: &str) -> Result<(PathBuf, S
             "-c",
         ])
         .arg(
+            // raft-proto needs protoc: under QEMU the probe of a missing `protoc` does not fail,
+            // so protobuf-build never falls back to its bundled binary (PD-204).
             "rustup toolchain install >/dev/null 2>&1
+         command -v protoc >/dev/null || { apt-get update -qq && apt-get install -y -qq protobuf-compiler >/dev/null; }
          cargo build --locked --release -p rustegond -p rustegon-cli
          cp /tmp/target/release/rustegond /tmp/target/release/rustegon /out/
          /out/rustegond --print-config > /out/print-config.toml",

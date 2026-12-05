@@ -17,6 +17,7 @@ rustegon-catalog = { path = "crates/rustegon-catalog" }
 rustegon-cluster = { path = "crates/rustegon-cluster" }
 rustegon-doc = { path = "crates/rustegon-doc" }
 rustegon-engine = { path = "crates/rustegon-engine" }
+rustegon-cdc = { path = "crates/rustegon-cdc" }
 rustegon-index = { path = "crates/rustegon-index" }
 rustegon-mvcc = { path = "crates/rustegon-mvcc" }
 rustegon-proto = { path = "crates/rustegon-proto" }
@@ -35,8 +36,9 @@ aes-gcm = { version = "0.11", default-features = false, features = ["aes", "allo
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 # REST front end (PD-052): axum routing over our own hyper connection loop (no `tokio`/`http1`
 # server features of axum itself: the listener is shared with gRPC). Already in the tree
-# through tonic's router.
-axum = { version = "0.8.9", default-features = false, features = ["json", "query", "matched-path", "original-uri"] }
+# through tonic's router. `ws` (PD-355): the WebSocket upgrade of `/api/v1/ws` (tokio-tungstenite
+# framing; it pulls axum's `tokio` feature, whose `axum::serve` stays unused).
+axum = { version = "0.8.9", default-features = false, features = ["json", "query", "matched-path", "original-uri", "ws"] }
 base64 = "0.23"
 blake3 = "1.8"
 bytes = "1.12"
@@ -77,6 +79,11 @@ tonic-prost-build = { version = "0.14", default-features = false, features = ["t
 # `rustegon` CLI password prompts without echo (PD-058): Apache-2.0, pure Rust over libc /
 # windows-sys.
 rpassword = "7.4"
+# Consensus core (ADR-008, PD-002): raft-rs, used only inside `rustegon-raft::group`. Its default
+# `protobuf-codec` (the `prost-codec` feature needs a system `protoc`) brings `protobuf` 2, whose
+# decoder never sees bytes from a peer or from disk (deny.toml, RUSTSEC-2024-0437). No default
+# logger: raft-rs logs through `slog`, which is why `slog` is a direct dependency.
+raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 regex = "1.12"
 rustls = { version = "0.23.40", default-features = false, features = ["ring", "std", "tls12"] }
@@ -87,6 +94,7 @@ rustls-native-certs = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+slog = "2.8"
 stringprep = "0.1"
 subtle = "2.6"
 tempfile = "3.27"

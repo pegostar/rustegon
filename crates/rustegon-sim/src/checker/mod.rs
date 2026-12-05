@@ -35,7 +35,10 @@
 //!   from `a`'s other readers). Edges may be transitive rather than direct successors, which
 //!   preserves the rw count of a cycle and hence its class. Anything else (e.g. two blind
 //!   writes) stays unordered: G0 and many G2 cases are invisible in rw-register histories,
-//!   which is why TC-TXN-001 runs list-append as its primary workload.
+//!   which is why TC-TXN-001 runs list-append as its primary workload. For real-time
+//!   anomalies on one register (a stale read after acknowledged blind writes, PD-352) the
+//!   complete check is [`check_linearizability`] (WGL), run next to [`check`] at strict
+//!   serializability; cross-register anomalies remain this module's.
 //! - Real time: a strict-serializability violation is reported for any keys; the database
 //!   guarantees real-time order only for transactions whose keys overlap
 //!   (transaction-management.md §4.2), so workloads must use overlapping keys or causality
@@ -44,17 +47,23 @@
 mod anomaly;
 mod graph;
 mod history;
+mod linearizability;
 mod list_append;
 mod realtime;
 mod rw_register;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_linearizability;
+#[cfg(test)]
 mod tests_serial;
 
 pub use anomaly::{Anomaly, AnomalyKind, ConsistencyModel, CycleStep, EdgeKind};
 pub use history::{
     History, HistoryError, Key, Op, Outcome, RealTime, RegisterRead, Txn, TxnId, Value,
+};
+pub use linearizability::{
+    DEFAULT_MAX_CONFIGURATIONS, LinearizabilityReport, NonLinearizable, check_linearizability,
 };
 
 /// What the rw-register analysis may assume about version order (see module docs, Limits).

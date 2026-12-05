@@ -27,13 +27,16 @@ use rustegon_doc::{Document, Value, limits::validate_user_document, rdoc};
 use rustegon_index::{IndexError, IndexPage, document_key_for_element, scan_index_page};
 use rustegon_query::{
     ExecError, ExecOptions, ExecResult, Params, QueryResult, QueryStore, Statement,
-    bind::CatalogView,
+    bind::{CatalogView, DocOp, bind_doc_op},
     execute, parse_statement,
     stats::{CollectionStats, IndexUsageRegistry},
 };
 use rustegon_txn::{Txn, TxnError};
 
-use super::{Body, EmbeddedDb, ID, NANOS_PER_MILLI, catalog, ddl, read_doc};
+use super::{
+    Body, EmbeddedDb, ID, NANOS_PER_MILLI, catalog, counters, ddl, doc_rows, read_doc, revisions,
+    ttl::{self, Expiry},
+};
 
 /// Savepoint of an explicit transaction (a failing body leaves nothing to commit).
 const TRANSACTION_SAVEPOINT: &str = "rustegon.embedded.transaction";
@@ -177,6 +180,13 @@ impl EmbeddedDb {
         if opts.clock.is_none() {
             opts.clock = Some(std::sync::Arc::clone(&self.clock));
         }
+        // Spilling still needs the statement's or the request's `allow_disk_use`.
+        if opts.spill.is_none() {
+            opts.spill.clone_from(&self.spill);
+        }
+        if opts.rng.is_none() {
+            opts.rng = Some(std::sync::Arc::clone(&self.rng));
+        }
         opts
     }
 }
@@ -191,8 +201,106 @@ pub(super) fn execute_in(
     params: &Params,
     opts: &ExecOptions,
 ) -> ExecResult<QueryResult> {
+    if let Some(op) = bind_doc_op(stmt, database, params) {
+        return lift(doc_op(db, txn, &op.map_err(ExecError::Query)?));
+    }
     let mut store = QueryTxn { db, txn };
     execute(&mut store, database, stmt, params, opts)
+}
+
+/// Runs a counter or revision statement through the counter and revision API (PD-282,
+/// PD-283). Rows: `GET COUNTERS` one `{name, value}` per counter (`value` null when never
+/// incremented), the revision statements the stored versions, `REVERT` the new version.
+/// `INCREMENT COUNTER` and `DELETE COUNTER` change no document, so they report nothing written.
+fn doc_op(db: &EmbeddedDb, txn: &mut Txn, op: &DocOp) -> Body<QueryResult> {
+    let docs = |docs: Vec<Document>| QueryResult {
+        rows: docs.into_iter().map(Value::Object).collect(),
+        ..QueryResult::default()
+    };
+    Ok(Ok(match op {
+        DocOp::IncrementCounter {
+            target,
+            id,
+            name,
+            delta,
+        } => {
+            req!(counters::increment_in(
+                txn,
+                &target.database,
+                &target.collection,
+                id,
+                name,
+                *delta
+            )?);
+            QueryResult::default()
+        }
+        DocOp::DeleteCounter { target, id, name } => {
+            req!(counters::delete_counter_in(
+                txn,
+                &target.database,
+                &target.collection,
+                id,
+                name
+            )?);
+            QueryResult::default()
+        }
+        DocOp::GetCounters { target, id, names } => {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let values = req!(counters::get_counters_in(
+                txn,
+                &target.database,
+                &target.collection,
+                id,
+                &names
+            )?);
+            let rows = values
+                .into_iter()
+                .map(|(name, value)| {
+                    let mut row = Document::new();
+                    row.insert("name", Value::String(name));
+                    row.insert("value", value.map_or(Value::Null, Value::Int64));
+                    Value::Object(row)
+                })
+                .collect();
+            QueryResult {
+                rows,
+                ..QueryResult::default()
+            }
+        }
+        DocOp::GetRevisions { target, id, limit } => docs(req!(revisions::revisions_in(
+            txn,
+            &target.database,
+            &target.collection,
+            id,
+            *limit
+        )?)),
+        DocOp::GetRevision { target, id, rev } => docs(
+            req!(revisions::revision_in(
+                txn,
+                &target.database,
+                &target.collection,
+                id,
+                rev
+            )?)
+            .into_iter()
+            .collect(),
+        ),
+        DocOp::Revert { target, id, rev } => {
+            let (doc, inserted) =
+                req!(db.revert_in(txn, &target.database, &target.collection, id, rev)?);
+            QueryResult {
+                rows: vec![Value::Object(doc)],
+                inserted: u64::from(inserted),
+                updated: u64::from(!inserted),
+                ..QueryResult::default()
+            }
+        }
+        DocOp::ListDeletedRevisions { target } => docs(req!(revisions::deleted_revisions_in(
+            txn,
+            &target.database,
+            &target.collection
+        )?)),
+    }))
 }
 
 /// Statements of one explicit transaction (see [`EmbeddedDb::transaction`]).
@@ -295,29 +403,51 @@ impl QueryStore for QueryTxn<'_> {
         lift(read_doc(self.txn, coll, id))
     }
 
+    fn counters(
+        &mut self,
+        coll: &CollectionDescriptor,
+        id: &Value,
+        names: &[String],
+    ) -> ExecResult<Vec<Option<i64>>> {
+        lift(counters::counter_values_in(self.txn, coll, id, names))
+    }
+
+    /// Documents only (counter keys skipped), expired ones left out (FR-TTL-002).
     fn scan(
         &mut self,
+        coll: &CollectionDescriptor,
         start: &[u8],
         end: &[u8],
         max: usize,
     ) -> ExecResult<Vec<(Vec<u8>, Document)>> {
-        let rows = self.txn.scan(start, end, max)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (k, v) in rows {
-            out.push((k, rdoc::decode(&v)?));
-        }
-        Ok(out)
+        lift(doc_rows(self.txn, coll, start, end, max, true)).map(|(rows, _)| rows)
     }
 
+    /// With TTL on, the hits of expired documents are left out (FR-TTL-002): a covered scan
+    /// never reads the document, so the check fetches it here.
     fn scan_index(
         &mut self,
+        coll: &CollectionDescriptor,
         index: &IndexDescriptor,
         lower: Bound<&[Option<Value>]>,
         upper: Bound<&[Option<Value>]>,
         after: Option<&[u8]>,
         max: usize,
     ) -> ExecResult<IndexPage> {
-        index_result(scan_index_page(self.txn, index, lower, upper, after, max))
+        let mut page = index_result(scan_index_page(self.txn, index, lower, upper, after, max))?;
+        if let Some(policy) = lift(ttl::policy(self.txn, coll))? {
+            let mut live = Vec::with_capacity(page.hits.len());
+            for hit in page.hits {
+                if self
+                    .fetch_with(coll, &hit.id_element, Some(&policy))?
+                    .is_some()
+                {
+                    live.push(hit);
+                }
+            }
+            page.hits = live;
+        }
+        Ok(page)
     }
 
     fn fetch(
@@ -325,16 +455,8 @@ impl QueryStore for QueryTxn<'_> {
         coll: &CollectionDescriptor,
         id_element: &[u8],
     ) -> ExecResult<Option<Document>> {
-        let key = document_key_for_element(
-            coll.database_id,
-            coll.id,
-            coll.shard_key.shard_hash(),
-            id_element,
-        );
-        match self.txn.get(&key)? {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(rdoc::decode(&bytes)?)),
-        }
+        let policy = lift(ttl::policy(self.txn, coll))?;
+        self.fetch_with(coll, id_element, policy.as_ref())
     }
 
     fn insert(&mut self, database: &str, collection: &str, doc: Document) -> ExecResult<Document> {
@@ -384,6 +506,30 @@ impl QueryStore for QueryTxn<'_> {
 
     fn index_usage(&self) -> Option<&IndexUsageRegistry> {
         Some(&self.db.usage)
+    }
+}
+
+impl QueryTxn<'_> {
+    /// The document of an index entry's `_id` element, `None` if it is gone or expired under
+    /// `policy` (FR-TTL-002).
+    fn fetch_with(
+        &mut self,
+        coll: &CollectionDescriptor,
+        id_element: &[u8],
+        policy: Option<&Expiry>,
+    ) -> ExecResult<Option<Document>> {
+        let key = document_key_for_element(
+            coll.database_id,
+            coll.id,
+            coll.shard_key.shard_hash(),
+            id_element,
+        );
+        let Some(bytes) = self.txn.get(&key)? else {
+            return Ok(None);
+        };
+        let doc = rdoc::decode(&bytes)?;
+        let expired = policy.is_some_and(|p| p.expired(&doc, self.txn.read_ts()));
+        Ok((!expired).then_some(doc))
     }
 }
 

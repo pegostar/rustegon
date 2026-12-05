@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Descriptor persistence: catalog format v1 = a canonical `RDoc` (data-model.md §4) with fixed
+//! Descriptor persistence: catalog format v1 (and v2, below) = a canonical `RDoc` (data-model.md §4) with fixed
 //! fields (database-engine.md §2.5).
 //!
 //! ```text
@@ -10,6 +10,13 @@
 //! collection { catalog_format: 1, type: "collection", id, database_id, name, kind, version,
 //!              state, shard_key: { strategy, fields: [string] },
 //!              options: { validator?: string, validationLevel, validationAction } }
+//! ```
+//! Catalog format 2 (FR-TTL-001, FR-REV-001; PD-281) adds two optional objects to the options of
+//! a collection. A descriptor is written as format 2 only when it carries one of them, so every
+//! descriptor without them keeps its format-1 bytes; format 1 is still read:
+//! ```text
+//! options: { …, ttl?: { expireAfterSeconds?: int64, resetOnUpdate: bool },
+//!               revisions?: { maxRevisions: int64, maxAgeSeconds?: int64, purgeOnDelete: bool } }
 //! ```
 //! Integers are `int64`; ids must fit in u32 and versions are ≥ 1. Decoding is strict: unknown
 //! fields, wrong types and unknown enum strings are corruption, because a new field or value
@@ -21,14 +28,16 @@ use rustegon_doc::{Document, Value, rdoc};
 use crate::{
     descriptor::{
         CollectionDescriptor, CollectionKind, CollectionOptions, DatabaseDescriptor,
-        DatabaseOptions, Descriptor, DescriptorState, ShardKey, ShardStrategy, ValidationAction,
-        ValidationLevel,
+        DatabaseOptions, Descriptor, DescriptorState, RevisionOptions, ShardKey, ShardStrategy,
+        TtlOptions, ValidationAction, ValidationLevel,
     },
     error::{CatalogError, CatalogResult},
 };
 
-/// Catalog format written by this crate (the `catalog_format` field).
-pub const CATALOG_FORMAT: i64 = 1;
+/// Newest catalog format written by this crate (the `catalog_format` field; module docs).
+pub const CATALOG_FORMAT: i64 = 2;
+/// The format of every descriptor without TTL or revision options.
+const CATALOG_FORMAT_V1: i64 = 1;
 
 const F_FORMAT: &str = "catalog_format";
 const F_TYPE: &str = "type";
@@ -46,6 +55,13 @@ const F_IMPLICIT: &str = "implicitCollectionCreation";
 const F_VALIDATOR: &str = "validator";
 const F_LEVEL: &str = "validationLevel";
 const F_ACTION: &str = "validationAction";
+const F_TTL: &str = "ttl";
+const F_EXPIRE_AFTER: &str = "expireAfterSeconds";
+const F_RESET_ON_UPDATE: &str = "resetOnUpdate";
+const F_REVISIONS: &str = "revisions";
+const F_MAX_REVISIONS: &str = "maxRevisions";
+const F_MAX_AGE: &str = "maxAgeSeconds";
+const F_PURGE_ON_DELETE: &str = "purgeOnDelete";
 const TYPE_DATABASE: &str = "database";
 const TYPE_COLLECTION: &str = "collection";
 
@@ -96,6 +112,12 @@ fn s(v: &str) -> Value {
     Value::String(v.to_owned())
 }
 
+fn secs_value(field: &str, secs: u64) -> CatalogResult<Value> {
+    i64::try_from(secs)
+        .map(Value::Int64)
+        .map_err(|_| CatalogError::InvalidArgument(format!("{field} above i64::MAX")))
+}
+
 /// Encodes a descriptor into its canonical `RDoc` bytes.
 ///
 /// # Errors
@@ -103,7 +125,13 @@ fn s(v: &str) -> Value {
 /// if the document codec rejects it (e.g. size limits).
 pub fn encode_descriptor(desc: &Descriptor) -> CatalogResult<Vec<u8>> {
     let mut doc = Document::new();
-    doc.insert(F_FORMAT, Value::Int64(CATALOG_FORMAT));
+    let format = match desc {
+        Descriptor::Collection(c) if c.options.ttl.is_some() || c.options.revisions.is_some() => {
+            CATALOG_FORMAT
+        }
+        _ => CATALOG_FORMAT_V1,
+    };
+    doc.insert(F_FORMAT, Value::Int64(format));
     match desc {
         Descriptor::Database(d) => {
             doc.insert(F_TYPE, s(TYPE_DATABASE));
@@ -139,6 +167,23 @@ pub fn encode_descriptor(desc: &Descriptor) -> CatalogResult<Vec<u8>> {
             }
             opts.insert(F_LEVEL, s(to_str(&LEVELS, c.options.validation_level)));
             opts.insert(F_ACTION, s(to_str(&ACTIONS, c.options.validation_action)));
+            if let Some(ttl) = &c.options.ttl {
+                let mut t = Document::new();
+                if let Some(secs) = ttl.expire_after_secs {
+                    t.insert(F_EXPIRE_AFTER, secs_value(F_EXPIRE_AFTER, secs)?);
+                }
+                t.insert(F_RESET_ON_UPDATE, Value::Bool(ttl.reset_on_update));
+                opts.insert(F_TTL, Value::Object(t));
+            }
+            if let Some(rev) = &c.options.revisions {
+                let mut r = Document::new();
+                r.insert(F_MAX_REVISIONS, Value::Int64(i64::from(rev.max_revisions)));
+                if let Some(secs) = rev.max_age_secs {
+                    r.insert(F_MAX_AGE, secs_value(F_MAX_AGE, secs)?);
+                }
+                r.insert(F_PURGE_ON_DELETE, Value::Bool(rev.purge_on_delete));
+                opts.insert(F_REVISIONS, Value::Object(r));
+            }
             doc.insert(F_OPTIONS, Value::Object(opts));
         }
     }
@@ -187,6 +232,24 @@ impl<'a> Fields<'a> {
         }
     }
 
+    fn boolean(&self, name: &str) -> CatalogResult<bool> {
+        match self.req(name)? {
+            Value::Bool(v) => Ok(*v),
+            _ => Err(self.wrong(name, "a bool")),
+        }
+    }
+
+    /// An optional non-negative `int64` (seconds).
+    fn opt_secs(&self, name: &str) -> CatalogResult<Option<u64>> {
+        match self.opt(name) {
+            None => Ok(None),
+            Some(Value::Int64(v)) => u64::try_from(*v)
+                .map(Some)
+                .map_err(|_| self.wrong(name, "a non-negative int64")),
+            Some(_) => Err(self.wrong(name, "an int64")),
+        }
+    }
+
     fn int(&self, name: &str) -> CatalogResult<i64> {
         match self.req(name)? {
             Value::Int64(v) => Ok(*v),
@@ -232,23 +295,25 @@ const COLLECTION_FIELDS: &[&str] = &[
 /// Decodes a descriptor written by [`encode_descriptor`].
 ///
 /// # Errors
-/// [`CatalogError::Corrupt`] for bytes that are not a valid catalog-format-1 descriptor
+/// [`CatalogError::Corrupt`] for bytes that are not a valid catalog-format-1 or 2 descriptor
 /// (including an unsupported `catalog_format`).
 pub fn decode_descriptor(bytes: &[u8]) -> CatalogResult<Descriptor> {
     let doc =
         rdoc::decode(bytes).map_err(|e| CatalogError::corrupt(format!("descriptor RDoc: {e}")))?;
-    match doc.get(F_FORMAT) {
-        Some(Value::Int64(CATALOG_FORMAT)) => {}
+    let format = match doc.get(F_FORMAT) {
+        Some(Value::Int64(v @ (CATALOG_FORMAT_V1 | CATALOG_FORMAT))) => *v,
         Some(Value::Int64(v)) => {
             return Err(CatalogError::corrupt(format!(
                 "unsupported catalog_format {v}"
             )));
         }
         _ => return Err(CatalogError::corrupt("missing catalog_format")),
-    }
+    };
     match doc.get(F_TYPE) {
-        Some(Value::String(t)) if t == TYPE_DATABASE => decode_database(&doc),
-        Some(Value::String(t)) if t == TYPE_COLLECTION => decode_collection(&doc),
+        Some(Value::String(t)) if t == TYPE_DATABASE && format == CATALOG_FORMAT_V1 => {
+            decode_database(&doc)
+        }
+        Some(Value::String(t)) if t == TYPE_COLLECTION => decode_collection(&doc, format),
         _ => Err(CatalogError::corrupt("unknown descriptor type")),
     }
 }
@@ -271,7 +336,7 @@ fn decode_database(doc: &Document) -> CatalogResult<Descriptor> {
     }))
 }
 
-fn decode_collection(doc: &Document) -> CatalogResult<Descriptor> {
+fn decode_collection(doc: &Document, format: i64) -> CatalogResult<Descriptor> {
     let f = Fields::new(doc, COLLECTION_FIELDS, "collection descriptor")?;
     let sk = Fields::new(f.object(F_SHARD_KEY)?, &[F_STRATEGY, F_FIELDS], "shard key")?;
     let fields = match sk.req(F_FIELDS)? {
@@ -284,11 +349,51 @@ fn decode_collection(doc: &Document) -> CatalogResult<Descriptor> {
             .collect::<CatalogResult<Vec<_>>>()?,
         _ => return Err(sk.wrong(F_FIELDS, "a non-empty array")),
     };
-    let o = Fields::new(
-        f.object(F_OPTIONS)?,
-        &[F_VALIDATOR, F_LEVEL, F_ACTION],
-        "collection options",
-    )?;
+    // Format 1 knows no TTL or revision options: such a field there is corruption.
+    let allowed: &'static [&'static str] = if format == CATALOG_FORMAT_V1 {
+        &[F_VALIDATOR, F_LEVEL, F_ACTION]
+    } else {
+        &[F_VALIDATOR, F_LEVEL, F_ACTION, F_TTL, F_REVISIONS]
+    };
+    let o = Fields::new(f.object(F_OPTIONS)?, allowed, "collection options")?;
+    let v2 = format != CATALOG_FORMAT_V1;
+    let ttl = match v2.then(|| o.opt(F_TTL)).flatten() {
+        None => None,
+        Some(Value::Object(t)) => {
+            let t = Fields::new(t, &[F_EXPIRE_AFTER, F_RESET_ON_UPDATE], "ttl options")?;
+            Some(TtlOptions {
+                expire_after_secs: t.opt_secs(F_EXPIRE_AFTER)?,
+                reset_on_update: t.boolean(F_RESET_ON_UPDATE)?,
+            })
+        }
+        Some(_) => return Err(o.wrong(F_TTL, "an object")),
+    };
+    let revisions = match v2.then(|| o.opt(F_REVISIONS)).flatten() {
+        None => None,
+        Some(Value::Object(r)) => {
+            let r = Fields::new(
+                r,
+                &[F_MAX_REVISIONS, F_MAX_AGE, F_PURGE_ON_DELETE],
+                "revision options",
+            )?;
+            let max_revisions = u32::try_from(r.int(F_MAX_REVISIONS)?)
+                .ok()
+                .filter(|m| *m >= 1)
+                .ok_or_else(|| r.wrong(F_MAX_REVISIONS, "a u32 >= 1"))?;
+            Some(RevisionOptions {
+                max_revisions,
+                max_age_secs: r.opt_secs(F_MAX_AGE)?,
+                purge_on_delete: r.boolean(F_PURGE_ON_DELETE)?,
+            })
+        }
+        Some(_) => return Err(o.wrong(F_REVISIONS, "an object")),
+    };
+    if v2 && ttl.is_none() && revisions.is_none() {
+        // The encoder writes format 2 only with one of them.
+        return Err(CatalogError::corrupt(
+            "catalog_format 2 collection without ttl or revisions",
+        ));
+    }
     let validator = match o.opt(F_VALIDATOR) {
         None => None,
         Some(Value::String(v)) => Some(v.clone()),
@@ -309,6 +414,8 @@ fn decode_collection(doc: &Document) -> CatalogResult<Descriptor> {
             validator,
             validation_level: from_str(&LEVELS, F_LEVEL, o.string(F_LEVEL)?)?,
             validation_action: from_str(&ACTIONS, F_ACTION, o.string(F_ACTION)?)?,
+            ttl,
+            revisions,
         },
     }))
 }
@@ -342,9 +449,9 @@ mod tests {
         let err = decode_descriptor(&rdoc::encode(&doc).unwrap()).unwrap_err();
         assert!(matches!(err, CatalogError::Corrupt(_)), "{err}");
         doc = rdoc::decode(&encode_descriptor(&db()).unwrap()).unwrap();
-        doc.insert(F_FORMAT, Value::Int64(2));
+        doc.insert(F_FORMAT, Value::Int64(3));
         let err = decode_descriptor(&rdoc::encode(&doc).unwrap()).unwrap_err();
-        assert!(err.to_string().contains("catalog_format 2"), "{err}");
+        assert!(err.to_string().contains("catalog_format 3"), "{err}");
         assert!(decode_descriptor(b"junk").is_err());
     }
 
@@ -356,5 +463,48 @@ mod tests {
         doc = rdoc::decode(&encode_descriptor(&db()).unwrap()).unwrap();
         doc.insert(F_VERSION, Value::Int64(0));
         assert!(decode_descriptor(&rdoc::encode(&doc).unwrap()).is_err());
+    }
+
+    fn coll(options: CollectionOptions) -> Descriptor {
+        Descriptor::Collection(CollectionDescriptor {
+            id: 101,
+            database_id: 100,
+            name: "c".into(),
+            kind: CollectionKind::Document,
+            version: 1,
+            state: DescriptorState::Public,
+            shard_key: ShardKey::default(),
+            options,
+        })
+    }
+
+    /// PD-281: format 2 only with TTL or revisions; format 1 never carries them.
+    #[test]
+    fn format_2_only_with_ttl_or_revisions() {
+        let with_ttl = coll(CollectionOptions {
+            ttl: Some(TtlOptions::default()),
+            ..CollectionOptions::default()
+        });
+        let bytes = encode_descriptor(&with_ttl).unwrap();
+        assert_eq!(decode_descriptor(&bytes).unwrap(), with_ttl);
+        let mut doc = rdoc::decode(&bytes).unwrap();
+        assert_eq!(doc.get(F_FORMAT), Some(&Value::Int64(2)));
+        // The same options under format 1 are corruption.
+        doc.insert(F_FORMAT, Value::Int64(1));
+        assert!(decode_descriptor(&rdoc::encode(&doc).unwrap()).is_err());
+        // Format 2 without either option was not written by the encoder.
+        let mut plain =
+            rdoc::decode(&encode_descriptor(&coll(CollectionOptions::default())).unwrap()).unwrap();
+        plain.insert(F_FORMAT, Value::Int64(2));
+        assert!(decode_descriptor(&rdoc::encode(&plain).unwrap()).is_err());
+        // maxRevisions 0 is invalid.
+        let rev = coll(CollectionOptions {
+            revisions: Some(RevisionOptions {
+                max_revisions: 0,
+                ..RevisionOptions::default()
+            }),
+            ..CollectionOptions::default()
+        });
+        assert!(decode_descriptor(&encode_descriptor(&rev).unwrap()).is_err());
     }
 }

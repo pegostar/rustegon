@@ -195,7 +195,10 @@ impl Server {
                 "rate_limit.session_per_user_per_min=0",
                 "--set",
                 "rate_limit.admin_per_user_per_min=0",
-            ]);
+            ])
+            // Change events at once: the conformance cases read an event right after its write
+            // and expect nothing older than the stream (README §5, PD-356).
+            .args(["--set", "closed_ts.target_duration_ms=0"]);
         if self.tls {
             // Client certificates are requested (and verified) when presented, for X.509.
             c.args(["--set", "tls.client_cert=optional"]);

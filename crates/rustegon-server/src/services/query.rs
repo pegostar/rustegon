@@ -72,8 +72,8 @@ pub struct QueryOptions {
     pub max_time: Option<Duration>,
     /// Read consistency outside transactions.
     pub consistency: ReadConsistency,
-    /// Allow blocking stages to spill (accepted; no spill in M4: RGN-5004 at the memory
-    /// limit).
+    /// Allow blocking stages to spill beyond the stage memory limit, like
+    /// `OPTIONS (allow_disk_use = true)` in the statement (FR-AGG-002).
     pub allow_disk_use: bool,
     /// End the stream after this many batches, leaving a cursor.
     pub max_batches: Option<u32>,
@@ -242,12 +242,19 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Whether a statement only reads (its abandonment at the deadline loses nothing).
+/// Whether a statement only reads (its abandonment at the deadline loses nothing). A query
+/// ending in `OUT` / `MERGE` writes (PD-256): it is awaited and deduplicated like `INSERT`.
 fn read_only(stmt: &Statement) -> bool {
-    matches!(
-        stmt,
-        Statement::Query(_) | Statement::Explain { .. } | Statement::Show { .. }
-    )
+    match stmt {
+        Statement::Query(_) => !stmt.writes(),
+        Statement::Explain { .. }
+        | Statement::Show { .. }
+        | Statement::GetCounters { .. }
+        | Statement::GetRevisions { .. }
+        | Statement::GetRevision { .. }
+        | Statement::ListDeletedRevisions { .. } => true,
+        _ => false,
+    }
 }
 
 /// Parses RGQL text.
@@ -346,7 +353,8 @@ impl QueryService {
         self.plane
             .authorize(ctx, &statement_privileges(&stmt, &input.database))
             .await?;
-        if matches!(stmt, Statement::Query(_)) {
+        // A cursor serves reads; a query that writes returns one batch like `INSERT`.
+        if matches!(stmt, Statement::Query(_)) && !stmt.writes() {
             return self
                 .execute_query(
                     ctx,
@@ -376,7 +384,7 @@ impl QueryService {
                     input.database,
                     stmt,
                     input.params,
-                    input.options.max_time,
+                    &input.options,
                     txn_id.as_deref(),
                 )
                 .await
@@ -412,13 +420,14 @@ impl QueryService {
         database: String,
         stmt: Statement,
         params: Params,
-        max_time: Option<Duration>,
+        request: &QueryOptions,
         txn_id: Option<&str>,
     ) -> Result<QueryResult, Error> {
         let write = !read_only(&stmt);
         let flag = Arc::new(AtomicBool::new(false));
         let mut options = ExecOptions {
-            interrupt: self.interrupt(ctx, max_time, true),
+            interrupt: self.interrupt(ctx, request.max_time, true),
+            allow_disk_use: request.allow_disk_use,
             ..ExecOptions::default()
         };
         options.interrupt = options.interrupt.with_cancel(Arc::clone(&flag));
@@ -478,6 +487,7 @@ impl QueryService {
             // `max_time` travels with the cursor to its later GetMore calls (§5.3).
             exec: ExecOptions {
                 interrupt: self.interrupt(ctx, options.max_time, false),
+                allow_disk_use: options.allow_disk_use,
                 ..ExecOptions::default()
             },
             resume_token,
@@ -683,7 +693,7 @@ impl QueryService {
                 input.database,
                 stmt,
                 input.params,
-                input.options.max_time,
+                &input.options,
                 txn_id.as_deref(),
             )
             .await?;

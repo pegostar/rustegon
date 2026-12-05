@@ -28,12 +28,13 @@ if _version_not_supported:
 class BackupServiceStub:
     """Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
     "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
-    the server; physical and snapshot restores are offline CLI operations on a stopped node and
-    have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
-    additively in M13b.
+    the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+    snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+    stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+    retention are added additively in M13b.
 
-    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
-    `restore` on `cluster` (security.md §3.2).
+    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+    which need `restore` on `cluster` (security.md §3.2).
     """
 
     def __init__(self, channel):
@@ -87,17 +88,28 @@ class BackupServiceStub:
                 request_serializer=rustegon_dot_v1_dot_backup__pb2.LogicalRestoreRequest.SerializeToString,
                 response_deserializer=rustegon_dot_v1_dot_backup__pb2.LogicalRestoreResponse.FromString,
                 _registered_method=True)
+        self.RestoreBackup = channel.unary_unary(
+                '/rustegon.v1.BackupService/RestoreBackup',
+                request_serializer=rustegon_dot_v1_dot_backup__pb2.RestoreBackupRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_backup__pb2.RestoreBackupResponse.FromString,
+                _registered_method=True)
+        self.GetRestoreStatus = channel.unary_unary(
+                '/rustegon.v1.BackupService/GetRestoreStatus',
+                request_serializer=rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusResponse.FromString,
+                _registered_method=True)
 
 
 class BackupServiceServicer:
     """Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
     "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
-    the server; physical and snapshot restores are offline CLI operations on a stopped node and
-    have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
-    additively in M13b.
+    the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+    snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+    stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+    retention are added additively in M13b.
 
-    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
-    `restore` on `cluster` (security.md §3.2).
+    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+    which need `restore` on `cluster` (security.md §3.2).
     """
 
     def CreateBackup(self, request, context):
@@ -165,6 +177,25 @@ class BackupServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def RestoreBackup(self, request, context):
+        """Replaces the whole node with a complete backup at a destination, online (FR-BKP-001,
+        ADR-037): the backup is deep-verified while the node serves; then the node stops serving
+        (connections close, open transactions roll back), replaces its store with the backup's
+        image, keeping the replaced store as `store.pre-restore-<ts>` in the data directory, and
+        serves again in the same process. Every database, user and role comes from the backup.
+        Returns once the restore is scheduled; `GetRestoreStatus` reports how it ended.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetRestoreStatus(self, request, context):
+        """The outcome of the last online restore of this node (ADR-037).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_BackupServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -213,6 +244,16 @@ def add_BackupServiceServicer_to_server(servicer, server):
                     request_deserializer=rustegon_dot_v1_dot_backup__pb2.LogicalRestoreRequest.FromString,
                     response_serializer=rustegon_dot_v1_dot_backup__pb2.LogicalRestoreResponse.SerializeToString,
             ),
+            'RestoreBackup': grpc.unary_unary_rpc_method_handler(
+                    servicer.RestoreBackup,
+                    request_deserializer=rustegon_dot_v1_dot_backup__pb2.RestoreBackupRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_backup__pb2.RestoreBackupResponse.SerializeToString,
+            ),
+            'GetRestoreStatus': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetRestoreStatus,
+                    request_deserializer=rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusResponse.SerializeToString,
+            ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
             'rustegon.v1.BackupService', rpc_method_handlers)
@@ -224,12 +265,13 @@ def add_BackupServiceServicer_to_server(servicer, server):
 class BackupService:
     """Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
     "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
-    the server; physical and snapshot restores are offline CLI operations on a stopped node and
-    have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
-    additively in M13b.
+    the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+    snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+    stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+    retention are added additively in M13b.
 
-    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
-    `restore` on `cluster` (security.md §3.2).
+    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+    which need `restore` on `cluster` (security.md §3.2).
     """
 
     @staticmethod
@@ -465,6 +507,60 @@ class BackupService:
             '/rustegon.v1.BackupService/LogicalRestore',
             rustegon_dot_v1_dot_backup__pb2.LogicalRestoreRequest.SerializeToString,
             rustegon_dot_v1_dot_backup__pb2.LogicalRestoreResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RestoreBackup(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.BackupService/RestoreBackup',
+            rustegon_dot_v1_dot_backup__pb2.RestoreBackupRequest.SerializeToString,
+            rustegon_dot_v1_dot_backup__pb2.RestoreBackupResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetRestoreStatus(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.BackupService/GetRestoreStatus',
+            rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusRequest.SerializeToString,
+            rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusResponse.FromString,
             options,
             channel_credentials,
             insecure,

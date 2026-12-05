@@ -43,6 +43,31 @@ pub enum ValidationAction {
     Warn,
 }
 
+/// Atomicity of a bulk write (transactions.md §6, FR-BLK-001).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AtomicMode {
+    /// One transaction: a failed operation is rolled back alone and reported in `errors`, the
+    /// others commit together; over the transaction limits the call fails with RGN-2004 and a
+    /// hint (the default).
+    #[default]
+    Auto,
+    /// All or nothing: any failed operation fails the call (detail `index`).
+    Atomic,
+    /// Chunks of `chunk_size` operations, each committed in its own transaction.
+    NonAtomic,
+}
+
+/// Target of [`crate::Collection::import_documents`] (bulk import fast path, FR-BLK-002).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ImportTarget {
+    /// The collection must not exist; it is created as a plain collection (the default).
+    #[default]
+    Create,
+    /// The collection exists and is empty; it is replaced by one with the same options, indexes
+    /// and validator (a non-empty target fails with RGN-1031 `reason=not_empty`).
+    ReplaceEmpty,
+}
+
 /// A collection validator: a JSON Schema (text) with optional level and action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validator {
@@ -63,6 +88,8 @@ pub(crate) struct OpOptions {
     pub if_rev: Option<String>,
     pub upsert: bool,
     pub unordered: bool,
+    pub atomic: AtomicMode,
+    pub chunk_size: Option<u32>,
     pub if_exists: bool,
     pub if_not_exists: bool,
     pub unique: bool,
@@ -70,6 +97,10 @@ pub(crate) struct OpOptions {
     pub read_consistency: Option<(ReadConsistency, Option<Duration>)>,
     pub write_concern: Option<WriteConcern>,
     pub validator: Option<Validator>,
+    pub target: ImportTarget,
+    pub generate_ids: Option<bool>,
+    pub skip_validation: bool,
+    pub batch_bytes: Option<u32>,
 }
 
 /// The option setters shared by [`Action`] and [`crate::Find`].
@@ -98,6 +129,18 @@ macro_rules! option_setters {
         /// `bulk_write`: stop at the first failure (`true`, default) or run every operation.
         pub fn ordered(mut self, on: bool) -> Self {
             self.opts.unordered = !on;
+            self
+        }
+        /// `bulk_write`: atomicity (default `AtomicMode::Auto`); ignored inside a transaction,
+        /// which is atomic.
+        pub fn atomic(mut self, mode: $crate::AtomicMode) -> Self {
+            self.opts.atomic = mode;
+            self
+        }
+        /// `bulk_write` with `AtomicMode::NonAtomic`: operations per committed chunk (default:
+        /// the server's, 1000); must be positive.
+        pub fn chunk_size(mut self, n: u32) -> Self {
+            self.opts.chunk_size = Some(n);
             self
         }
         /// Drops: no error when the object does not exist.
@@ -137,6 +180,27 @@ macro_rules! option_setters {
         /// `create_collection`: the validator.
         pub fn validator(mut self, v: $crate::Validator) -> Self {
             self.opts.validator = Some(v);
+            self
+        }
+        /// `import_documents`: the target mode (default `ImportTarget::Create`).
+        pub fn target(mut self, target: $crate::ImportTarget) -> Self {
+            self.opts.target = target;
+            self
+        }
+        /// `import_documents`: give documents without `_id` a server-generated one (default
+        /// `true`; with `false` they fail the import with RGN-1001).
+        pub fn generate_ids(mut self, on: bool) -> Self {
+            self.opts.generate_ids = Some(on);
+            self
+        }
+        /// `import_documents`: skip the collection's validator (needs `restore` on `cluster`).
+        pub fn skip_validation(mut self, on: bool) -> Self {
+            self.opts.skip_validation = on;
+            self
+        }
+        /// `import_documents`: `RDoc` bytes per streamed batch (default 1 MiB, 1..=4 MiB).
+        pub fn batch_bytes(mut self, n: u32) -> Self {
+            self.opts.batch_bytes = Some(n);
             self
         }
     };

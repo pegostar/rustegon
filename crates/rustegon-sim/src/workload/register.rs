@@ -41,6 +41,11 @@
 //! the clients for twice the liveness timeout (their transactions expire and are pushed). Some
 //! plans get a short transaction timeout (`RGN-2003`).
 //!
+//! With a Raft group of several replicas (`RegisterConfig::replicas`) the network and the other
+//! replicas are faulty too, and `RegisterConfig::{snapshot, membership, transfer, disk_loss}`
+//! add long outages, replica replacements, leader transfers and whole-disk losses (see the
+//! fields).
+//!
 //! # Invariants checked after every reopen and at the end
 //! - **Durability / no resurrection**: the recovery read of every register returns exactly the
 //!   value of the last committed write (acknowledged, or in-doubt resolved as committed), or nil.
@@ -61,6 +66,33 @@
 //!   transaction after the acknowledged ones), SNAPSHOT → snapshot isolation, READ COMMITTED →
 //!   read committed. Checker limits respected: lost update is flagged from SNAPSHOT up only;
 //!   rw-register cannot order blind writes (G0 and most G2 are invisible here).
+//! - **Linearizability per register** (TC-REP-001, PD-352; `RegisterConfig::wgl`): at
+//!   SERIALIZABLE the WGL check of [`checker::check_linearizability`] runs after Elle. Every
+//!   committed attempt is, on each register it touched, one compound operation over its
+//!   `[begin, acknowledgement]` interval; this holds for multi-register transactions too,
+//!   because strict serializability orders whole transactions (soundness argument in
+//!   `checker::linearizability`), and Elle stays for what spans registers. What this workload
+//!   provides for the check to bite: **blind writes** (`Step::Write` of a register the plan did
+//!   not read; Elle cannot order two of them, WGL does by real time), **unique values** (a
+//!   read names its write, which keeps the search near-linear), and intervals from one
+//!   logical clock. Not run at SNAPSHOT / READ COMMITTED (not implied there). The bank variant
+//!   gains little (transfers read before they write, so Elle already orders them); the check
+//!   runs there anyway. All clients go through the one coordinator of the current leader, so
+//!   a stale read served by a deposed leader cannot occur in these histories.
+//! - **Deposed leader probe** (TC-REP-016, `RegisterConfig::leases`; replication.md §4): the
+//!   group runs under leader leases (a lease of 400 ms of simulated time, node clocks up to
+//!   16 ms apart, one tick of every node per driver step) and the coordinator opens only on a
+//!   replica whose lease is usable. Half of the partitions also stall the cut-off home
+//!   replica: it stops ticking, so it never learns that it lost its quorum and only the lease
+//!   clock rule can stop it from serving. Once per such partition (`Driver::lease_step`) the
+//!   time of a whole lease passes, the other replicas are run until one took the lease over,
+//!   and a **second coordinator** on that replica commits a blind write of a register; then
+//!   the same register is read through the first coordinator, still open on the deposed
+//!   leaseholder. Both transactions are recorded in this history on its one logical clock:
+//!   a read served there would return the overwritten value after the write was
+//!   acknowledged, which WGL rejects. Under leases a refusal (`RGN-3001`) is accepted without
+//!   an injected fault (a lease lapses when a client stall jumps the clock past it) and
+//!   answered by a reopen, which waits for a usable lease.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -69,7 +101,7 @@ use std::{
     time::Duration,
 };
 
-use rustegon_mvcc::Timestamp;
+use rustegon_mvcc::{ReplicaError, Timestamp};
 use rustegon_txn::{
     AbortReason, Isolation, OrphanStatus, Txn as DbTxn, TxnConfig, TxnError, TxnOptions,
 };
@@ -78,13 +110,14 @@ use super::{
     clock::SimClock,
     isolation_name,
     rng::{SimRng, mix},
-    store::{Store, register_key},
+    store::{Peers, Reconfig, Store, register_key},
 };
 use crate::{
     CrashMode, SimFileSystem,
     checker::{
-        self, Anomaly, CheckOptions, CheckReport, ConsistencyModel, History, HistoryError, Key, Op,
-        Outcome, Txn, TxnId, Value,
+        self, Anomaly, CheckOptions, CheckReport, ConsistencyModel, DEFAULT_MAX_CONFIGURATIONS,
+        History, HistoryError, Key, LinearizabilityReport, NonLinearizable, Op, Outcome, Txn,
+        TxnId, Value,
     },
 };
 
@@ -104,15 +137,27 @@ const STALL_TICK: Duration = Duration::from_millis(10);
 const WAIT_SLICE: Duration = Duration::ZERO;
 /// Steps between two maintenance runs (flush, compact, purge).
 const MAINTENANCE_EVERY: u64 = 32;
+/// Steps between two closed timestamps the home replica publishes (leases only, TC-REP-006).
+const CLOSE_EVERY: u64 = 4;
+/// How far those closed timestamps trail the home node's clock: the liveness timeout, above
+/// the node clock offsets, so that only transactions about to expire anyway are pushed.
+const CLOSED_TS_TARGET: Duration = LIVENESS;
 /// Attempts of one plan before it is abandoned.
 pub const MAX_ATTEMPTS: u32 = 25;
 /// Attempts of the recovery read.
 const READ_ALL_ATTEMPTS: u32 = 50;
+/// Peer pumps (1 ms of simulated time each) allowed for the status of an attempt after a
+/// reopen: a lease handed to a transfer target that did not take the leadership stalls the
+/// range until it expires (replication.md §4), 400 ms in the simulation; two seconds cover it
+/// with an election on top.
+const ORPHAN_STATUS_PUMPS: u32 = 2_000;
 /// Steps allowed per planned transaction before the run stops planning (a liveness guard; the
 /// workload normally needs fewer than ten).
 const STEPS_PER_TXN: u64 = 200;
 
 /// Parameters of one run.
+// Independent switches of a run, one per CLI flag: no state machine hides among them.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterConfig {
     /// Seed of every random choice of the run.
@@ -136,6 +181,59 @@ pub struct RegisterConfig {
     /// segment at open (`rustegon-raft` `recovery::sync_recovered`); `tests/workload.rs` keeps
     /// a regression test (seed `0xa`).
     pub io_restart: bool,
+    /// Serve the range with a Raft group of one voter (`RaftReplica`) instead of the Raft-less
+    /// `LocalReplica` (FR-REP-001): same contract, the M5 code path.
+    pub raft: bool,
+    /// Voters of the Raft group when `raft` is set (default 1). The replica on the faulted disk
+    /// holds the coordinator and leads; the others never crash, and a commit needs a majority.
+    pub replicas: u64,
+    /// With several replicas: when the coordinator's node goes down, the coordinator reopens on
+    /// whichever replica leads instead of the leadership coming back (TC-REP-001/002). The
+    /// faulted disk moves with it.
+    pub failover: bool,
+    /// The bank variant (TC-REP-002 / AC-REP-001, bank half): the registers are accounts, a
+    /// plan is a transfer (read two accounts, write one minus an amount and the other plus it)
+    /// or a read of every account. A value carries a unique write id in its high 32 bits, so
+    /// the history stays a register history for the checker, and the balance in its low 32
+    /// bits (an absent account holds [`BANK_INITIAL`]). At SNAPSHOT and SERIALIZABLE the sum of
+    /// the balances must be constant in every committed read of every account and after every
+    /// reopen (READ COMMITTED allows lost updates, so only the checker runs there).
+    pub bank: bool,
+    /// The snapshot scenario (TC-REP-004, TC-REP-007; with several replicas and faults): the
+    /// leader keeps only a few entries for a lagging follower, and now and then one of the
+    /// replicas other than the coordinator's goes down for hundreds of pumps while the writes go
+    /// on, so the log is purged past it; when it restarts it catches up by installing a
+    /// snapshot. Every pump checks on every node that the log was never purged past what its
+    /// engine holds in SSTs.
+    pub snapshot: bool,
+    /// The membership nemesis (TC-REP-003, TC-REP-009; with several replicas and faults): while
+    /// the transactions run, a new replica on an empty disk is added as a learner, catches up
+    /// (by a snapshot when `snapshot` made the leader purge what it needs) and is swapped in
+    /// for a voter by joint consensus, a few times per run.
+    pub membership: bool,
+    /// The leader-transfer nemesis (TC-REP-008; with several replicas and faults): now and
+    /// then the leader is asked to hand its leadership to another voter while the coordinator
+    /// keeps proposing on it.
+    pub transfer: bool,
+    /// The whole-disk-loss nemesis (AC-REP-001; with several replicas and faults): a replica
+    /// loses its disk for good, one at a time (the coordinator's own replica too, with
+    /// `failover`), is removed from the group and rebuilt as a new replica.
+    pub disk_loss: bool,
+    /// Run the WGL linearizability check per register at SERIALIZABLE (module docs,
+    /// "Linearizability per register"). On by default; off only to measure its cost.
+    pub wgl: bool,
+    /// Run the Raft group under leader leases with the deposed-leader probe of a second
+    /// coordinator (module docs, "Deposed leader probe"; TC-REP-016). With several replicas,
+    /// faults and `failover`; not with the bank variant (the probe writes blindly).
+    pub leases: bool,
+}
+
+/// The balance of an account that was never written (bank variant).
+pub const BANK_INITIAL: u64 = 1_000_000;
+
+/// The balance part of a register value (bank variant).
+fn balance(v: Option<Value>) -> u64 {
+    v.map_or(BANK_INITIAL, |v| v & 0xFFFF_FFFF)
 }
 
 impl RegisterConfig {
@@ -150,6 +248,16 @@ impl RegisterConfig {
             clients: 4,
             txns: 150,
             io_restart: true,
+            raft: false,
+            replicas: 1,
+            failover: false,
+            bank: false,
+            snapshot: false,
+            membership: false,
+            transfer: false,
+            disk_loss: false,
+            wgl: true,
+            leases: false,
         }
     }
 
@@ -175,8 +283,27 @@ impl RegisterConfig {
             self.registers,
             self.clients,
             self.txns,
-            if self.io_restart { " --io-restart" } else { "" }
-        )
+            // The CLI's flag is the negative one (it rejected the `--io-restart` printed before).
+            if self.io_restart {
+                ""
+            } else {
+                " --no-io-restart"
+            }
+        ) + &if self.raft {
+            format!(
+                " --raft --replicas {}{}",
+                self.replicas,
+                if self.failover { " --failover" } else { "" }
+            )
+        } else {
+            String::new()
+        } + if self.bank { " --bank" } else { "" }
+            + if self.snapshot { " --snapshot" } else { "" }
+            + if self.membership { " --membership" } else { "" }
+            + if self.transfer { " --transfer" } else { "" }
+            + if self.disk_loss { " --disk-loss" } else { "" }
+            + if self.wgl { "" } else { " --no-wgl" }
+            + if self.leases { " --leases" } else { "" }
     }
 }
 
@@ -221,6 +348,43 @@ pub struct RunStats {
     pub maintenance: u64,
     /// Attempts of an ended store epoch whose persisted outcome was `ABORTED` after the reopen.
     pub orphans_aborted: u64,
+    /// Partitions that cut the coordinator's replica off from the rest of its Raft group.
+    pub partitions: u64,
+    /// Reopens of the coordinator's node that found another replica leading its group.
+    pub leader_moves: u64,
+    /// Long outages of a replica other than the coordinator's (snapshot scenario).
+    pub outages: u64,
+    /// Snapshots installed by any replica (TC-REP-004).
+    pub snapshots: u64,
+    /// Snapshots a leader generated into an encrypted staging file and a replica installed
+    /// from it (PD-296).
+    pub staged_snapshots: u64,
+    /// Snapshot installs failed by an injected fault and recovered by reopening the range
+    /// alone (PD-310 (c)).
+    pub failed_installs: u64,
+    /// Replicas swapped into the group for another one by joint consensus (TC-REP-003).
+    pub replacements: u64,
+    /// Learners promoted after they installed a snapshot (TC-REP-009).
+    pub snapshot_promotions: u64,
+    /// Replicas that lost their whole disk (AC-REP-001).
+    pub disk_losses: u64,
+    /// Of those, losses of the disk of the coordinator's own replica.
+    pub home_disk_losses: u64,
+    /// Requested leader transfers that completed (TC-REP-008).
+    pub leader_transfers: u64,
+    /// Register operations the WGL linearizability check covered.
+    pub wgl_operations: u64,
+    /// Registers whose WGL search hit its bound (neither accepted nor rejected).
+    pub wgl_undecided: u64,
+    /// Deposed-leader probes: writes the second coordinator had acknowledged on the replica
+    /// that took the lease over, each followed by a read through the deposed leaseholder.
+    pub deposed_probes: u64,
+    /// Those reads the deposed leaseholder refused.
+    pub deposed_reads_refused: u64,
+    /// Those reads it served (the checkers judge them).
+    pub deposed_reads_served: u64,
+    /// Closed timestamps the home replica published and applied (leases only, TC-REP-006).
+    pub closed_published: u64,
 }
 
 impl RunStats {
@@ -245,6 +409,23 @@ impl RunStats {
         self.pauses += other.pauses;
         self.maintenance += other.maintenance;
         self.orphans_aborted += other.orphans_aborted;
+        self.partitions += other.partitions;
+        self.leader_moves += other.leader_moves;
+        self.outages += other.outages;
+        self.snapshots += other.snapshots;
+        self.staged_snapshots += other.staged_snapshots;
+        self.failed_installs += other.failed_installs;
+        self.replacements += other.replacements;
+        self.snapshot_promotions += other.snapshot_promotions;
+        self.disk_losses += other.disk_losses;
+        self.home_disk_losses += other.home_disk_losses;
+        self.leader_transfers += other.leader_transfers;
+        self.wgl_operations += other.wgl_operations;
+        self.wgl_undecided += other.wgl_undecided;
+        self.deposed_probes += other.deposed_probes;
+        self.deposed_reads_refused += other.deposed_reads_refused;
+        self.deposed_reads_served += other.deposed_reads_served;
+        self.closed_published += other.closed_published;
     }
 }
 
@@ -259,6 +440,8 @@ pub struct RunReport {
     pub stats: RunStats,
     /// One checker report per model checked (all valid).
     pub reports: Vec<CheckReport>,
+    /// The WGL report (no violation), when the check ran.
+    pub linearizability: Option<LinearizabilityReport>,
 }
 
 /// Why a run failed.
@@ -271,6 +454,8 @@ pub enum FailureKind {
         /// The forbidden anomalies.
         forbidden: Vec<Anomaly>,
     },
+    /// The WGL check found registers whose operations have no linearization.
+    NotLinearizable(Vec<NonLinearizable>),
     /// After a reopen a register does not hold the last committed value: an acknowledged write
     /// was lost, or a write that never committed became visible.
     RecoveryMismatch {
@@ -307,6 +492,15 @@ pub enum FailureKind {
         /// The outcome found.
         found: OrphanStatus,
     },
+    /// Bank variant: the balances did not add up to the total.
+    BankSum {
+        /// Where: a committed read of every account, or the recovery read.
+        at: &'static str,
+        /// The sum found.
+        found: u64,
+        /// The constant total.
+        expected: u64,
+    },
     /// The store could not be (re)opened or read after a reopen.
     Recovery(String),
     /// An error the workload does not expect (a bug, or a storage error without a fault).
@@ -322,6 +516,13 @@ impl fmt::Display for FailureKind {
                 write!(f, "{} anomalies forbidden by {model:?}:", forbidden.len())?;
                 for a in forbidden.iter().take(5) {
                     write!(f, "\n    {a:?}")?;
+                }
+                Ok(())
+            }
+            Self::NotLinearizable(violations) => {
+                write!(f, "{} registers not linearizable (WGL):", violations.len())?;
+                for v in violations {
+                    write!(f, "\n    {v:?}")?;
                 }
                 Ok(())
             }
@@ -353,6 +554,14 @@ impl fmt::Display for FailureKind {
             Self::CommittedOrphan { txn, found } => write!(
                 f,
                 "committed transaction {txn} has persisted outcome {found:?} after reopen"
+            ),
+            Self::BankSum {
+                at,
+                found,
+                expected,
+            } => write!(
+                f,
+                "bank balances sum to {found} instead of {expected} ({at})"
             ),
             Self::Recovery(msg) => write!(f, "recovery failed: {msg}"),
             Self::Unexpected(msg) => write!(f, "unexpected error: {msg}"),
@@ -410,7 +619,28 @@ pub fn run_rw_register(config: &RegisterConfig) -> Result<RunReport, Failure> {
     };
     let mut driver = Driver::new(config.clone()).map_err(fail)?;
     driver.run().map_err(fail)?;
-    let Driver { history, stats, .. } = driver;
+    if let Some(peers) = &driver.peers {
+        peers
+            .converge()
+            .map_err(|e| fail(FailureKind::Unexpected(e)))?;
+    }
+    let Driver {
+        history,
+        mut stats,
+        peers,
+        ..
+    } = driver;
+    stats.partitions = peers.as_ref().map_or(0, |p| p.partitions());
+    stats.leader_moves = peers.as_ref().map_or(0, |p| p.leader_moves());
+    stats.outages = peers.as_ref().map_or(0, |p| p.outages());
+    stats.snapshots = peers.as_ref().map_or(0, |p| p.snapshots());
+    stats.staged_snapshots = peers.as_ref().map_or(0, |p| p.staged_snapshots());
+    stats.failed_installs = peers.as_ref().map_or(0, |p| p.failed_installs());
+    stats.replacements = peers.as_ref().map_or(0, |p| p.replacements());
+    stats.snapshot_promotions = peers.as_ref().map_or(0, |p| p.snapshot_promotions());
+    stats.disk_losses = peers.as_ref().map_or(0, |p| p.disk_losses());
+    stats.home_disk_losses = peers.as_ref().map_or(0, |p| p.home_disk_losses());
+    stats.leader_transfers = peers.as_ref().map_or(0, |p| p.transfers());
     let history = History::new(history);
     let mut reports = Vec::new();
     for &model in models(config.isolation) {
@@ -424,11 +654,25 @@ pub fn run_rw_register(config: &RegisterConfig) -> Result<RunReport, Failure> {
         }
         reports.push(report);
     }
+    // Sound only where strict serializability is promised (`checker::linearizability`).
+    let strict = models(config.isolation).contains(&ConsistencyModel::StrictSerializable);
+    let mut linearizability = None;
+    if config.wgl && strict {
+        let report = checker::check_linearizability(&history, DEFAULT_MAX_CONFIGURATIONS)
+            .map_err(|e| fail(FailureKind::History(e)))?;
+        if !report.is_valid() {
+            return Err(fail(FailureKind::NotLinearizable(report.violations)));
+        }
+        stats.wgl_operations = report.operations as u64;
+        stats.wgl_undecided = report.undecided.len() as u64;
+        linearizability = Some(report);
+    }
     Ok(RunReport {
         config: config.clone(),
         history,
         stats,
         reports,
+        linearizability,
     })
 }
 
@@ -437,12 +681,14 @@ pub fn run_rw_register(config: &RegisterConfig) -> Result<RunReport, Failure> {
 enum Step {
     Read(Key),
     Write(Key),
+    /// Bank variant: write the balance this attempt read from the account plus `delta`.
+    Add(Key, i64),
 }
 
 impl Step {
     fn key(self) -> Key {
         match self {
-            Self::Read(k) | Self::Write(k) => k,
+            Self::Read(k) | Self::Write(k) | Self::Add(k, _) => k,
         }
     }
 }
@@ -464,6 +710,8 @@ struct Attempt {
     start: u64,
     next: usize,
     ops: Vec<Op>,
+    /// What the attempt read, per register (bank variant: the balances it transfers from).
+    seen: BTreeMap<Key, Option<Value>>,
 }
 
 #[derive(Default)]
@@ -489,6 +737,8 @@ enum Reopen {
     Restart,
     /// Power cut.
     PowerLoss,
+    /// The node's whole disk is lost (a power cut when the nemesis cannot run now).
+    DiskLoss,
 }
 
 /// The single-threaded workload driver (module docs).
@@ -498,6 +748,8 @@ struct Driver {
     fs: Arc<SimFileSystem>,
     clock: Arc<SimClock>,
     txn_config: TxnConfig,
+    /// The Raft group of the range when the run uses one (`RegisterConfig::raft`).
+    peers: Option<Arc<Peers>>,
     store: Option<Store>,
     store_epoch: u64,
     clients: Vec<Client>,
@@ -511,6 +763,8 @@ struct Driver {
     latest: BTreeMap<Key, Value>,
     /// Commit timestamp of the last acknowledged write per register.
     last_commit_ts: BTreeMap<Key, Timestamp>,
+    /// The last closed timestamp the home replica published (leases only, TC-REP-006).
+    last_closed: Option<Timestamp>,
     /// History indices of in-doubt commits of the current store epoch.
     in_doubt: Vec<usize>,
     /// History index and engine transaction of every attempt recorded in the current store
@@ -531,8 +785,41 @@ impl Driver {
             wait_slice: WAIT_SLICE,
             ..TxnConfig::default()
         };
-        let store = Store::open(&fs, &clock, txn_config.clone(), mix(config.seed ^ 1))
-            .map_err(|e| FailureKind::Recovery(format!("initial open: {e}")))?;
+        let peers = if config.raft {
+            // The network and the other replicas are faulty only in a group of several.
+            let fault_seed =
+                (config.faults && config.replicas > 1).then(|| mix(config.seed ^ 0x9e37));
+            let peers = Peers::new(
+                config.replicas,
+                fault_seed,
+                config.failover,
+                config.snapshot,
+                Reconfig::new(
+                    config.membership,
+                    config.transfer,
+                    config.disk_loss,
+                    config.replicas.max(1) + 1,
+                ),
+                &fs,
+                config.leases.then_some(&clock),
+            )
+            .map_err(|e| FailureKind::Recovery(format!("opening the replicas: {e}")))?;
+            Some(peers)
+        } else {
+            None
+        };
+        let store = Store::open(
+            &fs,
+            &clock,
+            txn_config.clone(),
+            mix(config.seed ^ 1),
+            peers.as_ref(),
+        )
+        .map_err(|e| FailureKind::Recovery(format!("initial open: {e}")))?;
+        if let Some(peers) = &peers {
+            peers.unsteady();
+        }
+        let fs = Arc::clone(&store.disk);
         let clients = (0..config.clients).map(|_| Client::default()).collect();
         Ok(Self {
             rng: SimRng::new(config.seed),
@@ -540,6 +827,7 @@ impl Driver {
             fs,
             clock,
             txn_config,
+            peers,
             store: Some(store),
             store_epoch: 1,
             clients,
@@ -550,6 +838,7 @@ impl Driver {
             planned: 0,
             latest: BTreeMap::new(),
             last_commit_ts: BTreeMap::new(),
+            last_closed: None,
             in_doubt: Vec::new(),
             epoch_attempts: Vec::new(),
             armed: None,
@@ -580,6 +869,9 @@ impl Driver {
         }
         if self.stats.steps.is_multiple_of(MAINTENANCE_EVERY) {
             self.maintain()?;
+        }
+        if self.config.leases && !self.needs_reopen && !self.fs.is_halted() {
+            self.lease_step()?;
         }
         if !self.needs_reopen
             && !self.fs.is_halted()
@@ -615,12 +907,15 @@ impl Driver {
             start: self.tick(),
             next: 0,
             ops: Vec::new(),
+            seen: BTreeMap::new(),
         }
     }
 
     /// Whether storage errors are explained by an injected fault.
     fn fault_active(&self) -> bool {
-        self.armed.is_some() || self.fs.is_halted()
+        self.armed.is_some()
+            || self.fs.is_halted()
+            || self.peers.as_ref().is_some_and(|p| p.disturbed())
     }
 
     // ---- faults ------------------------------------------------------------------------------
@@ -653,7 +948,121 @@ impl Driver {
             // the next one meeting its intents, or by itself on its next operation.
             self.clock.advance(LIVENESS * 2);
             self.stats.pauses += 1;
+        } else if r < 43 && self.config.disk_loss && self.config.failover {
+            self.reopen(Reopen::DiskLoss)?;
         }
+        Ok(())
+    }
+
+    /// Under leases (module docs, "Deposed leader probe"): the nodes tick whether or not a
+    /// client waits for them, as a node's ticker does, so a holder extends its lease as the
+    /// clock moves; then the probe, when a partition allows it.
+    fn lease_step(&mut self) -> Result<(), FailureKind> {
+        let Some(peers) = self.peers.clone().filter(|p| p.leased()) else {
+            return Ok(());
+        };
+        peers.pump();
+        // Fails the run at once (a broken store would only surface at the next maintenance,
+        // which a fault in flight turns into a reopen).
+        let broken = peers.closed_violations();
+        if broken > 0 {
+            return Err(FailureKind::Unexpected(format!(
+                "{broken} closed-timestamp promises broken (TC-REP-006)"
+            )));
+        }
+        // TC-REP-006: the home replica publishes closed timestamps now and then (rustegond's
+        // publisher); every replica checks them as it applies (`Peers::pump`). Not while a
+        // fault is armed: the publication would take the fault meant for a client's proposal.
+        if self.armed.is_none() && self.stats.steps.is_multiple_of(CLOSE_EVERY) {
+            // Refusals (no lease, a partition, a leader change) are expected; a broken store
+            // fails the next client action.
+            if let Ok(ct) = self.store()?.co.publish_closed_timestamp(CLOSED_TS_TARGET) {
+                match self.last_closed {
+                    Some(last) if ct < last => {
+                        return Err(FailureKind::Unexpected(format!(
+                            "closed timestamp went back from {last:?} to {ct:?} (TC-REP-006)"
+                        )));
+                    }
+                    Some(last) if ct == last => {}
+                    _ => {
+                        self.last_closed = Some(ct);
+                        self.stats.closed_published += 1;
+                    }
+                }
+            }
+        }
+        // An in-doubt commit is resolved by what the next recovery read finds in its
+        // registers: nothing may overwrite them before.
+        if self.config.bank || !self.in_doubt.is_empty() {
+            return Ok(());
+        }
+        let seed = mix(self.config.seed ^ self.stats.steps ^ 0x1ea5e);
+        let Some(guest) = peers.guest(self.txn_config.clone(), seed) else {
+            return Ok(());
+        };
+        let options = TxnOptions::with_isolation(self.config.isolation);
+        let key = self.rng.below(self.config.registers);
+        let k = register_key(key);
+        let value = self.next_value;
+        self.next_value += 1;
+        self.clock.begin_step();
+        let mut txn = guest.co.begin(options.clone());
+        let mut attempt = self.new_attempt(txn.id());
+        attempt.ops.push(Op::write(key, value));
+        let result = txn
+            .put(&k, value.to_be_bytes().to_vec())
+            .and_then(|()| txn.commit());
+        // The second coordinator goes before anything else runs: its replica may crash again.
+        drop(txn);
+        drop(guest);
+        let info = match result {
+            Ok(info) => info,
+            Err(TxnError::CommitOutcomeUnknown(_)) => {
+                self.in_doubt.push(self.history.len());
+                self.record(attempt, Outcome::Info, None);
+                self.stats.indeterminate += 1;
+                self.needs_reopen = true;
+                return Ok(());
+            }
+            Err(_) => {
+                self.record(attempt, Outcome::Fail, None);
+                return Ok(());
+            }
+        };
+        if let Some(&earlier) = self.last_commit_ts.get(&key)
+            && earlier >= info.commit_ts
+        {
+            return Err(FailureKind::TimestampOrder {
+                key,
+                earlier,
+                later: info.commit_ts,
+            });
+        }
+        self.last_commit_ts.insert(key, info.commit_ts);
+        self.latest.insert(key, value);
+        let end = self.tick();
+        self.record(attempt, Outcome::Ok, Some(end));
+        self.stats.deposed_probes += 1;
+        // The same register through the coordinator of the deposed leaseholder, begun after
+        // that acknowledgement: served, it would return the value just overwritten.
+        self.clock.begin_step();
+        let mut txn = self.store()?.co.begin(options);
+        let mut attempt = self.new_attempt(txn.id());
+        let Ok(read) = txn.get(&k) else {
+            self.record(attempt, Outcome::Fail, None);
+            self.stats.deposed_reads_refused += 1;
+            return Ok(());
+        };
+        attempt
+            .ops
+            .push(Op::read_register(key, decode(key, read.as_deref())?));
+        if txn.commit().is_ok() {
+            let end = self.tick();
+            self.record(attempt, Outcome::Ok, Some(end));
+        } else {
+            self.record(attempt, Outcome::Fail, None);
+        }
+        self.stats.deposed_reads_served += 1;
         Ok(())
     }
 
@@ -692,8 +1101,18 @@ impl Driver {
         // error that has fired (it is what asked for the reopen), `io_restart` also allows a
         // process restart, which keeps the unsynced bytes of the failed write: an in-doubt
         // commit can then turn out committed (see `RegisterConfig::io_restart`).
+        // AC-REP-001: the node never comes back; the coordinator restarts on another replica,
+        // which has every acknowledged write (a majority held each), and the faults follow it.
+        let lost_disk = (kind == Reopen::DiskLoss)
+            .then(|| self.peers.as_ref().and_then(|p| p.lose_home_disk()))
+            .flatten();
+        if let Some(disk) = &lost_disk {
+            self.fs = Arc::clone(disk);
+            self.armed = None;
+        }
         let power_cut = match (kind, self.armed) {
-            (Reopen::PowerLoss, _) | (_, Some(Armed::Halt)) => true,
+            _ if lost_disk.is_some() => false,
+            (Reopen::PowerLoss | Reopen::DiskLoss, _) | (_, Some(Armed::Halt)) => true,
             (Reopen::Restart, Some(Armed::Io)) => {
                 !(self.config.io_restart && self.needs_reopen && self.rng.below(2) == 0)
             }
@@ -703,7 +1122,11 @@ impl Driver {
             let mode = CrashMode::ALL[self.rng.index(CrashMode::ALL.len())];
             self.fs.crash(self.rng.next(), mode);
             self.stats.crashes += 1;
-        } else {
+        } else if lost_disk.is_none() {
+            // An armed `EIO` that never fired (the reopen was asked for by a leader change)
+            // must not hit the restart itself.
+            self.fs.fail_next_syncs(0);
+            self.fs.fail_next_appends(0);
             self.stats.process_restarts += 1;
         }
         self.armed = None;
@@ -713,25 +1136,35 @@ impl Driver {
         self.clock.advance(LIVENESS * 2);
         self.store_epoch += 1;
         let seed = mix(self.config.seed ^ self.store_epoch);
-        let store =
-            Store::open(&self.fs, &self.clock, self.txn_config.clone(), seed).map_err(|e| {
-                FailureKind::Recovery(format!(
-                    "reopen #{} ({}): {e}",
-                    self.store_epoch,
-                    if power_cut { "power cut" } else { "restart" }
-                ))
-            })?;
+        let store = Store::open(
+            &self.fs,
+            &self.clock,
+            self.txn_config.clone(),
+            seed,
+            self.peers.as_ref(),
+        )
+        .map_err(|e| {
+            FailureKind::Recovery(format!(
+                "reopen #{} ({}): {e}",
+                self.store_epoch,
+                if power_cut { "power cut" } else { "restart" }
+            ))
+        })?;
+        // With failover the coordinator, and the disk the faults go to, may have moved.
+        self.fs = Arc::clone(&store.disk);
         self.store = Some(store);
-        self.verify_recovery()
+        self.verify_recovery()?;
+        if let Some(peers) = &self.peers {
+            peers.unsteady();
+        }
+        Ok(())
     }
 
     /// Reads every register, resolves the in-doubt commit of the epoch and checks durability.
     fn verify_recovery(&mut self) -> Result<(), FailureKind> {
         let mut orphans = Vec::new();
         for (idx, engine) in std::mem::take(&mut self.epoch_attempts) {
-            let status = self.store()?.co.orphan_status(&engine).map_err(|e| {
-                FailureKind::Recovery(format!("status of an attempt after reopen: {e}"))
-            })?;
+            let status = self.orphan_status(&engine)?;
             if let Some(status) = status {
                 orphans.push((idx, status));
             }
@@ -770,6 +1203,18 @@ impl Driver {
                 self.stats.orphans_aborted += 1;
             }
         }
+        if self.bank_checked() {
+            let found: u64 = (0..self.config.registers)
+                .map(|k| balance(observed.get(&k).copied().flatten()))
+                .sum();
+            if found != self.bank_total() {
+                return Err(FailureKind::BankSum {
+                    at: "the recovery read",
+                    found,
+                    expected: self.bank_total(),
+                });
+            }
+        }
         for key in 0..self.config.registers {
             let expected = self.latest.get(&key).copied();
             let found = observed.get(&key).copied().flatten();
@@ -782,6 +1227,31 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// The status of an attempt of the epoch, as [`Self::read_all`] retrying a retryable
+    /// refusal (a leader transfer in progress answers `RGN-3001`) with the peers run in between.
+    fn orphan_status(&mut self, engine: &[u8; 16]) -> Result<Option<OrphanStatus>, FailureKind> {
+        let mut last_error = String::new();
+        for _ in 0..ORPHAN_STATUS_PUMPS {
+            match self.store()?.co.orphan_status(engine) {
+                Ok(status) => return Ok(status),
+                Err(e) if e.is_retryable() => {
+                    last_error = e.to_string();
+                    if let Some(peers) = &self.peers {
+                        peers.pump();
+                    }
+                }
+                Err(e) => {
+                    return Err(FailureKind::Recovery(format!(
+                        "status of an attempt after reopen: {e}"
+                    )));
+                }
+            }
+        }
+        Err(FailureKind::Recovery(format!(
+            "status of an attempt after reopen: {ORPHAN_STATUS_PUMPS} attempts, last: {last_error}"
+        )))
     }
 
     /// One read-only transaction over all registers, recorded in the history.
@@ -821,7 +1291,13 @@ impl Driver {
                     );
                     return Ok(seen);
                 }
-                Some(e) if e.is_retryable() => last_error = e.to_string(),
+                Some(e) if e.is_retryable() => {
+                    last_error = e.to_string();
+                    // A lapsed lease is extended by the next tick.
+                    if let Some(peers) = self.peers.as_ref().filter(|p| p.leased()) {
+                        peers.pump();
+                    }
+                }
                 Some(e) => {
                     return Err(FailureKind::Recovery(format!(
                         "reading the registers after reopen: {e}"
@@ -934,6 +1410,9 @@ impl Driver {
     }
 
     fn new_plan(&mut self) -> Plan {
+        if self.config.bank {
+            return self.new_bank_plan();
+        }
         let n = 1 + self.rng.below(4);
         let steps = (0..n)
             .map(|_| {
@@ -954,6 +1433,42 @@ impl Driver {
         }
     }
 
+    /// Bank variant: a read of every account (one plan in four), else a transfer of 1 to 10
+    /// between two different accounts.
+    fn new_bank_plan(&mut self) -> Plan {
+        let accounts = self.config.registers;
+        let steps = if accounts < 2 || self.rng.below(4) == 0 {
+            (0..accounts).map(Step::Read).collect()
+        } else {
+            let from = self.rng.below(accounts);
+            let to = (from + 1 + self.rng.below(accounts - 1)) % accounts;
+            let amount = i64::try_from(1 + self.rng.below(10)).unwrap_or(1);
+            vec![
+                Step::Read(from),
+                Step::Read(to),
+                Step::Add(from, -amount),
+                Step::Add(to, amount),
+            ]
+        };
+        let timeout = (self.config.faults && self.rng.chance(40))
+            .then(|| Duration::from_micros(300 + self.rng.below(3000)));
+        Plan {
+            steps,
+            attempts: 0,
+            timeout,
+        }
+    }
+
+    /// The sum every account must hold together (bank variant).
+    fn bank_total(&self) -> u64 {
+        BANK_INITIAL * self.config.registers
+    }
+
+    /// Whether the bank sum is an invariant at this run's isolation level (config docs).
+    fn bank_checked(&self) -> bool {
+        self.config.bank && self.config.isolation != Isolation::ReadCommitted
+    }
+
     fn execute(&mut self, c: usize, step: Step) -> Result<(), FailureKind> {
         let key = step.key();
         let k = register_key(key);
@@ -961,6 +1476,21 @@ impl Driver {
             Step::Read(_) => None,
             Step::Write(_) => {
                 let v = self.next_value;
+                self.next_value += 1;
+                Some(v)
+            }
+            Step::Add(_, delta) => {
+                let read = self.clients[c]
+                    .attempt
+                    .as_ref()
+                    .and_then(|a| a.seen.get(&key).copied())
+                    .ok_or_else(|| FailureKind::Unexpected("transfer before its read".into()))?;
+                let new = balance(read)
+                    .checked_add_signed(delta)
+                    .filter(|b| *b <= 0xFFFF_FFFF)
+                    .ok_or_else(|| FailureKind::Unexpected("balance out of range".into()))?;
+                // A unique write id above the balance keeps the values unique for the checker.
+                let v = (self.next_value << 32) | new;
                 self.next_value += 1;
                 Some(v)
             }
@@ -974,6 +1504,7 @@ impl Driver {
                 Ok(read) => {
                     let read = decode(key, read.as_deref())?;
                     attempt.ops.push(Op::read_register(key, read));
+                    attempt.seen.insert(key, read);
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -1007,6 +1538,20 @@ impl Driver {
         let Some(attempt) = self.clients[c].attempt.take() else {
             return Err(FailureKind::Unexpected("commit without attempt".into()));
         };
+        let reads_every_account = self.clients[c].plan.as_ref().is_some_and(|p| {
+            p.steps.iter().all(|s| matches!(s, Step::Read(_)))
+                && attempt.seen.len() as u64 == self.config.registers
+        });
+        if self.bank_checked() && reads_every_account {
+            let found: u64 = attempt.seen.values().map(|v| balance(*v)).sum();
+            if found != self.bank_total() {
+                return Err(FailureKind::BankSum {
+                    at: "a committed read of every account",
+                    found,
+                    expected: self.bank_total(),
+                });
+            }
+        }
         for (key, value) in final_writes(&attempt.ops) {
             if let Some(&earlier) = self.last_commit_ts.get(&key)
                 && earlier >= info.commit_ts
@@ -1100,7 +1645,10 @@ impl Driver {
 
     /// Accepts a storage error only while an injected fault explains it.
     fn storage_error(&self, err: &TxnError) -> Result<(), FailureKind> {
-        if self.fault_active() {
+        // Under leases a refusal needs no fault (module docs, "Deposed leader probe").
+        let lease_lapsed =
+            self.config.leases && matches!(err, TxnError::Replica(ReplicaError::NotLeader { .. }));
+        if self.fault_active() || lease_lapsed {
             Ok(())
         } else {
             Err(FailureKind::Unexpected(format!(

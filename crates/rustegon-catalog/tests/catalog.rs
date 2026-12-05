@@ -77,6 +77,8 @@ fn arb_collection() -> impl Strategy<Value = Descriptor> {
                         validator: opts.0,
                         validation_level: opts.1,
                         validation_action: opts.2,
+                        ttl: None,
+                        revisions: None,
                     },
                 })
             },

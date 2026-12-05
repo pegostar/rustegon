@@ -103,6 +103,7 @@ export class Shell {
         { path: '/data', label: groupLabel('data'), icon: 'data' },
         { path: '/query', label: groupLabel('query'), icon: 'query' },
         { path: '/indexes', label: groupLabel('indexes'), icon: 'indexes' },
+        { path: '/changes', label: $localize`:@@nav.changes:Change streams`, icon: 'swap' },
         {
           path: '/security',
           label: groupLabel('security'),

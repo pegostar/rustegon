@@ -9,11 +9,19 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * Runs the operations of conformance tests (drivers/conformance/README.md §5) against a client:
@@ -67,6 +75,10 @@ final class OpRunner {
         CLASSES.put("InvalidState", IllegalStateException.class);
     }
 
+    /** Longest wait for a change event or a batch (README §5): a missing one fails the test. */
+    private static final long CHANGE_WAIT_SECONDS = 30;
+    private static final Set<String> SYSTEM_FIELDS = Set.of("_rev", "_createdAt", "_updatedAt");
+
     final RustegonClient client;
     final String database;
     final String defaultCollection;
@@ -86,7 +98,10 @@ final class OpRunner {
         this.env = env;
     }
 
-    /** Closes the clients, sessions, cursors and transactions the operations opened. */
+    /**
+     * Closes the clients, sessions, cursors, transactions, change streams and consumers the
+     * operations opened.
+     */
     void closeOpened() {
         for (AutoCloseable c : opened) {
             try {
@@ -180,11 +195,20 @@ final class OpRunner {
     /**
      * README §6: session tokens are volatile (only their presence is kept); {@code
      * listDatabaseNames} keeps the databases of this file only (other files and runners share
-     * the server), with {@code ${database}} written as {@code <database>}.
+     * the server), with {@code ${database}} written as {@code <database>}; resume tokens are
+     * volatile and subscription names carry the database name.
      */
     private Object observed(String name, Object result) {
-        if ("causalityToken".equals(name) && result != null) {
+        if (("causalityToken".equals(name) || "resumeToken".equals(name)) && result != null) {
             return "<volatile>";
+        }
+        if ("createSubscription".equals(name) && result instanceof RDocument d
+                && d.get("name") instanceof String n) {
+            return new RDocument(d).append("name", n.replace(database, "<database>"));
+        }
+        if ("listSubscriptions".equals(name) && result instanceof List<?> names) {
+            return new ArrayList<Object>(names.stream().map(n -> n instanceof String s
+                    ? (Object) s.replace(database, "<database>") : n).toList());
         }
         if ("listDatabaseNames".equals(name) && result instanceof List<?> names) {
             List<String> own = new ArrayList<>();
@@ -258,6 +282,13 @@ final class OpRunner {
                 && (!rustegon || !r.committed().equals(Optional.of(b)))) {
             return "expected committed=" + b + ", got " + e;
         }
+        if (want.get("details") instanceof Map<?, ?> details) {
+            for (Map.Entry<?, ?> d : details.entrySet()) {
+                if (!rustegon || !Objects.equals(r.details().get(d.getKey()), d.getValue())) {
+                    return "expected detail " + d.getKey() + "=" + d.getValue() + ", got " + e;
+                }
+            }
+        }
         return null;
     }
 
@@ -318,15 +349,162 @@ final class OpRunner {
                 }
                 default -> throw new AssertionError("session." + name);
             };
+            case ChangeStream s -> switch (name) {
+                case "next" -> {
+                    ChangeEvent e = within(s::next, "no change event");
+                    yield e == null ? null : event(e);
+                }
+                case "resumeToken" -> HexFormat.of().formatHex(s.resumeToken());
+                case "close" -> {
+                    s.close();
+                    yield null;
+                }
+                default -> throw new AssertionError("change stream." + name);
+            };
+            case SubscriptionConsumer w -> switch (name) {
+                case "nextEvents" -> {
+                    int count = args.get("count") instanceof Number n ? n.intValue() : 1;
+                    List<Object> events = new ArrayList<>();
+                    while (events.size() < count) {
+                        ChangeBatch batch = within(w::next, "no batch");
+                        if (batch == null) {
+                            throw new AssertionError("the subscription ended");
+                        }
+                        batch.events().forEach(e -> events.add(event(e)));
+                        if (!Boolean.FALSE.equals(args.get("ack"))) {
+                            w.ack(batch);
+                        }
+                    }
+                    yield events;
+                }
+                case "close" -> {
+                    w.close();
+                    yield null;
+                }
+                default -> throw new AssertionError("consumer." + name);
+            };
             case null -> throw new AssertionError("no object " + object);
             default -> throw new AssertionError("cannot call " + name + " on " + target);
         };
+    }
+
+    // ------------------------------------------------------------------ change streams
+
+    /** {@code wait} on another thread, at most 30 s: a missing event fails the test. */
+    private static <T> T within(Supplier<T> wait, String what) throws Exception {
+        try {
+            return CompletableFuture.supplyAsync(wait).get(CHANGE_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            // The waiting thread ends when closeOpened closes the stream.
+            throw new AssertionError(what + " within " + CHANGE_WAIT_SECONDS + " s");
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof RuntimeException r) {
+                throw r;
+            }
+            throw e;
+        }
+    }
+
+    private ChangeStream watching(ChangeStream s) {
+        opened.add(s);
+        return s;
+    }
+
+    /** {@code watch} arguments (README §5). */
+    private ChangeStreamOptions watchOptions(Map<String, Object> args) {
+        ChangeStreamOptions o = ChangeStreamOptions.defaults()
+                .fullDocument(Boolean.TRUE.equals(args.get("fullDocument")))
+                .fullDocumentBeforeChange(Boolean.TRUE.equals(args.get(
+                        "fullDocumentBeforeChange")));
+        if (args.get("filter") != null) {
+            o = o.filter(str(args, "filter"));
+        }
+        if (args.get("resumeAfter") != null) {
+            // Lowercase hex: a saved resumeToken, or a literal that is not a token.
+            o = o.resumeAfter(HexFormat.of().parseHex((String) v(args.get("resumeAfter"))));
+        }
+        return o;
+    }
+
+    /**
+     * A change event as the tests see it (README §5): no database, timestamp or token, and the
+     * documents without system fields.
+     */
+    private static RDocument event(ChangeEvent e) {
+        RDocument d = doc("op", e.operation(), "collection", e.collection(), "id", e.id(),
+                "reason", e.reason());
+        if ("update".equals(e.operation())) {
+            d.put("updatedFields", e.updatedFields() == null ? new RDocument()
+                    : plain(e.updatedFields()));
+            d.put("removedFields", new ArrayList<Object>(e.removedFields().stream()
+                    .filter(n -> !SYSTEM_FIELDS.contains(n)).toList()));
+        }
+        if (e.fullDocument() != null) {
+            d.put("fullDocument", plain(e.fullDocument()));
+        }
+        if (e.fullDocumentBeforeChange() != null) {
+            d.put("fullDocumentBeforeChange", plain(e.fullDocumentBeforeChange()));
+        }
+        return d;
+    }
+
+    private static RDocument plain(RDocument d) {
+        RDocument out = new RDocument(d);
+        out.keySet().removeAll(SYSTEM_FIELDS);
+        return out;
+    }
+
+    private Object subscriptionOp(RustegonClient c, String name, Map<String, Object> args) {
+        switch (name) {
+            case "createSubscription" -> {
+                SubscriptionOptions o = SubscriptionOptions.defaults()
+                        .fullDocument(Boolean.TRUE.equals(args.get("fullDocument")))
+                        .fullDocumentBeforeChange(Boolean.TRUE.equals(args.get(
+                                "fullDocumentBeforeChange")));
+                if (args.get("database") != null) {
+                    o = o.database(str(args, "database"));
+                }
+                if (args.get("collection") != null) {
+                    o = o.collection(str(args, "collection"));
+                }
+                if (args.get("filter") != null) {
+                    o = o.filter(str(args, "filter"));
+                }
+                if ("concurrent".equals(args.get("mode"))) {
+                    o = o.concurrent(args.get("partitions") instanceof Number n ? n.intValue()
+                            : 0);
+                }
+                SubscriptionInfo i = c.createSubscription(str(args, "name"), o);
+                return doc("name", i.name(), "mode", i.concurrent() ? "concurrent" : "single",
+                        "partitions", (long) i.partitions());
+            }
+            case "deleteSubscription" -> {
+                return doc("deleted", c.deleteSubscription(str(args, "name")));
+            }
+            case "listSubscriptions" -> {
+                // Other files and runners share the server: only this database's (README §6).
+                return new ArrayList<Object>(c.listSubscriptions().stream()
+                        .map(SubscriptionInfo::name).filter(n -> n.startsWith(database))
+                        .toList());
+            }
+            default -> {
+                SubscriptionConsumer w = c.consume(str(args, "name"));
+                opened.add(w);
+                return w;
+            }
+        }
     }
 
     @SuppressWarnings("unchecked")
     private Object clientOp(RustegonClient c, String name, Map<String, Object> args)
             throws Exception {
         switch (name) {
+            case "watch" -> {
+                return watching(c.watch(watchOptions(args)));
+            }
+            case "createSubscription", "deleteSubscription", "listSubscriptions", "consume" -> {
+                return subscriptionOp(c, name, args);
+            }
             case "open" -> {
                 RustegonClient opened = env.open(args, this);
                 try {
@@ -459,6 +637,7 @@ final class OpRunner {
             case "dropCollection" -> doc("dropped", d.dropCollection(str(args, "name"),
                     new DropOptions(Boolean.TRUE.equals(args.get("ifExists")))));
             case "listCollectionNames" -> new ArrayList<Object>(d.listCollectionNames());
+            case "watch" -> watching(d.watch(watchOptions(args)));
             default -> throw new AssertionError("database." + name);
         };
     }
@@ -561,6 +740,35 @@ final class OpRunner {
                 }
                 yield out;
             }
+            case "incrementCounter" -> {
+                c.counters(v(args.get("id"))).increment(str(args, "name"),
+                        ((Number) args.get("delta")).longValue());
+                yield null;
+            }
+            case "deleteCounter" -> {
+                c.counters(v(args.get("id"))).delete(str(args, "name"));
+                yield null;
+            }
+            case "getCounters" -> {
+                List<String> names = args.get("names") == null ? null
+                        : ((List<Object>) args.get("names")).stream().map(n -> (String) n).toList();
+                List<Object> out = new ArrayList<>();
+                for (CounterValue cv : c.counters(v(args.get("id"))).get(names)) {
+                    out.add(doc("name", cv.name(), "value", cv.value()));
+                }
+                yield out;
+            }
+            case "listRevisions" -> new ArrayList<Object>(c.listRevisions(v(args.get("id")),
+                    args.get("limit") instanceof Number n ? n.intValue() : null));
+            case "getRevision" -> c.getRevision(v(args.get("id")), (String) v(args.get("rev")))
+                    .orElse(null);
+            case "revert" -> {
+                RevertResult<RDocument> r = c.revert(v(args.get("id")),
+                        (String) v(args.get("rev")));
+                yield doc("document", r.document(), "inserted", r.inserted());
+            }
+            case "listDeletedRevisions" -> new ArrayList<Object>(c.listDeletedRevisions());
+            case "watch" -> watching(c.watch(watchOptions(args)));
             default -> throw new AssertionError("collection." + name);
         };
     }
@@ -615,8 +823,16 @@ final class OpRunner {
             }
             ops.add(b);
         }
+        AtomicMode mode = switch (args.getOrDefault("atomic", "auto").toString()) {
+            case "auto" -> AtomicMode.AUTO;
+            case "atomic" -> AtomicMode.ATOMIC;
+            case "non_atomic" -> AtomicMode.NON_ATOMIC;
+            default -> throw new IllegalArgumentException(
+                    "unknown atomic mode " + args.get("atomic"));
+        };
+        int chunk = args.get("chunkSize") instanceof Number n ? n.intValue() : 0;
         BulkWriteResult r = c.bulkWrite(ops, new BulkWriteOptions(!Boolean.FALSE.equals(
-                args.get("ordered"))));
+                args.get("ordered")), mode, chunk));
         List<Object> errors = new ArrayList<>();
         for (BulkWriteError e : r.errors()) {
             errors.add(doc("index", (long) e.index(), "code", (long) e.error().code()));

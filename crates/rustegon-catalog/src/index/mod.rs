@@ -35,13 +35,20 @@ pub const MAX_INDEX_NAME_LEN: usize = 128;
 /// Suffix of a wildcard path (`path.**`, indexing.md §3); `**` alone is the whole document.
 pub const WILDCARD: &str = "**";
 
-/// Kind of index (indexing.md §2). Only `secondary` exists in index descriptor format 1; the
-/// other kinds (ttl, fulltext, geo, vector, mapreduce) carry kind-specific options and arrive
-/// with their milestones as a new format version.
+/// Kind of index (indexing.md §2). `secondary` is index descriptor format 1, `ttl` format 2
+/// (M8a); the other kinds (fulltext, geo, vector, mapreduce) carry kind-specific options and
+/// arrive with their milestones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexKind {
     /// Single, compound, multikey, unique, sparse, partial and wildcard indexes (F05).
     Secondary,
+    /// TTL index (indexing.md §5.4, FR-TTL-001): a secondary index on one datetime field whose
+    /// documents expire `expire_after_secs` after the field's earliest datetime, in a
+    /// collection with TTL on (DEC-027).
+    Ttl {
+        /// Seconds after the field's value at which the document expires (0: at the value).
+        expire_after_secs: u64,
+    },
 }
 
 /// Sort direction of one indexed field.
@@ -243,6 +250,8 @@ impl IndexDescriptor {
 pub struct IndexSpec {
     /// Index name.
     pub name: String,
+    /// Kind (`secondary`, or `ttl` for `CREATE TTL INDEX`).
+    pub kind: IndexKind,
     /// Indexed fields.
     pub fields: Vec<IndexField>,
     /// Unique.
@@ -269,6 +278,7 @@ impl IndexSpec {
     pub fn new(name: impl Into<String>, fields: Vec<IndexField>) -> Self {
         Self {
             name: name.into(),
+            kind: IndexKind::Secondary,
             fields,
             unique: false,
             sparse: false,
@@ -374,6 +384,17 @@ pub fn validate_spec(spec: &IndexSpec) -> CatalogResult<()> {
     if spec.partial.as_deref().is_some_and(|p| p.trim().is_empty()) {
         return Err(invalid("empty partial-index predicate"));
     }
+    if matches!(spec.kind, IndexKind::Ttl { .. }) {
+        // The sweeper scans the ascending `I` entries of the one field, and an expiry must not
+        // depend on a predicate the entries do not reflect (indexing.md §5.4).
+        let one_asc = matches!(spec.fields.as_slice(), [f] if f.order == IndexOrder::Asc);
+        if !one_asc || wildcard || spec.unique || spec.partial.is_some() {
+            return Err(invalid(
+                "a TTL index has exactly one ascending, non-wildcard field and is neither \
+                 unique nor partial",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -460,6 +481,23 @@ mod tests {
         let mut inc = IndexSpec::new("x", vec![IndexField::asc("a")]);
         inc.include = vec!["b".into(), "b".into()];
         assert!(validate_spec(&inc).is_err());
+        let ttl = |mut s: IndexSpec| {
+            s.kind = IndexKind::Ttl {
+                expire_after_secs: 60,
+            };
+            validate_spec(&s)
+        };
+        assert!(ttl(IndexSpec::new("t", vec![IndexField::asc("at")])).is_ok());
+        assert!(ttl(IndexSpec::new("t", vec![IndexField::desc("at")])).is_err());
+        assert!(
+            ttl(IndexSpec::new(
+                "t",
+                vec![IndexField::asc("a"), IndexField::asc("b")]
+            ))
+            .is_err()
+        );
+        assert!(ttl(IndexSpec::new("t", vec![IndexField::asc("a.**")])).is_err());
+        assert!(ttl(IndexSpec::new("t", vec![IndexField::asc("at")]).unique()).is_err());
         assert!(validate_index_name(&"i".repeat(128)).is_ok());
         assert!(validate_index_name(&"i".repeat(129)).is_err());
     }

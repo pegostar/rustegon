@@ -1,0 +1,171 @@
+description: "Change streams and data subscriptions (ChangeStreamService; data-model.md §9, FR-CDC-001…005, PD-356): watch a collection, a database and the cluster, images and filters, resume tokens, subscriptions with acknowledgements."
+setup:
+  collections: [{name: items}, {name: other}]
+  data:
+    items:
+      - {"_id": 1, "k": "a", "n": 1}
+tests:
+  - id: TC-DRV-CONF-CHANGES-001
+    description: "A collection stream delivers the changes committed after it was opened, in commit order: insert, update (fields set and removed), delete; the data written before is not delivered. A closed stream refuses next."
+    covers: [Collection.Watch, ChangeStream.Next, ChangeStream.Close]
+    operations:
+      - {object: collection, name: watch, saveAs: s}
+      - {object: collection, name: insertOne, args: {document: {"_id": 2, "k": "b"}}}
+      - {object: collection, name: updateOne, args: {filter: {id: 1}, update: [{set: ["k", "z"]}, {unset: "n"}]}}
+      - {object: collection, name: deleteOne, args: {filter: {id: 2}}}
+      - {object: s, name: next, expect: {result: {"op": "insert", "collection": "items", "id": 2, "reason": "user"}}}
+      - object: s
+        name: next
+        expect: {result: {"op": "update", "collection": "items", "id": 1, "reason": "user", "updatedFields": {"k": "z"}, "removedFields": ["n"]}}
+      - {object: s, name: next, expect: {result: {"op": "delete", "collection": "items", "id": 2, "reason": "user"}}}
+      - {object: s, name: close, expect: {result: null}}
+      - {object: s, name: close, expect: {result: null}}
+      - {object: s, name: next, expect: {error: {exception: InvalidState}}}
+    outcome:
+      items: [{"_id": 1, "k": "z"}]
+
+  - id: TC-DRV-CONF-CHANGES-002
+    description: "A filter over the event document selects the events; the images asked for come with them: after and before for an update, before for a delete."
+    covers: [Collection.Watch, ChangeStream.Next]
+    operations:
+      - object: collection
+        name: watch
+        args: {filter: "op != 'insert'", fullDocument: true, fullDocumentBeforeChange: true}
+        saveAs: s
+      - {object: collection, name: insertOne, args: {document: {"_id": 2, "k": "b"}}}
+      - {object: collection, name: updateOne, args: {filter: {id: 1}, update: [{set: ["k", "z"]}]}}
+      - {object: collection, name: deleteOne, args: {filter: {id: 2}}}
+      - object: s
+        name: next
+        expect:
+          result:
+            "op": "update"
+            "collection": "items"
+            "id": 1
+            "reason": "user"
+            "updatedFields": {"k": "z"}
+            "removedFields": []
+            "fullDocument": {"_id": 1, "k": "z", "n": 1}
+            "fullDocumentBeforeChange": {"_id": 1, "k": "a", "n": 1}
+      - object: s
+        name: next
+        expect:
+          result: {"op": "delete", "collection": "items", "id": 2, "reason": "user", "fullDocumentBeforeChange": {"_id": 2, "k": "b"}}
+      - {object: s, name: close}
+
+  - id: TC-DRV-CONF-CHANGES-003
+    description: "The resume token of a stream is that of the last event read; a stream opened after it continues with the next event, without gap or duplicate."
+    covers: [ChangeStream.ResumeToken, Collection.Watch, ChangeStream.Next]
+    operations:
+      - {object: collection, name: watch, saveAs: s}
+      - {object: collection, name: insertOne, args: {document: {"_id": 2}}}
+      - {object: collection, name: insertOne, args: {document: {"_id": 3}}}
+      - {object: collection, name: insertOne, args: {document: {"_id": 4}}}
+      - {object: s, name: next, expect: {result: {"op": "insert", "collection": "items", "id": 2, "reason": "user"}}}
+      - {object: s, name: resumeToken, saveAs: t, expect: {result: {"$$type": "string"}}}
+      - {object: s, name: close}
+      - {object: collection, name: watch, args: {resumeAfter: "$$ref:t"}, saveAs: r}
+      - {object: r, name: next, expect: {result: {"op": "insert", "collection": "items", "id": 3, "reason": "user"}}}
+      - {object: r, name: next, expect: {result: {"op": "insert", "collection": "items", "id": 4, "reason": "user"}}}
+      - {object: r, name: close}
+
+  - id: TC-DRV-CONF-CHANGES-004
+    description: "A database stream delivers the changes of every collection of the database, a cluster stream those of every database (here filtered to this one)."
+    covers: [Database.Watch, Client.Watch, ChangeStream.Next]
+    operations:
+      - {object: database, name: watch, saveAs: d}
+      - {object: client, name: watch, args: {filter: "ns.db = '${database}'"}, saveAs: c}
+      - {object: collection, name: insertOne, args: {document: {"_id": 2}}}
+      - {object: collection, collection: other, name: insertOne, args: {document: {"_id": 1}}}
+      - {object: d, name: next, expect: {result: {"op": "insert", "collection": "items", "id": 2, "reason": "user"}}}
+      - {object: d, name: next, expect: {result: {"op": "insert", "collection": "other", "id": 1, "reason": "user"}}}
+      - {object: c, name: next, expect: {result: {"op": "insert", "collection": "items", "id": 2, "reason": "user"}}}
+      - {object: c, name: next, expect: {result: {"op": "insert", "collection": "other", "id": 1, "reason": "user"}}}
+      - {object: d, name: close}
+      - {object: c, name: close}
+
+  - id: TC-DRV-CONF-CHANGES-005
+    description: "Errors of a stream show when it is opened: an unknown collection (RGN-1030), a filter that is not RGQL (RGN-1010), a resume token that is not one (RGN-1001)."
+    covers: [Collection.Watch]
+    operations:
+      - object: collection
+        collection: nope
+        name: watch
+        expect: {error: {code: 1030, name: "NotFound", exception: Client, retryable: false}}
+      - object: collection
+        name: watch
+        args: {filter: "op = = 1"}
+        expect: {error: {code: 1010, exception: QuerySyntax}}
+      - object: collection
+        name: watch
+        args: {resumeAfter: "00ff"}
+        expect: {error: {code: 1001, exception: Client}}
+
+  - id: TC-DRV-CONF-CHANGES-006
+    description: "Subscriptions are created with the server's defaults, listed in name order and deleted; a taken name is RGN-1031, an unknown one RGN-1030."
+    covers: [Client.CreateSubscription, Client.ListSubscriptions, Client.DeleteSubscription, Client.Consume]
+    operations:
+      - object: client
+        name: createSubscription
+        args: {name: "${database}_b", database: "${database}", collection: items}
+        expect: {result: {"name": "${database}_b", "mode": "single", "partitions": 1}}
+      - object: client
+        name: createSubscription
+        args: {name: "${database}_a", database: "${database}", mode: concurrent, partitions: 4, filter: "op = 'insert'"}
+        expect: {result: {"name": "${database}_a", "mode": "concurrent", "partitions": 4}}
+      - object: client
+        name: createSubscription
+        args: {name: "${database}_b", database: "${database}", collection: items}
+        expect: {error: {code: 1031, name: "AlreadyExists", exception: Client, retryable: false}}
+      - {object: client, name: listSubscriptions, expect: {result: ["${database}_a", "${database}_b"]}}
+      - {object: client, name: deleteSubscription, args: {name: "${database}_a"}, expect: {result: {"deleted": true}}}
+      - {object: client, name: deleteSubscription, args: {name: "${database}_b"}, expect: {result: {"deleted": true}}}
+      - {object: client, name: listSubscriptions, expect: {result: []}}
+      - object: client
+        name: deleteSubscription
+        args: {name: "${database}_b"}
+        expect: {error: {code: 1030, exception: Client}}
+      - object: client
+        name: consume
+        args: {name: "${database}_b"}
+        expect: {error: {code: 1030, exception: Client}}
+
+  - id: TC-DRV-CONF-CHANGES-007
+    description: "A consumer receives the changes committed since the subscription was created; a batch that was not acknowledged is delivered again to the next consumer, an acknowledged one never."
+    covers: [Client.Consume, SubscriptionConsumer.Next, SubscriptionConsumer.Ack, SubscriptionConsumer.Close, Client.CreateSubscription, Client.DeleteSubscription]
+    operations:
+      - {object: client, name: createSubscription, args: {name: "${database}_w", database: "${database}", collection: items}}
+      - {object: collection, name: insertOne, args: {document: {"_id": 2}}}
+      - {object: collection, name: insertOne, args: {document: {"_id": 3}}}
+      - {object: client, name: consume, args: {name: "${database}_w"}, saveAs: w1}
+      - object: w1
+        name: nextEvents
+        args: {count: 2, ack: false}
+        expect:
+          result:
+            - {"op": "insert", "collection": "items", "id": 2, "reason": "user"}
+            - {"op": "insert", "collection": "items", "id": 3, "reason": "user"}
+      - {object: w1, name: close, expect: {result: null}}
+      - {object: w1, name: close, expect: {result: null}}
+      - {object: client, name: consume, args: {name: "${database}_w"}, saveAs: w2}
+      - object: w2
+        name: nextEvents
+        args: {count: 2}
+        expect:
+          result:
+            - {"op": "insert", "collection": "items", "id": 2, "reason": "user"}
+            - {"op": "insert", "collection": "items", "id": 3, "reason": "user"}
+      - {object: collection, name: deleteOne, args: {filter: {id: 3}}}
+      - object: w2
+        name: nextEvents
+        args: {count: 1}
+        expect: {result: [{"op": "delete", "collection": "items", "id": 3, "reason": "user"}]}
+      - {object: w2, name: close}
+      - {object: client, name: consume, args: {name: "${database}_w"}, saveAs: w3}
+      - {object: collection, name: insertOne, args: {document: {"_id": 4}}}
+      - object: w3
+        name: nextEvents
+        args: {count: 1}
+        expect: {result: [{"op": "insert", "collection": "items", "id": 4, "reason": "user"}]}
+      - {object: w3, name: close}
+      - {object: client, name: deleteSubscription, args: {name: "${database}_w"}, expect: {result: {"deleted": true}}}

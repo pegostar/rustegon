@@ -28,7 +28,10 @@ use super::{
 use crate::{
     grpc::{grant_to_role_ref, role_ref_to_grant},
     security::SettingInfo,
-    services::admin::{ApiKeyInfo, NewApiKeySpec, NewUserSpec, RoleInfo, UserInfo, UserUpdate},
+    services::admin::{
+        ApiKeyInfo, ClusterMembers, MemberRole, NewApiKeySpec, NewUserSpec, RoleInfo, UserInfo,
+        UserUpdate,
+    },
 };
 
 /// Routes of this module.
@@ -42,6 +45,8 @@ pub(super) fn routes() -> OpenApiRouter<RestState> {
         .routes(routes!(revoke_api_key))
         .routes(routes!(get_settings, update_settings))
         .routes(routes!(restart_node))
+        .routes(routes!(list_cluster_members))
+        .routes(routes!(set_cluster_member, remove_cluster_member))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -421,6 +426,64 @@ pub struct SettingList {
 pub struct RestartResponse {
     /// Always `true`: the node stops serving after this answer and starts again.
     pub restarting: bool,
+}
+
+/// A node's role in the cluster's Raft configuration (PD-380).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRoleJson {
+    /// Votes.
+    Voter,
+    /// Receives the log without a vote.
+    Learner,
+    /// Votes only in the outgoing configuration of a joint change in progress.
+    Outgoing,
+    /// In the answering node's peer list but not in the configuration (waiting to join, or
+    /// removed).
+    None,
+}
+
+/// One node of `GET /cluster/members`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterMemberJson {
+    /// Node id.
+    pub node_id: u64,
+    /// CN of its node certificate (from the answering node's `cluster.peers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Its peer address (from the answering node's `cluster.peers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_address: Option<String>,
+    /// Its role in the configuration the answering node applied.
+    pub role: MemberRoleJson,
+    /// It leads the Raft group, as the answering node knows.
+    pub leader: bool,
+    /// It is the answering node.
+    pub local: bool,
+}
+
+/// The cluster's Raft configuration as the answering node applied it (PD-380).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterMembersResponse {
+    /// The answering node.
+    pub node_id: u64,
+    /// The leader as the answering node knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_id: Option<u64>,
+    /// A joint configuration change is in progress.
+    pub joint: bool,
+    /// The configuration and the answering node's peer list, by node id.
+    pub members: Vec<ClusterMemberJson>,
+}
+
+/// `PUT /cluster/members/{node_id}` body.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetClusterMemberRequest {
+    /// `voter` (added as a learner first, promoted once caught up) or `learner`.
+    pub role: MemberRoleJson,
 }
 
 /// `PATCH /settings` body.
@@ -936,4 +999,126 @@ async fn restart_node(
         RestartResponse { restarting: true },
         &ctx,
     ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cluster membership (PD-380)
+// ---------------------------------------------------------------------------------------------
+
+fn members_out(m: ClusterMembers) -> ClusterMembersResponse {
+    ClusterMembersResponse {
+        node_id: m.node_id,
+        leader_id: m.leader_id,
+        joint: m.joint,
+        members: m
+            .members
+            .into_iter()
+            .map(|n| ClusterMemberJson {
+                node_id: n.node_id,
+                name: n.name,
+                peer_address: n.peer_address,
+                role: match n.role {
+                    MemberRole::Voter => MemberRoleJson::Voter,
+                    MemberRole::Learner => MemberRoleJson::Learner,
+                    MemberRole::Outgoing => MemberRoleJson::Outgoing,
+                    MemberRole::None => MemberRoleJson::None,
+                },
+                leader: n.leader,
+                local: n.local,
+            })
+            .collect(),
+    }
+}
+
+/// The cluster's Raft configuration as the answering node applied it, with the nodes of its
+/// peer list (PD-380; rule of `GetSettings`, `cluster_view`). RGN-2009 `single_node` outside
+/// cluster mode.
+#[utoipa::path(
+    get,
+    path = "/api/v1/cluster/members",
+    tag = "admin",
+    operation_id = "listClusterMembers",
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The configuration.", body = ClusterMembersResponse))
+)]
+async fn list_cluster_members(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let members = state
+        .services
+        .admin()
+        .cluster_members(&ctx)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
+}
+
+/// Makes a node a voter or a learner of the cluster (PD-380; rule of `UpdateSettings`,
+/// `cluster_manage`). On the leader only (RGN-3001 elsewhere). A new voter is added as a
+/// learner and promoted once it caught up; the call waits for that up to 30 s and answers
+/// RGN-3002 (retryable: call again) if the change is not in force by then. The node must be in
+/// the peer list (`cluster.peers`) of every member.
+#[utoipa::path(
+    put,
+    path = "/api/v1/cluster/members/{node_id}",
+    tag = "admin",
+    operation_id = "setClusterMember",
+    params(("node_id" = u64, Path, description = "Node id.")),
+    request_body = SetClusterMemberRequest,
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The configuration with the change in force.", body = ClusterMembersResponse))
+)]
+async fn set_cluster_member(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(node_id): PathParams<String>,
+    JsonBody(body): JsonBody<SetClusterMemberRequest>,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let voter = match body.role {
+        MemberRoleJson::Voter => true,
+        MemberRoleJson::Learner => false,
+        MemberRoleJson::Outgoing | MemberRoleJson::None => {
+            let e = Error::new(
+                ErrorCode::InvalidArgument,
+                "role must be voter or learner (DELETE removes a member)",
+            )
+            .with_detail("field", "role");
+            return Err(ApiError::on(&ctx)(e));
+        }
+    };
+    let members = state
+        .services
+        .admin()
+        .set_cluster_member(&ctx, &node_id, voter)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
+}
+
+/// Removes a node from the cluster's configuration (PD-380; rule of `UpdateSettings`,
+/// `cluster_manage`). On the leader only (RGN-3001 elsewhere), which does not remove itself
+/// (RGN-2009 `reason = leader`). Removing a voter while another one is down can leave the
+/// group without a quorum. A removed node id must never be added again (replication.md §9).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/cluster/members/{node_id}",
+    tag = "admin",
+    operation_id = "removeClusterMember",
+    params(("node_id" = u64, Path, description = "Node id.")),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The configuration with the node removed.", body = ClusterMembersResponse))
+)]
+async fn remove_cluster_member(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(node_id): PathParams<String>,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let members = state
+        .services
+        .admin()
+        .remove_cluster_member(&ctx, &node_id)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
 }

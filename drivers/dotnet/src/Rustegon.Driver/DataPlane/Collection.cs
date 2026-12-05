@@ -98,6 +98,12 @@ internal sealed class RustegonCollection<T> : IRustegonCollection<T>
 
     private OperationExecutor Executor => _context.Executor;
 
+    public Task<IChangeStream> WatchAsync(ChangeStreamOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        _context.ThrowIfTransactional("Watch");
+        return ChangeStreams.WatchAsync(Executor, _context.Database, Name, options, cancellationToken);
+    }
+
     public async Task<InsertOneResult> InsertOneAsync(T document, InsertOptions? options = null, CancellationToken cancellationToken = default)
     {
         InsertManyResult r = await InsertAsync([document], options, cancellationToken).ConfigureAwait(false);
@@ -287,7 +293,19 @@ internal sealed class RustegonCollection<T> : IRustegonCollection<T>
             Collection = Name,
             Ordered = options?.Ordered ?? true,
             Options = _context.WriteOptions(options),
+            // Auto stays unset (BULK_ATOMIC_MODE_UNSPECIFIED = AUTO on the server).
+            Atomic = options?.Atomic switch
+            {
+                AtomicMode.Atomic => V1.BulkAtomicMode.Atomic,
+                AtomicMode.NonAtomic => V1.BulkAtomicMode.NonAtomic,
+                _ => V1.BulkAtomicMode.Unspecified,
+            },
         };
+        if (options?.ChunkSize is int chunk)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunk, nameof(options));
+            request.ChunkSize = (uint)chunk;
+        }
 
         // One sink for the whole request: BulkWriteRequest.params is shared by every update
         // operation, so their parameters are numbered u0, u1, … across operations.
@@ -351,6 +369,64 @@ internal sealed class RustegonCollection<T> : IRustegonCollection<T>
 
                 return new V1.BulkOperation { Delete = delete };
         }
+    }
+
+    public Task<ImportResult> ImportDocumentsAsync(IEnumerable<T> documents, ImportOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(documents);
+        return ImportDocumentsAsync(documents.ToAsyncEnumerable(), options, cancellationToken);
+    }
+
+    public async Task<ImportResult> ImportDocumentsAsync(IAsyncEnumerable<T> documents, ImportOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(documents);
+        _context.ThrowIfTransactional("ImportDocuments");
+        int batchBytes = options?.BatchBytes ?? new ImportOptions().BatchBytes;
+        ArgumentOutOfRangeException.ThrowIfLessThan(batchBytes, 1, nameof(options));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(batchBytes, ImportOptions.MaxBatchBytes, nameof(options));
+        var header = new V1.ImportHeader
+        {
+            Database = _context.Database,
+            Collection = Name,
+            // CREATE sends no spec: a plain collection (indexes/validator come with ReplaceEmpty).
+            Target = options?.Target == ImportTarget.ReplaceEmpty ? V1.ImportTarget.ReplaceEmpty : V1.ImportTarget.Create,
+            GenerateIds = options?.GenerateIds ?? true,
+            SkipValidation = options?.SkipValidation ?? false,
+        };
+
+        V1.ImportResponse response = await Executor.ClientStreamAsync(
+            (invoker, o) => new V1.ImportService.ImportServiceClient(invoker).Import(o),
+            async stream =>
+            {
+                await stream.WriteAsync(new V1.ImportRequest { Header = header }, cancellationToken).ConfigureAwait(false);
+                var batch = new V1.ImportBatch();
+                long size = 0;
+                await foreach (T d in documents.WithCancellation(cancellationToken).ConfigureAwait(false))
+                {
+                    Google.Protobuf.ByteString rdoc = DocumentCodec<T>.Encode(d).Rdoc;
+
+                    // Close the batch before a document that would push it over the limit; a
+                    // document larger than the limit then travels alone.
+                    if (batch.Documents.Count > 0 && size + rdoc.Length > batchBytes)
+                    {
+                        await stream.WriteAsync(new V1.ImportRequest { Batch = batch }, cancellationToken).ConfigureAwait(false);
+                        batch = new V1.ImportBatch();
+                        size = 0;
+                    }
+
+                    batch.Documents.Add(rdoc);
+                    size += rdoc.Length;
+                }
+
+                if (batch.Documents.Count > 0)
+                {
+                    await stream.WriteAsync(new V1.ImportRequest { Batch = batch }, cancellationToken).ConfigureAwait(false);
+                }
+            },
+            _context.Spec(OperationKind.NoRetry, options),
+            cancellationToken).ConfigureAwait(false);
+        V1.HlcTimestamp? at = response.VisibleAt;
+        return new ImportResult((long)response.Documents, (long)response.Bytes, new HlcTimestamp(at?.WallNs ?? 0, at?.Logical ?? 0));
     }
 
     public async Task<IndexDescription> CreateIndexAsync(string name, IndexKeys keys, CreateIndexOptions? options = null, CancellationToken cancellationToken = default)
@@ -418,6 +494,63 @@ internal sealed class RustegonCollection<T> : IRustegonCollection<T>
         return [.. response.Indexes.Select(i => Describe(i.Definition, i.State, i.HasError ? i.Error : null)).OrderBy(i => i.Name, StringComparer.Ordinal)];
     }
 
+    public IDocumentCounters Counters(RDocValue id) => new DocumentCounters(_context, Name, id);
+
+    public async Task<IReadOnlyList<T>> ListRevisionsAsync(RDocValue id, int? limit = null, CancellationToken cancellationToken = default)
+    {
+        var request = new V1.ListRevisionsRequest { Database = _context.Database, Collection = Name, Id = AstBuild.Value(id) };
+        if (limit is { } l)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(l, nameof(limit));
+            request.Limit = (uint)l;
+        }
+
+        SetTxn(t => request.TxnId = t);
+        V1.ListRevisionsResponse response = await Executor.UnaryAsync(
+            (invoker, o) => new V1.DocumentService.DocumentServiceClient(invoker).ListRevisionsAsync(request, o),
+            _context.Spec(OperationKind.Read, null),
+            cancellationToken).ConfigureAwait(false);
+        return [.. response.Revisions.Select(DocumentCodec<T>.Decode)];
+    }
+
+    public async Task<T?> GetRevisionAsync(RDocValue id, string rev, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(rev);
+        var request = new V1.GetRevisionRequest { Database = _context.Database, Collection = Name, Id = AstBuild.Value(id), Rev = rev };
+        SetTxn(t => request.TxnId = t);
+        V1.GetRevisionResponse response = await Executor.UnaryAsync(
+            (invoker, o) => new V1.DocumentService.DocumentServiceClient(invoker).GetRevisionAsync(request, o),
+            _context.Spec(OperationKind.Read, null),
+            cancellationToken).ConfigureAwait(false);
+        return response.Revision is null ? null : DocumentCodec<T>.Decode(response.Revision);
+    }
+
+    public async Task<RevertResult<T>> RevertAsync(RDocValue id, string rev, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(rev);
+        var request = new V1.RevertRequest { Database = _context.Database, Collection = Name, Id = AstBuild.Value(id), Rev = rev, Options = _context.WriteOptions(null) };
+        SetTxn(t => request.TxnId = t);
+
+        // Retried like the other single-document writes: the request id makes a resent revert
+        // apply once on the server.
+        V1.RevertResponse response = await Executor.UnaryAsync(
+            (invoker, o) => new V1.DocumentService.DocumentServiceClient(invoker).RevertAsync(request, o),
+            _context.Spec(OperationKind.Write, null),
+            cancellationToken).ConfigureAwait(false);
+        return new RevertResult<T>(DocumentCodec<T>.Decode(response.Document), response.Inserted);
+    }
+
+    public async Task<IReadOnlyList<T>> ListDeletedRevisionsAsync(CancellationToken cancellationToken = default)
+    {
+        var request = new V1.ListDeletedRevisionsRequest { Database = _context.Database, Collection = Name };
+        SetTxn(t => request.TxnId = t);
+        V1.ListDeletedRevisionsResponse response = await Executor.UnaryAsync(
+            (invoker, o) => new V1.DocumentService.DocumentServiceClient(invoker).ListDeletedRevisionsAsync(request, o),
+            _context.Spec(OperationKind.Read, null),
+            cancellationToken).ConfigureAwait(false);
+        return [.. response.Documents.Select(DocumentCodec<T>.Decode)];
+    }
+
     private static IndexDescription Describe(V1.AstCreateIndex definition, V1.IndexState state, string? error) => new(
         definition.Name,
         [.. definition.Keys.Select(k => new IndexKey(AstBuild.PathText(k.Path), k.Descending))],
@@ -464,6 +597,72 @@ internal sealed class RustegonCollection<T> : IRustegonCollection<T>
             set(id);
         }
     }
+}
+
+/// <summary>The counters of one document (see <see cref="IDocumentCounters"/>); every call is one <c>DocumentService.Counters</c> request (PD-323).</summary>
+internal sealed class DocumentCounters : IDocumentCounters
+{
+    private readonly DataContext _context;
+    private readonly string _collection;
+    private readonly V1.Value _id;
+
+    internal DocumentCounters(DataContext context, string collection, RDocValue id)
+    {
+        _context = context;
+        _collection = collection;
+        _id = AstBuild.Value(id);
+    }
+
+    public Task IncrementAsync(string name, long delta = 1, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        V1.CountersRequest request = Request();
+        request.Increments.Add(new V1.CounterIncrement { Name = name, Delta = delta });
+        return SendAsync(request, OperationKind.Write, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<CounterValue>> GetAsync(IEnumerable<string>? names = null, CancellationToken cancellationToken = default)
+    {
+        V1.CountersRequest request = Request();
+        if (names is not null)
+        {
+            foreach (string n in names)
+            {
+                ArgumentException.ThrowIfNullOrEmpty(n, nameof(names));
+                request.Names.Add(n);
+            }
+        }
+
+        V1.CountersResponse response = await SendAsync(request, OperationKind.Read, cancellationToken).ConfigureAwait(false);
+        return [.. response.Counters.Select(c => new CounterValue(c.Name, c.HasValue ? c.Value : null))];
+    }
+
+    public Task DeleteAsync(string name, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        V1.CountersRequest request = Request();
+        request.Deletes.Add(name);
+        return SendAsync(request, OperationKind.Write, cancellationToken);
+    }
+
+    private V1.CountersRequest Request()
+    {
+        var request = new V1.CountersRequest { Database = _context.Database, Collection = _collection, Id = _id };
+        if (_context.TxnId is { } txn)
+        {
+            request.TxnId = txn;
+        }
+
+        return request;
+    }
+
+    // An increment is not idempotent by itself; as for the other writes, the request id the
+    // executor keeps across attempts makes a retried increment apply once.
+    private Task<V1.CountersResponse> SendAsync(V1.CountersRequest request, OperationKind kind, CancellationToken cancellationToken) =>
+        _context.Executor.UnaryAsync(
+            (invoker, o) => new V1.DocumentService.DocumentServiceClient(invoker).CountersAsync(request, o),
+            _context.Spec(kind, null),
+            cancellationToken);
 }
 
 /// <summary>The fluent find (see <see cref="IFindFluent{T}"/>); mutable until enumerated, like its builders' callers expect.</summary>

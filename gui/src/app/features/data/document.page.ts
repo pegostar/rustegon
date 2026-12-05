@@ -19,19 +19,18 @@ import { JsonEditor } from '../../shared/json-editor';
 import { Skeleton } from '../../shared/skeleton';
 import { Doc, docLink } from './documents.page';
 import { Dialogs } from '../../shared/dialog';
+import { CountersPanel } from './counters.panel';
+import { splitDocument } from './doc-fields';
+import { RevisionsPanel } from './revisions.panel';
 
-/** Fields the server maintains and rejects as input (data-model.md §2.2, FR-DOC-005). */
-export const SERVER_FIELDS = ['_rev', '_createdAt', '_updatedAt', '_conflict', '_origin'];
+/** Tabs of an existing document (angular-gui.md §S08). */
+export type DocTab = 'revisions' | 'counters';
+
+// Re-exported: the split moved to doc-fields.ts so the Revisions tab can use it without an
+// import cycle with this page.
+export { SERVER_FIELDS, splitDocument } from './doc-fields';
 /** Document size limit (system-overview.md §9). */
 export const MAX_DOC_BYTES = 16 * 1024 * 1024;
-
-/** Splits a stored document into the editable part and the server-maintained metadata. */
-export function splitDocument(doc: Doc): { body: Doc; meta: Doc } {
-  const body: Doc = {};
-  const meta: Doc = {};
-  for (const [k, v] of Object.entries(doc)) (SERVER_FIELDS.includes(k) ? meta : body)[k] = v;
-  return { body, meta };
-}
 
 /**
  * S08 Document editor (PD-126, PD-133): insert, replace with optimistic concurrency
@@ -41,7 +40,7 @@ export function splitDocument(doc: Doc): { body: Doc; meta: Doc } {
  */
 @Component({
   selector: 'rg-document-page',
-  imports: [ErrorPanel, Icon, JsonEditor, Skeleton, RouterLink],
+  imports: [CountersPanel, ErrorPanel, Icon, JsonEditor, RevisionsPanel, Skeleton, RouterLink],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './document.page.html',
 })
@@ -61,6 +60,10 @@ export class DocumentPage {
     (this.router.currentNavigation()?.extras.state?.['draft'] as string | undefined) ?? '{\n  \n}',
   );
   protected readonly meta = signal<Doc>({});
+  /** The stored version as last read or written (the Revisions diff compares against it). */
+  protected readonly stored = signal<Doc>({});
+  protected readonly tab = signal<DocTab>('revisions');
+  protected readonly tabs: readonly DocTab[] = ['revisions', 'counters'];
   private readonly loadedId = signal<unknown>(undefined);
   protected readonly failure = signal<unknown>(undefined);
   /** The save or delete met RGN-2009: someone else changed the document. */
@@ -107,6 +110,7 @@ export class DocumentPage {
 
   private show(document: Doc): void {
     const { body, meta } = splitDocument(document);
+    this.stored.set(document);
     this.text.set(JSON.stringify(body, null, 2));
     this.meta.set(meta);
     this.loadedId.set(body['_id']);
@@ -116,6 +120,33 @@ export class DocumentPage {
   private rev(): string | undefined {
     const r = this.meta()['_rev'];
     return typeof r === 'string' ? r : undefined;
+  }
+
+  protected tabLabel(t: DocTab): string {
+    return t === 'revisions'
+      ? $localize`:@@data.doc.tabRevisions:Revisions`
+      : $localize`:@@data.doc.tabCounters:Counters`;
+  }
+
+  /** ARIA tabs keyboard pattern: arrows, Home and End move the selection and the focus. */
+  protected onTabKey(event: KeyboardEvent): void {
+    const i = this.tabs.indexOf(this.tab());
+    const n = this.tabs.length;
+    const next =
+      event.key === 'ArrowRight'
+        ? (i + 1) % n
+        : event.key === 'ArrowLeft'
+          ? (i - 1 + n) % n
+          : event.key === 'Home'
+            ? 0
+            : event.key === 'End'
+              ? n - 1
+              : -1;
+    if (next < 0) return;
+    event.preventDefault();
+    this.tab.set(this.tabs[next]);
+    const tab = event.currentTarget as HTMLElement | null;
+    tab?.parentElement?.querySelector<HTMLElement>(`#rg-doc-tab-${this.tabs[next]}`)?.focus();
   }
 
   protected reload(): void {

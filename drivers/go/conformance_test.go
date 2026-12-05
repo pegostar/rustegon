@@ -30,7 +30,7 @@ import (
 // RUSTEGON_CONFORMANCE_RESULTS (default conformance-results.json here) for the AC-DRV-003
 // cross-driver comparison.
 
-var categories = []string{"crud", "query", "cursor", "bulk", "txn", "errors", "schema", "auth", "client"}
+var categories = []string{"crud", "query", "cursor", "bulk", "txn", "errors", "schema", "auth", "client", "counters", "revisions", "changes"}
 
 var capabilities = map[string]bool{"admin": true, "api-key": true, "x509-client-cert": true, "slow": true, "fixture-connection-string": true}
 
