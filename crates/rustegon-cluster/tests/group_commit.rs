@@ -33,14 +33,17 @@ fn put(k: u8) -> Vec<Op> {
 fn tc_txn_004_unsynced_proposal_is_applied_at_once_and_durable_after_its_sync() {
     let fs = Arc::new(SimFileSystem::new());
     let store = open(&fs).unwrap();
-    store.replica.propose(command(&put(1), 1)).unwrap();
+    store.replica.propose(command(&put(1), 1), None).unwrap();
     assert_eq!(
         store.replica.unsynced_index(),
         None,
         "a proposal is durable"
     );
 
-    let state = store.replica.propose_unsynced(command(&put(2), 2)).unwrap();
+    let state = store
+        .replica
+        .propose_unsynced(command(&put(2), 2), None)
+        .unwrap();
     assert_eq!(state.applied_index, 2);
     // Applied: readers see it and the applied state.
     assert_eq!(
@@ -61,9 +64,15 @@ fn tc_txn_004_unsynced_proposal_is_applied_at_once_and_durable_after_its_sync() 
 fn tc_txn_004_power_cut_loses_an_unsynced_proposal_and_keeps_a_synced_one() {
     let fs = Arc::new(SimFileSystem::new());
     let store = open(&fs).unwrap();
-    store.replica.propose_unsynced(command(&put(1), 1)).unwrap();
+    store
+        .replica
+        .propose_unsynced(command(&put(1), 1), None)
+        .unwrap();
     store.replica.sync_through(1).unwrap();
-    store.replica.propose_unsynced(command(&put(2), 2)).unwrap();
+    store
+        .replica
+        .propose_unsynced(command(&put(2), 2), None)
+        .unwrap();
     // Power cut: the close cannot write what is pending.
     fs.halt_after_ops(0);
     drop(store);
@@ -71,7 +80,7 @@ fn tc_txn_004_power_cut_loses_an_unsynced_proposal_and_keeps_a_synced_one() {
     let store = open(&fs).unwrap();
     assert_eq!(observe(&store).unwrap(), Model::default().after(&put(1)));
     // The index of the lost proposal is used again.
-    let state = store.replica.propose(command(&put(3), 3)).unwrap();
+    let state = store.replica.propose(command(&put(3), 3), None).unwrap();
     assert_eq!(state.applied_index, 2);
 }
 
@@ -80,7 +89,10 @@ fn tc_txn_004_one_sync_carries_every_proposal_applied_before_it() {
     let fs = Arc::new(SimFileSystem::new());
     let store = open(&fs).unwrap();
     // The cost of one command: its log record and the sync.
-    store.replica.propose_unsynced(command(&put(1), 1)).unwrap();
+    store
+        .replica
+        .propose_unsynced(command(&put(1), 1), None)
+        .unwrap();
     let before = fs.op_count();
     store.replica.sync_through(1).unwrap();
     let one = fs.op_count() - before;
@@ -89,7 +101,7 @@ fn tc_txn_004_one_sync_carries_every_proposal_applied_before_it() {
     for i in 2..=4 {
         store
             .replica
-            .propose_unsynced(command(&put(i), u64::from(i)))
+            .propose_unsynced(command(&put(i), u64::from(i)), None)
             .unwrap();
     }
     assert_eq!(fs.op_count(), before + one, "a proposal does no log I/O");
@@ -115,10 +127,16 @@ fn tc_txn_004_deferred_proposal_is_not_awaited_and_rides_on_the_next_sync() {
     let fs = Arc::new(SimFileSystem::new());
     let store = open(&fs).unwrap();
     // An intent of an uncommitted transaction (ADR-038): nobody waits for it.
-    store.replica.propose_deferred(command(&put(1), 1)).unwrap();
+    store
+        .replica
+        .propose_deferred(command(&put(1), 1), None)
+        .unwrap();
     assert_eq!(store.replica.unsynced_index(), None);
     assert_eq!(store.replica.log_bounds(), (1, 0));
-    store.replica.propose_unsynced(command(&put(2), 2)).unwrap();
+    store
+        .replica
+        .propose_unsynced(command(&put(2), 2), None)
+        .unwrap();
     assert_eq!(store.replica.unsynced_index(), Some(2));
     store.replica.sync_through(2).unwrap();
     assert_eq!(store.replica.log_bounds(), (1, 2));
@@ -133,8 +151,11 @@ fn tc_txn_004_deferred_proposal_is_not_awaited_and_rides_on_the_next_sync() {
 fn tc_txn_004_failed_sync_poisons_the_replica_and_keeps_its_index_unsynced() {
     let fs = Arc::new(SimFileSystem::new());
     let store = open(&fs).unwrap();
-    store.replica.propose(command(&put(1), 1)).unwrap();
-    store.replica.propose_unsynced(command(&put(2), 2)).unwrap();
+    store.replica.propose(command(&put(1), 1), None).unwrap();
+    store
+        .replica
+        .propose_unsynced(command(&put(2), 2), None)
+        .unwrap();
     fs.halt_after_ops(0);
     assert!(store.replica.sync_through(2).is_err());
     assert!(!store.replica.is_healthy());
@@ -147,7 +168,7 @@ fn tc_txn_004_failed_sync_poisons_the_replica_and_keeps_its_index_unsynced() {
     // What was durable stays acknowledged; nothing new is accepted.
     store.replica.sync_through(1).unwrap();
     assert!(matches!(
-        store.replica.propose_unsynced(command(&put(3), 3)),
+        store.replica.propose_unsynced(command(&put(3), 3), None),
         Err(ReplicaError::Poisoned { .. })
     ));
     drop(store);
@@ -274,7 +295,10 @@ fn tc_txn_004_proposals_and_reads_do_not_wait_for_the_sync_in_progress() {
         gate: Arc::clone(&gate),
     });
     let store = Arc::new(open_on(fs, LSM_DIR).unwrap());
-    store.replica.propose_unsynced(command(&put(1), 1)).unwrap();
+    store
+        .replica
+        .propose_unsynced(command(&put(1), 1), None)
+        .unwrap();
     gate.set_closed(true);
     let first = {
         let store = Arc::clone(&store);
@@ -286,7 +310,7 @@ fn tc_txn_004_proposals_and_reads_do_not_wait_for_the_sync_in_progress() {
     let state = {
         let store = Arc::clone(&store);
         within("a proposal", move || {
-            store.replica.propose_unsynced(command(&put(2), 2))
+            store.replica.propose_unsynced(command(&put(2), 2), None)
         })
     }
     .unwrap();
@@ -309,7 +333,10 @@ fn tc_txn_004_proposals_and_reads_do_not_wait_for_the_sync_in_progress() {
         let store = Arc::clone(&store);
         std::thread::spawn(move || store.replica.sync_through(2))
     };
-    store.replica.propose_unsynced(command(&put(3), 3)).unwrap();
+    store
+        .replica
+        .propose_unsynced(command(&put(3), 3), None)
+        .unwrap();
     assert_eq!(store.replica.unsynced_index(), Some(3));
 
     gate.set_closed(false);

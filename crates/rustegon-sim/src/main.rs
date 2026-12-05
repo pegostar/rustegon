@@ -12,7 +12,11 @@
 //! `index-build` ignores the isolation and register options), `--isolation
 //! serializable | snapshot | read-committed | all` (default `all`), `--seeds N` (default 20),
 //! `--start-seed S` (default 1), `--seed S` (exactly one seed), `--registers N`, `--clients N`,
-//! `--txns N`, `--no-io-restart` (see `RegisterConfig::io_restart`). Seeds accept decimal or `0x`
+//! `--txns N`, `--no-io-restart` (see `RegisterConfig::io_restart`), `--raft`, `--replicas N` (see `RegisterConfig::raft`) `--failover` (see `RegisterConfig::failover`), `--bank` (see `RegisterConfig::bank`), `--snapshot` (see `RegisterConfig::snapshot`),
+//! `--membership`, `--transfer` and `--disk-loss` (the `RegisterConfig` fields of those names),
+//! `--no-wgl` (skip the linearizability check of `RegisterConfig::wgl`), `--leases` (leader
+//! leases and the deposed-leader probe of `RegisterConfig::leases`).
+//! Seeds accept decimal or `0x`
 //! hex. Every failure prints its seed and the command that reproduces it; the exit status is
 //! non-zero if any seed failed.
 
@@ -29,6 +33,8 @@ use rustegon_sim::workload::{
 use rustegon_txn::Isolation;
 
 /// Parsed command line.
+// One field per CLI flag.
+#[allow(clippy::struct_excessive_bools)]
 struct Args {
     faults: Vec<bool>,
     index_build: bool,
@@ -39,6 +45,16 @@ struct Args {
     clients: Option<usize>,
     txns: Option<usize>,
     io_restart: bool,
+    raft: bool,
+    replicas: u64,
+    failover: bool,
+    bank: bool,
+    snapshot: bool,
+    membership: bool,
+    transfer: bool,
+    disk_loss: bool,
+    wgl: bool,
+    leases: bool,
 }
 
 fn parse_u64(flag: &str, v: Option<String>) -> Result<u64, String> {
@@ -66,6 +82,16 @@ fn parse_args() -> Result<Args, String> {
         clients: None,
         txns: None,
         io_restart: true,
+        raft: false,
+        replicas: 1,
+        failover: false,
+        bank: false,
+        snapshot: false,
+        membership: false,
+        transfer: false,
+        disk_loss: false,
+        wgl: true,
+        leases: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -97,6 +123,16 @@ fn parse_args() -> Result<Args, String> {
             "--clients" => args.clients = Some(parse_usize(&flag, it.next())?),
             "--txns" => args.txns = Some(parse_usize(&flag, it.next())?),
             "--no-io-restart" => args.io_restart = false,
+            "--raft" => args.raft = true,
+            "--replicas" => args.replicas = parse_u64(&flag, it.next())?,
+            "--failover" => args.failover = true,
+            "--bank" => args.bank = true,
+            "--snapshot" => args.snapshot = true,
+            "--membership" => args.membership = true,
+            "--transfer" => args.transfer = true,
+            "--disk-loss" => args.disk_loss = true,
+            "--no-wgl" => args.wgl = false,
+            "--leases" => args.leases = true,
             other => return Err(format!("unknown option {other:?} (see crate docs)")),
         }
     }
@@ -153,6 +189,16 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
                 config.clients = args.clients.unwrap_or(config.clients);
                 config.txns = args.txns.unwrap_or(config.txns);
                 config.io_restart = args.io_restart;
+                config.raft = args.raft;
+                config.replicas = args.replicas;
+                config.failover = args.failover;
+                config.bank = args.bank;
+                config.snapshot = args.snapshot;
+                config.membership = args.membership;
+                config.transfer = args.transfer;
+                config.disk_loss = args.disk_loss;
+                config.wgl = args.wgl;
+                config.leases = args.leases;
                 match run_rw_register(&config) {
                     Ok(report) => {
                         passed += 1;

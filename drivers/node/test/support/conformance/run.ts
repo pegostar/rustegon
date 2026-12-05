@@ -11,6 +11,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   BulkOperation,
+  ChangeStream,
   ClientSession,
   CommitOutcomeUnknownError,
   Cursor,
@@ -18,18 +19,28 @@ import {
   InvalidStateError,
   RustegonClient,
   RustegonError,
+  SubscriptionConsumer,
   Transaction,
+  type AtomicMode,
+  type ChangeEvent,
   type Collection,
   type CollectionValidator,
   type Database,
   type RDocument,
   type RValue,
   type TransactionOptions,
+  type WatchOptions,
 } from '../../../src/index.ts';
 import { classIdOf, ERROR_CLASSES } from '../../../src/errors/errors.ts';
 import { asList, asMap, asString, type Yaml, type YamlMap } from '../files.ts';
 import { Dsl, keysOf, projectionOf, sortOf } from './dsl.ts';
-import { Matcher, Normalizer, isMap, toJson, type MatchMode } from './values.ts';
+import { Matcher, Normalizer, SYSTEM_FIELDS, isMap, toJson, type MatchMode } from './values.ts';
+
+/**
+ * Longest wait for a change event or a batch (README §5): a missing event fails the test instead
+ * of hanging the run.
+ */
+const CHANGE_WAIT_MS = 30_000;
 
 /** The error of `runner.throwApplicationError` (an error of the application, not of the driver). */
 export class ApplicationError extends Error {
@@ -41,7 +52,8 @@ export class ApplicationError extends Error {
 /** An expectation that did not hold (the test's failure reason). */
 export class ConformanceFailure extends Error {}
 
-type Saved = RValue | RustegonClient | Transaction | ClientSession | Cursor<RDocument>;
+type Handle = RustegonClient | Transaction | ClientSession | Cursor<RDocument> | ChangeStream | SubscriptionConsumer;
+type Saved = RValue | Handle;
 
 export interface RunOptions {
   client: RustegonClient;
@@ -139,8 +151,17 @@ export class ConformanceRun {
    * `${database}` as `<database>` (README §6).
    */
   private volatileResult(name: string, r: RValue): RValue {
-    if (name === 'causalityToken' && typeof r === 'string') {
+    if ((name === 'causalityToken' || name === 'resumeToken') && typeof r === 'string') {
       return '<volatile>';
+    }
+    const anonymous = (n: RValue): RValue => (typeof n === 'string' ? n.replaceAll(this.o.database, '<database>') : n);
+    if (name === 'createSubscription' && r !== null) {
+      // The runner's own `{name, mode, partitions}` document.
+      const d = r as RDocument;
+      return { ...d, name: anonymous(d.name ?? null) };
+    }
+    if (name === 'listSubscriptions' && Array.isArray(r)) {
+      return r.map(anonymous);
     }
     if (name === 'listDatabaseNames' && Array.isArray(r)) {
       return r.filter((n): n is string => typeof n === 'string' && n.startsWith(this.o.database)).map((n) => `<database>${n.slice(this.o.database.length)}`);
@@ -181,7 +202,97 @@ export class ConformanceRun {
     if (s instanceof Cursor) {
       return this.cursorOp(s, name);
     }
+    if (s instanceof ChangeStream) {
+      return this.streamOp(s, name);
+    }
+    if (s instanceof SubscriptionConsumer) {
+      return this.consumerOp(s, name, args);
+    }
     throw new ConformanceFailure(`unknown object '${target}'`);
+  }
+
+  // ------------------------------------------------------------------------ change streams
+
+  /** `watch` arguments (README §5). */
+  private watchOptions(args: YamlMap): WatchOptions {
+    const o: WatchOptions = { fullDocument: args.fullDocument === true, fullDocumentBeforeChange: args.fullDocumentBeforeChange === true };
+    if (typeof args.filter === 'string') {
+      o.filter = this.o.substitute(args.filter);
+    }
+    if (typeof args.resumeAfter === 'string') {
+      const hex = this.resolveString(args.resumeAfter);
+      if (typeof hex !== 'string' || !/^([0-9a-f]{2})*$/.test(hex)) {
+        throw new ConformanceFailure(`resumeAfter is not a saved hex token: ${String(hex)}`);
+      }
+      o.resumeAfter = Buffer.from(hex, 'hex');
+    }
+    return o;
+  }
+
+  private async streamOp(s: ChangeStream, name: string): Promise<Saved> {
+    switch (name) {
+      case 'next': {
+        const e = await within(s.next(), 'no change event within 30 s');
+        return e === null ? null : eventValue(e);
+      }
+      case 'resumeToken':
+        return Buffer.from(s.resumeToken).toString('hex');
+      case 'close':
+        await s.close();
+        return null;
+      default:
+        throw new ConformanceFailure(`unknown change stream operation '${name}'`);
+    }
+  }
+
+  private async consumerOp(w: SubscriptionConsumer, name: string, args: YamlMap): Promise<Saved> {
+    switch (name) {
+      case 'nextEvents': {
+        const count = typeof args.count === 'bigint' ? Number(args.count) : 1;
+        const events: RValue[] = [];
+        while (events.length < count) {
+          const batch = await within(w.next(), 'no batch within 30 s');
+          if (batch === null) {
+            throw new ConformanceFailure('the subscription ended');
+          }
+          events.push(...batch.events.map(eventValue));
+          if (args.ack !== false) {
+            await w.ack(batch);
+          }
+        }
+        return events;
+      }
+      case 'close':
+        await w.close();
+        return null;
+      default:
+        throw new ConformanceFailure(`unknown consumer operation '${name}'`);
+    }
+  }
+
+  private async subscriptionOp(client: RustegonClient, name: string, args: YamlMap): Promise<Saved> {
+    const subscription = this.o.substitute(typeof args.name === 'string' ? args.name : '');
+    const text = (k: string): object => (typeof args[k] === 'string' ? { [k]: this.o.substitute(args[k]) } : {});
+    switch (name) {
+      case 'createSubscription': {
+        const i = await client.createSubscription(subscription, {
+          ...text('database'),
+          ...text('collection'),
+          ...text('filter'),
+          fullDocument: args.fullDocument === true,
+          fullDocumentBeforeChange: args.fullDocumentBeforeChange === true,
+          ...(args.mode === 'concurrent' ? { concurrentPartitions: typeof args.partitions === 'bigint' ? Number(args.partitions) : 0 } : {}),
+        });
+        return doc(['name', i.name], ['mode', i.concurrent ? 'concurrent' : 'single'], ['partitions', BigInt(i.partitions)]);
+      }
+      case 'deleteSubscription':
+        return doc(['deleted', await client.deleteSubscription(subscription)]);
+      case 'listSubscriptions':
+        // Other files and runners share the server: only this database's (README §6).
+        return (await client.listSubscriptions()).map((i) => i.name).filter((n) => n.startsWith(this.o.database));
+      default:
+        return client.consume(subscription);
+    }
   }
 
   private collectionName(op: YamlMap): string {
@@ -236,7 +347,15 @@ export class ConformanceRun {
       case 'close':
         await client.close();
         return null;
+      case 'createSubscription':
+      case 'deleteSubscription':
+      case 'listSubscriptions':
+      case 'consume':
+        return this.subscriptionOp(client, name, args);
       default:
+        if (name === 'watch' && typeof op.collection !== 'string') {
+          return client.watch(this.watchOptions(args));
+        }
         // README §5: collection operations are also available on a saved client.
         return this.collectionOp(client.db(this.o.database).collection(this.collectionName(op)), name, op, args);
     }
@@ -325,6 +444,8 @@ export class ConformanceRun {
         return doc(['dropped', await db.dropCollection(asString(args.name), { ifExists: args.ifExists === true })]);
       case 'listCollectionNames':
         return await db.listCollectionNames();
+      case 'watch':
+        return db.watch(this.watchOptions(args));
       default:
         throw new ConformanceFailure(`unknown database operation '${name}'`);
     }
@@ -387,7 +508,12 @@ export class ConformanceRun {
       case 'bulkWrite': {
         const b = await c.bulkWrite(
           asList(args.operations).map((o) => this.bulkOf(asMap(o))),
-          { ...so, ordered: args.ordered !== false },
+          {
+            ...so,
+            ordered: args.ordered !== false,
+            ...(args.atomic === undefined ? {} : { atomic: asString(args.atomic) as AtomicMode }),
+            ...(typeof args.chunkSize === 'bigint' ? { chunkSize: Number(args.chunkSize) } : {}),
+          },
         );
         return doc(
           ['insertedCount', BigInt(b.insertedCount)],
@@ -407,6 +533,29 @@ export class ConformanceRun {
         return (await c.listIndexes()).map((i) =>
           doc(['name', i.name], ['keys', i.keys.map((k) => doc(['path', k.path], ['descending', k.descending]))], ['unique', i.unique], ['state', i.state]),
         );
+      // Counters and revisions (README §5, PD-323).
+      case 'incrementCounter':
+        await c.counters(this.dsl.value(args.id ?? null)).increment(asString(args.name), typeof args.delta === 'bigint' ? args.delta : 1n, so);
+        return null;
+      case 'deleteCounter':
+        await c.counters(this.dsl.value(args.id ?? null)).delete(asString(args.name), so);
+        return null;
+      case 'getCounters': {
+        const names = args.names === undefined ? undefined : asList(args.names).map((n) => asString(n));
+        return (await c.counters(this.dsl.value(args.id ?? null)).get(names, so)).map((v) => doc(['name', v.name], ['value', v.value]));
+      }
+      case 'listRevisions':
+        return await c.listRevisions(this.dsl.value(args.id ?? null), { ...so, ...(typeof args.limit === 'bigint' ? { limit: Number(args.limit) } : {}) });
+      case 'getRevision':
+        return await c.getRevision(this.dsl.value(args.id ?? null), this.dsl.value(args.rev ?? null) as string, so);
+      case 'revert': {
+        const r = await c.revert(this.dsl.value(args.id ?? null), this.dsl.value(args.rev ?? null) as string, so);
+        return doc(['document', r.document], ['inserted', r.inserted]);
+      }
+      case 'listDeletedRevisions':
+        return await c.listDeletedRevisions(so);
+      case 'watch':
+        return c.watch(this.watchOptions(args));
       default:
         throw new ConformanceFailure(`unknown collection operation '${name}'`);
     }
@@ -474,7 +623,7 @@ export class ConformanceRun {
 
   async close(): Promise<void> {
     for (const v of this.saved.values()) {
-      if (v instanceof Cursor || v instanceof Transaction) {
+      if (v instanceof Cursor || v instanceof Transaction || v instanceof ChangeStream || v instanceof SubscriptionConsumer) {
         await v.close();
       }
     }
@@ -484,8 +633,41 @@ export class ConformanceRun {
   }
 }
 
-function isHandle(v: unknown): v is RustegonClient | Transaction | ClientSession | Cursor<RDocument> {
-  return v instanceof RustegonClient || v instanceof Transaction || v instanceof ClientSession || v instanceof Cursor;
+function isHandle(v: unknown): v is Handle {
+  return (
+    v instanceof RustegonClient || v instanceof Transaction || v instanceof ClientSession || v instanceof Cursor || v instanceof ChangeStream || v instanceof SubscriptionConsumer
+  );
+}
+
+/** `pending`, or a failed expectation after `CHANGE_WAIT_MS`. */
+async function within<T>(pending: Promise<T>, why: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new ConformanceFailure(why)), CHANGE_WAIT_MS)));
+  try {
+    return await Promise.race([pending, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * A change event as the tests see it (README §5): no database, timestamp or token, and the
+ * documents without system fields.
+ */
+function eventValue(e: ChangeEvent): RDocument {
+  const plain = (d: RDocument): RDocument => Object.fromEntries(Object.entries(d).filter(([n]) => !SYSTEM_FIELDS.includes(n)));
+  const d = doc(['op', e.operation], ['collection', e.collection], ['id', e.id], ['reason', e.reason]);
+  if (e.operation === 'update') {
+    d.updatedFields = plain(e.updatedFields ?? {});
+    d.removedFields = e.removedFields.filter((n) => !SYSTEM_FIELDS.includes(n));
+  }
+  if (e.fullDocument !== undefined) {
+    d.fullDocument = plain(e.fullDocument);
+  }
+  if (e.fullDocumentBeforeChange !== undefined) {
+    d.fullDocumentBeforeChange = plain(e.fullDocumentBeforeChange);
+  }
+  return d;
 }
 
 function isAbort(e: unknown): boolean {
@@ -609,6 +791,11 @@ export function checkError(label: string, expected: YamlMap, error: unknown): vo
   }
   if (typeof expected.committed === 'boolean') {
     require(r?.committed === expected.committed, `expected committed ${expected.committed}`);
+  }
+  if (isMap(expected.details)) {
+    for (const [k, v] of Object.entries(expected.details)) {
+      require(r?.details[k] === v, `expected detail ${k}=${String(v)}`);
+    }
   }
 }
 

@@ -51,10 +51,12 @@ use rustegon_catalog::{
     DatabaseDescriptor, DatabaseOptions, Mutation, ValidatorCache, create_collection,
     create_database, get_collection, get_database, ops::KvPairs, set_collection_options,
 };
-use rustegon_cluster::{LocalReplica, LocalReplicaConfig};
+use rustegon_cluster::{LocalReplica, LocalReplicaConfig, raft_replica::RaftStore};
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
-    Document, ObjectIdGenerator, Value, keyspace::document_key, limits::validate_user_document,
+    Document, ObjectIdGenerator, Value,
+    keyspace::{Family, document_key, family_prefix},
+    limits::validate_user_document,
     rdoc,
 };
 use rustegon_mvcc::{GcThreshold, Hlc, MvccGcFilter, Replica, Timestamp, mvcc_filter_options};
@@ -81,6 +83,9 @@ pub const MAX_ATTEMPTS: u32 = 16;
 const LSM_DIR: &str = "lsm";
 /// Log store directory under the store root (storage-engine.md §2).
 const LOG_DIR: &str = "raft-log";
+/// Temporary files of spilling queries under the store root (FR-AGG-002; query-engine.md §5):
+/// emptied at open, never backed up.
+const SPILL_DIR: &str = "query-spill";
 /// Nanoseconds per millisecond (HLC wall is ns, `datetime` is ms).
 const NANOS_PER_MILLI: u64 = 1_000_000;
 
@@ -143,13 +148,46 @@ pub use rustegon_raft::{
 };
 // Logical dump and import (M13a lane BD, PD-067): scans at a pinned timestamp, bulk load.
 mod logical;
-pub use logical::{ImportOptions, ImportOutcome, ScanOptions, SnapshotScan};
+pub use logical::{
+    COUNTER_NAME, COUNTER_VALUE, DumpedCounter, ImportOptions, ImportOutcome, ScanOptions,
+    SnapshotScan,
+};
+// Change data capture (M8a, FR-CDC-001…004): resolved timestamps and change windows.
+mod cdc;
+pub use cdc::{
+    DEFAULT_CDC_LAG, EngineChangeSource, EngineSubscriptionStore, SUB_CDC_SUBSCRIPTION,
+    subscription_key,
+};
+// Document revisions (M8a, FR-REV-001/002, PD-283).
+mod revisions;
+// Document counters (M8a, FR-CNT-001, PD-282).
+mod counters;
+// Document expiry on collections (M8a, FR-TTL-001/002, PD-280).
+mod ttl;
+pub use ttl::{EXPIRES_AT, SWEEP_BATCH, TtlSweepOutcome, expiry_ms};
+// Cluster mode: the store's range on a Raft replica (M5 lane WR, FR-REP-001).
+mod cluster;
+pub use cluster::ClusterReplication;
+// Bulk import fast path: SST ingestion, all at once (M7a, FR-BLK-002, DEC-030).
+mod import;
+pub use import::{
+    FastImport, FastImportOptions, FastImportOutcome, FastImportTimings, IMPORT_DIR,
+    IMPORT_JOB_FORMAT, ImportJobRecord, ImportMode, ImportTarget, SIDELOAD_DIR, decode_import_job,
+    encode_import_job, import_job_key,
+};
 
 /// An embedded single-node, single-range document store (module docs).
 pub struct EmbeddedDb {
     coord: TxnCoordinator,
     oids: ObjectIdGenerator,
-    replica: Arc<LocalReplica>,
+    /// The range's replica: the single-node [`LocalReplica`] or, in cluster mode, a Raft
+    /// replica (`embedded/cluster.rs`).
+    replica: Arc<dyn Replica>,
+    /// The single-node replica; `None` in cluster mode, where backup, PITR and restore are
+    /// refused (they need the single voter's log, `embedded/cluster.rs`).
+    local: Option<Arc<LocalReplica>>,
+    /// The node's Raft store in cluster mode.
+    raft: Option<Arc<RaftStore>>,
     /// Compiled collection validators (FR-SCH-002).
     validators: ValidatorCache,
     filter: indexes::FilterSlot,
@@ -163,6 +201,25 @@ pub struct EmbeddedDb {
     keys: Option<keys::StoreKeys>,
     /// The MVCC GC threshold and its pins (`embedded/backup.rs`; PD-067).
     gc: Arc<GcThreshold>,
+    /// Where queries allowed to use the disk spill (`embedded/query.rs`); `None` for a store
+    /// encrypted at rest, whose spill files would hold user data in plaintext (PD-247).
+    spill: Option<rustegon_query::SpillConfig>,
+    /// The random source handed to the query executor (`SAMPLE`; `embedded/query.rs`).
+    rng: Arc<dyn Rng>,
+    /// The bulk import's staging and sideloaded files (`embedded/import.rs`).
+    import_files: Arc<import::ImportFiles>,
+    /// Whether PITR log archiving is on (an archive floor at open): the bulk import fast path
+    /// is refused then (DEC-030).
+    pitr_archiving: bool,
+    /// Lag of the resolved timestamps of change data capture, in nanoseconds
+    /// (`closed_ts.target_duration_ms`; `embedded/cdc.rs`). `Relaxed`: an independent tunable,
+    /// each resolved timestamp reads it once.
+    cdc_lag_ns: std::sync::atomic::AtomicU64,
+    /// Wall nanoseconds of the last resolved timestamp handed out (0 = none; statistics).
+    cdc_last_resolved_ns: std::sync::atomic::AtomicU64,
+    /// Serializes the MVCC GC threshold's advance past subscription frontiers with the creation
+    /// of a subscription (`embedded/cdc.rs`, "Protected timestamps").
+    cdc_gc: std::sync::Mutex<()>,
     /// The store directory lock, held for the lifetime of the handle (`embedded/lock.rs`,
     /// PD-068). Declared last: dropped after the engine, so no second open can start while
     /// this one still writes.
@@ -173,7 +230,8 @@ impl std::fmt::Debug for EmbeddedDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EmbeddedDb")
             .field("coord", &self.coord)
-            .field("replica", &self.replica)
+            .field("local", &self.local)
+            .field("raft", &self.raft)
             .field("filter", &self.filter)
             .finish_non_exhaustive()
     }
@@ -268,10 +326,21 @@ impl EmbeddedDb {
         // First, before any file of the store is read or written (PD-068).
         let store_lock = StoreLock::acquire(fs.as_ref(), root)?;
         backup::refuse_unfinished_restore(fs.as_ref(), root)?;
-        Self::open_locked(store_lock, fs, root, clock, rng, options, kek, log_options)
+        Self::open_locked(
+            store_lock,
+            fs,
+            root,
+            clock,
+            rng,
+            options,
+            kek,
+            log_options,
+            None,
+        )
     }
 
-    /// [`EmbeddedDb::open_with_log_options`] with the store lock already held.
+    /// [`EmbeddedDb::open_with_log_options`] with the store lock already held; with `cluster`
+    /// the range is opened on a Raft replica instead (`embedded/cluster.rs`).
     #[allow(clippy::too_many_arguments)]
     fn open_locked(
         store_lock: StoreLock,
@@ -282,8 +351,10 @@ impl EmbeddedDb {
         mut options: EngineOptions,
         kek: Option<Arc<dyn rustegon_storage::encryption::KekProvider>>,
         mut log_options: LogStoreOptions,
+        cluster: Option<ClusterReplication>,
     ) -> Result<Self, Error> {
         log_options.encryption = None;
+        let pitr_archiving = log_options.archive_floor.is_some();
         // MVCC GC (PD-067): the threshold starts at the beginning of time, so nothing is
         // collected until `collect_garbage` advances it; the compaction filter then drops what
         // that threshold makes garbage, never anything a pinned snapshot can still see.
@@ -306,33 +377,69 @@ impl EmbeddedDb {
             options.encryption = Some(Arc::clone(&k.lsm));
             log_options.encryption = Some(Arc::clone(&k.log));
         }
+        let spill = options
+            .encryption
+            .is_none()
+            .then(|| rustegon_query::SpillConfig::new(Arc::clone(&fs), root.join(SPILL_DIR)));
+        // Runs a crash left behind (best effort: a leftover only wastes space, and a query
+        // that meets its name fails with an error naming the file).
+        for leftover in fs.read_dir(&root.join(SPILL_DIR)).unwrap_or_default() {
+            let _ = fs.remove_file(&leftover);
+        }
+        let import_files = Arc::new(import::ImportFiles::new(
+            Arc::clone(&fs),
+            root,
+            store_keys.as_ref().map(|k| Arc::clone(&k.import)),
+        ));
         let engine = Arc::new(LsmEngine::open(
             Arc::clone(&fs),
             &root.join(LSM_DIR),
             options,
         )?);
-        let replica = Arc::new(LocalReplica::open(LocalReplicaConfig {
-            fs,
-            log_dir: root.join(LOG_DIR),
-            log_options,
-            engine,
-            gc: Some(Arc::clone(&gc)),
-            range_id: RANGE_ID,
-        })?);
+        // Before the replica: a Raft replica merges what it applies into this HLC, the one the
+        // coordinator draws every timestamp from (`embedded/cluster.rs`, PD-c).
         let hlc = Arc::new(Hlc::new(Arc::clone(&clock)));
+        let (replica, local, raft): (Arc<dyn Replica>, _, _) = match cluster {
+            None => {
+                let local = Arc::new(LocalReplica::open(LocalReplicaConfig {
+                    fs,
+                    log_dir: root.join(LOG_DIR),
+                    log_options,
+                    engine,
+                    gc: Some(Arc::clone(&gc)),
+                    range_id: RANGE_ID,
+                    sideload: Some(Arc::clone(&import_files) as Arc<dyn rustegon_mvcc::Sideload>),
+                })?);
+                (Arc::clone(&local) as Arc<dyn Replica>, Some(local), None)
+            }
+            Some(cluster) => {
+                let (replica, store) = cluster::open_raft(
+                    cluster,
+                    fs,
+                    &root.join(LOG_DIR),
+                    log_options,
+                    engine,
+                    &gc,
+                    &clock,
+                    &hlc,
+                )?;
+                (replica, None, Some(store))
+            }
+        };
         let oids = ObjectIdGenerator::new(Arc::clone(&clock), rng.as_ref());
-        let dyn_replica: Arc<dyn Replica> = Arc::clone(&replica) as Arc<dyn Replica>;
         let coord = TxnCoordinator::new(
-            dyn_replica,
+            Arc::clone(&replica),
             hlc,
             Arc::clone(&clock),
-            rng,
+            Arc::clone(&rng),
             TxnConfig::default(),
         );
         let db = Self {
             coord,
             oids,
             replica,
+            local,
+            raft,
             validators: ValidatorCache::new(),
             filter: indexes::FilterSlot::default(),
             clock,
@@ -340,10 +447,23 @@ impl EmbeddedDb {
             usage: rustegon_query::stats::IndexUsageRegistry::new(),
             keys: store_keys,
             gc,
+            spill,
+            rng,
+            import_files,
+            pitr_archiving,
+            cdc_lag_ns: std::sync::atomic::AtomicU64::new(
+                u64::try_from(DEFAULT_CDC_LAG.as_nanos()).unwrap_or(u64::MAX),
+            ),
+            cdc_last_resolved_ns: std::sync::atomic::AtomicU64::new(0),
+            cdc_gc: std::sync::Mutex::new(()),
             _store_lock: store_lock,
         };
         // Partial-index predicates are evaluated by the query engine's evaluator.
         db.set_partial_filter(Arc::new(rustegon_query::partial::ExprPartialFilter::new()));
+        // Bulk imports a crash interrupted are undone before the store serves (FR-BLK-002).
+        if db.local.is_some() {
+            db.recover_imports()?;
+        }
         Ok(db)
     }
 
@@ -379,7 +499,10 @@ impl EmbeddedDb {
     /// Storage and log store errors; the data stays durable in the log either way.
     pub fn flush(&self) -> Result<(), Error> {
         self.replica.engine().flush()?;
-        self.replica.purge_flushed()?;
+        // A Raft store purges what the flush covers after its next round of passes.
+        if let Some(local) = &self.local {
+            local.purge_flushed()?;
+        }
         Ok(())
     }
 
@@ -392,8 +515,10 @@ impl EmbeddedDb {
     /// As [`Self::flush`].
     pub fn flush_immutable(&self) -> Result<usize, Error> {
         let flushed = self.replica.engine().flush_immutable()?;
-        if flushed > 0 {
-            self.replica.purge_flushed()?;
+        if flushed > 0
+            && let Some(local) = &self.local
+        {
+            local.purge_flushed()?;
         }
         Ok(flushed)
     }
@@ -409,16 +534,21 @@ impl EmbeddedDb {
         Ok(self.replica.engine().compact_once()?)
     }
 
-    /// The underlying replica (maintenance in long tests: flush, compact, purge).
-    #[must_use]
-    pub fn replica(&self) -> &Arc<LocalReplica> {
-        &self.replica
+    /// The underlying single-node replica (maintenance in long tests: flush, compact, purge;
+    /// the PITR archiver's log segments).
+    ///
+    /// # Errors
+    /// `RGN-2009` in cluster mode (`reason = cluster_mode`): the range is on a Raft replica.
+    pub fn replica(&self) -> Result<&Arc<LocalReplica>, Error> {
+        self.local
+            .as_ref()
+            .ok_or_else(|| cluster::refused("access to the single-node replica"))
     }
 
     /// Point-in-time statistics of the storage engine (exported at `/metrics`, PD-059).
     #[must_use]
     pub fn storage_metrics(&self) -> rustegon_storage::metrics::EngineMetrics {
-        rustegon_mvcc::replica::Replica::engine(self.replica.as_ref()).metrics()
+        self.replica.engine().metrics()
     }
 
     /// Transaction outcome counters of the node's coordinator (`/metrics`, PD-059).
@@ -431,7 +561,11 @@ impl EmbeddedDb {
     /// failed apply poisoned the replica, until the store is reopened.
     #[must_use]
     pub fn is_healthy(&self) -> bool {
-        self.replica.is_healthy()
+        match (&self.local, &self.raft) {
+            (Some(local), _) => local.is_healthy(),
+            (None, Some(store)) => store.is_healthy(RANGE_ID),
+            (None, None) => false,
+        }
     }
 
     /// Creates a database. Databases are never created implicitly (PD-027).
@@ -468,19 +602,21 @@ impl EmbeddedDb {
         })
     }
 
-    /// Replaces the validator options of an existing collection (FR-SCH-002). Existing
-    /// documents are not checked; with `moderate`, those that fail can still be updated.
+    /// Replaces the options of an existing collection: validator (FR-SCH-002; existing
+    /// documents are not checked, with `moderate` those that fail can still be updated), TTL
+    /// (FR-TTL-001; a new or changed TTL then re-indexes the expiry of the existing documents
+    /// in batches after the change commits) and revisions (FR-REV-001).
     ///
     /// # Errors
-    /// `RGN-1030` (database or collection missing), `RGN-1001` (invalid validator),
-    /// transaction errors.
+    /// `RGN-1030` (database or collection missing), `RGN-1001` (invalid validator, revision
+    /// limit 0), transaction errors.
     pub fn set_collection_options(
         &self,
         database: &str,
         collection: &str,
         options: &CollectionOptions,
     ) -> Result<CollectionDescriptor, Error> {
-        self.run(|txn| {
+        let (reindex, after) = self.run(|txn| {
             let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
                 return Ok(Err(CatalogError::NotFound {
                     kind: rustegon_catalog::ObjectKind::Collection,
@@ -495,8 +631,19 @@ impl EmbeddedDb {
                 options.clone()
             ))?);
             apply(txn, &altered.mutations)?;
-            Ok(Ok(altered.descriptor))
-        })
+            // A new or changed TTL: index the expiry of the existing documents after the
+            // commit, from a checkpoint a crash cannot lose (`embedded/ttl.rs`).
+            let reindex = altered.descriptor.options.ttl.is_some()
+                && altered.descriptor.options.ttl != coll.options.ttl;
+            if reindex {
+                req!(ttl::start_reindex(txn, &altered.descriptor)?);
+            }
+            Ok(Ok((reindex, altered.descriptor)))
+        })?;
+        if reindex {
+            self.reindex_expiry(after.id)?;
+        }
+        Ok(after)
     }
 
     /// Writes accepted with validator warnings (`validationAction: warn`) so far. Counted per
@@ -687,12 +834,79 @@ fn get_in(txn: &mut Txn, database: &str, collection: &str, id: &Value) -> Body<O
     read_doc(txn, &coll, id)
 }
 
+/// The document `id` as readers see it: an expired one is absent (FR-TTL-002).
 fn read_doc(txn: &mut Txn, coll: &CollectionDescriptor, id: &Value) -> Body<Option<Document>> {
     let key = req!(doc_key(coll, id));
-    Ok(match txn.get(&key)? {
-        None => Ok(None),
-        Some(bytes) => rdoc::decode(&bytes).map(Some).map_err(Error::from),
-    })
+    let doc = match txn.get(&key)? {
+        None => return Ok(Ok(None)),
+        Some(bytes) => req!(rdoc::decode(&bytes).map_err(Error::from)),
+    };
+    let hidden = req!(ttl::hidden(txn, coll, &doc)?);
+    Ok(Ok((!hidden).then_some(doc)))
+}
+
+/// The key span `[start, end)` of the documents of `coll` (with their counters).
+fn document_span(coll: &CollectionDescriptor) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let start = family_prefix(coll.database_id, coll.id, Family::Document);
+    let end = prefix_end(&start)
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "unbounded document span"))?;
+    Ok((start, end))
+}
+
+/// Whether `key`, a key of the document span of `coll`, is a document's own key rather than a
+/// counter key nested under one (data-model.md §3.2).
+fn is_document_key(coll: &CollectionDescriptor, key: &[u8]) -> bool {
+    rustegon_doc::keyspace::is_document_key(key, coll.shard_key.shard_hash())
+}
+
+/// At most `max` documents of `coll` with keys in `[start, end)`, in key order, skipping the
+/// keys that are not documents and, with `hide_expired`, the documents expired at the read
+/// timestamp. Also returns where to resume, `None` once the span is exhausted: fewer than
+/// `max` rows are returned only then, so a caller paging by row count never stops early.
+type DocRows = (Vec<(Vec<u8>, Document)>, Option<Vec<u8>>);
+fn doc_rows(
+    txn: &mut Txn,
+    coll: &CollectionDescriptor,
+    start: &[u8],
+    end: &[u8],
+    max: usize,
+    hide_expired: bool,
+) -> Body<DocRows> {
+    let mut out = Vec::new();
+    let mut from = start.to_vec();
+    let max = max.max(1);
+    let policy = if hide_expired {
+        req!(ttl::policy(txn, coll)?)
+    } else {
+        None
+    };
+    loop {
+        let want = max - out.len();
+        let raw = txn.scan(&from, end, want)?;
+        let exhausted = raw.len() < want;
+        for (key, value) in raw {
+            // Past every version of `key` (`key ‖ 0x01`, see exec/read.rs on resume keys).
+            from.clone_from(&key);
+            from.push(1);
+            if !is_document_key(coll, &key) {
+                continue;
+            }
+            let doc = req!(rdoc::decode(&value).map_err(Error::from));
+            if policy
+                .as_ref()
+                .is_some_and(|p| p.expired(&doc, txn.read_ts()))
+            {
+                continue;
+            }
+            out.push((key, doc));
+        }
+        if exhausted {
+            return Ok(Ok((out, None)));
+        }
+        if out.len() >= max {
+            return Ok(Ok((out, Some(from))));
+        }
+    }
 }
 
 fn apply(txn: &mut Txn, mutations: &[Mutation]) -> Result<(), TxnError> {
@@ -763,9 +977,55 @@ pub fn encode_rev(ts: Timestamp, site_id: u16) -> String {
     out
 }
 
+/// Inverse of [`encode_rev`]: the timestamp and site of a `_rev`, `None` for text that is not
+/// one (wrong length, alphabet or non-zero padding bits).
+#[must_use]
+pub fn decode_rev(text: &str) -> Option<(Timestamp, u16)> {
+    // 14 bytes = 112 bits in 23 characters of 5 bits: 3 padding bits.
+    if text.len() != 23 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(14);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'v' => c - b'a' + 10,
+            _ => return None,
+        };
+        acc = (acc << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push(u8::try_from((acc >> bits) & 0xFF).ok()?);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    if acc != 0 || bytes.len() != 14 {
+        return None;
+    }
+    let ts = Timestamp::from_be_bytes(bytes[..12].try_into().ok()?);
+    Some((ts, u16::from_be_bytes([bytes[12], bytes[13]])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rev_decodes_back() {
+        for (ts, site) in [
+            (Timestamp::new(1_767_225_600_000_000_000, 7), 0),
+            (Timestamp::MIN, 3),
+            (Timestamp::new(u64::MAX, u32::MAX), u16::MAX),
+        ] {
+            assert_eq!(decode_rev(&encode_rev(ts, site)), Some((ts, site)));
+        }
+        assert_eq!(decode_rev("w".repeat(23).as_str()), None);
+        assert_eq!(decode_rev("0".repeat(22).as_str()), None);
+        // Padding bits set.
+        assert_eq!(decode_rev(&format!("{}1", "0".repeat(22))), None);
+    }
 
     #[test]
     fn rev_order_follows_timestamp_order() {

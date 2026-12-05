@@ -136,5 +136,52 @@
         </dl>
       </section>
     </div>
+    @if (id(); as docId) {
+      <!-- S08 tabs of a stored document (angular-gui.md §S08; FR-REV-002, FR-CNT-001). -->
+      <section class="rg-panel rg-doc-tabs">
+        <div
+          class="nav nav-tabs rg-subnav"
+          role="tablist"
+          i18n-aria-label="@@data.doc.tabs"
+          aria-label="History and counters"
+        >
+          @for (t of tabs; track t) {
+            <button
+              class="nav-link"
+              type="button"
+              role="tab"
+              [id]="'rg-doc-tab-' + t"
+              [class.active]="t === tab()"
+              [attr.aria-selected]="t === tab()"
+              [attr.aria-controls]="'rg-doc-panel-' + t"
+              [attr.tabindex]="t === tab() ? 0 : -1"
+              (click)="tab.set(t)"
+              (keydown)="onTabKey($event)"
+            >
+              <rg-icon [name]="t === 'revisions' ? 'history' : 'chart'" [size]="18" />
+              {{ tabLabel(t) }}
+            </button>
+          }
+        </div>
+        <div
+          class="rg-doc-tabpanel"
+          role="tabpanel"
+          [id]="'rg-doc-panel-' + tab()"
+          [attr.aria-labelledby]="'rg-doc-tab-' + tab()"
+        >
+          @if (tab() === 'revisions') {
+            <rg-revisions-panel
+              [db]="db()"
+              [coll]="coll()"
+              [id]="docId"
+              [current]="stored()"
+              (reverted)="reload()"
+            />
+          } @else {
+            <rg-counters-panel [db]="db()" [coll]="coll()" [id]="docId" />
+          }
+        </div>
+      </section>
+    }
   }
 </rg-skeleton>

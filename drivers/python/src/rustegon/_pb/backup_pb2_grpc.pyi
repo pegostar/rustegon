@@ -31,12 +31,13 @@ GRPC_VERSION: str
 class BackupServiceStub:
     """Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
     "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
-    the server; physical and snapshot restores are offline CLI operations on a stopped node and
-    have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
-    additively in M13b.
+    the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+    snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+    stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+    retention are added additively in M13b.
 
-    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
-    `restore` on `cluster` (security.md §3.2).
+    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+    which need `restore` on `cluster` (security.md §3.2).
     """
 
     @_typing.overload
@@ -65,17 +66,28 @@ class BackupServiceStub:
     """
     LogicalRestore: _grpc.StreamUnaryMultiCallable[_backup_pb2.LogicalRestoreRequest, _backup_pb2.LogicalRestoreResponse]
     """Imports a logical dump sent as the chunks `Dump` produced (FR-BKP-007, PD-067)."""
+    RestoreBackup: _grpc.UnaryUnaryMultiCallable[_backup_pb2.RestoreBackupRequest, _backup_pb2.RestoreBackupResponse]
+    """Replaces the whole node with a complete backup at a destination, online (FR-BKP-001,
+    ADR-037): the backup is deep-verified while the node serves; then the node stops serving
+    (connections close, open transactions roll back), replaces its store with the backup's
+    image, keeping the replaced store as `store.pre-restore-<ts>` in the data directory, and
+    serves again in the same process. Every database, user and role comes from the backup.
+    Returns once the restore is scheduled; `GetRestoreStatus` reports how it ended.
+    """
+    GetRestoreStatus: _grpc.UnaryUnaryMultiCallable[_backup_pb2.GetRestoreStatusRequest, _backup_pb2.GetRestoreStatusResponse]
+    """The outcome of the last online restore of this node (ADR-037)."""
 
 @_typing.type_check_only
 class BackupServiceAsyncStub(BackupServiceStub):
     """Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
     "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
-    the server; physical and snapshot restores are offline CLI operations on a stopped node and
-    have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
-    additively in M13b.
+    the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+    snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+    stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+    retention are added additively in M13b.
 
-    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
-    `restore` on `cluster` (security.md §3.2).
+    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+    which need `restore` on `cluster` (security.md §3.2).
     """
 
     def __init__(self, channel: _aio.Channel) -> None: ...
@@ -101,16 +113,27 @@ class BackupServiceAsyncStub(BackupServiceStub):
     """
     LogicalRestore: _aio.StreamUnaryMultiCallable[_backup_pb2.LogicalRestoreRequest, _backup_pb2.LogicalRestoreResponse]  # type: ignore[assignment]
     """Imports a logical dump sent as the chunks `Dump` produced (FR-BKP-007, PD-067)."""
+    RestoreBackup: _aio.UnaryUnaryMultiCallable[_backup_pb2.RestoreBackupRequest, _backup_pb2.RestoreBackupResponse]  # type: ignore[assignment]
+    """Replaces the whole node with a complete backup at a destination, online (FR-BKP-001,
+    ADR-037): the backup is deep-verified while the node serves; then the node stops serving
+    (connections close, open transactions roll back), replaces its store with the backup's
+    image, keeping the replaced store as `store.pre-restore-<ts>` in the data directory, and
+    serves again in the same process. Every database, user and role comes from the backup.
+    Returns once the restore is scheduled; `GetRestoreStatus` reports how it ended.
+    """
+    GetRestoreStatus: _aio.UnaryUnaryMultiCallable[_backup_pb2.GetRestoreStatusRequest, _backup_pb2.GetRestoreStatusResponse]  # type: ignore[assignment]
+    """The outcome of the last online restore of this node (ADR-037)."""
 
 class BackupServiceServicer(metaclass=_abc_1.ABCMeta):
     """Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
     "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
-    the server; physical and snapshot restores are offline CLI operations on a stopped node and
-    have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
-    additively in M13b.
+    the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+    snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+    stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+    retention are added additively in M13b.
 
-    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
-    `restore` on `cluster` (security.md §3.2).
+    Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+    which need `restore` on `cluster` (security.md §3.2).
     """
 
     @_abc_1.abstractmethod
@@ -188,5 +211,27 @@ class BackupServiceServicer(metaclass=_abc_1.ABCMeta):
         context: _ServicerContext,
     ) -> _typing.Union[_backup_pb2.LogicalRestoreResponse, _abc.Awaitable[_backup_pb2.LogicalRestoreResponse]]:
         """Imports a logical dump sent as the chunks `Dump` produced (FR-BKP-007, PD-067)."""
+
+    @_abc_1.abstractmethod
+    def RestoreBackup(
+        self,
+        request: _backup_pb2.RestoreBackupRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_backup_pb2.RestoreBackupResponse, _abc.Awaitable[_backup_pb2.RestoreBackupResponse]]:
+        """Replaces the whole node with a complete backup at a destination, online (FR-BKP-001,
+        ADR-037): the backup is deep-verified while the node serves; then the node stops serving
+        (connections close, open transactions roll back), replaces its store with the backup's
+        image, keeping the replaced store as `store.pre-restore-<ts>` in the data directory, and
+        serves again in the same process. Every database, user and role comes from the backup.
+        Returns once the restore is scheduled; `GetRestoreStatus` reports how it ended.
+        """
+
+    @_abc_1.abstractmethod
+    def GetRestoreStatus(
+        self,
+        request: _backup_pb2.GetRestoreStatusRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_backup_pb2.GetRestoreStatusResponse, _abc.Awaitable[_backup_pb2.GetRestoreStatusResponse]]:
+        """The outcome of the last online restore of this node (ADR-037)."""
 
 def add_BackupServiceServicer_to_server(servicer: BackupServiceServicer, server: _typing.Union[_grpc.Server, _aio.Server]) -> None: ...

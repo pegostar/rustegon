@@ -8,25 +8,62 @@ Shared by the conformance runner and the fake-server retry scenarios."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from typing import Any, Protocol
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Protocol, TypeVar
 
 from rustegon import (
+    AsyncChangeStream,
     AsyncCollection,
     AsyncCursor,
     AsyncDatabase,
     AsyncRustegonClient,
+    AsyncSubscriptionConsumer,
     AsyncTransaction,
+    AtomicMode,
     BulkOperation,
+    ChangeEvent,
     ClientSession,
     IndexKey,
     IsolationLevel,
+    SubscriptionOptions,
     TransactionOptions,
     UpdateResult,
     Validator,
+    WatchOptions,
     errors,
 )
-from tests.values import dsl_filter, dsl_projection, dsl_sort, dsl_update, mismatch, value
+from tests.values import SYSTEM_FIELDS, dsl_filter, dsl_projection, dsl_sort, dsl_update, mismatch, value
+
+T = TypeVar("T")
+# Longest wait for a change event or a batch (README §5): a missing event fails the test instead
+# of hanging the run.
+CHANGE_WAIT = 30.0
+
+
+async def _within(pending: Awaitable[T], why: str) -> T:
+    try:
+        return await asyncio.wait_for(pending, CHANGE_WAIT)
+    except TimeoutError:
+        raise AssertionError(why) from None
+
+
+def _event_value(e: ChangeEvent) -> dict[str, Any]:
+    """A change event as the tests see it (README §5): no database, timestamp or token, and the
+    documents without system fields."""
+
+    def plain(d: dict[str, Any]) -> dict[str, Any]:
+        return {k: x for k, x in d.items() if k not in SYSTEM_FIELDS}
+
+    v: dict[str, Any] = {"op": e.operation, "collection": e.collection, "id": e.id, "reason": e.reason}
+    if e.operation == "update":
+        v["updatedFields"] = plain(e.updated_fields or {})
+        v["removedFields"] = [n for n in e.removed_fields if n not in SYSTEM_FIELDS]
+    if e.full_document is not None:
+        v["fullDocument"] = plain(e.full_document)
+    if e.full_document_before_change is not None:
+        v["fullDocumentBeforeChange"] = plain(e.full_document_before_change)
+    return v
 
 
 class Env(Protocol):
@@ -94,6 +131,9 @@ def error_mismatch(want: Mapping[str, Any], e: BaseException) -> str | None:
         return f"expected retryable={want['retryable']}, got {e!r}"
     if "committed" in want and (r is None or r.committed != want["committed"]):
         return f"expected committed={want['committed']}, got {e!r}"
+    for k, v in want.get("details", {}).items():
+        if r is None or r.details.get(k) != v:
+            return f"expected detail {k}={v}, got {e!r}"
     return None
 
 
@@ -201,8 +241,12 @@ class OpRunner:
     def _observed(self, name: str, result: Any) -> Any:
         """README §6: session tokens are volatile; ``listDatabaseNames`` keeps this file's
         databases with ``${database}`` written as ``<database>``."""
-        if name == "causalityToken" and result is not None:
+        if name in ("causalityToken", "resumeToken") and result is not None:
             return "<volatile>"
+        if name == "createSubscription":
+            return result | {"name": result["name"].replace(self.database, "<database>")}
+        if name == "listSubscriptions":
+            return [n.replace(self.database, "<database>") for n in result]
         if name == "listDatabaseNames" and isinstance(result, list):
             return ["<database>" + n[len(self.database) :] for n in result if n.startswith(self.database)]
         return result
@@ -241,6 +285,10 @@ class OpRunner:
             if "session" in op:
                 coll = coll.with_options(session=self.saved[op["session"]])
             return await self._collection_op(coll, name, args, op)
+        if isinstance(target, AsyncChangeStream):
+            return await self._stream_op(target, name)
+        if isinstance(target, AsyncSubscriptionConsumer):
+            return await self._consumer_op(target, name, args)
         if isinstance(target, AsyncTransaction) and "collection" in op:
             return await self._collection_op(
                 target.get_collection(f"{self.database}.{op['collection']}"), name, args, op
@@ -269,6 +317,72 @@ class OpRunner:
 
     def _str(self, args: Mapping[str, Any], key: str) -> str:
         return self.env.substitute(args[key])
+
+    # ------------------------------------------------------------------ change streams
+
+    async def _watch(self, target: Any, args: Mapping[str, Any]) -> AsyncChangeStream:
+        """``watch`` on a client, a database or a collection (README §5)."""
+        token = self.v(args["resumeAfter"]) if "resumeAfter" in args else None
+        options = WatchOptions(
+            filter=self._str(args, "filter") if "filter" in args else None,
+            full_document=bool(args.get("fullDocument")),
+            full_document_before_change=bool(args.get("fullDocumentBeforeChange")),
+            resume_after=None if token is None else bytes.fromhex(token),
+        )
+        stream: AsyncChangeStream = await target.watch(options)
+        self._opened.append(stream)
+        return stream
+
+    @staticmethod
+    async def _stream_op(s: AsyncChangeStream, name: str) -> Any:
+        if name == "next":
+            e = await _within(s.next(), "no change event within 30 s")
+            return None if e is None else _event_value(e)
+        if name == "resumeToken":
+            return s.resume_token.hex()
+        if name == "close":
+            await s.close()
+            return None
+        raise AssertionError(f"change stream.{name}")
+
+    @staticmethod
+    async def _consumer_op(w: AsyncSubscriptionConsumer, name: str, args: Mapping[str, Any]) -> Any:
+        if name == "nextEvents":
+            events: list[dict[str, Any]] = []
+            while len(events) < args.get("count", 1):
+                batch = await _within(w.next(), "no batch within 30 s")
+                if batch is None:
+                    raise AssertionError("the subscription ended")
+                events.extend(_event_value(e) for e in batch.events)
+                if args.get("ack", True) is not False:
+                    await w.ack(batch)
+            return events
+        if name == "close":
+            await w.close()
+            return None
+        raise AssertionError(f"consumer.{name}")
+
+    async def _subscription_op(self, c: AsyncRustegonClient, name: str, args: Mapping[str, Any]) -> Any:
+        sub = self._str(args, "name") if "name" in args else ""
+        if name == "createSubscription":
+            options = SubscriptionOptions(
+                database=self._str(args, "database") if "database" in args else None,
+                collection=self._str(args, "collection") if "collection" in args else None,
+                filter=self._str(args, "filter") if "filter" in args else None,
+                full_document=bool(args.get("fullDocument")),
+                full_document_before_change=bool(args.get("fullDocumentBeforeChange")),
+                concurrent_partitions=args.get("partitions", 0) if args.get("mode") == "concurrent" else None,
+            )
+            i = await c.create_subscription(sub, options)
+            return {"name": i.name, "mode": "concurrent" if i.concurrent else "single", "partitions": i.partitions}
+        if name == "deleteSubscription":
+            return {"deleted": await c.delete_subscription(sub)}
+        if name == "listSubscriptions":
+            # Other files and runners share the server: only this database's (README §6).
+            return [i.name for i in await c.list_subscriptions() if i.name.startswith(self.database)]
+        consumer = await c.consume(sub)
+        self._opened.append(consumer)
+        return consumer
 
     async def _connected(self, client: AsyncRustegonClient) -> AsyncRustegonClient:
         try:
@@ -335,6 +449,10 @@ class OpRunner:
         if name == "close":
             await c.close()
             return None
+        if name == "watch":
+            return await self._watch(c, args)
+        if name in ("createSubscription", "deleteSubscription", "listSubscriptions", "consume"):
+            return await self._subscription_op(c, name, args)
         raise AssertionError(f"client.{name}")
 
     @staticmethod
@@ -363,6 +481,8 @@ class OpRunner:
             return {"dropped": await d.drop_collection(self._str(args, "name"), if_exists=bool(args.get("ifExists")))}
         if name == "listCollectionNames":
             return await d.list_collection_names()
+        if name == "watch":
+            return await self._watch(d, args)
         raise AssertionError(f"database.{name}")
 
     async def _transaction_op(self, t: AsyncTransaction, name: str, args: Mapping[str, Any]) -> Any:
@@ -426,6 +546,27 @@ class OpRunner:
                 }
                 for i in await c.list_indexes()
             ]
+        # Counters and revisions (README §5, PD-323).
+        if name == "incrementCounter":
+            await c.counters(self.v(args["id"])).increment(self._str(args, "name"), args.get("delta", 1))
+            return None
+        if name == "deleteCounter":
+            await c.counters(self.v(args["id"])).delete(self._str(args, "name"))
+            return None
+        if name == "getCounters":
+            values = await c.counters(self.v(args["id"])).get(args.get("names"))
+            return [{"name": x.name, "value": x.value} for x in values]
+        if name == "listRevisions":
+            return await c.list_revisions(self.v(args["id"]), args.get("limit"))
+        if name == "getRevision":
+            return await c.get_revision(self.v(args["id"]), self.v(args["rev"]))
+        if name == "revert":
+            rv = await c.revert(self.v(args["id"]), self.v(args["rev"]))
+            return {"document": rv.document, "inserted": rv.inserted}
+        if name == "listDeletedRevisions":
+            return await c.list_deleted_revisions()
+        if name == "watch":
+            return await self._watch(c, args)
         raise AssertionError(f"collection.{name}")
 
     async def _find(self, c: AsyncCollection[dict[str, Any]], args: Mapping[str, Any], then: str) -> Any:
@@ -466,7 +607,12 @@ class OpRunner:
             else:
                 raise AssertionError(f"bulk {kind}")
             ops.append(b)
-        r = await c.bulk_write(ops, ordered=args.get("ordered", True) is not False)
+        r = await c.bulk_write(
+            ops,
+            ordered=args.get("ordered", True) is not False,
+            atomic=AtomicMode(args.get("atomic", "auto")),
+            chunk_size=args.get("chunkSize"),
+        )
         return {
             "insertedCount": r.inserted_count,
             "matchedCount": r.matched_count,

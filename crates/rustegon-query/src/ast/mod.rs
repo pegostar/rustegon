@@ -74,6 +74,27 @@ impl AstError {
 }
 
 impl Statement {
+    /// Whether executing this statement changes documents: `INSERT`, `UPDATE`, `UPSERT`,
+    /// `DELETE`, `INCREMENT COUNTER`, `DELETE COUNTER`, `REVERT`, and a query ending in `OUT INTO` / `MERGE INTO`
+    /// (PD-256). Callers that treat a `FROM …` statement as a read (cursors, abandonment at a
+    /// deadline, idempotency) must ask this instead of matching on [`Statement::Query`].
+    /// `EXPLAIN` never changes data (`ANALYZE` rolls back, §5.1); DDL and administrative
+    /// statements are neither.
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        match self {
+            Self::Insert(_)
+            | Self::Update(_)
+            | Self::Upsert(_)
+            | Self::Delete(_)
+            | Self::IncrementCounter { .. }
+            | Self::DeleteCounter { .. }
+            | Self::Revert { .. } => true,
+            Self::Query(q) => q.writes(),
+            _ => false,
+        }
+    }
+
     /// The structured JSON form (§13).
     ///
     /// # Errors

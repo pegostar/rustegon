@@ -1,0 +1,3 @@
+{"op":"insert","ns":{"db":"shop","coll":"a"},"key":{"_id":42},"commitTs":"<ts>","fullDocument":{"_id":42,"v":1,"status":"new","tmp":true},"reason":"user","resumeToken":"<token>"}
+{"op":"update","ns":{"db":"shop","coll":"a"},"key":{"_id":42},"commitTs":"<ts>","updateDescription":{"updated":{"status":"paid"},"removed":["tmp"],"truncatedArrays":[]},"fullDocument":{"_id":42,"v":1,"status":"paid"},"fullDocumentBeforeChange":{"_id":42,"v":1,"status":"new","tmp":true},"reason":"user","resumeToken":"<token>"}
+{"op":"delete","ns":{"db":"shop","coll":"a"},"key":{"_id":42},"commitTs":"<ts>","fullDocumentBeforeChange":{"_id":42,"v":1,"status":"paid"},"reason":"user","resumeToken":"<token>"}

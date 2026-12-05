@@ -167,7 +167,7 @@ fn element_predicate(
     })
 }
 
-fn lower_path(path: &Path, env: &Env<'_>) -> Result<UpdatePath, Error> {
+pub(crate) fn lower_path(path: &Path, env: &Env<'_>) -> Result<UpdatePath, Error> {
     let segs = skip_alias(&path.0, env.alias);
     let mut out = Vec::with_capacity(segs.len());
     for s in segs {

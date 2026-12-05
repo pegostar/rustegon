@@ -1196,6 +1196,309 @@ async fn fr_doc_bulk_write_atomicity() {
     node.stop().await;
 }
 
+/// A `BulkWrite` request on `shop.items` (FR-BLK-001 tests).
+fn bulk_req(
+    ops: Vec<pb::BulkOperation>,
+    ordered: bool,
+    atomic: pb::BulkAtomicMode,
+    chunk_size: u32,
+    txn_id: Option<String>,
+) -> pb::BulkWriteRequest {
+    pb::BulkWriteRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+        operations: ops,
+        ordered,
+        txn_id,
+        atomic: atomic.into(),
+        chunk_size,
+        ..Default::default()
+    }
+}
+
+fn bulk_delete(id: i64) -> pb::BulkOperation {
+    pb::BulkOperation {
+        op: Some(pb::bulk_operation::Op::Delete(pb::BulkDelete {
+            id: Some(pval(Value::Int64(id))),
+            if_rev: None,
+        })),
+    }
+}
+
+/// Which of `ids` exist.
+async fn present(c: &mut Clients, ids: &[i64]) -> Vec<i64> {
+    let mut found = Vec::new();
+    for &id in ids {
+        if get(c, id, None).await.is_some() {
+            found.push(id);
+        }
+    }
+    found
+}
+
+/// TC-BLK-001 (FR-BLK-001, PD-272): `ATOMIC` is all or nothing — one failed operation fails
+/// the call with its `index` and nothing is written — while `AUTO` (the default) commits the
+/// operations that succeeded together and reports the failure.
+#[tokio::test]
+async fn tc_blk_001_atomic_bulk_is_all_or_nothing() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 1).await; // _id 0
+    let ops = || {
+        vec![
+            bulk_insert(10),
+            bulk_insert(11),
+            bulk_insert(0),
+            bulk_insert(12),
+        ]
+    };
+
+    let err = c
+        .doc
+        .bulk_write(bulk_req(ops(), false, pb::BulkAtomicMode::Atomic, 0, None))
+        .await
+        .unwrap_err();
+    let d = detail(&err);
+    assert_eq!(d.code, 1005);
+    assert_eq!(d.details.get("index").map(String::as_str), Some("2"));
+    assert!(
+        present(&mut c, &[10, 11, 12]).await.is_empty(),
+        "ATOMIC bulk left writes"
+    );
+
+    let out = c
+        .doc
+        .bulk_write(bulk_req(ops(), false, pb::BulkAtomicMode::Auto, 0, None))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((out.inserted, out.errors.len()), (3, 1));
+    assert_eq!(out.errors[0].index, 2);
+    assert_eq!(present(&mut c, &[10, 11, 12]).await, vec![10, 11, 12]);
+    node.stop().await;
+}
+
+/// TC-BLK-002 (FR-BLK-001): `NON_ATOMIC` + `ordered` stops at the first failed operation;
+/// the chunks before it, and the operations before it in its chunk, stay committed; the
+/// error index is the operation's index in the request (not in its chunk).
+#[tokio::test]
+async fn tc_blk_002_non_atomic_ordered_stops_at_first_error() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 1).await; // _id 0
+    let ops = vec![
+        bulk_insert(1),
+        bulk_insert(2),
+        bulk_insert(3),
+        bulk_insert(0), // duplicate: index 3, second chunk
+        bulk_insert(4),
+        bulk_insert(5),
+    ];
+    let out = c
+        .doc
+        .bulk_write(bulk_req(ops, true, pb::BulkAtomicMode::NonAtomic, 2, None))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(out.inserted, 3);
+    assert_eq!(out.errors.len(), 1);
+    assert_eq!(out.errors[0].index, 3);
+    assert_eq!(out.errors[0].error.as_ref().unwrap().code, 1005);
+    assert_eq!(present(&mut c, &[1, 2, 3, 4, 5]).await, vec![1, 2, 3]);
+    node.stop().await;
+}
+
+/// TC-BLK-003 (FR-BLK-001): unordered `NON_ATOMIC` attempts every operation and reports each
+/// failure at its request index; mixed operation kinds are counted.
+#[tokio::test]
+async fn tc_blk_003_non_atomic_unordered_continues_with_per_op_results() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 2).await; // _id 0, 1
+    let ops = vec![
+        bulk_insert(0), // duplicate: index 0
+        bulk_insert(20),
+        bulk_delete(1),
+        bulk_insert(1),  // duplicate of nothing once 1 is deleted: succeeds
+        bulk_insert(20), // duplicate: index 4
+        bulk_insert(21),
+        bulk_insert(22),
+    ];
+    let out = c
+        .doc
+        .bulk_write(bulk_req(ops, false, pb::BulkAtomicMode::NonAtomic, 3, None))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((out.inserted, out.deleted), (4, 1));
+    let failed: Vec<u32> = out.errors.iter().map(|e| e.index).collect();
+    assert_eq!(failed, vec![0, 4]);
+    assert_eq!(
+        present(&mut c, &[0, 1, 20, 21, 22]).await,
+        vec![0, 1, 20, 21, 22]
+    );
+    node.stop().await;
+}
+
+/// `n` inserts whose documents carry 100 values of the multikey index `i_tags`: every insert
+/// writes ~101 keys, so 1 500 of them exceed `txn.max_write_keys` (100 000) while staying far
+/// below the request limits.
+fn heavy_inserts(n: i64) -> Vec<pb::BulkOperation> {
+    (1..=n)
+        .map(|id| pb::BulkOperation {
+            op: Some(pb::bulk_operation::Op::Insert(pb::BulkInsert {
+                document: Some(pdoc(&[
+                    ("_id", Value::Int64(id)),
+                    ("tags", Value::Array((0..100).map(Value::Int64).collect())),
+                ])),
+            })),
+        })
+        .collect()
+}
+
+/// TC-BLK-004 (FR-BLK-001, transactions.md §6): a bulk over the transaction write limits is
+/// RGN-2004 with a hint under `AUTO` (the default) and `ATOMIC` — atomicity is never dropped
+/// silently — and writes nothing; the same bulk with `NON_ATOMIC` commits in chunks.
+///
+/// All on one node: each over-limit attempt aborts with 100 000 deleted intents, which the
+/// next large write must not pay for (FR-TXN-008; the bounded point read fix of
+/// `nfr_perf_001_bounded_read_does_not_walk_deleted_keys_past_its_bound`).
+#[tokio::test]
+async fn tc_blk_004_over_txn_limits_is_rgn_2004_unless_non_atomic() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 1).await;
+    outcome(&mut c, "CREATE INDEX i_tags ON items (tags)")
+        .await
+        .unwrap();
+    for mode in [pb::BulkAtomicMode::Unspecified, pb::BulkAtomicMode::Atomic] {
+        let err = c
+            .doc
+            .bulk_write(bulk_req(heavy_inserts(1_500), false, mode, 0, None))
+            .await
+            .unwrap_err();
+        let d = detail(&err);
+        assert_eq!(d.code, 2004, "{mode:?}");
+        assert!(d.details.contains_key("hint"), "{mode:?}");
+        assert_eq!(count_of(&mut c, COLL).await, 1, "{mode:?} wrote");
+    }
+    // 200 operations per chunk: ~20 000 keys per transaction.
+    let out = c
+        .doc
+        .bulk_write(bulk_req(
+            heavy_inserts(1_500),
+            true,
+            pb::BulkAtomicMode::NonAtomic,
+            200,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((out.inserted, out.errors.len()), (1_500, 0));
+    assert_eq!(count_of(&mut c, COLL).await, 1_501);
+    node.stop().await;
+}
+
+/// TC-BLK-005 (FR-BLK-001, transactions.md §6): inside a transaction the bulk is atomic
+/// whatever the mode — `NON_ATOMIC` included — and a failure leaves the transaction active
+/// without any of the bulk's writes.
+#[tokio::test]
+async fn tc_blk_005_transaction_forces_atomic() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 1).await;
+    let t = begin(&mut c).await;
+    let err = c
+        .doc
+        .bulk_write(bulk_req(
+            vec![bulk_insert(30), bulk_insert(31), bulk_insert(0)],
+            false,
+            pb::BulkAtomicMode::NonAtomic,
+            1,
+            Some(t.clone()),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        detail(&err).details.get("index").map(String::as_str),
+        Some("2")
+    );
+    c.doc
+        .bulk_write(bulk_req(
+            vec![bulk_insert(32)],
+            false,
+            pb::BulkAtomicMode::NonAtomic,
+            1,
+            Some(t.clone()),
+        ))
+        .await
+        .unwrap();
+    c.txn.commit(pb::CommitRequest { txn_id: t }).await.unwrap();
+    assert_eq!(present(&mut c, &[30, 31, 32]).await, vec![32]);
+    node.stop().await;
+}
+
+/// FR-BLK-001 / FR-SEC-002 (PD-272): besides `bulk_write`, every operation kind of a bulk
+/// needs its own action on the collection, in every mode.
+#[tokio::test]
+async fn fr_blk_001_bulk_needs_the_action_of_each_operation_kind() {
+    let node = Node::default().await;
+    let mut admin = node.clients().await;
+    create_db(&mut admin).await;
+    insert_n(&mut admin, 2).await;
+    let mut c = user_with(
+        &node,
+        "loader",
+        &[("collection:shop.items", &["bulk_write", "insert", "find"])],
+    )
+    .await;
+    for mode in [pb::BulkAtomicMode::Auto, pb::BulkAtomicMode::NonAtomic] {
+        let err = c
+            .doc
+            .bulk_write(bulk_req(
+                vec![bulk_insert(40), bulk_delete(1)],
+                false,
+                mode,
+                0,
+                None,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(detail(&err).code, 4002, "{mode:?}");
+    }
+    assert_eq!(present(&mut admin, &[1, 40]).await, vec![1]);
+    let out = c
+        .doc
+        .bulk_write(bulk_req(
+            vec![bulk_insert(40)],
+            false,
+            pb::BulkAtomicMode::NonAtomic,
+            0,
+            None,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(out.inserted, 1);
+    // An unknown mode is rejected before anything runs.
+    let mut bad = bulk_req(
+        vec![bulk_insert(41)],
+        false,
+        pb::BulkAtomicMode::Auto,
+        0,
+        None,
+    );
+    bad.atomic = 99;
+    assert_eq!(detail(&c.doc.bulk_write(bad).await.unwrap_err()).code, 1001);
+    node.stop().await;
+}
+
 /// TC-API-009: a retried write with the same `rgn-request-id` returns the first outcome and
 /// is applied once; reusing the id for another operation is RGN-1001.
 #[tokio::test]
@@ -1794,6 +2097,92 @@ async fn outcome(c: &mut Clients, rgql: &str) -> Result<u64, u32> {
     Ok(affected)
 }
 
+/// The number of documents of `coll`, as `c` sees it.
+async fn count_of(c: &mut Clients, coll: &str) -> i64 {
+    let request = execute(
+        &format!("FROM {coll} |> COUNT AS c"),
+        pb::ExecOptions::default(),
+    );
+    let batches = batches(c, request).await;
+    let row = batches.iter().find_map(|b| b.docs.first());
+    int(&decode(row.expect("COUNT AS returns one row")), "c")
+}
+
+/// FR-AGG-001 / PD-256: a query ending in `OUT` / `MERGE` is a write for the service — one
+/// batch with the documents written and no cursor, no continuation token, deduplicated by
+/// request id like `INSERT` — and `Explain` with `analyze` runs it without changing anything.
+#[tokio::test]
+async fn tc_agg_023_writing_query_over_grpc() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 5).await;
+
+    let out = "FROM items WHERE n >= 2 |> PROJECT _id, n |> OUT INTO picked";
+    // ANALYZE first: it reports the write and leaves no collection behind.
+    let explained = c
+        .query
+        .explain(pb::ExplainRequest {
+            database: DB.into(),
+            query: Some(pb::explain_request::Query::Rgql(out.into())),
+            analyze: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let plan: serde_json::Value = serde_json::from_str(&explained.plan_json).unwrap();
+    assert_eq!(plan["statement"], "out");
+    assert_eq!(plan["plan"]["op"], "Out");
+    assert_eq!(plan["execution"]["affected"], 3);
+    assert_eq!(outcome(&mut c, "FROM picked").await, Err(1030));
+
+    // One batch, no cursor even when the client asks for small batches.
+    let small = pb::ExecOptions {
+        batch_size: Some(1),
+        max_batches: Some(1),
+        ..Default::default()
+    };
+    let result = batches(&mut c, execute(out, small)).await;
+    assert_eq!(result.len(), 1);
+    assert!(result[0].docs.is_empty() && result[0].cursor_id.is_none());
+    assert_eq!(result[0].stats.as_ref().unwrap().docs_affected, 3);
+    assert_eq!(node.services.data().unwrap().query.open_cursors(), 0);
+    assert_eq!(count_of(&mut c, "picked").await, 3);
+
+    // A continuation token belongs to a read.
+    let with_token = pb::ExecOptions {
+        continuation_token: Some(vec![1, 2, 3]),
+        ..Default::default()
+    };
+    let err = c.query.execute(execute(out, with_token)).await.unwrap_err();
+    assert_eq!(detail(&err).code, 1001);
+
+    // In an interactive transaction the write is visible to it alone until the commit, and
+    // gone with a rollback.
+    let txn = begin(&mut c).await;
+    let mut merge = execute(
+        "FROM items WHERE n < 2 |> MERGE INTO picked ON _id",
+        pb::ExecOptions::default(),
+    );
+    merge.txn_id = Some(txn.clone());
+    assert_eq!(
+        batches(&mut c, merge).await[0]
+            .stats
+            .as_ref()
+            .unwrap()
+            .docs_affected,
+        2
+    );
+    assert_eq!(count_of(&mut c, "picked").await, 3);
+    c.txn
+        .rollback(pb::RollbackRequest { txn_id: txn })
+        .await
+        .unwrap();
+    assert_eq!(count_of(&mut c, "picked").await, 3);
+    node.stop().await;
+}
+
 /// The outcome of `Explain` of `rgql`: `Ok(())` or the RGN code of the error.
 async fn explain_outcome(c: &mut Clients, rgql: &str) -> Result<(), u32> {
     c.query
@@ -1932,19 +2321,30 @@ async fn tc_sec_001_statement_privileges_cover_every_collection_read() {
     assert_eq!(outcome(&mut trusted, copy).await, Ok(1));
     assert!(get(&mut admin, 100, None).await.is_some());
 
-    // Pipeline writes need `aggregate_write` on their target.
-    for rgql in [
-        "FROM items |> OUT INTO secret",
-        "FROM items |> MERGE INTO secret ON _id WHEN NOT MATCHED INSERT",
+    // Pipeline writes need `aggregate_write` on their target (FR-AGG-001, PD-256): the right
+    // to read the rows gives no right to write them elsewhere. Denied — also as `Explain`,
+    // whose ANALYZE form would run the write — the target keeps its one document; granted,
+    // the statement writes (the 4 rows merged; then 4 documents replaced by 4).
+    for (rgql, written) in [
+        (
+            "FROM items |> MERGE INTO secret ON _id WHEN NOT MATCHED INSERT",
+            4,
+        ),
+        ("FROM items |> OUT INTO secret", 8),
     ] {
         let before = denials(&node, "reader", "collection:shop.secret", "aggregate_write");
         assert_eq!(outcome(&mut reader, rgql).await, Err(4002), "{rgql}");
+        assert_eq!(explain_outcome(&mut reader, rgql).await, Err(4002));
         assert_eq!(
             denials(&node, "reader", "collection:shop.secret", "aggregate_write"),
-            before + 1
+            before + 2
         );
-        let granted = outcome(&mut trusted, rgql).await;
-        assert!(granted != Err(4002), "trusted: {rgql}: {granted:?}");
+        assert_eq!(
+            count_of(&mut admin, "secret").await,
+            if written == 4 { 1 } else { 4 },
+            "denied: {rgql}"
+        );
+        assert_eq!(outcome(&mut trusted, rgql).await, Ok(written), "{rgql}");
     }
 
     // Reads whose collection is not named fail closed: only a cluster-wide `find` passes.
@@ -1961,5 +2361,524 @@ async fn tc_sec_001_statement_privileges_cover_every_collection_read() {
         let root = outcome(&mut admin, rgql).await;
         assert!(root != Err(4002), "root: {rgql}: {root:?}");
     }
+    node.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Counters and revisions (M8a lane CV)
+// ---------------------------------------------------------------------------------------------
+
+fn counters_req(
+    id: i64,
+    increments: &[(&str, i64)],
+    names: &[&str],
+    txn_id: Option<&str>,
+) -> pb::CountersRequest {
+    pb::CountersRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+        id: Some(pval(Value::Int64(id))),
+        increments: increments
+            .iter()
+            .map(|(name, delta)| pb::CounterIncrement {
+                name: (*name).into(),
+                delta: *delta,
+            })
+            .collect(),
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+        txn_id: txn_id.map(str::to_owned),
+        deletes: Vec::new(),
+    }
+}
+
+async fn counters(
+    c: &mut Clients,
+    req: pb::CountersRequest,
+) -> Result<Vec<(String, Option<i64>)>, u32> {
+    c.doc
+        .counters(req)
+        .await
+        .map(|r| {
+            r.into_inner()
+                .counters
+                .into_iter()
+                .map(|v| (v.name, v.value))
+                .collect()
+        })
+        .map_err(|e| detail(&e).code)
+}
+
+/// FR-TTL-001 / FR-TTL-002 over gRPC (indexing.md §5.4): a TTL index created through
+/// `SchemaService.CreateIndex` is built in the background, listed with its `TTL` flavour and
+/// `EXPIRE AFTER`, hides the documents past it from reads; on a collection with TTL off it is
+/// `RGN-1001` (DEC-027).
+#[tokio::test]
+async fn fr_ttl_001_ttl_index_over_grpc() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    rows(&mut c, "CREATE COLLECTION items WITH (ttl = true)").await;
+    rows(&mut c, "CREATE COLLECTION plain").await;
+    // Expired one hour after 2000-01-01 (long ago) and after 2999-01-01 (not yet).
+    let (past, future) = (946_684_800_000, 32_472_144_000_000);
+    c.doc
+        .insert(pb::InsertRequest {
+            database: DB.into(),
+            collection: COLL.into(),
+            documents: vec![
+                pdoc(&[("_id", Value::Int64(1)), ("seen", Value::DateTime(past))]),
+                pdoc(&[("_id", Value::Int64(2)), ("seen", Value::DateTime(future))]),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let definition = |on: &str| match statement_to_proto(
+        &parse_statement(&format!(
+            "CREATE TTL INDEX ttl_seen ON {on} (seen) EXPIRE AFTER '1 hour'"
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+    .kind
+    .unwrap()
+    {
+        ast_statement::Kind::CreateIndex(ci) => ci,
+        other => panic!("{other:?}"),
+    };
+    let err = c
+        .schema
+        .create_index(pb::CreateIndexRequest {
+            database: DB.into(),
+            definition: Some(definition("plain")),
+            if_not_exists: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(detail(&err).code, 1001);
+    c.schema
+        .create_index(pb::CreateIndexRequest {
+            database: DB.into(),
+            definition: Some(definition(COLL)),
+            if_not_exists: false,
+        })
+        .await
+        .unwrap();
+    let deadline = SystemClock::new().monotonic() + Duration::from_secs(20);
+    loop {
+        let p = c
+            .schema
+            .index_build_progress(pb::IndexBuildProgressRequest {
+                database: DB.into(),
+                collection: COLL.into(),
+                name: "ttl_seen".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        if p.state == pb::IndexState::Ready as i32 {
+            break;
+        }
+        assert!(
+            SystemClock::new().monotonic() < deadline,
+            "index never became ready"
+        );
+        SystemClock::new().sleep(Duration::from_millis(20)).await;
+    }
+    let listed = c
+        .schema
+        .list_indexes(pb::ListIndexesRequest {
+            database: DB.into(),
+            collection: COLL.into(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .indexes;
+    let def = listed[0].definition.as_ref().unwrap();
+    assert_eq!(def.index_type, pb::AstIndexType::Ttl as i32);
+    assert!(def.expire_after.is_some(), "{def:?}");
+    // Idempotent re-create recognises the same TTL definition.
+    c.schema
+        .create_index(pb::CreateIndexRequest {
+            database: DB.into(),
+            definition: Some(definition(COLL)),
+            if_not_exists: true,
+        })
+        .await
+        .unwrap();
+    assert!(get(&mut c, 1, None).await.is_none());
+    assert!(get(&mut c, 2, None).await.is_some());
+    assert_eq!(rows(&mut c, "FROM items").await.len(), 1);
+    node.stop().await;
+}
+
+/// The rows of an `Execute` as documents.
+async fn rows(c: &mut Clients, rgql: &str) -> Vec<Document> {
+    batches(c, execute(rgql, pb::ExecOptions::default()))
+        .await
+        .iter()
+        .flat_map(|b| b.docs.iter().map(decode))
+        .collect()
+}
+
+/// FR-CNT-001 over gRPC: the `Counters` RPC and the RGQL statements share one counter;
+/// inside an interactive transaction an increment is visible to the transaction only and
+/// disappears with its rollback.
+#[tokio::test]
+async fn fr_cnt_001_counters_rpc_and_statements_over_grpc() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 1).await;
+    let views = |v: i64| vec![("views".to_owned(), Some(v))];
+    assert_eq!(
+        counters(&mut c, counters_req(0, &[("views", 5)], &["views"], None)).await,
+        Ok(views(5))
+    );
+    assert_eq!(
+        counters(&mut c, counters_req(0, &[("views", 1)], &[], None)).await,
+        Ok(Vec::new()),
+        "increments without names read nothing"
+    );
+    assert_eq!(
+        outcome(
+            &mut c,
+            "INCREMENT COUNTER views ON items WHERE _id = 0 BY 2"
+        )
+        .await,
+        Ok(0)
+    );
+    let got = rows(&mut c, "GET COUNTERS FROM items WHERE _id = 0").await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(int(&got[0], "value"), 8);
+    // Every counter in name order, `None` for one never incremented.
+    counters(&mut c, counters_req(0, &[("likes", -3)], &[], None))
+        .await
+        .unwrap();
+    assert_eq!(
+        counters(&mut c, counters_req(0, &[], &[], None)).await,
+        Ok(vec![
+            ("likes".to_owned(), Some(-3)),
+            ("views".to_owned(), Some(8))
+        ])
+    );
+    assert_eq!(
+        counters(&mut c, counters_req(0, &[], &["nope"], None)).await,
+        Ok(vec![("nope".to_owned(), None)])
+    );
+
+    // Interactive transaction: own increments visible inside, not outside; rollback drops them.
+    let txn = begin(&mut c).await;
+    assert_eq!(
+        counters(
+            &mut c,
+            counters_req(0, &[("views", 10)], &["views"], Some(&txn))
+        )
+        .await,
+        Ok(views(18))
+    );
+    assert_eq!(
+        counters(&mut c, counters_req(0, &[], &["views"], None)).await,
+        Ok(views(8))
+    );
+    c.txn
+        .rollback(pb::RollbackRequest {
+            txn_id: txn.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        counters(&mut c, counters_req(0, &[], &["views"], None)).await,
+        Ok(views(8))
+    );
+
+    // Deletes run before the increments (PD-320): delete + increment resets a counter.
+    let mut reset = counters_req(0, &[("views", 4)], &["views", "likes"], None);
+    reset.deletes = vec!["views".into(), "likes".into()];
+    assert_eq!(
+        counters(&mut c, reset).await,
+        Ok(vec![
+            ("views".to_owned(), Some(4)),
+            ("likes".to_owned(), None)
+        ])
+    );
+    assert_eq!(
+        outcome(&mut c, "DELETE COUNTER views ON items WHERE _id = 0").await,
+        Ok(0)
+    );
+    assert_eq!(
+        counters(&mut c, counters_req(0, &[], &["views"], None)).await,
+        Ok(vec![("views".to_owned(), None)])
+    );
+    // The `counter(name)` projection through QueryService.Execute (PD-321).
+    counters(&mut c, counters_req(0, &[("views", 6)], &[], None))
+        .await
+        .unwrap();
+    let got = rows(
+        &mut c,
+        "FROM items WHERE _id = 0 SELECT counter('views') AS v",
+    )
+    .await;
+    assert_eq!(got[0].get("v"), Some(&Value::Counter(6)));
+    assert_eq!(
+        outcome(&mut c, "FROM items WHERE counter('views') > 1").await,
+        Err(1011)
+    );
+
+    // Errors: missing document (RGN-1030), empty name (RGN-1001), non-integer delta (RGN-1011).
+    assert_eq!(
+        counters(&mut c, counters_req(9, &[("views", 1)], &[], None)).await,
+        Err(1030)
+    );
+    assert_eq!(
+        counters(&mut c, counters_req(0, &[("", 1)], &[], None)).await,
+        Err(1001)
+    );
+    assert_eq!(
+        outcome(&mut c, "INCREMENT COUNTER v ON items WHERE _id = 0 BY 'x'").await,
+        Err(1011)
+    );
+    node.stop().await;
+}
+
+/// FR-REV-001/002 over gRPC: `ALTER COLLECTION … SET REVISIONS`, then the revision RPCs and
+/// statements; a revert inside a rolled-back transaction leaves the document as it was.
+#[tokio::test]
+async fn fr_rev_002_revision_rpcs_and_statements_over_grpc() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 1).await;
+    outcome(
+        &mut c,
+        "ALTER COLLECTION items SET REVISIONS (ENABLED, MAX 10)",
+    )
+    .await
+    .unwrap();
+    let first = get(&mut c, 0, None).await.unwrap();
+    for n in [1, 2] {
+        c.doc
+            .replace(pb::ReplaceRequest {
+                database: DB.into(),
+                collection: COLL.into(),
+                id: Some(pval(Value::Int64(0))),
+                document: Some(pdoc(&[("n", Value::Int64(n))])),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let list = |limit: Option<u32>| pb::ListRevisionsRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+        id: Some(pval(Value::Int64(0))),
+        limit,
+        txn_id: None,
+    };
+    let ns = |docs: &[pb::Document]| {
+        docs.iter()
+            .map(|d| int(&decode(d), "n"))
+            .collect::<Vec<_>>()
+    };
+    let all = c.doc.list_revisions(list(None)).await.unwrap().into_inner();
+    assert_eq!(ns(&all.revisions), vec![1, 0]);
+    let one = c
+        .doc
+        .list_revisions(list(Some(1)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ns(&one.revisions), vec![1]);
+    let statement = rows(&mut c, "GET REVISIONS FROM items WHERE _id = 0").await;
+    assert_eq!(
+        statement.iter().map(|d| int(d, "n")).collect::<Vec<_>>(),
+        vec![1, 0]
+    );
+
+    let get_rev = |rev: String| pb::GetRevisionRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+        id: Some(pval(Value::Int64(0))),
+        rev,
+        txn_id: None,
+    };
+    let got = c
+        .doc
+        .get_revision(get_rev(rev(&first)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(got.revision.as_ref().map(decode), Some(first.clone()));
+    let current = get(&mut c, 0, None).await.unwrap();
+    let at_current = c
+        .doc
+        .get_revision(get_rev(rev(&current)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        at_current.revision.is_none(),
+        "the current version is no revision"
+    );
+    let bad = c
+        .doc
+        .get_revision(get_rev("nope".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(detail(&bad).code, 1001);
+
+    // A revert in a transaction that rolls back changes nothing.
+    let revert = |txn_id: Option<String>| pb::RevertRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+        id: Some(pval(Value::Int64(0))),
+        rev: rev(&first),
+        txn_id,
+        options: None,
+    };
+    let txn = begin(&mut c).await;
+    let inside = c
+        .doc
+        .revert(revert(Some(txn.clone())))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(int(&decode(inside.document.as_ref().unwrap()), "n"), 0);
+    assert_eq!(int(&get(&mut c, 0, Some(&txn)).await.unwrap(), "n"), 0);
+    c.txn
+        .rollback(pb::RollbackRequest { txn_id: txn })
+        .await
+        .unwrap();
+    assert_eq!(get(&mut c, 0, None).await, Some(current.clone()));
+
+    // Revert for real: a new version with the old content.
+    let out = c.doc.revert(revert(None)).await.unwrap().into_inner();
+    let back = decode(out.document.as_ref().unwrap());
+    assert!(!out.inserted);
+    assert_eq!(int(&back, "n"), 0);
+    assert_ne!(rev(&back), rev(&first), "a revert writes a new version");
+
+    // The revision bin, and the statement form of a revert bringing the document back.
+    c.doc
+        .delete(pb::DeleteRequest {
+            database: DB.into(),
+            collection: COLL.into(),
+            id: Some(pval(Value::Int64(0))),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let bin = c
+        .doc
+        .list_deleted_revisions(pb::ListDeletedRevisionsRequest {
+            database: DB.into(),
+            collection: COLL.into(),
+            txn_id: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ns(&bin.documents), vec![0]);
+    let newest = rev(&decode(&bin.documents[0]));
+    assert_eq!(
+        outcome(&mut c, &format!("REVERT items WHERE _id = 0 TO '{newest}'")).await,
+        Ok(1)
+    );
+    assert!(
+        rows(&mut c, "LIST DELETED REVISIONS FROM items")
+            .await
+            .is_empty()
+    );
+    node.stop().await;
+}
+
+/// TC-SEC-001 for counters and revisions: a role without `update` can read counters and
+/// revisions but neither increment nor revert (RPC and statement alike); a revert also needs
+/// `insert` (it can bring a deleted document back).
+#[tokio::test]
+async fn tc_sec_001_counters_and_revisions_need_their_actions() {
+    let node = Node::default().await;
+    let mut admin = node.clients().await;
+    create_db(&mut admin).await;
+    insert_n(&mut admin, 1).await;
+    outcome(&mut admin, "ALTER COLLECTION items SET REVISIONS (ENABLED)")
+        .await
+        .unwrap();
+    outcome(
+        &mut admin,
+        "INCREMENT COUNTER views ON items WHERE _id = 0 BY 1",
+    )
+    .await
+    .unwrap();
+    let first = get(&mut admin, 0, None).await.unwrap();
+    outcome(&mut admin, "UPDATE items SET n = 5 WHERE _id = 0")
+        .await
+        .unwrap();
+    let revert_sql = format!("REVERT items WHERE _id = 0 TO '{}'", rev(&first));
+    let revert = || pb::RevertRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+        id: Some(pval(Value::Int64(0))),
+        rev: rev(&first),
+        ..Default::default()
+    };
+
+    let mut reader = user_with(&node, "reader", &[("collection:shop.items", &["find"])]).await;
+    assert_eq!(
+        counters(&mut reader, counters_req(0, &[], &["views"], None)).await,
+        Ok(vec![("views".to_owned(), Some(1))])
+    );
+    assert_eq!(
+        counters(&mut reader, counters_req(0, &[("views", 1)], &[], None)).await,
+        Err(4002)
+    );
+    let mut delete_req = counters_req(0, &[], &[], None);
+    delete_req.deletes = vec!["views".into()];
+    assert_eq!(counters(&mut reader, delete_req).await, Err(4002));
+    for rgql in [
+        "INCREMENT COUNTER views ON items WHERE _id = 0 BY 1",
+        "DELETE COUNTER views ON items WHERE _id = 0",
+        revert_sql.as_str(),
+    ] {
+        assert_eq!(outcome(&mut reader, rgql).await, Err(4002), "{rgql}");
+    }
+    assert_eq!(
+        detail(&reader.doc.revert(revert()).await.unwrap_err()).code,
+        4002
+    );
+    assert!(
+        outcome(&mut reader, "GET REVISIONS FROM items WHERE _id = 0")
+            .await
+            .is_ok()
+    );
+
+    // `update` without `insert`: increments pass, reverts do not.
+    let mut updater = user_with(
+        &node,
+        "updater",
+        &[("collection:shop.items", &["find", "update"])],
+    )
+    .await;
+    assert_eq!(
+        counters(
+            &mut updater,
+            counters_req(0, &[("views", 1)], &["views"], None)
+        )
+        .await,
+        Ok(vec![("views".to_owned(), Some(2))])
+    );
+    assert_eq!(outcome(&mut updater, &revert_sql).await, Err(4002));
+    assert_eq!(
+        detail(&updater.doc.revert(revert()).await.unwrap_err()).code,
+        4002
+    );
+    let mut writer = user_with(
+        &node,
+        "writer",
+        &[("collection:shop.items", &["find", "insert", "update"])],
+    )
+    .await;
+    assert_eq!(outcome(&mut writer, &revert_sql).await, Ok(1));
     node.stop().await;
 }

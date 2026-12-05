@@ -32,8 +32,8 @@ class DocumentServiceStub:
     """Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
     `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
     a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-    the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-    version yet: the engine has no document-counter API (PD-045); it will be added additively.
+    the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+    (data-model.md §11, PD-283) were added in M8a.
     """
 
     @_typing.overload
@@ -56,14 +56,26 @@ class DocumentServiceStub:
     """Deletes a document by id."""
     BulkWrite: _grpc.UnaryUnaryMultiCallable[_document_pb2.BulkWriteRequest, _document_pb2.BulkWriteResponse]
     """Mixed batch of writes on one collection (≤ 100 000 ops, ≤ 48 MiB; protocol.md §5.4)."""
+    Counters: _grpc.UnaryUnaryMultiCallable[_document_pb2.CountersRequest, _document_pb2.CountersResponse]
+    """Increments and reads the counters of one document (FR-CNT-001; `update` to increment,
+    `find` to read).
+    """
+    ListRevisions: _grpc.UnaryUnaryMultiCallable[_document_pb2.ListRevisionsRequest, _document_pb2.ListRevisionsResponse]
+    """The revisions of one document, newest first (FR-REV-002)."""
+    GetRevision: _grpc.UnaryUnaryMultiCallable[_document_pb2.GetRevisionRequest, _document_pb2.GetRevisionResponse]
+    """One revision of a document by the `_rev` it had."""
+    Revert: _grpc.UnaryUnaryMultiCallable[_document_pb2.RevertRequest, _document_pb2.RevertResponse]
+    """Writes a revision back as the document's new version (`update` and `insert`)."""
+    ListDeletedRevisions: _grpc.UnaryUnaryMultiCallable[_document_pb2.ListDeletedRevisionsRequest, _document_pb2.ListDeletedRevisionsResponse]
+    """The revision bin: the newest revision of every deleted document that has revisions."""
 
 @_typing.type_check_only
 class DocumentServiceAsyncStub(DocumentServiceStub):
     """Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
     `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
     a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-    the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-    version yet: the engine has no document-counter API (PD-045); it will be added additively.
+    the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+    (data-model.md §11, PD-283) were added in M8a.
     """
 
     def __init__(self, channel: _aio.Channel) -> None: ...
@@ -83,13 +95,25 @@ class DocumentServiceAsyncStub(DocumentServiceStub):
     """Deletes a document by id."""
     BulkWrite: _aio.UnaryUnaryMultiCallable[_document_pb2.BulkWriteRequest, _document_pb2.BulkWriteResponse]  # type: ignore[assignment]
     """Mixed batch of writes on one collection (≤ 100 000 ops, ≤ 48 MiB; protocol.md §5.4)."""
+    Counters: _aio.UnaryUnaryMultiCallable[_document_pb2.CountersRequest, _document_pb2.CountersResponse]  # type: ignore[assignment]
+    """Increments and reads the counters of one document (FR-CNT-001; `update` to increment,
+    `find` to read).
+    """
+    ListRevisions: _aio.UnaryUnaryMultiCallable[_document_pb2.ListRevisionsRequest, _document_pb2.ListRevisionsResponse]  # type: ignore[assignment]
+    """The revisions of one document, newest first (FR-REV-002)."""
+    GetRevision: _aio.UnaryUnaryMultiCallable[_document_pb2.GetRevisionRequest, _document_pb2.GetRevisionResponse]  # type: ignore[assignment]
+    """One revision of a document by the `_rev` it had."""
+    Revert: _aio.UnaryUnaryMultiCallable[_document_pb2.RevertRequest, _document_pb2.RevertResponse]  # type: ignore[assignment]
+    """Writes a revision back as the document's new version (`update` and `insert`)."""
+    ListDeletedRevisions: _aio.UnaryUnaryMultiCallable[_document_pb2.ListDeletedRevisionsRequest, _document_pb2.ListDeletedRevisionsResponse]  # type: ignore[assignment]
+    """The revision bin: the newest revision of every deleted document that has revisions."""
 
 class DocumentServiceServicer(metaclass=_abc_1.ABCMeta):
     """Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
     `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
     a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-    the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-    version yet: the engine has no document-counter API (PD-045); it will be added additively.
+    the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+    (data-model.md §11, PD-283) were added in M8a.
     """
 
     @_abc_1.abstractmethod
@@ -155,5 +179,47 @@ class DocumentServiceServicer(metaclass=_abc_1.ABCMeta):
         context: _ServicerContext,
     ) -> _typing.Union[_document_pb2.BulkWriteResponse, _abc.Awaitable[_document_pb2.BulkWriteResponse]]:
         """Mixed batch of writes on one collection (≤ 100 000 ops, ≤ 48 MiB; protocol.md §5.4)."""
+
+    @_abc_1.abstractmethod
+    def Counters(
+        self,
+        request: _document_pb2.CountersRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_document_pb2.CountersResponse, _abc.Awaitable[_document_pb2.CountersResponse]]:
+        """Increments and reads the counters of one document (FR-CNT-001; `update` to increment,
+        `find` to read).
+        """
+
+    @_abc_1.abstractmethod
+    def ListRevisions(
+        self,
+        request: _document_pb2.ListRevisionsRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_document_pb2.ListRevisionsResponse, _abc.Awaitable[_document_pb2.ListRevisionsResponse]]:
+        """The revisions of one document, newest first (FR-REV-002)."""
+
+    @_abc_1.abstractmethod
+    def GetRevision(
+        self,
+        request: _document_pb2.GetRevisionRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_document_pb2.GetRevisionResponse, _abc.Awaitable[_document_pb2.GetRevisionResponse]]:
+        """One revision of a document by the `_rev` it had."""
+
+    @_abc_1.abstractmethod
+    def Revert(
+        self,
+        request: _document_pb2.RevertRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_document_pb2.RevertResponse, _abc.Awaitable[_document_pb2.RevertResponse]]:
+        """Writes a revision back as the document's new version (`update` and `insert`)."""
+
+    @_abc_1.abstractmethod
+    def ListDeletedRevisions(
+        self,
+        request: _document_pb2.ListDeletedRevisionsRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_document_pb2.ListDeletedRevisionsResponse, _abc.Awaitable[_document_pb2.ListDeletedRevisionsResponse]]:
+        """The revision bin: the newest revision of every deleted document that has revisions."""
 
 def add_DocumentServiceServicer_to_server(servicer: DocumentServiceServicer, server: _typing.Union[_grpc.Server, _aio.Server]) -> None: ...

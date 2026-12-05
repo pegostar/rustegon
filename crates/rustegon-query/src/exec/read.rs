@@ -2,14 +2,15 @@
 // Copyright The Rustegon Authors
 
 //! Read operators: `Source` (primary get/scan, index scan with fetch or covered, collection
-//! scan) → `Filter` → `Resume` → `Sort` | `TopK` → `Limit` → `Project`, each a batched pull
-//! iterator.
+//! scan) → `Filter` → `Resume` → `Sort` | `TopK` → `Limit` → `Project` → the pipeline stages
+//! ([`super::pipeline`]), each a batched pull iterator.
 //!
 //! The pipeline owns its plan (`Arc`), so it can outlive one call: a cursor keeps it between
 //! `getMore` calls (query-engine.md §7). Every source streams: collection and primary scans
 //! resume after the last key read, index scans read their ranges by pages
 //! ([`QueryStore::scan_index`](super::QueryStore::scan_index)), so memory is bounded by a batch
-//! except in the blocking `Sort` (bounded by the memory limit).
+//! except in the blocking `Sort` (bounded by the memory limit; beyond it an external merge sort
+//! when disk use is allowed, FR-AGG-002).
 //!
 //! `Resume` (keyset continuation, FR-QL-007) drops the rows up to and including a [`Position`]
 //! in the stream's order — `(ORDER BY keys, _id)`, the order `Sort`, `TopK` and index order all
@@ -35,7 +36,11 @@ use rustegon_doc::{
 };
 use rustegon_index::IndexHit;
 
-use super::{ExecCtx, project::project};
+use super::{
+    ExecCtx,
+    project::project_plan,
+    spill::{Merger, Reader, RunReader, RunWriter, SpillConfig, put_val, put_value},
+};
 use crate::{
     bind::{BoundSelect, SortKey},
     error::ExecResult,
@@ -68,6 +73,8 @@ pub(crate) enum Stage {
     TopK,
     Limit,
     Project,
+    /// The pipeline stage at this index of [`PhysicalPlan::pipeline`].
+    Pipe(usize),
 }
 
 /// The stages of `plan`, innermost (the source) first.
@@ -87,8 +94,13 @@ pub(crate) fn stages(plan: &PhysicalPlan, with_projection: bool, resume: bool) -
     if plan.limit.is_some() || plan.offset > 0 {
         out.push(Stage::Limit);
     }
-    if with_projection && plan.select != BoundSelect::Document {
-        out.push(Stage::Project);
+    if with_projection {
+        if plan.select != BoundSelect::Document {
+            out.push(Stage::Project);
+        }
+        // Stages read projected rows, so they only exist in a projecting pipeline (writes
+        // never have any).
+        out.extend((0..plan.pipeline.len()).map(Stage::Pipe));
     }
     out
 }
@@ -243,7 +255,7 @@ impl RowStream {
                         OrderStrategy::TopK { k, .. } => Some(*k),
                         _ => None,
                     };
-                    Box::new(SortOp::new(op, order_keys(plan), k))
+                    Box::new(SortOp::new(op, order_keys(plan), k, plan.allow_disk_use))
                 }
                 Stage::Limit => Box::new(LimitOp {
                     input: op,
@@ -254,6 +266,7 @@ impl RowStream {
                     input: op,
                     plan: Arc::clone(plan),
                 }),
+                Stage::Pipe(at) => super::pipeline::operator(op, plan, at),
             };
             if let Some(p) = &cfg.profile {
                 op = Box::new(Instrumented {
@@ -291,11 +304,28 @@ pub(crate) fn collect_documents(
     cx: &mut ExecCtx<'_>,
     plan: &Arc<PhysicalPlan>,
 ) -> ExecResult<Vec<Document>> {
+    Ok(collect_bounded(cx, plan, false)?
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::Object(d) => Some(d),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Runs a read plan and returns its rows — projected and piped when `project` (the rows an
+/// `OUT` / `MERGE` writes), else the matching documents — bounded by the memory limit: the
+/// row set of a write statement is held in memory and never spilled (`RGN-5004`).
+pub(crate) fn collect_bounded(
+    cx: &mut ExecCtx<'_>,
+    plan: &Arc<PhysicalPlan>,
+    project: bool,
+) -> ExecResult<Vec<Value>> {
     let cfg = StreamConfig {
         resume: None,
         profile: cx.profile.clone(),
     };
-    let mut stream = RowStream::new(plan, false, cfg);
+    let mut stream = RowStream::new(plan, project, cfg);
     let (mut out, mut bytes) = (Vec::new(), 0usize);
     while let Some(batch) = stream.next_batch(cx)? {
         for r in batch {
@@ -303,15 +333,13 @@ pub(crate) fn collect_documents(
             if bytes > cx.opts.memory_limit {
                 return Err(memory_exceeded("write statement").into());
             }
-            if let Value::Object(d) = r.value {
-                out.push(d);
-            }
+            out.push(r.value);
         }
     }
     Ok(out)
 }
 
-fn memory_exceeded(stage: &str) -> Error {
+pub(super) fn memory_exceeded(stage: &str) -> Error {
     Error::new(
         ErrorCode::ResourceExhausted,
         format!("{stage} exceeded the query memory limit"),
@@ -470,9 +498,14 @@ fn next_hits(
         cx.interrupt.check()?;
         let lower = r.lower.as_ref().map(Vec::as_slice);
         let upper = r.upper.as_ref().map(Vec::as_slice);
-        let page = cx
-            .store
-            .scan_index(index, lower, upper, after.as_deref(), page_size)?;
+        let page = cx.store.scan_index(
+            &plan.collection,
+            index,
+            lower,
+            upper,
+            after.as_deref(),
+            page_size,
+        )?;
         if let Some(usage) = cx.store.index_usage() {
             let entries = page.hits.len() as u64;
             let now = cx.store.now_ms();
@@ -539,7 +572,7 @@ impl Operator for Source {
                     self.state = SourceState::Done;
                     return Ok(None);
                 }
-                let rows = cx.store.scan(next, end, max_rows)?;
+                let rows = cx.store.scan(coll, next, end, max_rows)?;
                 let (read, mut consumed) = (rows.len(), 0);
                 for (key, d) in rows {
                     // Resume after the last key consumed (rows beyond the byte budget are read
@@ -727,22 +760,37 @@ impl Ord for Keyed {
     }
 }
 
-struct SortOp {
+/// The output of a [`SortOp`] once its input is consumed.
+enum Sorted {
+    Memory(VecDeque<Value>),
+    /// Spilled: the merge of the sorted runs (FR-AGG-002).
+    Runs(Merger<Keyed>),
+}
+
+pub(super) struct SortOp {
     input: Box<dyn Operator>,
     keys: Vec<SortKey>,
     desc: Arc<[bool]>,
     /// `Some(k)`: keep only the first `k` rows (`TopK`).
     k: Option<u64>,
-    sorted: Option<VecDeque<Value>>,
+    /// The statement allows disk use.
+    disk: bool,
+    sorted: Option<Sorted>,
 }
 
 impl SortOp {
-    fn new(input: Box<dyn Operator>, keys: &[SortKey], k: Option<u64>) -> Self {
+    pub(super) fn new(
+        input: Box<dyn Operator>,
+        keys: &[SortKey],
+        k: Option<u64>,
+        disk: bool,
+    ) -> Self {
         Self {
             input,
             desc: keys.iter().map(|k| k.descending).collect(),
             keys: keys.to_vec(),
             k,
+            disk,
             sorted: None,
         }
     }
@@ -757,31 +805,91 @@ impl SortOp {
         })
     }
 
+    /// Sorts `rows` (stable) and writes them as one run, leaving `rows` empty. The evaluated
+    /// keys travel with the rows: evaluating them again while merging could warn twice.
+    fn write_run(cfg: &SpillConfig, rows: &mut Vec<Keyed>) -> Result<RunReader, Error> {
+        rows.sort();
+        let mut run = RunWriter::create(cfg)?;
+        let mut record = Vec::new();
+        for r in rows.drain(..) {
+            record.clear();
+            for k in &r.keys {
+                put_val(&mut record, k)?;
+            }
+            put_val(&mut record, &r.id)?;
+            put_value(&mut record, &r.row)?;
+            run.push(&record)?;
+        }
+        run.finish()
+    }
+
+    /// Reads a record of [`SortOp::write_run`].
+    fn decode(desc: &Arc<[bool]>, record: &[u8]) -> Result<Keyed, Error> {
+        let mut r = Reader(record);
+        let mut keys = Vec::with_capacity(desc.len());
+        for _ in 0..desc.len() {
+            keys.push(r.val()?);
+        }
+        Ok(Keyed {
+            keys,
+            id: r.val()?,
+            row: r.value()?,
+            desc: Arc::clone(desc),
+        })
+    }
+
     /// Consumes the input (blocking) into sorted rows.
-    fn fill(&mut self, cx: &mut ExecCtx<'_>) -> ExecResult<VecDeque<Value>> {
+    fn fill(&mut self, cx: &mut ExecCtx<'_>) -> ExecResult<Sorted> {
         let limit = cx.opts.memory_limit;
+        let spill = cx.spill(self.disk);
         let mut bytes = 0usize;
         let mut all: Vec<Keyed> = Vec::new();
         let mut heap: BinaryHeap<Keyed> = BinaryHeap::new();
-        let k = self.k.and_then(|k| usize::try_from(k).ok());
+        let mut runs: Vec<RunReader> = Vec::new();
+        let mut k = self.k.and_then(|k| usize::try_from(k).ok());
         // The input checks the interrupt before every batch it reads.
         while let Some(batch) = self.input.next_batch(cx)? {
             for r in batch {
                 let keyed = self.keyed(r.value, cx)?;
-                if let Some(k) = k {
+                let size = approx_size(&keyed.row);
+                if let Some(n) = k {
                     // TopK: a max-heap of the best `k` rows; the worst is evicted.
                     heap.push(keyed);
-                    if heap.len() > k {
-                        heap.pop();
+                    bytes = bytes.saturating_add(size);
+                    if heap.len() > n
+                        && let Some(evicted) = heap.pop()
+                    {
+                        bytes = bytes.saturating_sub(approx_size(&evicted.row));
                     }
+                    if spill.is_none() || bytes <= limit {
+                        continue;
+                    }
+                    // The `k` rows do not fit and disk use is allowed: sort externally from
+                    // here on. The heap holds every row read so far that can still be among
+                    // the first `k`, and the `Limit` operator above cuts the output.
+                    all = std::mem::take(&mut heap).into_vec();
+                    k = None;
                 } else {
-                    bytes = bytes.saturating_add(approx_size(&keyed.row));
-                    if bytes > limit {
-                        return Err(memory_exceeded("Sort").into());
-                    }
+                    bytes = bytes.saturating_add(size);
                     all.push(keyed);
                 }
+                if bytes > limit {
+                    let Some(cfg) = &spill else {
+                        return Err(memory_exceeded("Sort").into());
+                    };
+                    cx.interrupt.check()?;
+                    runs.push(Self::write_run(cfg, &mut all)?);
+                    bytes = 0;
+                }
             }
+        }
+        if let (Some(cfg), false) = (&spill, runs.is_empty()) {
+            cx.interrupt.check()?;
+            if !all.is_empty() {
+                runs.push(Self::write_run(cfg, &mut all)?);
+            }
+            let desc = Arc::clone(&self.desc);
+            return Ok(Sorted::Runs(Merger::new(runs, |r| Self::decode(&desc, r))?));
         }
         if k.is_some() {
             let kept: usize = heap.iter().map(|r| approx_size(&r.row)).sum();
@@ -795,7 +903,7 @@ impl SortOp {
         }
         // The in-memory sort itself is not interruptible; check once it is done (FR-QL-008).
         cx.interrupt.check()?;
-        Ok(all.into_iter().map(|k| k.row).collect())
+        Ok(Sorted::Memory(all.into_iter().map(|k| k.row).collect()))
     }
 }
 
@@ -804,35 +912,54 @@ impl Operator for SortOp {
         if self.sorted.is_none() {
             self.sorted = Some(self.fill(cx)?);
         }
-        let max = cx.opts.batch_rows.max(1);
-        let Some(sorted) = self.sorted.as_mut() else {
-            return Ok(None);
+        let (max_rows, max_bytes) = (cx.opts.batch_rows.max(1), cx.opts.batch_bytes.max(1));
+        let row = |value| Row {
+            value,
+            recheck: false,
         };
-        if sorted.is_empty() {
+        let out: Vec<Row> = match self.sorted.as_mut() {
+            None => return Ok(None),
+            Some(Sorted::Memory(sorted)) => {
+                if sorted.is_empty() {
+                    return Ok(None);
+                }
+                // A cursor drains the sorted rows over several calls: keep honouring the
+                // interrupt.
+                cx.interrupt.check()?;
+                let n = max_rows.min(sorted.len());
+                sorted.drain(..n).map(row).collect()
+            }
+            Some(Sorted::Runs(merge)) => {
+                cx.interrupt.check()?;
+                let desc = Arc::clone(&self.desc);
+                let (mut out, mut bytes) = (Vec::new(), 0usize);
+                // Merged rows come back from disk: bound the batch by bytes too.
+                while out.len() < max_rows && bytes < max_bytes {
+                    let Some((keyed, _)) = merge.next(|r| Self::decode(&desc, r))? else {
+                        break;
+                    };
+                    bytes = bytes.saturating_add(approx_size(&keyed.row));
+                    out.push(row(keyed.row));
+                }
+                out
+            }
+        };
+        if out.is_empty() {
+            // The merge is over: drop it, which removes its files.
+            self.sorted = Some(Sorted::Memory(VecDeque::new()));
             return Ok(None);
         }
-        // A cursor drains the sorted rows over several calls: keep honouring the interrupt.
-        cx.interrupt.check()?;
-        let n = max.min(sorted.len());
-        Ok(Some(
-            sorted
-                .drain(..n)
-                .map(|value| Row {
-                    value,
-                    recheck: false,
-                })
-                .collect(),
-        ))
+        Ok(Some(out))
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Limit / Project
 
-struct LimitOp {
-    input: Box<dyn Operator>,
-    skip: u64,
-    left: Option<u64>,
+pub(super) struct LimitOp {
+    pub(super) input: Box<dyn Operator>,
+    pub(super) skip: u64,
+    pub(super) left: Option<u64>,
 }
 
 impl Operator for LimitOp {
@@ -877,7 +1004,7 @@ impl Operator for ProjectOp {
         let mut out = Vec::with_capacity(batch.len());
         for r in batch {
             out.push(Row {
-                value: project(&self.plan.select, &r.value, cx.eval)?,
+                value: project_plan(&self.plan, &r.value, cx)?,
                 recheck: false,
             });
         }

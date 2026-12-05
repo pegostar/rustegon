@@ -82,8 +82,18 @@ fn expectation(rpc: &RpcAccess, who: Who) -> Expect {
             | "/rustegon.v1.DocumentService/Update"
             | "/rustegon.v1.DocumentService/Upsert"
             | "/rustegon.v1.DocumentService/Delete"
+            | "/rustegon.v1.DocumentService/Counters"
+            | "/rustegon.v1.DocumentService/ListRevisions"
+            | "/rustegon.v1.DocumentService/GetRevision"
+            | "/rustegon.v1.DocumentService/Revert"
             | "/rustegon.v1.SchemaService/CreateIndex"
-            | "/rustegon.v1.SchemaService/SetValidator",
+            | "/rustegon.v1.SchemaService/SetValidator"
+            // The first message must carry the header naming the target (FR-BLK-002).
+            | "/rustegon.v1.ImportService/Import"
+            // An empty definition has no name; the first message must be `ConsumeStart`
+            // naming the subscription (FR-CDC-005).
+            | "/rustegon.v1.ChangeStreamService/CreateSubscription"
+            | "/rustegon.v1.ChangeStreamService/Consume",
             Who::Nobody,
         ) => return Expect::Allowed,
         _ => {}
@@ -215,7 +225,18 @@ async fn tc_sec_001_privilege_matrix_over_grpc_endpoints() {
             (Who::Nobody, Some(nobody.as_str())),
             (Who::Holder, Some(holder_token.as_str())),
         ] {
-            let result = conn.raw_call(rpc.method, auth).await;
+            let result = if rpc.method == "/rustegon.v1.ChangeStreamService/Watch" {
+                // An authorized watch streams until cancelled: still running after the wait
+                // means it passed authorization (an empty request watches the cluster).
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    conn.raw_call(rpc.method, auth),
+                )
+                .await
+                .unwrap_or(Ok(()))
+            } else {
+                conn.raw_call(rpc.method, auth).await
+            };
             let want = expectation(rpc, who);
             assert_eq!(
                 outcome(&result),
@@ -273,14 +294,18 @@ fn rest_body(ep: &RestEndpoint) -> Option<Json> {
             json!({"operations": set_op})
         }
         ("POST", "/api/v1/databases/{db}/collections/{coll}/get-many") => json!({"ids": [1]}),
-        ("POST", "/api/v1/databases/{db}/collections/{coll}/bulk") => {
-            json!({"operations": [{"op": "insert", "document": {}}]})
-        }
+        // No operation: each kind also needs its own action (PD-272), which the holder of
+        // the endpoint's rule (`bulk_write`) lacks.
+        ("POST", "/api/v1/databases/{db}/collections/{coll}/bulk") => json!({"operations": []}),
         ("POST", "/api/v1/databases/{db}/query" | "/api/v1/databases/{db}/explain") => {
             json!({"rgql": "FROM x"})
         }
         ("POST", "/api/v1/users" | "/api/v1/roles") => json!({"name": "x"}),
+        ("POST", "/api/v1/subscriptions") => {
+            json!({"name": "x", "database": "x", "collection": "x"})
+        }
         ("PATCH", "/api/v1/settings") => json!({"values": {}}),
+        ("PUT", "/api/v1/cluster/members/{node_id}") => json!({"role": "voter"}),
         ("POST", "/api/v1/auth/password") => {
             json!({"currentPassword": "wrong", "newPassword": OTHER_PASSWORD})
         }
@@ -306,6 +331,10 @@ fn rest_expectation(ep: &RestEndpoint, rule: &RpcAccess, who: Who) -> Expect {
         }
         // Another user's record needs `user_manage`.
         ("GET", "/api/v1/users/{name}", Who::Nobody) => return Expect::Denied,
+        // The upgrade only authenticates: `change_stream` is checked on the topic of every
+        // `subscribe` frame (TC-API-011, `tests/rest_ws.rs`). In process there is no
+        // connection to upgrade, so an authenticated caller gets RGN-1001.
+        ("GET", "/api/v1/ws", Who::Nobody) => return Expect::Allowed,
         _ => {}
     }
     match (rule.access, who) {

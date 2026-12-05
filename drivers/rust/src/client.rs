@@ -300,6 +300,52 @@ impl Client {
         })
     }
 
+    /// Watches the whole cluster (FR-CDC-001): the changes of every collection, from now or
+    /// after `options.resume_after`. Needs `change_stream` on `cluster`.
+    ///
+    /// # Errors
+    /// RGN-1001/1010…1012 (options, filter), RGN-1032 (expired token), RGN-4002.
+    pub async fn watch(&self, options: crate::WatchOptions) -> Result<crate::ChangeStream> {
+        crate::ChangeStream::open(&self.exec, "", "", options).await
+    }
+
+    /// Creates the data subscription `name` (FR-CDC-005).
+    ///
+    /// # Errors
+    /// RGN-1031 for a taken name, RGN-1030 for an unknown scope, RGN-1032 for an expired
+    /// `start_after`, RGN-4002.
+    pub async fn create_subscription(
+        &self,
+        name: &str,
+        options: crate::SubscriptionOptions,
+    ) -> Result<crate::SubscriptionInfo> {
+        crate::changes::create_subscription(&self.exec, name, options).await
+    }
+
+    /// Deletes the subscription `name`.
+    ///
+    /// # Errors
+    /// RGN-1030 for an unknown name, RGN-4002.
+    pub async fn delete_subscription(&self, name: &str) -> Result<bool> {
+        crate::changes::delete_subscription(&self.exec, name).await
+    }
+
+    /// The subscriptions the caller can see, in name order.
+    ///
+    /// # Errors
+    /// Transport and authentication errors.
+    pub async fn list_subscriptions(&self) -> Result<Vec<crate::SubscriptionInfo>> {
+        crate::changes::list_subscriptions(&self.exec).await
+    }
+
+    /// Attaches a worker to the subscription `name`.
+    ///
+    /// # Errors
+    /// RGN-1030 for an unknown name, RGN-4002.
+    pub async fn consume(&self, name: &str) -> Result<crate::SubscriptionConsumer> {
+        crate::SubscriptionConsumer::open(&self.exec, name).await
+    }
+
     /// Runs one admin-service call with the client's authentication (fixtures and tools; not
     /// part of the Driver Conceptual Model, PD-069).
     #[doc(hidden)]

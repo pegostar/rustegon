@@ -57,11 +57,20 @@ use crate::services::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
         (name = "transactions", description = "Interactive transactions (TransactionService); statements carry `rgn-txn-id`."),
         (name = "query", description = "RGQL statements, cursors and plans (QueryService)."),
         (name = "schema", description = "Databases, collections, indexes and validators (SchemaService)."),
-        (name = "documents", description = "Document reads and writes (DocumentService); `If-Match`/`ETag` carry `_rev`.")
+        (name = "documents", description = "Document reads and writes (DocumentService); `If-Match`/`ETag` carry `_rev`."),
+        (name = "changeStreams", description = "Data subscriptions and the WebSocket of the change streams (ChangeStreamService); batches are consumed with acknowledgements over gRPC.")
     ),
     // `ReturnDocumentName` is only used by query parameters (`IntoParams`), which reference
     // the schema without registering it: listed here so the `$ref` resolves (PD-060).
-    components(schemas(ErrorBody, ErrorInfo, super::wire::ReturnDocumentName))
+    // The WebSocket frames travel on no HTTP body: listed so clients can generate their types
+    // (PD-355).
+    components(schemas(
+        ErrorBody,
+        ErrorInfo,
+        super::wire::ReturnDocumentName,
+        super::ws::WsClientFrame,
+        super::ws::WsServerFrame
+    ))
 )]
 pub(super) struct ApiDoc;
 

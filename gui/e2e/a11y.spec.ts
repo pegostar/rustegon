@@ -13,6 +13,8 @@ const ROUTES = [
   'db/shop/c/orders/new',
   'query',
   'indexes',
+  'changes',
+  'changes/subscriptions',
   'security',
   'security/users',
   'security/roles',

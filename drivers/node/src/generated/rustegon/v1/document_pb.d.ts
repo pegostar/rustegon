@@ -950,6 +950,20 @@ export declare type BulkWriteRequest = Message<"rustegon.v1.BulkWriteRequest"> &
    * @generated from field: map<string, rustegon.v1.Value> params = 7;
    */
   params: { [key: string]: Value };
+
+  /**
+   * Atomicity (transactions.md §6, PD-272). Ignored inside a transaction, which is atomic.
+   *
+   * @generated from field: rustegon.v1.BulkAtomicMode atomic = 8;
+   */
+  atomic: BulkAtomicMode;
+
+  /**
+   * Operations per committed chunk with BULK_ATOMIC_MODE_NON_ATOMIC (0: 1000).
+   *
+   * @generated from field: uint32 chunk_size = 9;
+   */
+  chunkSize: number;
 };
 
 /**
@@ -1048,6 +1062,416 @@ export declare type BulkWriteResponse = Message<"rustegon.v1.BulkWriteResponse">
 export declare const BulkWriteResponseSchema: GenMessage<BulkWriteResponse>;
 
 /**
+ * One counter increment.
+ *
+ * @generated from message rustegon.v1.CounterIncrement
+ */
+export declare type CounterIncrement = Message<"rustegon.v1.CounterIncrement"> & {
+  /**
+   * Counter name (1–1024 bytes).
+   *
+   * @generated from field: string name = 1;
+   */
+  name: string;
+
+  /**
+   * Delta (negative decrements).
+   *
+   * @generated from field: int64 delta = 2;
+   */
+  delta: bigint;
+};
+
+/**
+ * Describes the message rustegon.v1.CounterIncrement.
+ * Use `create(CounterIncrementSchema)` to create a new message.
+ */
+export declare const CounterIncrementSchema: GenMessage<CounterIncrement>;
+
+/**
+ * Request of DocumentService.Counters: the deletes, then the increments are applied in order,
+ * then the counters named in `names` are read in the same transaction. Without increments and
+ * deletes, empty `names` reads every counter of the document.
+ *
+ * @generated from message rustegon.v1.CountersRequest
+ */
+export declare type CountersRequest = Message<"rustegon.v1.CountersRequest"> & {
+  /**
+   * Database.
+   *
+   * @generated from field: string database = 1;
+   */
+  database: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: string collection = 2;
+   */
+  collection: string;
+
+  /**
+   * Document id (the document must exist: RGN-1030).
+   *
+   * @generated from field: rustegon.v1.Value id = 3;
+   */
+  id?: Value | undefined;
+
+  /**
+   * Increments.
+   *
+   * @generated from field: repeated rustegon.v1.CounterIncrement increments = 4;
+   */
+  increments: CounterIncrement[];
+
+  /**
+   * Counters to read.
+   *
+   * @generated from field: repeated string names = 5;
+   */
+  names: string[];
+
+  /**
+   * Transaction.
+   *
+   * @generated from field: optional string txn_id = 6;
+   */
+  txnId?: string | undefined;
+
+  /**
+   * Counters deleted before the increments are applied (PD-320; a later increment restarts at 0).
+   *
+   * @generated from field: repeated string deletes = 7;
+   */
+  deletes: string[];
+};
+
+/**
+ * Describes the message rustegon.v1.CountersRequest.
+ * Use `create(CountersRequestSchema)` to create a new message.
+ */
+export declare const CountersRequestSchema: GenMessage<CountersRequest>;
+
+/**
+ * A counter value.
+ *
+ * @generated from message rustegon.v1.CounterValue
+ */
+export declare type CounterValue = Message<"rustegon.v1.CounterValue"> & {
+  /**
+   * Counter name.
+   *
+   * @generated from field: string name = 1;
+   */
+  name: string;
+
+  /**
+   * Value; absent for a counter never incremented (or deleted).
+   *
+   * @generated from field: optional int64 value = 2;
+   */
+  value?: bigint | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.CounterValue.
+ * Use `create(CounterValueSchema)` to create a new message.
+ */
+export declare const CounterValueSchema: GenMessage<CounterValue>;
+
+/**
+ * Response of DocumentService.Counters.
+ *
+ * @generated from message rustegon.v1.CountersResponse
+ */
+export declare type CountersResponse = Message<"rustegon.v1.CountersResponse"> & {
+  /**
+   * The counters read, in request order (every counter: name order).
+   *
+   * @generated from field: repeated rustegon.v1.CounterValue counters = 1;
+   */
+  counters: CounterValue[];
+};
+
+/**
+ * Describes the message rustegon.v1.CountersResponse.
+ * Use `create(CountersResponseSchema)` to create a new message.
+ */
+export declare const CountersResponseSchema: GenMessage<CountersResponse>;
+
+/**
+ * Request of DocumentService.ListRevisions.
+ *
+ * @generated from message rustegon.v1.ListRevisionsRequest
+ */
+export declare type ListRevisionsRequest = Message<"rustegon.v1.ListRevisionsRequest"> & {
+  /**
+   * Database.
+   *
+   * @generated from field: string database = 1;
+   */
+  database: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: string collection = 2;
+   */
+  collection: string;
+
+  /**
+   * Document id (also of a deleted document whose revisions are kept).
+   *
+   * @generated from field: rustegon.v1.Value id = 3;
+   */
+  id?: Value | undefined;
+
+  /**
+   * Maximum revisions returned.
+   *
+   * @generated from field: optional uint32 limit = 4;
+   */
+  limit?: number | undefined;
+
+  /**
+   * Transaction.
+   *
+   * @generated from field: optional string txn_id = 5;
+   */
+  txnId?: string | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.ListRevisionsRequest.
+ * Use `create(ListRevisionsRequestSchema)` to create a new message.
+ */
+export declare const ListRevisionsRequestSchema: GenMessage<ListRevisionsRequest>;
+
+/**
+ * Response of DocumentService.ListRevisions.
+ *
+ * @generated from message rustegon.v1.ListRevisionsResponse
+ */
+export declare type ListRevisionsResponse = Message<"rustegon.v1.ListRevisionsResponse"> & {
+  /**
+   * Revisions, newest first; the current version is not a revision.
+   *
+   * @generated from field: repeated rustegon.v1.Document revisions = 1;
+   */
+  revisions: Document[];
+};
+
+/**
+ * Describes the message rustegon.v1.ListRevisionsResponse.
+ * Use `create(ListRevisionsResponseSchema)` to create a new message.
+ */
+export declare const ListRevisionsResponseSchema: GenMessage<ListRevisionsResponse>;
+
+/**
+ * Request of DocumentService.GetRevision.
+ *
+ * @generated from message rustegon.v1.GetRevisionRequest
+ */
+export declare type GetRevisionRequest = Message<"rustegon.v1.GetRevisionRequest"> & {
+  /**
+   * Database.
+   *
+   * @generated from field: string database = 1;
+   */
+  database: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: string collection = 2;
+   */
+  collection: string;
+
+  /**
+   * Document id.
+   *
+   * @generated from field: rustegon.v1.Value id = 3;
+   */
+  id?: Value | undefined;
+
+  /**
+   * The `_rev` the revision had (RGN-1001 if it is not a `_rev`).
+   *
+   * @generated from field: string rev = 4;
+   */
+  rev: string;
+
+  /**
+   * Transaction.
+   *
+   * @generated from field: optional string txn_id = 5;
+   */
+  txnId?: string | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.GetRevisionRequest.
+ * Use `create(GetRevisionRequestSchema)` to create a new message.
+ */
+export declare const GetRevisionRequestSchema: GenMessage<GetRevisionRequest>;
+
+/**
+ * Response of DocumentService.GetRevision.
+ *
+ * @generated from message rustegon.v1.GetRevisionResponse
+ */
+export declare type GetRevisionResponse = Message<"rustegon.v1.GetRevisionResponse"> & {
+  /**
+   * The revision; absent when there is none (not an error).
+   *
+   * @generated from field: optional rustegon.v1.Document revision = 1;
+   */
+  revision?: Document | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.GetRevisionResponse.
+ * Use `create(GetRevisionResponseSchema)` to create a new message.
+ */
+export declare const GetRevisionResponseSchema: GenMessage<GetRevisionResponse>;
+
+/**
+ * Request of DocumentService.Revert.
+ *
+ * @generated from message rustegon.v1.RevertRequest
+ */
+export declare type RevertRequest = Message<"rustegon.v1.RevertRequest"> & {
+  /**
+   * Database.
+   *
+   * @generated from field: string database = 1;
+   */
+  database: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: string collection = 2;
+   */
+  collection: string;
+
+  /**
+   * Document id.
+   *
+   * @generated from field: rustegon.v1.Value id = 3;
+   */
+  id?: Value | undefined;
+
+  /**
+   * The `_rev` of the revision written back (RGN-1030 when there is none).
+   *
+   * @generated from field: string rev = 4;
+   */
+  rev: string;
+
+  /**
+   * Transaction.
+   *
+   * @generated from field: optional string txn_id = 5;
+   */
+  txnId?: string | undefined;
+
+  /**
+   * Write concern outside transactions.
+   *
+   * @generated from field: rustegon.v1.WriteOptions options = 6;
+   */
+  options?: WriteOptions | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.RevertRequest.
+ * Use `create(RevertRequestSchema)` to create a new message.
+ */
+export declare const RevertRequestSchema: GenMessage<RevertRequest>;
+
+/**
+ * Response of DocumentService.Revert.
+ *
+ * @generated from message rustegon.v1.RevertResponse
+ */
+export declare type RevertResponse = Message<"rustegon.v1.RevertResponse"> & {
+  /**
+   * The new version (a new `_rev`).
+   *
+   * @generated from field: rustegon.v1.Document document = 1;
+   */
+  document?: Document | undefined;
+
+  /**
+   * The document was deleted and has been inserted again.
+   *
+   * @generated from field: bool inserted = 2;
+   */
+  inserted: boolean;
+};
+
+/**
+ * Describes the message rustegon.v1.RevertResponse.
+ * Use `create(RevertResponseSchema)` to create a new message.
+ */
+export declare const RevertResponseSchema: GenMessage<RevertResponse>;
+
+/**
+ * Request of DocumentService.ListDeletedRevisions.
+ *
+ * @generated from message rustegon.v1.ListDeletedRevisionsRequest
+ */
+export declare type ListDeletedRevisionsRequest = Message<"rustegon.v1.ListDeletedRevisionsRequest"> & {
+  /**
+   * Database.
+   *
+   * @generated from field: string database = 1;
+   */
+  database: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: string collection = 2;
+   */
+  collection: string;
+
+  /**
+   * Transaction.
+   *
+   * @generated from field: optional string txn_id = 3;
+   */
+  txnId?: string | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.ListDeletedRevisionsRequest.
+ * Use `create(ListDeletedRevisionsRequestSchema)` to create a new message.
+ */
+export declare const ListDeletedRevisionsRequestSchema: GenMessage<ListDeletedRevisionsRequest>;
+
+/**
+ * Response of DocumentService.ListDeletedRevisions.
+ *
+ * @generated from message rustegon.v1.ListDeletedRevisionsResponse
+ */
+export declare type ListDeletedRevisionsResponse = Message<"rustegon.v1.ListDeletedRevisionsResponse"> & {
+  /**
+   * The newest revision of each deleted document, in `_id` order.
+   *
+   * @generated from field: repeated rustegon.v1.Document documents = 1;
+   */
+  documents: Document[];
+};
+
+/**
+ * Describes the message rustegon.v1.ListDeletedRevisionsResponse.
+ * Use `create(ListDeletedRevisionsResponseSchema)` to create a new message.
+ */
+export declare const ListDeletedRevisionsResponseSchema: GenMessage<ListDeletedRevisionsResponse>;
+
+/**
  * Which version of the document a write returns.
  *
  * @generated from enum rustegon.v1.ReturnDocument
@@ -1081,11 +1505,53 @@ export enum ReturnDocument {
 export declare const ReturnDocumentSchema: GenEnum<ReturnDocument>;
 
 /**
+ * Atomicity of a BulkWrite (transactions.md §6, PD-272).
+ *
+ * @generated from enum rustegon.v1.BulkAtomicMode
+ */
+export enum BulkAtomicMode {
+  /**
+   * Not set: AUTO.
+   *
+   * @generated from enum value: BULK_ATOMIC_MODE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * One transaction: a failed operation is rolled back alone and reported in `errors`, the
+   * others commit together; over the transaction limits the call fails with RGN-2004.
+   *
+   * @generated from enum value: BULK_ATOMIC_MODE_AUTO = 1;
+   */
+  AUTO = 1,
+
+  /**
+   * All or nothing: one transaction, and any failed operation fails the call (detail `index`).
+   *
+   * @generated from enum value: BULK_ATOMIC_MODE_ATOMIC = 2;
+   */
+  ATOMIC = 2,
+
+  /**
+   * Chunks of `chunk_size` operations committed independently; failures reported in `errors`.
+   * A call failing as a whole after a chunk committed is RGN-2006 (detail `chunks_committed`).
+   *
+   * @generated from enum value: BULK_ATOMIC_MODE_NON_ATOMIC = 3;
+   */
+  NON_ATOMIC = 3,
+}
+
+/**
+ * Describes the enum rustegon.v1.BulkAtomicMode.
+ */
+export declare const BulkAtomicModeSchema: GenEnum<BulkAtomicMode>;
+
+/**
  * Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
  * `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
  * a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
- * the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
- * version yet: the engine has no document-counter API (PD-045); it will be added additively.
+ * the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+ * (data-model.md §11, PD-283) were added in M8a.
  *
  * @generated from service rustegon.v1.DocumentService
  */
@@ -1169,6 +1635,57 @@ export declare const DocumentService: GenService<{
     methodKind: "unary";
     input: typeof BulkWriteRequestSchema;
     output: typeof BulkWriteResponseSchema;
+  },
+  /**
+   * Increments and reads the counters of one document (FR-CNT-001; `update` to increment,
+   * `find` to read).
+   *
+   * @generated from rpc rustegon.v1.DocumentService.Counters
+   */
+  counters: {
+    methodKind: "unary";
+    input: typeof CountersRequestSchema;
+    output: typeof CountersResponseSchema;
+  },
+  /**
+   * The revisions of one document, newest first (FR-REV-002).
+   *
+   * @generated from rpc rustegon.v1.DocumentService.ListRevisions
+   */
+  listRevisions: {
+    methodKind: "unary";
+    input: typeof ListRevisionsRequestSchema;
+    output: typeof ListRevisionsResponseSchema;
+  },
+  /**
+   * One revision of a document by the `_rev` it had.
+   *
+   * @generated from rpc rustegon.v1.DocumentService.GetRevision
+   */
+  getRevision: {
+    methodKind: "unary";
+    input: typeof GetRevisionRequestSchema;
+    output: typeof GetRevisionResponseSchema;
+  },
+  /**
+   * Writes a revision back as the document's new version (`update` and `insert`).
+   *
+   * @generated from rpc rustegon.v1.DocumentService.Revert
+   */
+  revert: {
+    methodKind: "unary";
+    input: typeof RevertRequestSchema;
+    output: typeof RevertResponseSchema;
+  },
+  /**
+   * The revision bin: the newest revision of every deleted document that has revisions.
+   *
+   * @generated from rpc rustegon.v1.DocumentService.ListDeletedRevisions
+   */
+  listDeletedRevisions: {
+    methodKind: "unary";
+    input: typeof ListDeletedRevisionsRequestSchema;
+    output: typeof ListDeletedRevisionsResponseSchema;
   },
 }>;
 

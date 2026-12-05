@@ -7,7 +7,9 @@ import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.Deadline;
 import io.grpc.MethodDescriptor;
+import io.grpc.StatusException;
 import io.grpc.StatusRuntimeException;
+import io.grpc.stub.BlockingClientCall;
 import io.grpc.stub.ClientCalls;
 import io.rustegon.driver.internal.ChannelPool;
 import io.rustegon.driver.internal.ErrorMapper;
@@ -157,6 +159,57 @@ final class Operations {
             }
             return batches;
         });
+    }
+
+    /**
+     * A client-streaming call ({@code ImportService.Import}, FR-BLK-002), never retried: the
+     * requests are consumed as they are sent. Writes block while HTTP/2 flow control holds them
+     * back, so {@code requests} is pulled no faster than the server reads.
+     */
+    <Q, R> R clientStreaming(MethodDescriptor<Q, R> method, Iterator<Q> requests,
+            OpContext ctx) {
+        AtomicBoolean started = new AtomicBoolean();
+        return run(Kind.NONE, ctx, false, (ch, opts, delivered) -> {
+            // Only R5 (a fresh login after RGN-4005) runs a second attempt; the input is already
+            // partly consumed then, and the refused import left nothing, so report the expiry.
+            if (started.getAndSet(true)) {
+                throw ErrorMapper.local(4005, "the session expired during a streaming call; "
+                        + "its input is consumed and nothing was applied", null);
+            }
+            BlockingClientCall<Q, R> call = ClientCalls.blockingClientStreamingCall(ch, method,
+                    opts);
+            try {
+                while (requests.hasNext()) {
+                    // false: the server closed the call early; read() reports its status.
+                    if (!call.write(requests.next())) {
+                        break;
+                    }
+                }
+                call.halfClose();
+                return call.read();
+            } catch (StatusException e) {
+                throw e.getStatus().asRuntimeException(e.getTrailers());
+            } catch (InterruptedException e) {
+                call.cancel("interrupted", e);
+                throw ErrorMapper.cancelled("the call", e);
+            } catch (RuntimeException e) {
+                // An encoding failure of the input: cancelling makes the server drop everything.
+                call.cancel("client failure", e);
+                throw e;
+            }
+        });
+    }
+
+    /**
+     * Opens a call that runs until it is closed (a change stream, a subscription consumer):
+     * authorization, session headers and retries of the opening as for any call, but no
+     * deadline on the call itself. Returns once the server accepted it.
+     */
+    <Q, R> StreamCall<Q, R> stream(MethodDescriptor<Q, R> method, Q first, boolean halfClose,
+            Kind kind, OpContext ctx) {
+        return run(kind, ctx, false, (ch, opts, delivered) -> StreamCall.open(ch, method,
+                opts.withDeadline(null).withOption(RequestInterceptor.NO_DEADLINE, true), first,
+                halfClose));
     }
 
     private <T> T run(Kind kind, OpContext ctx, boolean passwordChangeCall, Attempt<T> attempt) {

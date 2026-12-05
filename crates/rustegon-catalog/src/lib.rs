@@ -35,8 +35,8 @@ pub use crate::{
     codec::{CATALOG_FORMAT, decode_descriptor, encode_descriptor},
     descriptor::{
         CollectionDescriptor, CollectionKind, CollectionOptions, DatabaseDescriptor,
-        DatabaseOptions, Descriptor, DescriptorState, ShardKey, ShardStrategy, ValidationAction,
-        ValidationLevel,
+        DatabaseOptions, Descriptor, DescriptorState, RevisionOptions, ShardKey, ShardStrategy,
+        TtlOptions, ValidationAction, ValidationLevel,
     },
     error::{CatalogError, CatalogResult, ObjectKind},
     index::{
@@ -46,8 +46,9 @@ pub use crate::{
     lease::{CacheUpdate, LeaseCache},
     ops::{
         CatalogRead, CollectionForWrite, CollectionSpec, Created, Mutation, allocate_id,
-        create_collection, create_database, drop_collection, drop_database, get_collection,
-        get_database, get_descriptor, list_names, resolve_collection_for_write,
+        create_collection, create_collection_with_id, create_database, drop_collection,
+        drop_database, get_collection, get_database, get_descriptor, list_names,
+        resolve_collection_for_write,
     },
     validator::{
         ValidationError, ValidationFailure, ValidationReport, Validator, ValidatorCache,

@@ -71,7 +71,12 @@ impl Txn {
         let read_ts = self.statement_read_ts();
         let mut read_past = None;
         loop {
-            match self.read_point(key, read_ts, read_past) {
+            let read = {
+                let (_latch, fenced) = self.core.read_latch(read_ts, self.local_reads)?;
+                self.unfenced |= !fenced;
+                self.read_point(key, read_ts, read_past)
+            };
+            match read {
                 Ok(value) => {
                     self.note_point_read(key);
                     return Ok(value);
@@ -116,7 +121,8 @@ impl Txn {
                 txn: Some(&ctx),
             };
             let result = {
-                let _latch = self.core.read_latch();
+                let (_latch, fenced) = self.core.read_latch(read_ts, self.local_reads)?;
+                self.unfenced |= !fenced;
                 self.core
                     .ts_cache()
                     .record_span(start, end, read_ts, Some(self.shared.id));
@@ -311,7 +317,7 @@ impl Txn {
         }
     }
 
-    /// One registered point read under the shared latch. `read_past`: a holder whose timestamp
+    /// One registered point read; the caller holds the shared latch. `read_past`: a holder whose timestamp
     /// was pushed above `read_ts`; its intent is made invisible by reading with a context that
     /// treats it as an own intent of an older epoch (always invisible, MVCC read rule 2).
     fn read_point(
@@ -334,7 +340,6 @@ impl Txn {
             uncertainty_limit: read_ts,
             txn: Some(&ctx),
         };
-        let _latch = self.core.read_latch();
         self.core
             .ts_cache()
             .record_point(key, read_ts, Some(self.shared.id));
@@ -464,6 +469,11 @@ impl Txn {
         self.anchor = Some(anchor);
         self.seq = seq;
         self.write_bytes = write_bytes;
+        // Every timestamp written stays below the HLC, so later transactions start above it.
+        // Before proposing: the command's `ts` (`hlc.now()` in `Core::propose*`) is then above
+        // every timestamp its batch writes, which a replica merging the applied `max_ts` into
+        // its HLC relies on (linearizability across a leader change, `raft_replica::merge_hlc`).
+        core.hlc.update(ts);
         // An intent (and the PENDING record) needs no fsync of its own: the commit's makes it
         // durable first (ADR-038).
         core.propose_deferred(writer)?;
@@ -471,8 +481,6 @@ impl Txn {
             let mut st = self.shared.lock();
             st.write_ts = st.write_ts.max(ts);
         }
-        // Every timestamp written stays below the HLC, so later transactions start above it.
-        core.hlc.update(ts);
         Ok(Step::Done(()))
     }
 
@@ -532,10 +540,13 @@ impl Txn {
                 Err(e) => return Err(e.into()),
             }
         }
+        // Before proposing: the command's `ts` (`hlc.now()` in `Core::propose*`) is then above
+        // every timestamp its batch writes, which a replica merging the applied `max_ts` into
+        // its HLC relies on (linearizability across a leader change, `raft_replica::merge_hlc`).
+        core.hlc.update(ts);
         let applied = core
             .propose_unsynced(writer)
             .map_err(TxnError::CommitOutcomeUnknown)?;
-        core.hlc.update(ts);
         Ok(Step::Done((ts, applied)))
     }
 }

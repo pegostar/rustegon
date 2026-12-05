@@ -153,6 +153,70 @@ pub enum Statement {
     Commit,
     /// `ROLLBACK`.
     Rollback,
+    /// `INCREMENT COUNTER name ON coll WHERE _id = id BY delta` (data-model §10, FR-CNT-001).
+    IncrementCounter {
+        /// Counter name.
+        counter: String,
+        /// Collection.
+        collection: QualifiedName,
+        /// Document id.
+        id: Expr,
+        /// Increment (negative decrements).
+        by: Expr,
+    },
+    /// `GET COUNTERS [(name, …)] FROM coll WHERE _id = id` (data-model §10): every counter of
+    /// the document when no name is listed.
+    GetCounters {
+        /// Counter names.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        names: Vec<String>,
+        /// Collection.
+        collection: QualifiedName,
+        /// Document id.
+        id: Expr,
+    },
+    /// `GET REVISIONS FROM coll WHERE _id = id [LIMIT n]` (data-model §11, FR-REV-002).
+    GetRevisions {
+        /// Collection.
+        collection: QualifiedName,
+        /// Document id.
+        id: Expr,
+        /// Maximum revisions returned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Expr>,
+    },
+    /// `GET REVISION FROM coll WHERE _id = id AT rev` (data-model §11).
+    GetRevision {
+        /// Collection.
+        collection: QualifiedName,
+        /// Document id.
+        id: Expr,
+        /// The `_rev` the revision had.
+        at: Expr,
+    },
+    /// `REVERT coll WHERE _id = id TO rev` (data-model §11).
+    Revert {
+        /// Collection.
+        collection: QualifiedName,
+        /// Document id.
+        id: Expr,
+        /// The `_rev` of the revision written back.
+        to: Expr,
+    },
+    /// `LIST DELETED REVISIONS FROM coll` (data-model §11: the revision bin).
+    ListDeletedRevisions {
+        /// Collection.
+        collection: QualifiedName,
+    },
+    /// `DELETE COUNTER name ON coll WHERE _id = id` (data-model §10, PD-320).
+    DeleteCounter {
+        /// Counter name.
+        counter: String,
+        /// Collection.
+        collection: QualifiedName,
+        /// Document id.
+        id: Expr,
+    },
 }
 
 /// `INSERT INTO coll source [ON CONFLICT …] [USING TTL n] [RETURNING …]`.
@@ -543,6 +607,8 @@ pub struct IndexKey {
 }
 
 /// Change made by `ALTER COLLECTION`.
+// One statement per request, never stored in bulk (as for [`Statement`]).
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AlterCollectionAction {
@@ -555,6 +621,22 @@ pub enum AlterCollectionAction {
     SplitAt {
         /// Split points.
         points: Vec<Vec<Expr>>,
+    },
+    /// `SET REVISIONS (ENABLED|DISABLED, MAX n, MAX AGE d, PURGE ON DELETE b)` (data-model §11):
+    /// changes only the items given, like `SET (revisions = {…})`.
+    SetRevisions {
+        /// `DISABLED` (`ENABLED` when absent).
+        #[serde(default, skip_serializing_if = "is_false")]
+        disabled: bool,
+        /// `MAX n`: revisions kept per document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<Expr>,
+        /// `MAX AGE d`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_age: Option<Duration>,
+        /// `PURGE ON DELETE b`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        purge_on_delete: Option<Expr>,
     },
 }
 

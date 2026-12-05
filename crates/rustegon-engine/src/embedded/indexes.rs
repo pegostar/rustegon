@@ -30,7 +30,7 @@ use std::{
 };
 
 use rustegon_catalog::{
-    CollectionDescriptor, CollectionForWrite, IndexDescriptor, IndexSpec, IndexState,
+    CollectionDescriptor, CollectionForWrite, IndexDescriptor, IndexKind, IndexSpec, IndexState,
     index::ops::{
         create_index, drop_index, list_indexes, mark_multikey, require_index, write_indexes,
     },
@@ -40,8 +40,9 @@ use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{Document, Value, rdoc};
 use rustegon_index::{
     BuildConfig, BuildStep, IndexBuild, IndexError, IndexHit, NoPartialFilter, PartialFilter,
+    apply_changes,
     build::{build_record_mutation, cancel_build, delete_build_record, pending_builds},
-    document_key_for_element, index_span, maintain, scan_index,
+    document_key_for_element, index_span, plan_changes, scan_index,
 };
 use rustegon_txn::{Txn, TxnError};
 
@@ -49,6 +50,9 @@ use super::{
     Body, EmbeddedDb, NANOS_PER_MILLI, apply, catalog, existing_collection, require_database,
     version_ts,
 };
+
+/// Index entries as `(key, value)` pairs ([`EmbeddedDb::index_entry_pairs`]).
+pub(super) type EntryPairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// A shared partial-index predicate evaluator.
 pub type SharedPartialFilter = Arc<dyn PartialFilter + Send + Sync>;
@@ -80,7 +84,7 @@ impl FilterSlot {
 }
 
 /// Splits an [`IndexError`] into the body's two error levels.
-fn split<T>(r: Result<T, IndexError>) -> Body<T> {
+pub(super) fn split<T>(r: Result<T, IndexError>) -> Body<T> {
     match r {
         Ok(v) => Ok(Ok(v)),
         Err(IndexError::Txn(e)) => Err(e),
@@ -122,11 +126,50 @@ impl EmbeddedDb {
             Some(f) => f.as_ref(),
             None => &NoPartialFilter,
         };
-        let newly = match split(maintain(txn, &indexes, id, old, new, filter))? {
-            Ok(n) => n,
+        // Unique keys held by expired, not yet swept documents are free (`embedded/ttl.rs`).
+        if let Some(doc) = new
+            && coll.options.ttl.is_some()
+        {
+            req!(self.evict_expired_unique_owners(txn, coll, &indexes, id, doc, filter)?);
+        }
+        let changes = match split(plan_changes(&indexes, id, old, new, filter))? {
+            Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
-        mark_newly_multikey(txn, coll, &indexes, &newly)
+        if let Err(e) = split(apply_changes(txn, &changes))? {
+            return Ok(Err(e));
+        }
+        mark_newly_multikey(txn, coll, &indexes, &changes.newly_multikey)
+    }
+
+    /// The index entries of the new document `doc` (`_id` = `id`) in `indexes`, as the write
+    /// path computes them ([`EmbeddedDb::write_indexes`], same key generation), returned as
+    /// `(key, value)` pairs instead of being written: the bulk import fast path stages them
+    /// (FR-BLK-002). Also returns the ids of the indexes that saw an array value.
+    ///
+    /// # Errors
+    /// The write path's rejections of `doc` (`RGN-1025`, `RGN-1008`, …).
+    pub(super) fn index_entry_pairs(
+        &self,
+        indexes: &[IndexDescriptor],
+        id: &Value,
+        doc: &Document,
+    ) -> Result<(EntryPairs, Vec<u32>), Error> {
+        let installed = self.filter.get();
+        let filter: &dyn PartialFilter = match &installed {
+            Some(f) => f.as_ref(),
+            None => &NoPartialFilter,
+        };
+        let changes = match plan_changes(indexes, id, None, Some(doc), filter) {
+            Ok(c) => c,
+            Err(IndexError::Rejected(e)) => return Err(e),
+            Err(IndexError::Txn(e)) => return Err(Error::new(e.code(), e.to_string())),
+        };
+        let pairs = changes
+            .put_entries()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect();
+        Ok((pairs, changes.newly_multikey))
     }
 
     /// `CREATE INDEX` on `database.collection` (created implicitly like a write), built online
@@ -380,6 +423,7 @@ impl EmbeddedDb {
                 Ok(h) => h,
                 Err(e) => return Ok(Err(e)),
             };
+            let policy = req!(super::ttl::policy(txn, &coll)?);
             let mut out = Vec::with_capacity(hits.len());
             for hit in hits {
                 let key = document_key_for_element(
@@ -395,6 +439,11 @@ impl EmbeddedDb {
                     )));
                 };
                 match rdoc::decode(&bytes) {
+                    // Expired documents are invisible to reads (FR-TTL-002).
+                    Ok(doc)
+                        if policy
+                            .as_ref()
+                            .is_some_and(|p| p.expired(&doc, txn.read_ts())) => {}
                     Ok(doc) => out.push((hit, doc)),
                     Err(e) => return Ok(Err(e.into())),
                 }
@@ -442,15 +491,24 @@ fn start_in_txn(
     spec: &IndexSpec,
 ) -> Body<(u32, u32)> {
     let db = req!(catalog(txn, |r| require_database(r, database))?);
-    let coll = match req!(catalog(txn, |r| resolve_collection_for_write(
+    let (coll, create) = match req!(catalog(txn, |r| resolve_collection_for_write(
         r, &db, collection
     ))?) {
-        CollectionForWrite::Existing(c) => c,
-        CollectionForWrite::Create(c) => {
-            apply(txn, &c.mutations)?;
-            c.descriptor
-        }
+        CollectionForWrite::Existing(c) => (c, Vec::new()),
+        CollectionForWrite::Create(c) => (c.descriptor, c.mutations),
     };
+    // DEC-027: TTL is a collection option, a TTL index one more expiry source under it.
+    // Checked before anything is written (an implicitly created collection has TTL off).
+    if matches!(spec.kind, IndexKind::Ttl { .. }) && coll.options.ttl.is_none() {
+        return Ok(Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "a TTL index needs TTL on in collection {collection} \
+                 (ALTER COLLECTION {collection} SET (ttl = true))"
+            ),
+        )));
+    }
+    apply(txn, &create)?;
     let mut spec = spec.clone();
     let millis = version_ts(txn).wall / NANOS_PER_MILLI;
     spec.created_at_ms = i64::try_from(millis).unwrap_or(i64::MAX);

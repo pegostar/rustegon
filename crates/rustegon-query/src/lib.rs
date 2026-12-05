@@ -45,7 +45,7 @@ pub use crate::{
     error::{ExecError, ExecResult},
     exec::{
         CursorBatch, CursorLimits, ExecOptions, Interrupt, Optimizer, QueryCursor, QueryResult,
-        QueryStore, execute, open_cursor,
+        QueryStore, SpillConfig, execute, open_cursor,
     },
     params::Params,
     parse::{ParseError, parse_expr, parse_script, parse_statement},

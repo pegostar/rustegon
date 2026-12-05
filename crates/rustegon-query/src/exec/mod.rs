@@ -22,9 +22,15 @@
 //! `OPTIONS (max_time_ms = n)` adds a deadline `n` ms after the statement starts (after
 //! binding); a cursor's deadline covers all its batches.
 //!
-//! **Memory.** Blocking operators (`Sort`, `TopK`) and the row set of a write statement are
-//! bounded by [`ExecOptions::memory_limit`] (per stage, default 100 MiB, database-engine.md §5);
-//! beyond it the query fails with `RGN-5004` (spilling is a later feature).
+//! **Memory.** Blocking operators (`Sort`, `TopK`, `Group`) and the row set of a write
+//! statement are bounded by [`ExecOptions::memory_limit`] (per stage, default 100 MiB,
+//! database-engine.md §5); beyond it the query fails with `RGN-5004`, unless the statement or
+//! the request allows disk use and the executor was given a spill directory
+//! ([`ExecOptions::spill`]): `Sort`, `TopK` and `Group` then write sorted runs to temporary
+//! files and merge them, with the results of the in-memory run (FR-AGG-002; `exec::spill`).
+//!
+//! **Aggregation** (FR-AGG-001, query-language.md §7.1). `GROUP BY` / `HAVING` and the `|>`
+//! stages are operators over the projected rows of the read (`pipeline`).
 //!
 //! **Access paths.** Reads are planned with the cost-based chooser
 //! ([`CostBasedChooser`]) over the statistics the store returns
@@ -33,8 +39,13 @@
 
 mod cursor;
 mod explain;
+mod pipeline;
 mod project;
 mod read;
+mod sketch;
+mod spill;
+mod stages;
+mod window;
 mod write;
 
 use std::{
@@ -50,7 +61,7 @@ use rustegon_catalog::{CollectionDescriptor, IndexDescriptor};
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{Document, Value};
 use rustegon_index::IndexPage;
-use rustegon_sim_api::Clock;
+use rustegon_sim_api::{Clock, Rng};
 
 pub use self::{
     cursor::{
@@ -59,6 +70,7 @@ pub use self::{
     },
     explain::EXPLAIN_FORMAT,
     read::RowStream,
+    spill::SpillConfig,
 };
 use crate::{
     ast::Statement,
@@ -91,12 +103,14 @@ pub trait QueryStore: CatalogView {
     /// Transaction or decoding errors.
     fn get(&mut self, coll: &CollectionDescriptor, id: &Value) -> ExecResult<Option<Document>>;
 
-    /// Documents with keys in `[start, end)`, ascending, at most `max`.
+    /// Documents of `coll` with keys in `[start, end)`, ascending, at most `max` (a store may
+    /// leave out documents its readers must not see, e.g. expired ones, FR-TTL-002).
     ///
     /// # Errors
     /// Transaction or decoding errors.
     fn scan(
         &mut self,
+        coll: &CollectionDescriptor,
         start: &[u8],
         end: &[u8],
         max: usize,
@@ -104,11 +118,13 @@ pub trait QueryStore: CatalogView {
 
     /// At most `max` index entries within `[lower, upper]` strictly after the raw entry key
     /// `after` (`rustegon_index::scan_index_page`; the page's `resume` continues the range).
+    /// Entries of documents `coll` hides from its readers may be left out (FR-TTL-002).
     ///
     /// # Errors
     /// Transaction errors, invalid bounds.
     fn scan_index(
         &mut self,
+        coll: &CollectionDescriptor,
         index: &IndexDescriptor,
         lower: Bound<&[Option<Value>]>,
         upper: Bound<&[Option<Value>]>,
@@ -151,6 +167,18 @@ pub trait QueryStore: CatalogView {
     /// # Errors
     /// Transaction errors.
     fn delete(&mut self, coll: &CollectionDescriptor, old: &Document) -> ExecResult<()>;
+
+    /// The counters `names` of the document `id` of `coll`, just read in this transaction
+    /// (`counter(name)`, PD-321): `None` for a counter never incremented.
+    ///
+    /// # Errors
+    /// `RGN-1009` (a value outside i64), transaction errors.
+    fn counters(
+        &mut self,
+        coll: &CollectionDescriptor,
+        id: &Value,
+        names: &[String],
+    ) -> ExecResult<Vec<Option<i64>>>;
 
     /// `now()`: the transaction timestamp in ms since the Unix epoch.
     fn now_ms(&self) -> i64;
@@ -280,6 +308,17 @@ pub struct ExecOptions {
     pub optimizer: Optimizer,
     /// `query.cost.*` constants of the cost model (query-engine.md §3).
     pub cost: CostConfig,
+    /// The request allows blocking stages to spill (the `allow_disk_use` flag of the gRPC /
+    /// REST `ExecOptions`); same effect as `OPTIONS (allow_disk_use = true)` in the statement.
+    pub allow_disk_use: bool,
+    /// Where blocking stages spill (FR-AGG-002). `None`: no spilling, a stage beyond
+    /// [`ExecOptions::memory_limit`] fails with `RGN-5004` even when disk use is allowed. The
+    /// embedded engine sets it to `<store>/query-spill` when the caller leaves it unset.
+    pub spill: Option<SpillConfig>,
+    /// The random source of `SAMPLE` (query-language.md §7.1; ADR-029: never a direct RNG).
+    /// `None`: a statement that needs one fails. The embedded engine sets it to the store's
+    /// when the caller leaves it unset.
+    pub rng: Option<Arc<dyn Rng>>,
 }
 
 /// Which access-path chooser plans reads.
@@ -303,6 +342,9 @@ impl std::fmt::Debug for ExecOptions {
             .field("index_override", &self.index_override)
             .field("optimizer", &self.optimizer)
             .field("cost", &self.cost)
+            .field("allow_disk_use", &self.allow_disk_use)
+            .field("spill", &self.spill)
+            .field("rng", &self.rng.is_some())
             .finish()
     }
 }
@@ -318,6 +360,9 @@ impl Default for ExecOptions {
             index_override: None,
             optimizer: Optimizer::default(),
             cost: CostConfig::default(),
+            allow_disk_use: false,
+            spill: None,
+            rng: None,
         }
     }
 }
@@ -365,6 +410,17 @@ pub(crate) struct ExecCtx<'a> {
     pub interrupt: Interrupt,
     /// Per-operator statistics of `EXPLAIN ANALYZE`.
     pub profile: Option<read::Profile>,
+}
+
+impl ExecCtx<'_> {
+    /// Where a blocking stage may spill: the configured directory, when the statement
+    /// (`statement`: its `OPTIONS (allow_disk_use = true)`) or the request allows disk use.
+    pub(crate) fn spill(&self, statement: bool) -> Option<SpillConfig> {
+        self.opts
+            .spill
+            .clone()
+            .filter(|_| statement || self.opts.allow_disk_use)
+    }
 }
 
 /// Binds, plans and executes `stmt` in the store's transaction (the stable entry point used by
@@ -435,6 +491,7 @@ fn run(
             rows: vec![explain::explain(&mut cx, &statement, analyze)?],
             ..QueryResult::default()
         },
+        BoundStatement::Sink(s) => write::sink(&mut cx, &s)?,
         BoundStatement::Insert(i) => write::insert(&mut cx, &i)?,
         BoundStatement::Update(u) => write::update(&mut cx, &u)?,
         BoundStatement::Delete(d) => write::delete(&mut cx, &d)?,
@@ -447,6 +504,7 @@ fn run(
 pub(crate) fn statement_max_time(s: &BoundStatement) -> Option<u64> {
     match s {
         BoundStatement::Query(q) => q.options.max_time_ms,
+        BoundStatement::Sink(s) => s.source.options.max_time_ms,
         BoundStatement::Update(u) => u.source.options.max_time_ms,
         BoundStatement::Delete(d) => d.source.options.max_time_ms,
         BoundStatement::Explain { statement, .. } => statement_max_time(statement),

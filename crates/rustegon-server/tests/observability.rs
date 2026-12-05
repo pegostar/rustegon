@@ -43,6 +43,7 @@ const M4_FAMILIES: &[&str] = &[
     "rustegon_storage_compaction_bytes",
     "rustegon_storage_block_cache_hit_ratio",
     "rustegon_storage_disk_used_bytes",
+    "rustegon_range_replication_lag_seconds",
     "rustegon_cert_expiry_seconds",
 ];
 

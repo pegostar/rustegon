@@ -155,6 +155,8 @@ fn produce(input: &str, tags: &[String]) -> Vec<(String, String)> {
         BoundStatement::Query(q) => q,
         BoundStatement::Update(u) => u.source,
         BoundStatement::Delete(d) => d.source,
+        // A writing query: the plan of the rows it writes.
+        BoundStatement::Sink(s) => s.source,
         other => return vec![("bound".into(), format!("{other:?}"))],
     };
     if tags.iter().any(|t| t == "collscan") {

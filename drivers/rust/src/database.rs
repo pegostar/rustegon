@@ -245,6 +245,18 @@ impl Database {
         }
     }
 
+    /// Watches every collection of the database (FR-CDC-001), from now or after
+    /// `options.resume_after`. Needs `change_stream` on the database.
+    ///
+    /// # Errors
+    /// RGN-1001/1010…1012 (options, filter), RGN-1030 (database), RGN-1032 (expired token),
+    /// RGN-4002; an argument error on a transaction handle.
+    pub async fn watch(&self, options: crate::WatchOptions) -> Result<crate::ChangeStream> {
+        self.ctx.not_transactional("watch")?;
+        self.ctx.check()?;
+        crate::ChangeStream::open(&self.ctx.exec, &self.ctx.database, "", options).await
+    }
+
     /// Runs RGQL text with named parameters (`$name`) and returns a cursor over the rows.
     /// The text may write, so it is retried as a write (R7).
     pub fn query(&self, rgql: &str, params: Document) -> Action<'_, Cursor> {

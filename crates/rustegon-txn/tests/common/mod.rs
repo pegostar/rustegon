@@ -122,6 +122,7 @@ pub fn open_replica(
         engine,
         gc: None,
         range_id: RANGE,
+        sideload: None,
     })?;
     Ok(Arc::new(replica))
 }

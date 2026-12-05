@@ -33,7 +33,7 @@ fn local_replica_applies_command_and_applied_state_in_one_batch() {
     );
     let before = store.engine.last_seqno();
     let ops = [Op::Put(1, b"a".to_vec()), Op::Put(2, b"b".to_vec())];
-    let state = store.replica.propose(command(&ops, 42)).unwrap();
+    let state = store.replica.propose(command(&ops, 42), None).unwrap();
     assert_eq!(
         (state.applied_index, state.applied_term, state.max_ts),
         (1, rustegon_cluster::LOCAL_TERM, Timestamp::new(42, 0))
@@ -61,7 +61,7 @@ fn local_replica_serves_mvcc_writes_at_their_timestamp() {
         .unwrap();
     store
         .replica
-        .propose(ReplicaCommand::new(ts, writer.into_batch()))
+        .propose(ReplicaCommand::new(ts, writer.into_batch()), None)
         .unwrap();
     let at = |t| store.replica.get(doc, &ReadOptions::at(t)).unwrap();
     assert_eq!(at(ts).as_deref(), Some(&b"v1"[..]));
@@ -89,7 +89,10 @@ fn local_replica_replays_unflushed_entries_after_crash() {
     for i in 0..5u8 {
         let ops = [Op::Put(i, vec![i])];
         model = model.after(&ops);
-        store.replica.propose(command(&ops, u64::from(i))).unwrap();
+        store
+            .replica
+            .propose(command(&ops, u64::from(i)), None)
+            .unwrap();
         if i == 2 {
             store.engine.flush().unwrap();
         }
@@ -99,7 +102,10 @@ fn local_replica_replays_unflushed_entries_after_crash() {
     let store = open(&fs).unwrap();
     assert_eq!(observe(&store).unwrap(), model);
     // Proposals continue at the next index.
-    let state = store.replica.propose(command(&[Op::Delete(0)], 9)).unwrap();
+    let state = store
+        .replica
+        .propose(command(&[Op::Delete(0)], 9), None)
+        .unwrap();
     assert_eq!(state.applied_index, 6);
 }
 
@@ -110,7 +116,7 @@ fn local_replica_purges_only_entries_whose_apply_is_flushed() {
     for i in 0..3u8 {
         store
             .replica
-            .propose(command(&[Op::Put(i, vec![i])], 1))
+            .propose(command(&[Op::Put(i, vec![i])], 1), None)
             .unwrap();
     }
     // Nothing flushed: nothing purged.
@@ -121,16 +127,19 @@ fn local_replica_purges_only_entries_whose_apply_is_flushed() {
     // Entry 4 applies after the flush; a purge piggybacked on proposal 5 must keep it.
     store
         .replica
-        .propose(command(&[Op::Put(9, vec![9])], 2))
+        .propose(command(&[Op::Put(9, vec![9])], 2), None)
         .unwrap();
     store
         .replica
-        .propose(command(&[Op::Put(10, vec![10])], 3))
+        .propose(command(&[Op::Put(10, vec![10])], 3), None)
         .unwrap();
     assert_eq!(store.replica.log_bounds(), (4, 5));
     store.engine.flush().unwrap();
     // The purge rides along with the next proposal (no separate log write).
-    store.replica.propose(command(&[Op::Delete(9)], 4)).unwrap();
+    store
+        .replica
+        .propose(command(&[Op::Delete(9)], 4), None)
+        .unwrap();
     assert_eq!(store.replica.log_bounds(), (6, 6));
     drop(store);
     fs.crash(0, CrashMode::Clean);
@@ -149,7 +158,7 @@ fn local_replica_refuses_unappliable_command_without_logging_it() {
         .delete_range(&key(5), &key(2));
     let err = store
         .replica
-        .propose(ReplicaCommand::new(Timestamp::MIN, batch))
+        .propose(ReplicaCommand::new(Timestamp::MIN, batch), None)
         .unwrap_err();
     assert!(matches!(
         err,
@@ -162,7 +171,7 @@ fn local_replica_refuses_unappliable_command_without_logging_it() {
     assert_eq!(
         store
             .replica
-            .propose(command(&[Op::Put(1, b"y".to_vec())], 1))
+            .propose(command(&[Op::Put(1, b"y".to_vec())], 1), None)
             .unwrap()
             .applied_index,
         1
@@ -176,7 +185,7 @@ fn local_replica_open_rejects_engine_missing_purged_entries() {
     for i in 0..3u8 {
         store
             .replica
-            .propose(command(&[Op::Put(i, vec![i])], 1))
+            .propose(command(&[Op::Put(i, vec![i])], 1), None)
             .unwrap();
     }
     store.engine.flush().unwrap();
@@ -193,7 +202,7 @@ fn local_replica_open_rejects_engine_ahead_of_log() {
     let store = open(&fs).unwrap();
     store
         .replica
-        .propose(command(&[Op::Put(1, vec![1])], 1))
+        .propose(command(&[Op::Put(1, vec![1])], 1), None)
         .unwrap();
     store.engine.flush().unwrap();
     drop(store);
@@ -217,7 +226,7 @@ fn tc_bkp_004_bootstrap_log_reopens_and_covers() {
         model = model.after(&ops);
         store
             .replica
-            .propose(command(&ops, u64::from(i) + 1))
+            .propose(command(&ops, u64::from(i) + 1), None)
             .unwrap();
     }
     // The backup hooks pass through: the active segment holds batches, so it is sealed.
@@ -274,7 +283,10 @@ fn tc_bkp_004_bootstrap_log_reopens_and_covers() {
     assert_eq!(observe(&store).unwrap(), model);
     assert_eq!(store.replica.applied_state(), applied);
     assert_eq!(store.replica.log_bounds(), (6, 5));
-    let state = store.replica.propose(command(&[Op::Delete(0)], 9)).unwrap();
+    let state = store
+        .replica
+        .propose(command(&[Op::Delete(0)], 9), None)
+        .unwrap();
     assert_eq!(state.applied_index, 6);
     model = model.after(&[Op::Delete(0)]);
     // And it survives a crash like any other log (replay of entry 6 from the new log).

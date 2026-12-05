@@ -11,7 +11,8 @@ import { Database, ordinal } from './database.ts';
 import { ClientSession, type SessionOptions } from './session.ts';
 import { Transaction, runTransaction } from './transaction.ts';
 import { parseConnectionString, redactSettings, resolveSettings, type ClientOptions, type ResolvedSettings } from './settings.ts';
-import type { CreateDatabaseOptions, DropOptions, OperationOptions, ServerInfo, TransactionOptions } from './options.ts';
+import { ChangeStream, SubscriptionConsumer, createSubscription, deleteSubscription, listSubscriptions } from './changes.ts';
+import type { CreateDatabaseOptions, DropOptions, OperationOptions, ServerInfo, SubscriptionInfo, SubscriptionOptions, TransactionOptions, WatchOptions } from './options.ts';
 import { InvalidArgumentError } from './errors/errors.ts';
 
 /**
@@ -132,6 +133,51 @@ export class RustegonClient implements AsyncDisposable {
       throw new InvalidArgumentError('changePassword needs the current and the new password.');
     }
     await this.executor.unary(AdminService.method.changePassword, create(ChangePasswordRequestSchema, { currentPassword, newPassword }), this.spec('write', options));
+  }
+
+  /**
+   * Watches the whole cluster (FR-CDC-001): the changes of every collection, from now or after
+   * `options.resumeAfter`. Resolves once the server accepted the stream, so a later write is
+   * delivered. Needs `change_stream` on `cluster`.
+   *
+   * @throws RGN-1001/1010…1012 (options, filter), RGN-1032 (expired token), RGN-4002.
+   */
+  watch(options?: WatchOptions): Promise<ChangeStream> {
+    return ChangeStream.open(this.executor, '', '', options);
+  }
+
+  /**
+   * Creates the data subscription `name` (FR-CDC-005). Never retried alone.
+   *
+   * @throws RGN-1031 for a taken name, RGN-1030 for an unknown scope, RGN-1032 for an expired
+   * `startAfter`, RGN-4002.
+   */
+  createSubscription(name: string, options?: SubscriptionOptions): Promise<SubscriptionInfo> {
+    return createSubscription(this.executor, name, options);
+  }
+
+  /**
+   * Deletes the subscription `name`. Never retried alone.
+   *
+   * @throws RGN-1030 for an unknown name, RGN-4002.
+   */
+  deleteSubscription(name: string): Promise<boolean> {
+    return deleteSubscription(this.executor, name);
+  }
+
+  /** The subscriptions the caller can see, in name order. */
+  listSubscriptions(): Promise<SubscriptionInfo[]> {
+    return listSubscriptions(this.executor);
+  }
+
+  /**
+   * Attaches a worker to the subscription `name`; resolves once the server accepted it. Never
+   * retried alone.
+   *
+   * @throws RGN-1030 for an unknown name, RGN-4002.
+   */
+  consume(name: string): Promise<SubscriptionConsumer> {
+    return SubscriptionConsumer.open(this.executor, name);
   }
 
   /** Logs out (best effort) and closes the channels; idempotent. Later calls fail with InvalidStateError. */

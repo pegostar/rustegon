@@ -7,7 +7,8 @@ facade of ``rustegon.sync`` runs these on a private event loop (PD-170).
 R1 scope (PD-069, ``drivers/conformance/model.yaml``): databases, collections and indexes, CRUD by
 id and by filter, finds with sort/limit/skip/projection/batch size, cursors, RGQL with
 parameters, bulk writes by id, sessions as causality-token pass-through, interactive
-transactions and ``with_transaction``, ``change_password``.
+transactions and ``with_transaction``, ``change_password``, change streams and data subscriptions
+(§10, PD-356).
 """
 
 from __future__ import annotations
@@ -19,17 +20,22 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Final, Generic, TypeVar, overload
 
+import grpc
+import grpc.aio
+
 from rustegon import errors, rdoc
-from rustegon._ops import NO_CONTEXT, Kind, OpContext, Operations, Stubs, backoff_ms, from_detail
+from rustegon._ops import NO_CONTEXT, Kind, OpContext, Operations, Stubs, backoff_ms, from_detail, map_rpc_error
 from rustegon._pb import (
     admin_pb2,
+    change_stream_pb2,
     common_pb2,
     document_pb2,
+    import_pb2,
     query_ast_pb2,
     query_pb2,
     schema_pb2,
@@ -55,24 +61,38 @@ from rustegon.session import ClientSession
 from rustegon.settings import ClientSettings, ReadConsistency, WriteConcern
 
 __all__ = [
+    "AsyncChangeStream",
     "AsyncCollection",
     "AsyncCursor",
     "AsyncDatabase",
+    "AsyncDocumentCounters",
     "AsyncFind",
     "AsyncRustegonClient",
+    "AsyncSubscriptionConsumer",
     "AsyncTransaction",
+    "AtomicMode",
     "BulkWriteError",
     "BulkWriteResult",
+    "ChangeBatch",
+    "ChangeEvent",
+    "CounterValue",
     "DeleteResult",
+    "HlcTimestamp",
+    "ImportResult",
+    "ImportTarget",
     "IndexInfo",
     "IndexState",
     "InsertManyResult",
     "InsertOneResult",
     "IsolationLevel",
+    "RevertResult",
     "ServerInfo",
+    "SubscriptionInfo",
+    "SubscriptionOptions",
     "TransactionOptions",
     "UpdateResult",
     "Validator",
+    "WatchOptions",
 ]
 
 _LOG: Final = logging.getLogger("rustegon")
@@ -135,6 +155,23 @@ class BulkWriteResult:
     errors: list[BulkWriteError] = field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class CounterValue:
+    """A document counter (data-model.md §10); ``value`` is ``None`` when never incremented."""
+
+    name: str
+    value: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class RevertResult(Generic[T]):
+    """The result of ``revert`` (data-model.md §11): the new version and whether the document
+    had been deleted and was inserted again."""
+
+    document: T
+    inserted: bool
+
+
 class IndexState(enum.Enum):
     BUILDING = "building"
     READY = "ready"
@@ -151,10 +188,160 @@ class IndexInfo:
     state: IndexState
 
 
+class AtomicMode(enum.Enum):
+    """Atomicity of a bulk write (transactions.md §6, FR-BLK-001).
+
+    ``AUTO``: one transaction, a failed operation is rolled back alone and reported in ``errors``
+    (RGN-2004 with a hint over the transaction limits); ``ATOMIC``: all or nothing, any failure
+    raises (detail ``index``); ``NON_ATOMIC``: chunks of ``chunk_size`` operations, each committed
+    in its own transaction.
+    """
+
+    AUTO = "auto"
+    ATOMIC = "atomic"
+    NON_ATOMIC = "non_atomic"
+
+
+class ImportTarget(enum.Enum):
+    """What ``import_documents`` does with the target name (FR-BLK-002, PD-328).
+
+    ``CREATE``: the collection must not exist and is created as a plain collection;
+    ``REPLACE_EMPTY``: it exists and is empty, and is replaced by one with the same options,
+    indexes and validator.
+    """
+
+    CREATE = "create"
+    REPLACE_EMPTY = "replace_empty"
+
+
+_IMPORT_TARGET = {
+    ImportTarget.CREATE: import_pb2.IMPORT_TARGET_CREATE,
+    ImportTarget.REPLACE_EMPTY: import_pb2.IMPORT_TARGET_REPLACE_EMPTY,
+}
+IMPORT_BATCH_BYTES_DEFAULT: Final = 1024 * 1024
+IMPORT_BATCH_BYTES_MAX: Final = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class HlcTimestamp:
+    """A hybrid logical clock timestamp: wall clock nanoseconds since the Unix epoch + logical."""
+
+    wall_nanos: int
+    logical: int
+
+
+@dataclass(frozen=True, slots=True)
+class ImportResult:
+    """Result of ``import_documents``: documents and stored RDoc bytes, all visible at ``visible_at``."""
+
+    documents: int
+    bytes: int
+    visible_at: HlcTimestamp
+
+
+@dataclass(frozen=True, slots=True)
+class WatchOptions:
+    """Options of a change stream (``watch``; data-model.md §9, PD-356).
+
+    ``filter``: RGQL predicate over the event document, e.g. ``op = 'update' AND
+    fullDocument.status = 'paid'``. ``full_document`` / ``full_document_before_change``: deliver
+    the document after (insert, update) / before (update, delete) the change. ``resume_after``: a
+    resume token; ``None`` = from now. ``resolved_interval``: checkpoint interval in seconds
+    (``None`` = the server's default, 1 s; at most 60 s).
+    """
+
+    filter: str | None = None
+    full_document: bool = False
+    full_document_before_change: bool = False
+    resume_after: bytes | None = None
+    resolved_interval: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeEvent:
+    """A committed change of one document.
+
+    ``operation``: ``insert``, ``update`` or ``delete``. ``updated_fields`` (the fields set, with
+    their new values) and ``removed_fields`` (the paths removed) describe an update. The two
+    documents are present when asked for. ``reason``: ``user``, or ``ttl`` for a document deleted
+    by expiry. ``resume_token`` resumes after this event.
+    """
+
+    operation: str
+    database: str
+    collection: str
+    id: Any
+    commit_timestamp: HlcTimestamp
+    updated_fields: dict[str, Any] | None
+    removed_fields: list[str]
+    full_document: dict[str, Any] | None
+    full_document_before_change: dict[str, Any] | None
+    reason: str
+    resume_token: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionOptions:
+    """Definition of a subscription (``create_subscription``).
+
+    ``database`` / ``collection``: the scope (``None`` = the whole cluster / database).
+    ``concurrent_partitions``: ``None`` = ``single`` mode (total order); a number = ``concurrent``
+    mode with that many partitions (0 = the server's default, 8), several consumers at a time,
+    order kept per document. ``ack_timeout``: seconds before an unacknowledged batch is delivered
+    again (``None`` = 60 s). ``batch_max``: events per batch (``None`` = 4096, the maximum).
+    ``start_after``: a resume token; ``None`` = from now.
+    """
+
+    database: str | None = None
+    collection: str | None = None
+    filter: str | None = None
+    full_document: bool = False
+    full_document_before_change: bool = False
+    concurrent_partitions: int | None = None
+    ack_timeout: float | None = None
+    batch_max: int | None = None
+    start_after: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionInfo:
+    """A subscription as the server stores it; ``frontiers`` is the acknowledged position of each
+    partition as resume tokens, ``ack_timeout`` is in seconds, ``created_at_ms`` Unix milliseconds."""
+
+    name: str
+    database: str | None
+    collection: str | None
+    filter: str | None
+    full_document: bool
+    full_document_before_change: bool
+    concurrent: bool
+    partitions: int
+    ack_timeout: float
+    batch_max: int
+    frontiers: list[bytes]
+    created_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeBatch:
+    """A batch of a subscription (``id`` is the same when it is delivered again); acknowledge it
+    with ``ack``."""
+
+    id: int
+    events: list[ChangeEvent]
+
+
 class IsolationLevel(enum.Enum):
     SERIALIZABLE = "serializable"
     SNAPSHOT = "snapshot"
     READ_COMMITTED = "read_committed"
+
+
+_BULK_ATOMIC = {
+    AtomicMode.AUTO: document_pb2.BULK_ATOMIC_MODE_UNSPECIFIED,
+    AtomicMode.ATOMIC: document_pb2.BULK_ATOMIC_MODE_ATOMIC,
+    AtomicMode.NON_ATOMIC: document_pb2.BULK_ATOMIC_MODE_NON_ATOMIC,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +391,12 @@ def _value(v: Any) -> common_pb2.Value:
 
 def _decode_value(v: common_pb2.Value) -> Any:
     return rdoc.decode_value(v.rdoc_value)
+
+
+def _non_empty(value: str, what: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{what} must be a non-empty string")
+    return value
 
 
 def _context_with(ctx: OpContext, **options: Any) -> OpContext:
@@ -412,6 +605,58 @@ class AsyncRustegonClient:
         )
         self._ops.auth.password_changed(new_password)
 
+    async def watch(self, options: WatchOptions | None = None) -> AsyncChangeStream:
+        """Watches the whole cluster (FR-CDC-001): the changes of every collection, from now or
+        after ``options.resume_after``. Returns once the server accepted the stream, so a later
+        write is delivered. Errors: RGN-1001/1010…1012 (options, filter), RGN-1032 (expired
+        token), RGN-4002."""
+        return await _watch(self._ops, "", "", NO_CONTEXT, options)
+
+    async def create_subscription(self, name: str, options: SubscriptionOptions | None = None) -> SubscriptionInfo:
+        """Creates the data subscription ``name`` (FR-CDC-005); never retried alone. Errors:
+        RGN-1031 for a taken name, RGN-1030 for an unknown scope, RGN-1032 for an expired
+        ``start_after``, RGN-4002."""
+        o = options or SubscriptionOptions()
+        concurrent = o.concurrent_partitions is not None
+        spec = change_stream_pb2.SubscriptionSpec(
+            name=name,
+            scope=change_stream_pb2.ChangeScope(database=o.database or "", collection=o.collection or ""),
+            filter=o.filter or "",
+            full_document=o.full_document,
+            full_document_before_change=o.full_document_before_change,
+            mode=change_stream_pb2.SUBSCRIPTION_MODE_CONCURRENT
+            if concurrent
+            else change_stream_pb2.SUBSCRIPTION_MODE_SINGLE,
+            partitions=_uint32(o.concurrent_partitions, "concurrent_partitions"),
+            ack_timeout_ms=_millis(o.ack_timeout, "ack_timeout"),
+            batch_max=_uint32(o.batch_max, "batch_max"),
+        )
+        r = change_stream_pb2.CreateSubscriptionRequest(spec=spec, start_from=o.start_after or b"")
+        # DDL: never retried alone (a lost reply would turn into RGN-1031).
+        resp = await self._ops.unary(lambda s: s.change.CreateSubscription, r, Kind.NONE, NO_CONTEXT)
+        return _subscription_info(resp.subscription)
+
+    async def delete_subscription(self, name: str) -> bool:
+        """Deletes the subscription ``name`` (RGN-1030 for an unknown name); never retried alone."""
+        r = change_stream_pb2.DeleteSubscriptionRequest(name=name)
+        resp = await self._ops.unary(lambda s: s.change.DeleteSubscription, r, Kind.NONE, NO_CONTEXT)
+        return bool(resp.deleted)
+
+    async def list_subscriptions(self) -> list[SubscriptionInfo]:
+        """The subscriptions the caller can see, in name order."""
+        r = change_stream_pb2.ListSubscriptionsRequest()
+        resp = await self._ops.unary(lambda s: s.change.ListSubscriptions, r, Kind.READ, NO_CONTEXT)
+        return [_subscription_info(i) for i in resp.subscriptions]
+
+    async def consume(self, name: str) -> AsyncSubscriptionConsumer:
+        """Attaches a worker to the subscription ``name`` and returns once the server accepted it
+        (RGN-1030 for an unknown name, RGN-4002); never retried alone."""
+        start = change_stream_pb2.ConsumeRequest(start=change_stream_pb2.ConsumeStart(name=name))
+        # Never retried alone: each attempt attaches a worker.
+        return AsyncSubscriptionConsumer(
+            await self._ops.open_stream(lambda s: s.change.Consume, start, Kind.NONE, bidi=True)
+        )
+
     async def close(self) -> None:
         """Logs out (best effort) and closes the connections; idempotent."""
         await self._ops.close()
@@ -550,6 +795,11 @@ class AsyncDatabase:
         r = schema_pb2.ListCollectionsRequest(database=self.name)
         resp = await self._ops.unary(lambda s: s.schema.ListCollections, r, Kind.READ, self._ctx)
         return sorted(c.name for c in resp.collections)
+
+    async def watch(self, options: WatchOptions | None = None) -> AsyncChangeStream:
+        """Watches every collection of the database (FR-CDC-001), from now or after
+        ``options.resume_after``; see ``AsyncCollection.watch``."""
+        return await _watch(self._ops, self.name, "", self._ctx, options)
 
     def __repr__(self) -> str:
         return f"AsyncDatabase({self.name!r})"
@@ -759,12 +1009,30 @@ class AsyncCollection(Generic[T]):
         n = await self.database._execute_write(delete_statement(self.name, filter, one, sink), sink.params, self._ctx)
         return DeleteResult(n)
 
-    async def bulk_write(self, operations: Sequence[BulkOperation], *, ordered: bool = True) -> BulkWriteResult:
-        """By-id operations in one call. Outside a transaction failed operations are reported in
-        ``errors`` (they roll back alone); inside one any failure raises (PD-071)."""
+    async def bulk_write(
+        self,
+        operations: Sequence[BulkOperation],
+        *,
+        ordered: bool = True,
+        atomic: AtomicMode = AtomicMode.AUTO,
+        chunk_size: int | None = None,
+    ) -> BulkWriteResult:
+        """By-id operations in one call. With ``AtomicMode.AUTO`` (the default) failed operations
+        are reported in ``errors`` (they roll back alone), ``ATOMIC`` raises on any failure,
+        ``NON_ATOMIC`` commits chunks of ``chunk_size`` operations (server default 1000)
+        independently; inside a transaction the bulk is atomic and any failure raises
+        (transactions.md §6, PD-071)."""
+        if chunk_size is not None and not 0 < chunk_size <= 0xFFFF_FFFF:
+            raise ValueError("chunk_size must be a positive integer")
         params = ParamSink("u")
         r = document_pb2.BulkWriteRequest(
-            database=self.database.name, collection=self.name, ordered=ordered, options=self._write_options()
+            database=self.database.name,
+            collection=self.name,
+            ordered=ordered,
+            options=self._write_options(),
+            # AUTO stays unset (BULK_ATOMIC_MODE_UNSPECIFIED = AUTO on the server).
+            atomic=_BULK_ATOMIC[atomic],
+            chunk_size=chunk_size or 0,
         )
         for op in operations:
             b = document_pb2.BulkOperation()
@@ -800,6 +1068,86 @@ class AsyncCollection(Generic[T]):
             BulkWriteError(e.index, from_detail(e.message or e.error.name, e.error), e.message) for e in resp.errors
         ]
         return BulkWriteResult(int(resp.inserted), int(resp.matched), int(resp.modified), int(resp.deleted), errs)
+
+    async def import_documents(
+        self,
+        documents: Iterable[T] | AsyncIterable[T],
+        *,
+        target: ImportTarget = ImportTarget.CREATE,
+        generate_ids: bool = True,
+        skip_validation: bool = False,
+        batch_bytes: int = IMPORT_BATCH_BYTES_DEFAULT,
+    ) -> ImportResult:
+        """Bulk import fast path (FR-BLK-002, PD-328): streams ``documents`` (an iterable or an
+        async iterable) to ``ImportService.Import``. Nothing is visible until the end, then every
+        document at once at ``visible_at``; any error leaves nothing (the collection absent, or the
+        empty target unchanged).
+
+        ``target``: ``CREATE`` (default; the collection must not exist, it is created plain) or
+        ``REPLACE_EMPTY`` (it exists and is empty; options, indexes and validator are kept, else
+        RGN-1031 ``reason=not_empty``). ``generate_ids``: the server gives an ObjectId ``_id`` to
+        documents without one (otherwise RGN-1001). ``skip_validation`` needs ``restore`` on
+        ``cluster``. ``batch_bytes``: RDoc bytes per ``ImportBatch`` message (1 B…4 MiB, default
+        1 MiB); a larger single document goes alone. Duplicate ids or unique keys raise RGN-1005.
+
+        Never retried (the input is consumed and a failed import leaves nothing): re-run it. The
+        handle's timeout covers the whole import; long imports need a longer one
+        (``with_options(timeout=…)``). Not allowed inside a transaction.
+        """
+        if isinstance(batch_bytes, bool) or not isinstance(batch_bytes, int):
+            raise TypeError("batch_bytes must be an int")
+        if not 0 < batch_bytes <= IMPORT_BATCH_BYTES_MAX:
+            raise ValueError(f"batch_bytes must be in 1..={IMPORT_BATCH_BYTES_MAX}")
+        if self._ctx.txn_id is not None:
+            raise ValueError("import_documents cannot run inside a transaction")
+        header = import_pb2.ImportHeader(
+            database=self.database.name,
+            collection=self.name,
+            target=_IMPORT_TARGET[ImportTarget(target)],
+            generate_ids=generate_ids,
+            skip_validation=skip_validation,
+        )
+
+        async def items() -> AsyncIterator[T]:
+            if isinstance(documents, AsyncIterable):
+                async for d in documents:
+                    yield d
+            else:
+                for d in documents:
+                    yield d
+
+        def encode(d: T) -> bytes:
+            if d is None:
+                raise ValueError("a document is required")
+            return rdoc.encode_document(self._codec.to_document(d))
+
+        async def send(call: Any) -> None:
+            await call.write(import_pb2.ImportRequest(header=header))
+            batch: list[bytes] = []
+            size = 0
+            async for d in items():
+                raw = encode(d)
+                # Close the batch before a document that would push it over batch_bytes.
+                if batch and size + len(raw) > batch_bytes:
+                    await call.write(import_pb2.ImportRequest(batch=import_pb2.ImportBatch(documents=batch)))
+                    batch, size = [], 0
+                batch.append(raw)
+                size += len(raw)
+            if batch:
+                await call.write(import_pb2.ImportRequest(batch=import_pb2.ImportBatch(documents=batch)))
+            await call.done_writing()
+
+        r = await self._ops.client_stream(lambda s: s.import_.Import, send, self._ctx)
+        ts = r.visible_at
+        return ImportResult(int(r.documents), int(r.bytes), HlcTimestamp(int(ts.wall_ns), int(ts.logical)))
+
+    async def watch(self, options: WatchOptions | None = None) -> AsyncChangeStream:
+        """Watches the collection (FR-CDC-001): its committed changes in commit order, from now or
+        after ``options.resume_after``. Returns once the server accepted the stream, so a later
+        write is delivered; opening is retried like a read, the stream has no deadline. Errors:
+        RGN-1001/1010…1012 (options, filter), RGN-1030 (collection), RGN-1032 (expired token),
+        RGN-4002; ``ValueError`` on a transaction handle."""
+        return await _watch(self._ops, self.database.name, self.name, self._ctx, options)
 
     async def create_index(self, name: str, keys: Sequence[IndexKey | str], *, unique: bool = False) -> IndexInfo:
         """Creates an index and waits until it is ready (bounded by the operation timeout)."""
@@ -838,8 +1186,100 @@ class AsyncCollection(Generic[T]):
         resp = await self._ops.unary(lambda s: s.schema.ListIndexes, r, Kind.READ, self._ctx)
         return sorted((_index_info(i) for i in resp.indexes), key=lambda i: i.name)
 
+    def counters(self, id: Any) -> AsyncDocumentCounters:  # noqa: A002
+        """The counters of document ``id`` (no I/O; data-model.md §10, FR-CNT-001, PD-323)."""
+        if id is None:
+            raise ValueError("a document id is required")
+        return AsyncDocumentCounters(self, id)
+
+    async def list_revisions(self, id: Any, limit: int | None = None) -> list[T]:  # noqa: A002
+        """The revisions of document ``id``, newest first; the current version is not one
+        (FR-REV-002)."""
+        r = document_pb2.ListRevisionsRequest(database=self.database.name, collection=self.name, id=_value(id))
+        if limit is not None:
+            if isinstance(limit, bool) or not 0 <= limit <= 0xFFFF_FFFF:
+                raise ValueError("limit must be an integer in 0..4294967295")
+            r.limit = limit
+        if self._ctx.txn_id is not None:
+            r.txn_id = self._ctx.txn_id
+        resp = await self._ops.unary(lambda s: s.document.ListRevisions, r, Kind.READ, self._ctx)
+        return [self._decode(d) for d in resp.revisions]
+
+    async def get_revision(self, id: Any, rev: str) -> T | None:  # noqa: A002
+        """The revision of document ``id`` that had ``_rev`` = ``rev``, or ``None``."""
+        r = document_pb2.GetRevisionRequest(
+            database=self.database.name, collection=self.name, id=_value(id), rev=_non_empty(rev, "rev")
+        )
+        if self._ctx.txn_id is not None:
+            r.txn_id = self._ctx.txn_id
+        resp = await self._ops.unary(lambda s: s.document.GetRevision, r, Kind.READ, self._ctx)
+        return self._decode(resp.revision) if resp.HasField("revision") else None
+
+    async def revert(self, id: Any, rev: str) -> RevertResult[T]:  # noqa: A002
+        """Writes revision ``rev`` back as a new version (a deleted document is inserted again)."""
+        r = document_pb2.RevertRequest(
+            database=self.database.name,
+            collection=self.name,
+            id=_value(id),
+            rev=_non_empty(rev, "rev"),
+            options=self._write_options(),
+        )
+        if self._ctx.txn_id is not None:
+            r.txn_id = self._ctx.txn_id
+        resp = await self._ops.unary(lambda s: s.document.Revert, r, Kind.WRITE, self._ctx)
+        return RevertResult(self._decode(resp.document), bool(resp.inserted))
+
+    async def list_deleted_revisions(self) -> list[T]:
+        """The revision bin: the newest revision of each deleted document, in ``_id`` order."""
+        r = document_pb2.ListDeletedRevisionsRequest(database=self.database.name, collection=self.name)
+        if self._ctx.txn_id is not None:
+            r.txn_id = self._ctx.txn_id
+        resp = await self._ops.unary(lambda s: s.document.ListDeletedRevisions, r, Kind.READ, self._ctx)
+        return [self._decode(d) for d in resp.documents]
+
     def __repr__(self) -> str:
         return f"AsyncCollection({self.database.name}.{self.name})"
+
+
+class AsyncDocumentCounters:
+    """The counters of one document (data-model.md §10, PD-323). Each method is one
+    ``DocumentService.Counters`` call, in the transaction of a transaction-bound collection;
+    counters are not fields of the document, and the document must exist (RGN-1030)."""
+
+    def __init__(self, collection: AsyncCollection[Any], id: Any) -> None:  # noqa: A002
+        self._collection = collection
+        self._id = id
+
+    async def increment(self, name: str, delta: int = 1) -> None:
+        """Adds ``delta`` (negative decrements) to counter ``name``; a new counter starts at 0."""
+        if isinstance(delta, bool) or not isinstance(delta, int) or not -(2**63) <= delta < 2**63:
+            raise ValueError("delta must be a 64-bit integer")
+        inc = document_pb2.CounterIncrement(name=_non_empty(name, "name"), delta=delta)
+        await self._call(document_pb2.CountersRequest(increments=[inc]), Kind.WRITE)
+
+    async def get(self, names: Iterable[str] | None = None) -> list[CounterValue]:
+        """The counters ``names`` in request order (every counter in name order when ``None``)."""
+        if isinstance(names, str):
+            raise ValueError("names must be an iterable of counter names, not a string")
+        request = document_pb2.CountersRequest(names=[_non_empty(n, "name") for n in names or ()])
+        resp = await self._call(request, Kind.READ)
+        return [CounterValue(c.name, c.value if c.HasField("value") else None) for c in resp.counters]
+
+    async def delete(self, name: str) -> None:
+        """Deletes counter ``name`` (an absent counter is no error); a later increment restarts at 0."""
+        await self._call(document_pb2.CountersRequest(deletes=[_non_empty(name, "name")]), Kind.WRITE)
+
+    async def _call(self, r: document_pb2.CountersRequest, kind: Kind) -> document_pb2.CountersResponse:
+        c = self._collection
+        r.database = c.database.name
+        r.collection = c.name
+        r.id.CopyFrom(_value(self._id))
+        if c._ctx.txn_id is not None:
+            r.txn_id = c._ctx.txn_id
+        # Increments are not idempotent: like other writes they are retried only with
+        # retry_writes, under the same rgn-request-id, which the server deduplicates (retry.yaml R7).
+        resp: document_pb2.CountersResponse = await c._ops.unary(lambda s: s.document.Counters, r, kind, c._ctx)
+        return resp
 
 
 # ------------------------------------------------------------------------- find and cursor
@@ -977,6 +1417,223 @@ class AsyncCursor(Generic[T]):
                 )
 
     async def __aenter__(self) -> AsyncCursor[T]:
+        return self
+
+    async def __aexit__(self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None) -> None:
+        await self.close()
+
+
+# ------------------------------------------------------------------------- change streams
+
+# Change streams and data subscriptions (``ChangeStreamService``; data-model.md §9,
+# FR-CDC-001…005, PD-356). Streams are not resumed automatically: after a failure (also
+# RGN-3001/3002), open a new stream with ``resume_after`` = the last ``resume_token``.
+
+_CONSUMER_CLOSE_TIMEOUT: Final = 5.0
+
+
+def _uint32(value: int | None, what: str) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**32:
+        raise ValueError(f"{what} must be an integer in 0..2^32-1")
+    return value
+
+
+def _millis(seconds: float | None, what: str) -> int:
+    if seconds is None:
+        return 0
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:
+        raise ValueError(f"{what} must be a non-negative number of seconds")
+    return min(2**32 - 1, round(seconds * 1000))
+
+
+def _change_event(e: change_stream_pb2.ChangeEvent) -> ChangeEvent:
+    def doc(holder: Any, name: str) -> dict[str, Any] | None:
+        return rdoc.decode_document(getattr(holder, name).rdoc) if holder.HasField(name) else None
+
+    return ChangeEvent(
+        operation=e.op,
+        database=e.database,
+        collection=e.collection,
+        id=_decode_value(e.key) if e.HasField("key") else None,
+        commit_timestamp=HlcTimestamp(int(e.commit_ts.wall_ns), int(e.commit_ts.logical)),
+        updated_fields=doc(e.update_description, "updated"),
+        removed_fields=list(e.update_description.removed),
+        full_document=doc(e, "full_document"),
+        full_document_before_change=doc(e, "full_document_before_change"),
+        reason=e.reason,
+        resume_token=bytes(e.resume_token),
+    )
+
+
+def _subscription_info(i: change_stream_pb2.SubscriptionInfo) -> SubscriptionInfo:
+    s = i.spec
+    return SubscriptionInfo(
+        name=s.name,
+        database=s.scope.database or None,
+        collection=s.scope.collection or None,
+        filter=s.filter or None,
+        full_document=s.full_document,
+        full_document_before_change=s.full_document_before_change,
+        concurrent=s.mode == change_stream_pb2.SUBSCRIPTION_MODE_CONCURRENT,
+        partitions=int(s.partitions),
+        ack_timeout=s.ack_timeout_ms / 1000,
+        batch_max=int(s.batch_max),
+        frontiers=[bytes(f) for f in i.frontiers],
+        created_at_ms=int(i.created_at_ms),
+    )
+
+
+async def _watch(
+    ops: Operations, database: str, collection: str, ctx: OpContext, options: WatchOptions | None
+) -> AsyncChangeStream:
+    if ctx.txn_id is not None:
+        raise ValueError("watch cannot run inside a transaction")
+    o = options or WatchOptions()
+    token = bytes(o.resume_after or b"")
+    r = change_stream_pb2.WatchRequest(
+        scope=change_stream_pb2.ChangeScope(database=database, collection=collection),
+        filter=o.filter or "",
+        full_document=o.full_document,
+        full_document_before_change=o.full_document_before_change,
+        resume_token=token,
+        resolved_interval_ms=_millis(o.resolved_interval, "resolved_interval"),
+    )
+    # Opening is idempotent (nothing was delivered yet), so it is retried like a read.
+    return AsyncChangeStream(await ops.open_stream(lambda s: s.change.Watch, r, Kind.READ), token)
+
+
+class _StreamReader:
+    """The response side of a long-lived call. grpc.aio cancels the whole call when a ``read()``
+    is cancelled, so the read runs in its own task: a cancelled wait (``asyncio.wait_for``, a
+    cancelled task) neither ends the stream nor loses the message, which the next read returns."""
+
+    def __init__(self, call: Any, what: str) -> None:
+        self.call = call
+        self.closed = False
+        self.pending: asyncio.Future[Any] | None = None
+        self._what = what
+
+    def gone(self) -> RuntimeError:
+        return RuntimeError(f"{self._what} is closed")
+
+    async def read(self) -> Any:
+        """The next message, or ``None`` at the clean end of the stream."""
+        if self.closed:
+            raise self.gone()
+        if self.pending is None:
+            self.pending = asyncio.ensure_future(self.call.read())
+        try:
+            message = await asyncio.shield(self.pending)
+        except asyncio.CancelledError:
+            if self.closed:  # close() cancelled the call under this read
+                raise self.gone() from None
+            raise
+        except grpc.aio.AioRpcError as e:
+            self.pending = None
+            raise map_rpc_error(e) from None
+        self.pending = None
+        if self.closed:  # closed while this read waited: what arrived is dropped
+            raise self.gone()
+        return None if message is grpc.aio.EOF else message  # type: ignore[attr-defined]
+
+
+class AsyncChangeStream:
+    """A running change stream (``watch`` on a collection, a database or the client): the
+    committed changes of the scope in commit order. Read it with ``next()``; ``close()`` (or
+    ``async with``) cancels the call. One reader at a time."""
+
+    def __init__(self, call: Any, token: bytes) -> None:
+        self._reader = _StreamReader(call, "the change stream")
+        self._token = token
+
+    async def next(self) -> ChangeEvent | None:
+        """The next change, or ``None`` when the server ended the stream. Waits as long as it
+        takes; cancelling the wait keeps the stream, ``close()`` makes it raise ``RuntimeError``.
+        Raises the error that ended the stream (RGN-1032 for an expired token, transport
+        errors…), or ``RuntimeError`` after ``close()``."""
+        while True:
+            m = await self._reader.read()
+            if m is None:
+                return None
+            item = m.WhichOneof("item")
+            if item == "event":
+                event = _change_event(m.event)
+                self._token = event.resume_token
+                return event
+            if item == "resolved":  # not surfaced: a checkpoint only advances the resume token
+                self._token = bytes(m.resolved.resume_token)
+
+    @property
+    def resume_token(self) -> bytes:
+        """The token to resume after: that of the last event ``next()`` returned, or of a later
+        checkpoint it passed over; before that ``resume_after``, else empty."""
+        return self._token
+
+    async def close(self) -> None:
+        """Ends the stream (cancels the call); idempotent."""
+        self._reader.closed = True
+        self._reader.call.cancel()
+
+    async def __aenter__(self) -> AsyncChangeStream:
+        return self
+
+    async def __aexit__(self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None) -> None:
+        await self.close()
+
+
+class AsyncSubscriptionConsumer:
+    """A worker attached to a subscription (``consume``): read batches with ``next()`` and
+    acknowledge them with ``ack()``. An acknowledged batch is never delivered again; an
+    unacknowledged one is delivered again (to this or another consumer) after the acknowledgement
+    timeout or when its consumer closes. One reader at a time."""
+
+    def __init__(self, call: Any) -> None:
+        self._reader = _StreamReader(call, "the subscription consumer")
+
+    async def next(self) -> ChangeBatch | None:
+        """The next batch, or ``None`` when the server ended the stream. Waits as long as it
+        takes. Raises the error that ended the stream, or ``RuntimeError`` after ``close()``."""
+        m = await self._reader.read()
+        return None if m is None else ChangeBatch(int(m.batch_id), [_change_event(e) for e in m.events])
+
+    async def ack(self, batch: ChangeBatch) -> None:
+        """Acknowledges ``batch``: it is never delivered again. Sent in order on the call; a
+        failure of the call shows on the next ``next()``. Raises ``RuntimeError`` after
+        ``close()`` or once the call ended."""
+        if self._reader.closed:
+            raise self._reader.gone()
+        try:
+            await self._reader.call.write(
+                change_stream_pb2.ConsumeRequest(ack=change_stream_pb2.ConsumeAck(batch_id=batch.id))
+            )
+        except (asyncio.InvalidStateError, grpc.aio.AioRpcError):
+            raise self._reader.gone() from None
+
+    async def close(self) -> None:
+        """Detaches the worker; idempotent. The request stream is ended and the server's end of
+        the call awaited (at most 5 s), so every acknowledgement sent before is applied; batches
+        that arrive meanwhile are dropped (unacknowledged: delivered again)."""
+        reader = self._reader
+        if reader.closed:
+            return
+        reader.closed = True
+        call = reader.call
+
+        async def drain() -> None:
+            await call.done_writing()
+            if reader.pending is not None and await reader.pending is grpc.aio.EOF:  # type: ignore[attr-defined]
+                return
+            while await call.read() is not grpc.aio.EOF:  # type: ignore[attr-defined]
+                pass
+
+        # An error of the call ends the wait like its clean end.
+        with contextlib.suppress(TimeoutError, grpc.aio.AioRpcError, asyncio.InvalidStateError):
+            await asyncio.wait_for(drain(), _CONSUMER_CLOSE_TIMEOUT)
+        call.cancel()
+
+    async def __aenter__(self) -> AsyncSubscriptionConsumer:
         return self
 
     async def __aexit__(self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None) -> None:

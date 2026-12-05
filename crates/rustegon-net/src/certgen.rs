@@ -327,6 +327,34 @@ pub fn has_node_role(cert: &CertificateDer<'_>) -> Result<bool, TlsError> {
     Ok(eku_purposes(ext.value)?.contains(&node_role.as_slice()) || uri_role)
 }
 
+/// The node name a verified peer certificate proves: its single subject CN, accepted only when
+/// the certificate carries the node role ([`has_node_role`]). The peer transport maps this name
+/// to a node id (replication.md §2 "Peer transport"); the identity never comes from a message.
+/// Callers must have verified the chain against the cluster CA first.
+///
+/// # Errors
+/// [`TlsError::Certificate`] for a certificate without the node role, without a CN or with
+/// several, or one that does not parse.
+pub fn node_name(cert: &CertificateDer<'_>) -> Result<String, TlsError> {
+    if !has_node_role(cert)? {
+        return Err(TlsError::Certificate("not a node certificate".into()));
+    }
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
+        .map_err(|e| TlsError::Certificate(e.to_string()))?;
+    let mut names = parsed.subject().iter_common_name();
+    match (
+        names
+            .next()
+            .map(x509_parser::prelude::AttributeTypeAndValue::as_str),
+        names.next(),
+    ) {
+        (Some(Ok(name)), None) if !name.is_empty() => Ok(name.to_owned()),
+        _ => Err(TlsError::Certificate(
+            "a node certificate needs exactly one common name".into(),
+        )),
+    }
+}
+
 /// 2.5.29.37 (id-ce-extKeyUsage), content octets.
 const EKU_OID: [u8; 3] = [0x55, 0x1d, 0x25];
 

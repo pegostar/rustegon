@@ -29,7 +29,7 @@ use rustegon_mvcc::{
 use rustegon_sim::SimFileSystem;
 use rustegon_sim_api::SystemClock;
 use rustegon_storage::LsmEngine;
-use rustegon_txn::{TxnConfig, TxnCoordinator, TxnError, TxnOptions, settled};
+use rustegon_txn::{TxnConfig, TxnCoordinator, TxnError, TxnOptions, settled, with_deadline};
 
 /// Upper bound on any wait of a test: a bug shows as a failure, not as a hang.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -44,6 +44,8 @@ struct GateState {
     held: usize,
     /// Calls of `sync_through` so far.
     calls: usize,
+    /// The deadline of every proposal so far (PD-301).
+    deadlines: Vec<Option<Duration>>,
 }
 
 /// The local replica with a gate in front of `sync_through`.
@@ -91,16 +93,31 @@ impl Replica for GatedReplica {
         self.local.gc_threshold()
     }
 
-    fn propose(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
-        self.local.propose(cmd)
+    fn propose(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
+        self.state.lock().unwrap().deadlines.push(deadline);
+        self.local.propose(cmd, deadline)
     }
 
-    fn propose_deferred(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
-        self.local.propose_deferred(cmd)
+    fn propose_deferred(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
+        self.state.lock().unwrap().deadlines.push(deadline);
+        self.local.propose_deferred(cmd, deadline)
     }
 
-    fn propose_unsynced(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
-        self.local.propose_unsynced(cmd)
+    fn propose_unsynced(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
+        self.state.lock().unwrap().deadlines.push(deadline);
+        self.local.propose_unsynced(cmd, deadline)
     }
 
     fn sync_through(&self, index: u64) -> Result<(), ReplicaError> {
@@ -312,4 +329,43 @@ fn tc_txn_004_failed_sync_is_an_unknown_commit_outcome_and_fails_later_reads() {
     );
     let mut reader = co.begin(TxnOptions::default());
     assert!(settled(|| reader.get(&key(1))).is_err());
+}
+
+/// PD-301: the deadline of `with_deadline` reaches every proposal of the transactions run on
+/// that thread (intents, commit), nested scopes override it until they return, and outside a
+/// scope proposals carry none.
+#[test]
+fn fr_con_004_request_deadline_reaches_every_proposal() {
+    let (co, replica) = gated();
+    let at = Some(Duration::from_secs(1234));
+    let write = |value: i64| -> Result<(), TxnError> {
+        let mut t = co.begin(TxnOptions::default());
+        t.put(&key(1), int(value))?;
+        t.put(&key(2), int(value))?;
+        t.commit().map(|_| ())
+    };
+    with_deadline(at, || write(1)).unwrap();
+    let seen = std::mem::take(&mut replica.state.lock().unwrap().deadlines);
+    assert!(
+        !seen.is_empty() && seen.iter().all(|d| *d == at),
+        "{seen:?}"
+    );
+
+    let inner = Some(Duration::from_secs(5));
+    with_deadline(at, || {
+        with_deadline(inner, || write(2)).unwrap();
+        assert_eq!(rustegon_txn::request_deadline(), at);
+    });
+    let seen = std::mem::take(&mut replica.state.lock().unwrap().deadlines);
+    assert!(
+        !seen.is_empty() && seen.iter().all(|d| *d == inner),
+        "{seen:?}"
+    );
+
+    write(3).unwrap();
+    let seen = std::mem::take(&mut replica.state.lock().unwrap().deadlines);
+    assert!(
+        !seen.is_empty() && seen.iter().all(Option::is_none),
+        "{seen:?}"
+    );
 }

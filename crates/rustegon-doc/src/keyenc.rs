@@ -477,9 +477,14 @@ fn number_value(n: &ExactNum) -> Value {
             return Value::Int64(i);
         }
     }
-    if n.digits.len() <= decimal::MAX_DIGITS {
-        let coefficient = d.parse::<u128>().unwrap_or(0);
-        if let Ok(dec) = Decimal128::new(negative, coefficient, scale) {
+    // The encoding drops trailing zeros, which can push the scale of a decimal near the top of
+    // its range past `EXP_MAX`; the zeros go back into the coefficient (decimal128 clamping).
+    let pad = usize::try_from(scale - decimal::EXP_MAX).unwrap_or(0);
+    if n.digits.len() + pad <= decimal::MAX_DIGITS {
+        let coefficient = format!("{d}{}", "0".repeat(pad))
+            .parse::<u128>()
+            .unwrap_or(0);
+        if let Ok(dec) = Decimal128::new(negative, coefficient, scale.min(decimal::EXP_MAX)) {
             return Value::Decimal(dec);
         }
     }
@@ -495,6 +500,24 @@ mod tests {
 
     fn enc(v: &Value) -> Vec<u8> {
         encode_key(&[(Some(v), Direction::Ascending)]).unwrap()
+    }
+
+    /// TC-DOC-003: a decimal at the top exponent whose coefficient ends in zeros decodes as the
+    /// same decimal, not as an infinite double (found by proptest, regression file kept).
+    #[test]
+    fn tc_doc_003_top_exponent_decimal_with_trailing_zeros_round_trips() {
+        for dir in [Direction::Ascending, Direction::Descending] {
+            let v = Value::Decimal(
+                Decimal128::new(false, 1_801_699_900_408_277_973_648_252_219_740_110, 6111)
+                    .unwrap(),
+            );
+            let k = encode_key(&[(Some(&v), dir)]).unwrap();
+            let (back, used) = decode_element(&k, dir).unwrap();
+            assert_eq!(used, k.len());
+            let back = back.unwrap();
+            assert!(matches!(back, Value::Decimal(_)), "{back:?}");
+            assert_eq!(encode_key(&[(Some(&back), dir)]).unwrap(), k);
+        }
     }
 
     #[test]

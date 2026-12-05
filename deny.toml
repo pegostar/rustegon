@@ -6,6 +6,16 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  # PD-002 / ADR-008: `protobuf` 2 is a mandatory dependency of raft-rs 0.7.0. The advisory is a
+  # stack overflow of its *decoder* on crafted input. No untrusted byte reaches it: peer
+  # messages travel in our own prost messages, persisted entries have our own encoding, and
+  # `rustegon-raft::group` refuses forwarded proposals, so raft-rs only decodes the
+  # configuration change this node has just encoded.
+  { id = "RUSTSEC-2024-0437", reason = "PD-002: the protobuf 2 decoder never sees peer or disk bytes" },
+  # PD-002 / ADR-008: `fxhash` (hash maps inside raft-rs) is unmaintained, with no known defect.
+  { id = "RUSTSEC-2025-0057", reason = "PD-002: raft-rs dependency, unmaintained without a known vulnerability" },
+]
 
 [licenses]
 version = 2

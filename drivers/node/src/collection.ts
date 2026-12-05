@@ -4,6 +4,7 @@
 import { create } from '@bufbuild/protobuf';
 import {
   DocumentService,
+  BulkAtomicMode,
   BulkWriteRequestSchema,
   DeleteRequestSchema,
   GetRequestSchema,
@@ -13,8 +14,14 @@ import {
   UpsertRequestSchema,
   type BulkOperation as PbBulkOperation,
   BulkOperationSchema,
+  CountersRequestSchema,
+  GetRevisionRequestSchema,
+  ListDeletedRevisionsRequestSchema,
+  ListRevisionsRequestSchema,
+  RevertRequestSchema,
 } from './generated/rustegon/v1/document_pb.js';
 import { DocumentSchema, type Document } from './generated/rustegon/v1/common_pb.js';
+import { ImportService, ImportRequestSchema, ImportTarget as PbImportTarget, type ImportRequest } from './generated/rustegon/v1/import_pb.js';
 import { ExecOptionsSchema, ExecuteRequestSchema, type ExecuteRequest } from './generated/rustegon/v1/query_pb.js';
 import { AstIndexType, AstStatementSchema, type AstStatement } from './generated/rustegon/v1/query_ast_pb.js';
 import {
@@ -32,23 +39,32 @@ import type { DocumentCodec } from './mapping/index.ts';
 import { Cursor } from './cursor.ts';
 import type { Context } from './context.ts';
 import type {
+  AtomicMode,
   BulkWriteOptions,
   BulkWriteResult,
+  CounterValue,
   CreateIndexOptions,
   DeleteOptions,
   DeleteResult,
   DropOptions,
   FindOptions,
+  ImportOptions,
+  ImportResult,
+  ImportTarget,
   IndexDescription,
   IndexState,
   InsertManyResult,
   InsertOneResult,
+  ListRevisionsOptions,
   OperationOptions,
   ReplaceOptions,
+  RevertResult,
   UpdateOptions,
   UpdateResult,
+  WatchOptions,
   WriteOptions,
 } from './options.ts';
+import { ChangeStream } from './changes.ts';
 import { InvalidArgumentError, codeName, errorFromInfo, errorFromTransport } from './errors/errors.ts';
 import { delayAtLeast } from './transport/executor.ts';
 
@@ -270,11 +286,18 @@ export class Collection<T = RDocument> {
     }
     // One sink for the whole request: BulkWriteRequest.params is shared by every update, so
     // their parameters are numbered u0, u1, … across operations.
+    const chunkSize = options?.chunkSize;
+    if (chunkSize !== undefined && (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > 0xffff_ffff)) {
+      throw new InvalidArgumentError('chunkSize must be a positive integer.');
+    }
     const sink = new ParamSink();
     const request = create(BulkWriteRequestSchema, {
       database: this.context.database,
       collection: this.name,
       ordered: options?.ordered ?? true,
+      // `auto` stays unset (BULK_ATOMIC_MODE_UNSPECIFIED = AUTO on the server).
+      atomic: bulkAtomicMode(options?.atomic),
+      chunkSize: chunkSize ?? 0,
       operations: operations.map((op) => this.bulkOp(op, sink)),
       options: this.context.writeOptions(options),
     });
@@ -304,6 +327,81 @@ export class Collection<T = RDocument> {
                 e.message,
               ),
       })),
+    };
+  }
+
+  /**
+   * Watches the collection (FR-CDC-001): its committed changes in commit order, from now or
+   * after `options.resumeAfter`. Resolves once the server accepted the stream, so a later write
+   * is delivered. Needs `change_stream` on the collection.
+   *
+   * @throws RGN-1001/1010…1012 (options, filter), RGN-1030 (collection), RGN-1032 (expired
+   * token), RGN-4002; `InvalidArgumentError` on a transaction handle.
+   */
+  async watch(options?: WatchOptions): Promise<ChangeStream> {
+    this.context.throwIfTransactional('watch');
+    return ChangeStream.open(this.context.executor, this.context.database, this.name, options);
+  }
+
+  /**
+   * Bulk import fast path (FR-BLK-002, PD-328): streams `documents` to `ImportService.Import`.
+   * Nothing is visible until the end, then every document at once at `visibleAt`; any error
+   * leaves nothing (the collection absent, or the empty target unchanged). `target` `create`
+   * (default) needs an absent collection, created plain; `replace_empty` an existing, empty one
+   * (create it beforehand with its indexes and validator), else RGN-1031 `reason=not_empty`.
+   * Documents without `_id` get a server-generated ObjectId unless `generateIds` is false.
+   *
+   * Never retried (the input is consumed by the attempt; a failed import leaves nothing). The
+   * operation deadline (`timeoutMs`, default `operationTimeoutMs`) covers the whole stream: a long
+   * import needs a longer `timeoutMs`. Not transactional; cluster mode refuses it (RGN-2009).
+   */
+  async importDocuments(documents: Iterable<T> | AsyncIterable<T>, options?: ImportOptions): Promise<ImportResult> {
+    const batchBytes = options?.batchBytes ?? IMPORT_BATCH_BYTES_DEFAULT;
+    if (!Number.isInteger(batchBytes) || batchBytes < 1 || batchBytes > IMPORT_BATCH_BYTES_MAX) {
+      throw new InvalidArgumentError(`batchBytes must be an integer in 1…${String(IMPORT_BATCH_BYTES_MAX)}.`);
+    }
+    if (!isIterable(documents)) {
+      throw new InvalidArgumentError('importDocuments needs an Iterable or AsyncIterable of documents.');
+    }
+    this.context.throwIfTransactional('importDocuments');
+    const header = create(ImportRequestSchema, {
+      msg: {
+        case: 'header',
+        value: {
+          database: this.context.database,
+          collection: this.name,
+          target: importTarget(options?.target),
+          generateIds: options?.generateIds ?? true,
+          skipValidation: options?.skipValidation ?? false,
+        },
+      },
+    });
+    const codec = this.codec;
+    async function* requests(): AsyncGenerator<ImportRequest> {
+      yield header;
+      let batch: Uint8Array[] = [];
+      let size = 0;
+      for await (const d of documents) {
+        const rdoc = encodeDocument(codec.encode(required(d)));
+        // Close the batch before a document that would push it over batchBytes; a larger
+        // document still goes, alone.
+        if (batch.length > 0 && size + rdoc.length > batchBytes) {
+          yield create(ImportRequestSchema, { msg: { case: 'batch', value: { documents: batch } } });
+          batch = [];
+          size = 0;
+        }
+        batch.push(rdoc);
+        size += rdoc.length;
+      }
+      if (batch.length > 0) {
+        yield create(ImportRequestSchema, { msg: { case: 'batch', value: { documents: batch } } });
+      }
+    }
+    const r = await this.context.executor.clientStream(ImportService.method.import, requests(), this.context.spec('none', options));
+    return {
+      documents: Number(r.documents),
+      bytes: Number(r.bytes),
+      visibleAt: { wallNanos: r.visibleAt?.wallNs ?? 0n, logical: r.visibleAt?.logical ?? 0 },
     };
   }
 
@@ -354,6 +452,62 @@ export class Collection<T = RDocument> {
     const request = create(ListIndexesRequestSchema, { database: this.context.database, collection: this.name });
     const r = await this.context.executor.unary(SchemaService.method.listIndexes, request, this.context.spec('read', options));
     return r.indexes.map((i) => describe(i, i.state)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  }
+
+  /** The counters of document `id` (no I/O; data-model.md §10, FR-CNT-001, PD-323). */
+  counters(id: RValue): DocumentCounters {
+    return new DocumentCounters(this.context, this.name, required(id));
+  }
+
+  /** The revisions of document `id`, newest first; the current version is not one (FR-REV-002). */
+  async listRevisions(id: RValue, options?: ListRevisionsOptions): Promise<T[]> {
+    const request = create(ListRevisionsRequestSchema, {
+      database: this.context.database,
+      collection: this.name,
+      id: toValue(required(id)),
+      limit: options?.limit === undefined ? undefined : uint32(options.limit, 'limit'),
+    });
+    this.setTxn((t) => (request.txnId = t));
+    const r = await this.context.executor.unary(DocumentService.method.listRevisions, request, this.context.spec('read', options));
+    return r.revisions.map((d) => this.decode(d));
+  }
+
+  /** The revision of document `id` that had `_rev` = `rev`, or null when there is none. */
+  async getRevision(id: RValue, rev: string, options?: OperationOptions): Promise<T | null> {
+    const request = create(GetRevisionRequestSchema, {
+      database: this.context.database,
+      collection: this.name,
+      id: toValue(required(id)),
+      rev: requiredString(rev, 'rev'),
+    });
+    this.setTxn((t) => (request.txnId = t));
+    const r = await this.context.executor.unary(DocumentService.method.getRevision, request, this.context.spec('read', options));
+    return r.revision === undefined ? null : this.decode(r.revision);
+  }
+
+  /** Writes revision `rev` back as a new version; `inserted` when the document had been deleted. */
+  async revert(id: RValue, rev: string, options?: WriteOptions): Promise<RevertResult<T>> {
+    const request = create(RevertRequestSchema, {
+      database: this.context.database,
+      collection: this.name,
+      id: toValue(required(id)),
+      rev: requiredString(rev, 'rev'),
+      options: this.context.writeOptions(options),
+    });
+    this.setTxn((t) => (request.txnId = t));
+    const r = await this.context.executor.unary(DocumentService.method.revert, request, this.context.spec('write', options));
+    if (r.document === undefined) {
+      throw errorFromTransport('INTERNAL', 'Revert returned no document.');
+    }
+    return { document: this.decode(r.document), inserted: r.inserted };
+  }
+
+  /** The revision bin: the newest revision of each deleted document, in `_id` order. */
+  async listDeletedRevisions(options?: OperationOptions): Promise<T[]> {
+    const request = create(ListDeletedRevisionsRequestSchema, { database: this.context.database, collection: this.name });
+    this.setTxn((t) => (request.txnId = t));
+    const r = await this.context.executor.unary(DocumentService.method.listDeletedRevisions, request, this.context.spec('read', options));
+    return r.documents.map((d) => this.decode(d));
   }
 
   private async insert(documents: readonly T[], options?: WriteOptions): Promise<InsertManyResult> {
@@ -464,6 +618,58 @@ export class Collection<T = RDocument> {
     if (id !== undefined) {
       set(id);
     }
+  }
+}
+
+/**
+ * The counters of one document (data-model.md §10, PD-323): each call is one
+ * `DocumentService.Counters` request, in the transaction of a transaction-bound collection.
+ * Counters are not fields of the document; the document must exist (RGN-1030).
+ */
+export class DocumentCounters {
+  private readonly context: Context;
+  private readonly collection: string;
+  private readonly id: RValue;
+
+  /** @internal */
+  constructor(context: Context, collection: string, id: RValue) {
+    this.context = context;
+    this.collection = collection;
+    this.id = id;
+  }
+
+  /** Adds `delta` (negative decrements) to counter `name`; a new counter starts at 0. */
+  async increment(name: string, delta: bigint | number = 1n, options?: WriteOptions): Promise<void> {
+    await this.call({ increments: [{ name: requiredString(name, 'name'), delta: int64(delta) }] }, 'write', options);
+  }
+
+  /** The counters `names` in request order (every counter in name order when absent); value null = never incremented. */
+  async get(names?: readonly string[], options?: OperationOptions): Promise<CounterValue[]> {
+    if (names !== undefined && !Array.isArray(names)) {
+      throw new InvalidArgumentError('names must be an array of counter names.');
+    }
+    const r = await this.call({ names: (names ?? []).map((n) => requiredString(n, 'name')) }, 'read', options);
+    return r.map((c) => ({ name: c.name, value: c.value ?? null }));
+  }
+
+  /** Deletes counter `name` (an absent counter is no error); a later increment restarts at 0. */
+  async delete(name: string, options?: WriteOptions): Promise<void> {
+    await this.call({ deletes: [requiredString(name, 'name')] }, 'write', options);
+  }
+
+  private async call(
+    body: { increments?: { name: string; delta: bigint }[]; names?: string[]; deletes?: string[] },
+    kind: 'read' | 'write',
+    options: OperationOptions | undefined,
+  ): Promise<{ name: string; value?: bigint | undefined }[]> {
+    const request = create(CountersRequestSchema, { database: this.context.database, collection: this.collection, id: toValue(this.id), ...body });
+    const txn = this.context.txnId;
+    if (txn !== undefined) {
+      request.txnId = txn;
+    }
+    // Increments are not idempotent: like other writes they are retried only with retryWrites,
+    // under the same rgn-request-id, which the server deduplicates (retry.yaml R7).
+    return (await this.context.executor.unary(DocumentService.method.counters, request, this.context.spec(kind, options))).counters;
   }
 }
 
@@ -582,6 +788,28 @@ function nonNegative(n: number, what: string): number {
   return n;
 }
 
+function requiredString(v: string, what: string): string {
+  if (typeof v !== 'string' || v.length === 0) {
+    throw new InvalidArgumentError(`${what} must be a non-empty string.`);
+  }
+  return v;
+}
+
+function uint32(n: number, what: string): number {
+  if (!Number.isInteger(n) || n < 0 || n > 0xffff_ffff) {
+    throw new InvalidArgumentError(`${what} must be an integer in 0…4294967295.`);
+  }
+  return n;
+}
+
+function int64(v: bigint | number): bigint {
+  const b = typeof v === 'bigint' ? v : Number.isSafeInteger(v) ? BigInt(v) : undefined;
+  if (b === undefined || b < -(2n ** 63n) || b >= 2n ** 63n) {
+    throw new InvalidArgumentError('delta must be a 64-bit integer.');
+  }
+  return b;
+}
+
 function checkFilter(filter: Filter): void {
   if (!(filter instanceof Filter)) {
     throw new InvalidArgumentError('A Filter is required.');
@@ -638,3 +866,41 @@ function describe(info: Pick<IndexInfo, 'definition' | 'error'>, state: PbIndexS
   return out;
 }
 
+/** Default and maximum `ImportOptions.batchBytes` (1 MiB; the server takes 4 MiB per message). */
+export const IMPORT_BATCH_BYTES_DEFAULT = 1_048_576;
+export const IMPORT_BATCH_BYTES_MAX = 4_194_304;
+
+function isIterable<V>(v: unknown): v is Iterable<V> | AsyncIterable<V> {
+  return (
+    v !== null &&
+    typeof v === 'object' &&
+    (typeof (v as Partial<Iterable<V>>)[Symbol.iterator] === 'function' || typeof (v as Partial<AsyncIterable<V>>)[Symbol.asyncIterator] === 'function')
+  );
+}
+
+function importTarget(target: ImportTarget | undefined): PbImportTarget {
+  switch (target) {
+    case undefined:
+    case 'create':
+      return PbImportTarget.CREATE;
+    case 'replace_empty':
+      return PbImportTarget.REPLACE_EMPTY;
+    default:
+      throw new InvalidArgumentError(`Unknown import target ${String(target)}.`);
+  }
+}
+
+/** The wire value of an atomic mode; `auto` and unset leave the field unset (= AUTO). */
+function bulkAtomicMode(mode: AtomicMode | undefined): BulkAtomicMode {
+  switch (mode) {
+    case undefined:
+    case 'auto':
+      return BulkAtomicMode.UNSPECIFIED;
+    case 'atomic':
+      return BulkAtomicMode.ATOMIC;
+    case 'non_atomic':
+      return BulkAtomicMode.NON_ATOMIC;
+    default:
+      throw new InvalidArgumentError(`Unknown atomic mode ${String(mode)}.`);
+  }
+}

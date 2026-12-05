@@ -18,6 +18,7 @@
 //! `_id` (a total order) are compared as sequences; other results as multisets; with `LIMIT`/
 //! `OFFSET` but no total order, only the row count is compared (any subset is correct).
 
+mod agggen;
 pub mod casegen;
 pub mod datagen;
 pub mod oracle;

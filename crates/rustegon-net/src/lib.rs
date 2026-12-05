@@ -27,7 +27,7 @@ mod reload;
 
 pub use certgen::{
     CA_VALIDITY, CertAuthority, GeneratedCert, KeyAlgorithm, LEAF_VALIDITY, NOT_BEFORE_BACKDATE,
-    has_node_role,
+    has_node_role, node_name,
 };
 pub use config::{
     ClientCertPolicy, Deployment, TlsContext, TlsSettings, TransportSecurity,

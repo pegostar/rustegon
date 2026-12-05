@@ -151,6 +151,29 @@ pub const RPC_ACCESS: &[RpcAccess] = &[
         "/rustegon.v1.DocumentService/BulkWrite",
         coll(&[Action::BulkWrite]),
     ),
+    // Counters: `find` to read, `update` to increment; the service requires those the
+    // request uses (PD-282).
+    rule(
+        "/rustegon.v1.DocumentService/Counters",
+        coll(&[Action::Find, Action::Update]),
+    ),
+    rule(
+        "/rustegon.v1.DocumentService/ListRevisions",
+        coll(&[Action::Find]),
+    ),
+    rule(
+        "/rustegon.v1.DocumentService/GetRevision",
+        coll(&[Action::Find]),
+    ),
+    // A revert inserts a deleted document again (PD-283).
+    rule(
+        "/rustegon.v1.DocumentService/Revert",
+        coll(&[Action::Insert, Action::Update]),
+    ),
+    rule(
+        "/rustegon.v1.DocumentService/ListDeletedRevisions",
+        coll(&[Action::Find]),
+    ),
     // TransactionService (transaction.proto): a transaction belongs to its principal; the
     // statements inside it are authorized one by one.
     rule(
@@ -342,6 +365,36 @@ pub const RPC_ACCESS: &[RpcAccess] = &[
     rule(
         "/rustegon.v1.BackupService/GetRestoreStatus",
         cluster(&[Action::Backup]),
+    ),
+    // ImportService (import.proto, FR-BLK-002): `insert` plus `create_collection` (the
+    // default `CREATE`; `drop_collection` instead for `REPLACE_EMPTY`), and `restore` on
+    // `cluster` to skip validation; the handler checks them (it decodes the header).
+    rule(
+        "/rustegon.v1.ImportService/Import",
+        coll(&[Action::Insert, Action::CreateCollection]),
+    ),
+    // ChangeStreamService (change_stream.proto, FR-CDC-001…005): `change_stream` on the
+    // watched scope (collection, database or `cluster`), plus `subscription_manage` to create
+    // or delete a subscription; the handlers check them on the scope they decode.
+    rule(
+        "/rustegon.v1.ChangeStreamService/Watch",
+        coll(&[Action::ChangeStream]),
+    ),
+    rule(
+        "/rustegon.v1.ChangeStreamService/CreateSubscription",
+        coll(&[Action::SubscriptionManage, Action::ChangeStream]),
+    ),
+    rule(
+        "/rustegon.v1.ChangeStreamService/DeleteSubscription",
+        coll(&[Action::SubscriptionManage]),
+    ),
+    rule(
+        "/rustegon.v1.ChangeStreamService/ListSubscriptions",
+        Access::Listing,
+    ),
+    rule(
+        "/rustegon.v1.ChangeStreamService/Consume",
+        coll(&[Action::ChangeStream]),
     ),
 ];
 

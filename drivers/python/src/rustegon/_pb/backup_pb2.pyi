@@ -47,6 +47,34 @@ BACKUP_ENCRYPTION_MODE_KEK: BackupEncryptionMode.ValueType  # 2
 """Files encrypted as in the source store; the DEK registry is wrapped by the KEK `kek_id`."""
 Global___BackupEncryptionMode: _TypeAlias = BackupEncryptionMode  # noqa: Y015
 
+class _RestoreState:
+    ValueType = _typing.NewType("ValueType", _builtins.int)
+    V: _TypeAlias = ValueType  # noqa: Y015
+
+class _RestoreStateEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_RestoreState.ValueType], _builtins.type):
+    DESCRIPTOR: _descriptor.EnumDescriptor
+    RESTORE_STATE_UNSPECIFIED: _RestoreState.ValueType  # 0
+    """Not set."""
+    RESTORE_STATE_NONE: _RestoreState.ValueType  # 1
+    """This node never ran an online restore."""
+    RESTORE_STATE_COMPLETED: _RestoreState.ValueType  # 2
+    """The backup was restored and the node serves it."""
+    RESTORE_STATE_FAILED: _RestoreState.ValueType  # 3
+    """The restore failed before its swap: the node serves its previous store, unchanged."""
+
+class RestoreState(_RestoreState, metaclass=_RestoreStateEnumTypeWrapper):
+    """How the last online restore ended."""
+
+RESTORE_STATE_UNSPECIFIED: RestoreState.ValueType  # 0
+"""Not set."""
+RESTORE_STATE_NONE: RestoreState.ValueType  # 1
+"""This node never ran an online restore."""
+RESTORE_STATE_COMPLETED: RestoreState.ValueType  # 2
+"""The backup was restored and the node serves it."""
+RESTORE_STATE_FAILED: RestoreState.ValueType  # 3
+"""The restore failed before its swap: the node serves its previous store, unchanged."""
+Global___RestoreState: _TypeAlias = RestoreState  # noqa: Y015
+
 @_typing.final
 class HlcTimestamp(_message.Message):
     """An HLC timestamp."""
@@ -856,3 +884,112 @@ class LogicalRestoreResponse(_message.Message):
     def WhichOneof(self, oneof_group: _Never) -> None: ...
 
 Global___LogicalRestoreResponse: _TypeAlias = LogicalRestoreResponse  # noqa: Y015
+
+@_typing.final
+class RestoreBackupRequest(_message.Message):
+    """Request of BackupService.RestoreBackup."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DESTINATION_FIELD_NUMBER: _builtins.int
+    BACKUP_ID_FIELD_NUMBER: _builtins.int
+    destination: _builtins.str
+    """Destination holding the backup (as in CreateBackupRequest)."""
+    backup_id: _builtins.str
+    """Backup id: a single-file backup `<id>.bak` or a backup directory `backups/<id>/`."""
+    def __init__(
+        self,
+        *,
+        destination: _builtins.str = ...,
+        backup_id: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["backup_id", b"backup_id", "destination", b"destination"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___RestoreBackupRequest: _TypeAlias = RestoreBackupRequest  # noqa: Y015
+
+@_typing.final
+class RestoreBackupResponse(_message.Message):
+    """Response of BackupService.RestoreBackup: the restore is scheduled; the node stops serving
+    right after this response.
+    """
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    BACKUP_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def backup(self) -> Global___BackupInfo:
+        """The verified backup that will be restored."""
+
+    def __init__(
+        self,
+        *,
+        backup: Global___BackupInfo | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["backup", b"backup"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["backup", b"backup"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___RestoreBackupResponse: _TypeAlias = RestoreBackupResponse  # noqa: Y015
+
+@_typing.final
+class GetRestoreStatusRequest(_message.Message):
+    """Request of BackupService.GetRestoreStatus."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    def __init__(
+        self,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___GetRestoreStatusRequest: _TypeAlias = GetRestoreStatusRequest  # noqa: Y015
+
+@_typing.final
+class GetRestoreStatusResponse(_message.Message):
+    """Response of BackupService.GetRestoreStatus."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    STATE_FIELD_NUMBER: _builtins.int
+    BACKUP_ID_FIELD_NUMBER: _builtins.int
+    FINISHED_AT_UNIX_MS_FIELD_NUMBER: _builtins.int
+    ERROR_FIELD_NUMBER: _builtins.int
+    PREVIOUS_STORE_FIELD_NUMBER: _builtins.int
+    state: Global___RestoreState.ValueType
+    """Outcome of the last online restore."""
+    backup_id: _builtins.str
+    """The restored (or failed) backup; empty for RESTORE_STATE_NONE."""
+    finished_at_unix_ms: _builtins.int
+    """When the restore ended; 0 for RESTORE_STATE_NONE."""
+    previous_store: _builtins.str
+    """Directory name, in the data directory, of the store the restore replaced (completed only)."""
+    @_builtins.property
+    def error(self) -> _error_pb2.ErrorDetail:
+        """Why it failed (RESTORE_STATE_FAILED only)."""
+
+    def __init__(
+        self,
+        *,
+        state: Global___RestoreState.ValueType = ...,
+        backup_id: _builtins.str = ...,
+        finished_at_unix_ms: _builtins.int = ...,
+        error: _error_pb2.ErrorDetail | None = ...,
+        previous_store: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["error", b"error"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["backup_id", b"backup_id", "error", b"error", "finished_at_unix_ms", b"finished_at_unix_ms", "previous_store", b"previous_store", "state", b"state"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___GetRestoreStatusResponse: _TypeAlias = GetRestoreStatusResponse  # noqa: Y015

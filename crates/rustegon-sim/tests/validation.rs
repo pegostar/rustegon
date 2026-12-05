@@ -66,6 +66,8 @@ fn store(level: ValidationLevel, action: ValidationAction) -> (EmbeddedDb, Arc<S
         validator: Some(SCHEMA.into()),
         validation_level: level,
         validation_action: action,
+        ttl: None,
+        revisions: None,
     };
     db.create_collection("app", &spec).unwrap();
     (db, fs)
@@ -189,6 +191,8 @@ fn tc_sch_006_moderate_exempts_documents_invalid_before_the_validator() {
         validator: Some(SCHEMA.into()),
         validation_level: ValidationLevel::Moderate,
         validation_action: ValidationAction::Error,
+        ttl: None,
+        revisions: None,
     };
     let altered = db
         .set_collection_options("app", "users", &moderate)

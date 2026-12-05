@@ -493,6 +493,10 @@ fn tc_tls_004_node_cert_carries_node_role_uri_san_client_cert_does_not() {
 
         assert!(has_node_role(&node_der[0]).unwrap());
         assert!(!has_node_role(&client_der[0]).unwrap());
+        // The peer transport's identity (replication.md §2 "Peer transport"): the CN of a node
+        // certificate only.
+        assert_eq!(rustegon_net::node_name(&node_der[0]).unwrap(), "n1");
+        assert!(rustegon_net::node_name(&client_der[0]).is_err());
 
         // Node certificate format 2 (ADR-035), checked with x509-parser independently of
         // `has_node_role`: the node role is the URI SAN, the EKU is serverAuth + clientAuth only

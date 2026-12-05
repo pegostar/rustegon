@@ -9,8 +9,14 @@
 //! 2. the collection's validators (FR-SCH-002; database-engine.md §3), before anything is
 //!    written;
 //! 3. index maintenance (FR-IDX-002), so that a rejected index write (`RGN-1005`, `RGN-1008`,
-//!    `RGN-1025`) leaves nothing behind;
+//!    `RGN-1025`) leaves nothing behind, then the expiry index of a collection with TTL
+//!    (FR-TTL-001, `embedded/ttl.rs`), then, for a replace or delete, the previous version
+//!    into the revisions of a collection with revisions on (FR-REV-001, `embedded/revisions.rs`)
+//!    and, for a delete, the removal of the document's counters (FR-CNT-001);
 //! 4. the document itself.
+//!
+//! The targets of `replace` and `delete` are read like any read: an expired document is absent
+//! (FR-TTL-002).
 //!
 //! `_id` cannot be an array (`RGN-1001`). *Provisional (PD pending)*: data-model.md does not
 //! restrict the type of `_id`; arrays are rejected (as MongoDB does) because an array `_id`
@@ -19,12 +25,13 @@
 
 use rustegon_catalog::{CollectionDescriptor, CollectionForWrite, resolve_collection_for_write};
 use rustegon_common::{Error, ErrorCode};
-use rustegon_doc::{Document, Value};
+use rustegon_doc::{Document, Value, rdoc};
 use rustegon_txn::Txn;
 
 use super::{
-    Body, CREATED_AT, EmbeddedDb, ID, REV, UPDATED_AT, apply, catalog, doc_key, encode_stored,
-    existing_collection, not_found_doc, read_doc, require_database, version_ts,
+    Body, CREATED_AT, EmbeddedDb, ID, REV, UPDATED_AT, apply, catalog, counters, doc_key,
+    encode_stored, existing_collection, not_found_doc, read_doc, require_database, revisions, ttl,
+    version_ts,
 };
 
 impl EmbeddedDb {
@@ -62,17 +69,26 @@ impl EmbeddedDb {
         };
         let key = req!(doc_key(&coll, id));
         // A freshly created collection is empty: skip the read.
-        if create.is_empty() && txn.get(&key)?.is_some() {
-            return Ok(Err(Error::new(
-                ErrorCode::DuplicateKey,
-                format!("_id already exists in {collection}"),
-            )));
+        if create.is_empty()
+            && let Some(bytes) = txn.get(&key)?
+        {
+            let old = req!(rdoc::decode(&bytes).map_err(Error::from));
+            if !req!(ttl::hidden(txn, &coll, &old)?) {
+                return Ok(Err(Error::new(
+                    ErrorCode::DuplicateKey,
+                    format!("_id already exists in {collection}"),
+                )));
+            }
+            // Expired but not swept yet: absent for every reader (FR-TTL-002), so the insert
+            // succeeds after deleting it as the sweeper would (indexes, expiry entry).
+            req!(self.delete_in(txn, &coll, id, &old)?);
         }
         let ts = version_ts(txn);
         let stored = req!(encode_stored(id, doc, ts, None));
         req!(self.validators.check(&coll, None, &stored.0));
         if create.is_empty() {
             req!(self.write_indexes(txn, &coll, id, None, Some(&stored.0))?);
+            req!(ttl::write_expiry(txn, &coll, id, None, Some(&stored.0))?);
         }
         apply(txn, &create)?;
         txn.put(&key, stored.1)?;
@@ -109,6 +125,14 @@ impl EmbeddedDb {
         let stored = req!(encode_stored(id, &user, ts, old.get(CREATED_AT)));
         req!(self.validators.check(coll, Some(old), &stored.0));
         req!(self.write_indexes(txn, coll, id, Some(old), Some(&stored.0))?);
+        req!(ttl::write_expiry(
+            txn,
+            coll,
+            id,
+            Some(old),
+            Some(&stored.0)
+        )?);
+        req!(revisions::record(txn, coll, id, old, false)?);
         txn.put(&key, stored.1)?;
         Ok(Ok(stored.0))
     }
@@ -164,6 +188,10 @@ impl EmbeddedDb {
     ) -> Body<()> {
         let key = req!(doc_key(coll, id));
         req!(self.write_indexes(txn, coll, id, Some(old), None)?);
+        req!(ttl::write_expiry(txn, coll, id, Some(old), None)?);
+        // The counters go with the document (data-model.md §10, FR-CNT-001).
+        req!(counters::delete_counters(txn, &key)?);
+        req!(revisions::record(txn, coll, id, old, true)?);
         txn.delete(&key)?;
         Ok(Ok(()))
     }

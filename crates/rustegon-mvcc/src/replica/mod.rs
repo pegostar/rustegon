@@ -35,20 +35,23 @@ mod applied;
 mod codec;
 mod command;
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use rustegon_common::{Error, ErrorCode};
-use rustegon_storage::{LsmEngine, SeqNo};
+use rustegon_storage::{LsmEngine, PreparedIngest, SeqNo, ingest::file_range, sst::SstReader};
 
 pub use self::{
     applied::{
         APPLIED_STATE_ENCODED_LEN, APPLIED_STATE_FORMAT_VERSION, APPLIED_STATE_TAG,
         LOCAL_RANGE_ID_MARKER, RangeAppliedState,
     },
-    command::{COMMAND_FORMAT_VERSION, ReplicaCommand},
+    command::{COMMAND_FORMAT_VERSION, COMMAND_FORMAT_VERSION_INGEST, IngestSst, ReplicaCommand},
 };
 use crate::{
     error::{MvccError, Result},
     gc::GcThreshold,
+    hlc::Timestamp,
     read::{MvccReader, ReadOptions},
     write::MvccWriter,
 };
@@ -69,6 +72,16 @@ pub enum ReplicaError {
         /// Range of the replica.
         range_id: u64,
     },
+    /// The replica does not lead its Raft group, or lost the leadership before the command
+    /// committed: the command was not applied here under this proposal (replication.md §2).
+    /// Retryable on the leader.
+    #[error("range {range_id}: replica is not the leader (known leader: {leader:?})")]
+    NotLeader {
+        /// Range of the replica.
+        range_id: u64,
+        /// The leader's replica id, if this replica knows one.
+        leader: Option<u64>,
+    },
 }
 
 impl ReplicaError {
@@ -79,6 +92,7 @@ impl ReplicaError {
             Self::Mvcc(e) => e.code(),
             Self::Log(e) => e.code(),
             Self::Poisoned { .. } => ErrorCode::Internal,
+            Self::NotLeader { .. } => ErrorCode::NotLeaseholder,
         }
     }
 }
@@ -88,7 +102,7 @@ impl From<ReplicaError> for Error {
         match err {
             ReplicaError::Mvcc(e) => e.into(),
             ReplicaError::Log(e) => e,
-            other @ ReplicaError::Poisoned { .. } => {
+            other @ (ReplicaError::Poisoned { .. } | ReplicaError::NotLeader { .. }) => {
                 Error::new(other.code(), other.to_string()).with_source(other)
             }
         }
@@ -116,11 +130,22 @@ pub trait Replica: Send + Sync {
     /// have been logged; if it was, it is applied at the latest by the replay of the next open
     /// (never partially).
     ///
+    /// `deadline` is the request's deadline as a monotonic instant of the clock the store was
+    /// opened with (`rustegon_sim_api::Clock::monotonic`; PD-301): a replica whose outcome
+    /// depends on other nodes gives up waiting there and answers outcome unknown (`RGN-3002`,
+    /// not retryable; a commit then answers `RGN-2006`). `None`: no deadline. A replica whose
+    /// wait cannot hang (the single voter's own `fsync`) may ignore it.
+    ///
     /// # Errors
     /// [`MvccError::InvalidArgument`] for a command that cannot be logged (nothing happened);
-    /// [`ReplicaError::Log`] for log failures; storage errors; [`ReplicaError::Poisoned`] once
-    /// an apply failed (every later proposal fails until reopened).
-    fn propose(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError>;
+    /// [`ReplicaError::Log`] for log failures (and the outcome unknown at `deadline`); storage
+    /// errors; [`ReplicaError::Poisoned`] once an apply failed (every later proposal fails until
+    /// reopened).
+    fn propose(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError>;
 
     /// As [`Replica::propose`], but `Ok` does **not** promise durability: the command is applied
     /// and may become durable only with the next [`Replica::propose`] (which then makes every
@@ -133,8 +158,12 @@ pub trait Replica: Send + Sync {
     ///
     /// # Errors
     /// As [`Replica::propose`].
-    fn propose_deferred(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
-        self.propose(cmd)
+    fn propose_deferred(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
+        self.propose(cmd, deadline)
     }
 
     /// As [`Replica::propose`], but `Ok` does **not** promise durability: the command is applied
@@ -149,8 +178,12 @@ pub trait Replica: Send + Sync {
     ///
     /// # Errors
     /// As [`Replica::propose`].
-    fn propose_unsynced(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
-        self.propose(cmd)
+    fn propose_unsynced(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
+        self.propose(cmd, deadline)
     }
 
     /// Blocks until the command applied at log index `index`, and every command before it, is
@@ -185,6 +218,51 @@ pub trait Replica: Send + Sync {
     /// Index of the last applied log entry.
     fn applied_index(&self) -> u64 {
         self.applied_state().applied_index
+    }
+
+    /// Called by the range's only proposer when it starts evaluating a batch, under its write
+    /// latch and before its first read. A replicated replica remembers whether, and in which
+    /// leadership, the state it evaluates against is complete, and refuses the next proposal
+    /// (`NotLeader`) if that no longer holds (replication.md §2 "Raft replica", PD-271).
+    /// Returns the low-water mark the proposer must give its timestamp cache before it
+    /// evaluates: the start of the lease it evaluates under (replication.md §4 "Timestamp
+    /// cache"), below which another replica may have served reads this one knows nothing of.
+    /// The default (one voter, no leader change) does nothing and returns [`Timestamp::MIN`].
+    fn fence(&self) -> Timestamp {
+        Timestamp::MIN
+    }
+
+    /// Called before every read at `read_ts` that must be linearizable, under the range's read
+    /// latch: whether this replica may serve it now (replication.md §4 "Serving"). `Ok` is the
+    /// low-water mark for the timestamp cache, as for [`Replica::fence`]. The default (one
+    /// voter: its applied state is the range) always serves.
+    ///
+    /// # Errors
+    /// [`ReplicaError::NotLeader`] (`RGN-3001`, retryable on the leaseholder) on a replica
+    /// that holds no valid lease.
+    fn read_fence(&self, read_ts: Timestamp) -> std::result::Result<Timestamp, ReplicaError> {
+        let _ = read_ts;
+        Ok(Timestamp::MIN)
+    }
+
+    /// Publishes `closed` as the range's closed timestamp for the other replicas
+    /// (replication.md §5) and waits, at most until `deadline`, until this replica applied it.
+    /// `closed` must be a timestamp at or below which the range's only proposer can commit
+    /// nothing any more, taken after its last [`Replica::fence`]
+    /// (`TxnCoordinator::resolved_timestamp`). Returns the closed timestamp this replica has
+    /// applied then: `closed`, or a later one published before. The default (one voter, nobody
+    /// to tell) publishes nothing and returns `None`.
+    ///
+    /// # Errors
+    /// [`ReplicaError::NotLeader`] on a replica that does not hold a lease it may publish
+    /// under; the errors of [`Replica::propose`].
+    fn publish_closed(
+        &self,
+        closed: Timestamp,
+        deadline: Option<Duration>,
+    ) -> std::result::Result<Option<Timestamp>, ReplicaError> {
+        let _ = (closed, deadline);
+        Ok(None)
     }
 
     /// A writer that evaluates a batch against the current engine state (to be proposed).
@@ -227,6 +305,18 @@ pub fn read_applied_state(engine: &LsmEngine, range_id: u64) -> Result<RangeAppl
     }
 }
 
+/// The sideloaded files of a store (bulk-import.md §4.1): where the SSTs named by the
+/// `IngestSst` ops of command format v2 live, and how they are opened (with their DEK when the
+/// store is encrypted at rest).
+pub trait Sideload: Send + Sync {
+    /// Opens the file of `op` for ingestion, after checking its length and BLAKE3 against the
+    /// op (a mismatch is an error, which poisons the applying replica like any failed apply).
+    ///
+    /// # Errors
+    /// [`MvccError::Corruption`] for a missing or mismatching file; storage and I/O errors.
+    fn open(&self, op: &IngestSst) -> Result<SstReader>;
+}
+
 /// The apply path shared by every [`Replica`] implementation: applies committed entry
 /// `(index, term)` holding `cmd` on top of `state`. The command's operations and the advanced
 /// [`RangeAppliedState`] are written in **one** engine batch, so a crash keeps both or neither
@@ -243,10 +333,157 @@ pub fn apply_command(
     term: u64,
     cmd: ReplicaCommand,
 ) -> Result<(RangeAppliedState, SeqNo)> {
+    apply_command_with(engine, None, state, index, term, cmd)
+}
+
+/// [`apply_command`] for a replica that has sideloaded files: the batch ops of `cmd`, then its
+/// ingests (command format v2), then the advanced applied state.
+///
+/// The ingests are not atomic with the applied state (an ingest is its own MANIFEST edit): a
+/// crash in between leaves the files ingested and the entry unapplied, and the replay applies
+/// it again. That is harmless because an ingest is idempotent at the MVCC level (the same
+/// version keys with the same values at a newer seqno), and the bulk import only ingests into
+/// a span no reader or writer can reach until its publish transaction commits (bulk-import.md
+/// §2). Without `sideload`, a command with ingests is refused before anything is written: a
+/// replica that cannot apply op 6 (the Raft replica today) is poisoned by it deterministically.
+///
+/// # Errors
+/// As [`apply_command`]; [`MvccError::InvalidArgument`] for ingests without `sideload` or a file
+/// with a key outside its op's span (nothing written); the sideload's errors.
+pub fn apply_command_with(
+    engine: &LsmEngine,
+    sideload: Option<&dyn Sideload>,
+    state: &RangeAppliedState,
+    index: u64,
+    term: u64,
+    cmd: ReplicaCommand,
+) -> Result<(RangeAppliedState, SeqNo)> {
     let next = state.advance(index, term, cmd.ts)?;
-    let mut batch = cmd.batch;
+    let readers = open_ingests(sideload, &cmd)?;
+    if !cmd.batch.is_empty() && !readers.is_empty() {
+        // Batch ops first (module docs of the command): never both in one command today.
+        engine.write(&cmd.batch)?;
+    }
+    let mut batch = if readers.is_empty() {
+        cmd.batch
+    } else {
+        engine.ingest_readers(&readers)?;
+        rustegon_storage::WriteBatch::new()
+    };
     // Last in the batch: no command operation can overwrite it (the key is range-local).
     batch.put(&RangeAppliedState::engine_key(next.range_id), next.encode());
     let seqno = engine.write(&batch)?;
     Ok((next, seqno))
+}
+
+/// The sideloaded files of `cmd`'s ingests, checked (length, BLAKE3, span) and open.
+fn open_ingests(
+    sideload: Option<&dyn Sideload>,
+    cmd: &ReplicaCommand,
+) -> Result<Vec<(String, SstReader)>> {
+    let mut readers = Vec::with_capacity(cmd.ingests.len());
+    if cmd.ingests.is_empty() {
+        return Ok(readers);
+    }
+    let Some(sideload) = sideload else {
+        return Err(MvccError::InvalidArgument(
+            "this replica cannot apply sideloaded ingests (command format v2)".into(),
+        ));
+    };
+    for op in &cmd.ingests {
+        let reader = sideload.open(op)?;
+        // A file with keys outside its declared span could overwrite live data.
+        if let Some((lo, hi)) = file_range(&reader)?
+            && (lo < op.span_start || hi >= op.span_end)
+        {
+            return Err(MvccError::InvalidArgument(
+                "sideloaded file has keys outside its span".into(),
+            ));
+        }
+        readers.push((format!("sideload {}", hex(&op.file_id)), reader));
+    }
+    Ok(readers)
+}
+
+/// The work of `cmd`'s ingests that has no visible effect, done **before** a proposer takes
+/// its ordering lock (bulk import FR-BLK-002): the sideloaded files are checked (length,
+/// BLAKE3, span) and copied into the store at a reserved seqno
+/// ([`LsmEngine::prepare_ingest`]), while other proposals and writes go on.
+/// [`apply_prepared_command`] then installs them in index order. `None` for a command without
+/// ingests.
+///
+/// Only for ingests of the bulk import: their spans are unreachable until a later publish
+/// commits (bulk-import.md §2), which is the precondition of `prepare_ingest`.
+///
+/// # Errors
+/// As [`apply_command_with`] for the ingests (nothing applied; the files copied so far are
+/// removed).
+pub fn prepare_ingests(
+    engine: &LsmEngine,
+    sideload: Option<&dyn Sideload>,
+    cmd: &ReplicaCommand,
+) -> Result<Option<PreparedIngest>> {
+    let readers = open_ingests(sideload, cmd)?;
+    if readers.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(engine.prepare_ingest(&readers)?))
+}
+
+/// [`apply_command_with`] for a command whose ingests were prepared by [`prepare_ingests`]:
+/// the batch ops, the install of the prepared files (one MANIFEST edit), then the advanced
+/// applied state, in that order, as [`apply_command_with`] does; a replay applies the same
+/// command again through [`apply_command_with`].
+///
+/// # Errors
+/// As [`apply_command_with`]; [`MvccError::InvalidArgument`] when `prepared` does not match
+/// `cmd` (ingests without preparation, or the reverse). On error the prepared files are
+/// removed unless a MANIFEST write may have named them.
+pub fn apply_prepared_command(
+    engine: &LsmEngine,
+    state: &RangeAppliedState,
+    index: u64,
+    term: u64,
+    cmd: ReplicaCommand,
+    prepared: Option<PreparedIngest>,
+) -> Result<(RangeAppliedState, SeqNo)> {
+    let next = match state.advance(index, term, cmd.ts) {
+        Ok(next) if prepared.is_some() != cmd.ingests.is_empty() => next,
+        other => {
+            if let Some(p) = prepared {
+                engine.abort_ingest(p);
+            }
+            other?;
+            return Err(MvccError::InvalidArgument(
+                "the prepared ingest does not match the command".into(),
+            ));
+        }
+    };
+    let mut batch = cmd.batch;
+    if let Some(p) = prepared {
+        if !batch.is_empty() {
+            // Batch ops first (module docs of the command): never both in one command today.
+            if let Err(e) = engine.write(&batch) {
+                engine.abort_ingest(p);
+                return Err(e.into());
+            }
+        }
+        engine.install_ingest(p)?;
+        batch = rustegon_storage::WriteBatch::new();
+    }
+    // Last in the batch: no command operation can overwrite it (the key is range-local).
+    batch.put(&RangeAppliedState::engine_key(next.range_id), next.encode());
+    let seqno = engine.write(&batch)?;
+    Ok((next, seqno))
+}
+
+/// Lowercase hex of `bytes` (sideloaded file names, `<hex(file_id)>.sst`).
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }

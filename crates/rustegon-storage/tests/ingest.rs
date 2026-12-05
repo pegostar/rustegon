@@ -12,12 +12,12 @@ use std::{
     sync::Arc,
 };
 
-use rustegon_sim::SimFileSystem;
+use rustegon_sim::{CrashMode, SimFileSystem};
 use rustegon_sim_api::{FileSystem, OpenMode};
 use rustegon_storage::{
     EngineOptions, InternalKey, LsmEngine, StorageError, ValueKind, WriteBatch,
     range_del::RangeTombstone,
-    sst::{SstWriter, SstWriterOptions},
+    sst::{SstReader, SstReaderOptions, SstWriter, SstWriterOptions},
     version::NUM_LEVELS,
 };
 
@@ -186,4 +186,195 @@ fn ingest_rejects_overlapping_duplicate_and_empty_inputs() {
         .filter(|p| p.extension().is_some_and(|x| x == "sst"))
         .count();
     assert_eq!(leftovers, 0);
+}
+
+fn reader(fs: &SimFileSystem, path: &Path) -> (String, SstReader) {
+    let file = fs.open(path, OpenMode::Read).unwrap();
+    (
+        path.display().to_string(),
+        SstReader::open(file, SstReaderOptions::default()).unwrap(),
+    )
+}
+
+fn store_ssts(fs: &SimFileSystem) -> usize {
+    fs.read_dir(Path::new(DIR))
+        .unwrap()
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "sst"))
+        .count()
+}
+
+/// FR-BLK-002 (bulk import): `prepare_ingest` copies at a reserved seqno while writes go on
+/// (they take later seqnos), `install_ingest` makes the data visible in one edit, at the
+/// deepest level, durable across a reopen; a write into the prepared ranges is refused at the
+/// install instead of being misordered; an aborted or uninstalled preparation leaves no file
+/// (an orphan is deleted at open).
+#[test]
+fn fr_blk_002_prepared_ingest_copies_outside_the_write_lock_and_installs_atomically() {
+    let fs = Arc::new(SimFileSystem::new());
+    let e = engine(&fs);
+    put(&e, "a", "va");
+    let file = external(
+        &fs,
+        "p1.sst",
+        &[("x1", ValueKind::Put, "v1"), ("x2", ValueKind::Put, "v2")],
+        &[],
+    );
+    let prepared = e.prepare_ingest(&[reader(&fs, &file)]).unwrap();
+    let reserved = prepared.seqno();
+    // The reserved seqno is taken: writes go on above it, the data is not visible yet.
+    put(&e, "b", "vb");
+    assert!(e.last_seqno() > reserved);
+    assert_eq!(get(&e, "x1", None), None);
+    let installed = e.install_ingest(prepared).unwrap();
+    assert_eq!(installed, reserved);
+    assert_eq!(get(&e, "x1", None).as_deref(), Some("v1"));
+    assert_eq!(get(&e, "b", None).as_deref(), Some("vb"));
+    assert_eq!(e.current_version().files(NUM_LEVELS - 1).len(), 1);
+    e.flush().unwrap();
+    drop(e);
+    let e = engine(&fs);
+    assert_eq!(get(&e, "x2", None).as_deref(), Some("v2"));
+
+    // A write that reached the ranges after the reservation: refused, nothing installed.
+    let before = store_ssts(&fs);
+    let file = external(&fs, "p2.sst", &[("y1", ValueKind::Put, "w1")], &[]);
+    let prepared = e.prepare_ingest(&[reader(&fs, &file)]).unwrap();
+    assert_eq!(store_ssts(&fs), before + 1);
+    put(&e, "y1", "concurrent");
+    let err = e.install_ingest(prepared).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidArgument(_)), "{err}");
+    assert_eq!(get(&e, "y1", None).as_deref(), Some("concurrent"));
+    assert_eq!(store_ssts(&fs), before);
+
+    // Aborted: the copy is removed; dropped without install: an orphan gone at reopen.
+    let file = external(&fs, "p3.sst", &[("z1", ValueKind::Put, "u1")], &[]);
+    let prepared = e.prepare_ingest(&[reader(&fs, &file)]).unwrap();
+    e.abort_ingest(prepared);
+    assert_eq!(store_ssts(&fs), before);
+    let prepared = e.prepare_ingest(&[reader(&fs, &file)]).unwrap();
+    drop(prepared);
+    drop(e);
+    let e = engine(&fs);
+    assert_eq!(store_ssts(&fs), before);
+    assert_eq!(get(&e, "z1", None), None);
+}
+
+const PARALLEL_FILES: usize = 8;
+
+fn engine_copying(fs: &Arc<SimFileSystem>, parallel: bool) -> LsmEngine {
+    let mut options = EngineOptions::default();
+    options.compaction.max_subcompactions = 4;
+    options.compaction.parallel_subcompactions = parallel;
+    LsmEngine::open(fs.clone(), Path::new(DIR), options).unwrap()
+}
+
+/// `PARALLEL_FILES` disjoint external files of two keys each, `k<i>a` and `k<i>b`.
+fn disjoint_files(fs: &SimFileSystem) -> Vec<(String, SstReader)> {
+    (0..PARALLEL_FILES)
+        .map(|i| {
+            let (a, b) = (format!("k{i}a"), format!("k{i}b"));
+            let entries = [
+                (a.as_str(), ValueKind::Put, "va"),
+                (b.as_str(), ValueKind::Put, "vb"),
+            ];
+            reader(fs, &external(fs, &format!("par{i}.sst"), &entries, &[]))
+        })
+        .collect()
+}
+
+fn ingested_keys(e: &LsmEngine) -> usize {
+    (0..PARALLEL_FILES)
+        .flat_map(|i| [format!("k{i}a"), format!("k{i}b")])
+        .filter(|k| get(e, k, None).is_some())
+        .count()
+}
+
+/// FR-BLK-002, NFR-PERF-009 (BM-BLK-02): the files of one prepared ingest are copied by
+/// several threads. The outcome is that of the sequential copy; a file that cannot be copied
+/// takes the copies of all the others with it.
+#[test]
+fn fr_blk_002_prepared_ingest_copies_its_files_on_several_threads() {
+    for parallel in [false, true] {
+        let fs = Arc::new(SimFileSystem::new());
+        let e = engine_copying(&fs, parallel);
+        let prepared = e.prepare_ingest(&disjoint_files(&fs)).unwrap();
+        assert_eq!(ingested_keys(&e), 0, "not visible before the install");
+        e.install_ingest(prepared).unwrap();
+        assert_eq!(ingested_keys(&e), 2 * PARALLEL_FILES, "parallel={parallel}");
+        assert_eq!(
+            e.current_version().files(NUM_LEVELS - 1).len(),
+            PARALLEL_FILES
+        );
+        drop(e);
+        let e = engine_copying(&fs, parallel);
+        assert_eq!(ingested_keys(&e), 2 * PARALLEL_FILES, "after a reopen");
+    }
+
+    // One file of the group holds two versions of a key: nothing is prepared, nothing left.
+    let fs = Arc::new(SimFileSystem::new());
+    let e = engine_copying(&fs, true);
+    let mut files = disjoint_files(&fs);
+    let dup = Path::new(EXT).join("dup.sst");
+    let mut w = SstWriter::new(
+        fs.open(&dup, OpenMode::CreateNew).unwrap(),
+        SstWriterOptions::default(),
+    );
+    for seqno in [2, 1] {
+        w.add(
+            InternalKey::new(b"z", seqno, ValueKind::Put).as_bytes(),
+            b"x",
+        )
+        .unwrap();
+    }
+    w.finish().unwrap();
+    files.push(reader(&fs, &dup));
+    let err = e.prepare_ingest(&files).unwrap_err();
+    assert!(matches!(err, StorageError::InvalidArgument(_)), "{err}");
+    assert_eq!(store_ssts(&fs), 0);
+    assert_eq!(ingested_keys(&e), 0);
+}
+
+/// A crash at any file-system operation of a parallel copy and its install leaves every file
+/// of the ingest or none (one MANIFEST edit), and no copy that the store does not reference.
+#[test]
+fn fr_blk_002_crash_during_a_parallel_ingest_copy_is_all_or_nothing() {
+    // The external files exist before the crash points: they are the caller's.
+    let prepared_store = || {
+        let fs = Arc::new(SimFileSystem::new());
+        let e = engine_copying(&fs, true);
+        let files = disjoint_files(&fs);
+        fs.sync_dir(Path::new(EXT)).unwrap();
+        (fs, e, files)
+    };
+    let run = |e: &LsmEngine, files: &[(String, SstReader)]| {
+        let prepared = e.prepare_ingest(files)?;
+        e.install_ingest(prepared).map(drop)
+    };
+    let (fs, e, files) = prepared_store();
+    let start = fs.op_count();
+    run(&e, &files).unwrap();
+    let total = fs.op_count() - start;
+    let mut outcomes = [0usize; 2];
+    // The last point is past the install: the ingest is durable and every file survives.
+    for point in 0..=total {
+        for mode in CrashMode::ALL {
+            let (fs, e, files) = prepared_store();
+            fs.halt_after_ops(point);
+            let result = run(&e, &files);
+            assert_eq!(fs.is_halted(), point < total, "point {point}: {result:?}");
+            drop((e, files));
+            fs.crash(point, mode);
+            let e = engine_copying(&fs, true);
+            let keys = ingested_keys(&e);
+            let ctx = format!("point {point}/{total} {mode:?}");
+            assert!(
+                keys == 0 || keys == 2 * PARALLEL_FILES,
+                "{ctx}: {keys} keys"
+            );
+            assert_eq!(store_ssts(&fs), keys / 2, "{ctx}: orphan copies");
+            outcomes[usize::from(keys > 0)] += 1;
+        }
+    }
+    assert!(outcomes[0] > 0 && outcomes[1] > 0, "{outcomes:?}");
 }

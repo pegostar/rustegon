@@ -37,6 +37,28 @@ public sealed record BulkWriteError(int Index, RustegonError Error, string Messa
 /// <param name="Errors">Failed operations, by index.</param>
 public sealed record BulkWriteResult(long InsertedCount, long MatchedCount, long ModifiedCount, long DeletedCount, IReadOnlyList<BulkWriteError> Errors);
 
+/// <summary>A hybrid logical clock timestamp of the server.</summary>
+/// <param name="WallNanos">Physical component, nanoseconds since the Unix epoch.</param>
+/// <param name="Logical">Logical component.</param>
+public readonly record struct HlcTimestamp(ulong WallNanos, uint Logical);
+
+/// <summary>Result of <c>ImportDocumentsAsync</c> (FR-BLK-002).</summary>
+/// <param name="Documents">Documents imported.</param>
+/// <param name="Bytes">Bytes of the stored documents (RDoc).</param>
+/// <param name="VisibleAt">Commit timestamp: every imported document is visible at it and above, none below.</param>
+public sealed record ImportResult(long Documents, long Bytes, HlcTimestamp VisibleAt);
+
+/// <summary>A counter read by <c>IDocumentCounters.GetAsync</c>.</summary>
+/// <param name="Name">Counter name.</param>
+/// <param name="Value">Value; null for a counter never incremented (or deleted).</param>
+public sealed record CounterValue(string Name, long? Value);
+
+/// <summary>Result of <c>RevertAsync</c>.</summary>
+/// <typeparam name="T">Document type.</typeparam>
+/// <param name="Document">The new version (with a new <c>_rev</c>).</param>
+/// <param name="Inserted">The document was deleted and has been inserted again.</param>
+public sealed record RevertResult<T>(T Document, bool Inserted);
+
 /// <summary>Build state of an index.</summary>
 public enum IndexState
 {

@@ -79,6 +79,7 @@ pub fn open_on(fs: Arc<dyn FileSystem>, lsm_dir: &str) -> Result<Store, Box<dyn 
         engine: Arc::clone(&engine),
         gc: None,
         range_id: RANGE,
+        sideload: None,
     })?;
     Ok(Store { engine, replica })
 }

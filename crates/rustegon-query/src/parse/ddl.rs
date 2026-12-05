@@ -269,7 +269,7 @@ impl Parser<'_> {
         Ok(Statement::CreateTimeseries(t))
     }
 
-    fn duration(&mut self) -> PResult<Duration> {
+    pub(super) fn duration(&mut self) -> PResult<Duration> {
         let amount = self.expr()?;
         let unit = self.ident()?;
         Ok(Duration { amount, unit })
@@ -291,6 +291,18 @@ impl Parser<'_> {
         self.expect_kw("COLLECTION")?;
         let name = self.qualified_name()?;
         let action = if self.eat_kw("SET") {
+            if self.eat_kw("REVISIONS") {
+                let (disabled, max, max_age, purge_on_delete) = self.revision_items()?;
+                return Ok(Statement::AlterCollection {
+                    name,
+                    action: AlterCollectionAction::SetRevisions {
+                        disabled,
+                        max,
+                        max_age,
+                        purge_on_delete,
+                    },
+                });
+            }
             AlterCollectionAction::SetOptions {
                 options: self.option_list()?,
             }

@@ -84,6 +84,14 @@ impl Attempt {
         r.set_timeout(self.timeout);
         r
     }
+
+    /// A request carrying the attempt's headers and no deadline: a change stream or a
+    /// subscription consumer runs until it is closed.
+    pub(crate) fn stream_request<M>(&self, message: M) -> tonic::Request<M> {
+        let mut r = tonic::Request::new(message);
+        *r.metadata_mut() = self.headers.clone();
+        r
+    }
 }
 
 /// A failed attempt: the status and whether a stream already delivered data (R3).
