@@ -35,20 +35,23 @@ mod applied;
 mod codec;
 mod command;
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use rustegon_common::{Error, ErrorCode};
-use rustegon_storage::{LsmEngine, SeqNo};
+use rustegon_storage::{LsmEngine, PreparedIngest, SeqNo, ingest::file_range, sst::SstReader};
 
 pub use self::{
     applied::{
         APPLIED_STATE_ENCODED_LEN, APPLIED_STATE_FORMAT_VERSION, APPLIED_STATE_TAG,
         LOCAL_RANGE_ID_MARKER, RangeAppliedState,
     },
-    command::{COMMAND_FORMAT_VERSION, ReplicaCommand},
+    command::{COMMAND_FORMAT_VERSION, COMMAND_FORMAT_VERSION_INGEST, IngestSst, ReplicaCommand},
 };
 use crate::{
     error::{MvccError, Result},
     gc::GcThreshold,
+    hlc::Timestamp,
     read::{MvccReader, ReadOptions},
     write::MvccWriter,
 };
@@ -69,6 +72,33 @@ pub enum ReplicaError {
         /// Range of the replica.
         range_id: u64,
     },
+    /// The replica does not lead its Raft group, or lost the leadership before the command
+    /// committed (replication.md §2). Returned by a read fence or a refusal nothing was
+    /// evaluated for, it is retryable on the leader. Returned by [`Replica::propose`] it means
+    /// a leader change dropped or replaced a command that **was** logged: its outcome is
+    /// unknown to the proposer (PD-611), a proposal refused before its log append is
+    /// [`ReplicaError::Unproposed`] instead.
+    #[error("range {range_id}: replica is not the leader (known leader: {leader:?})")]
+    NotLeader {
+        /// Range of the replica.
+        range_id: u64,
+        /// The leader's replica id, if this replica knows one.
+        leader: Option<u64>,
+    },
+    /// [`Replica::propose`] refused the command **before anything was appended to the log**
+    /// because the replica does not lead with its own term applied (yet), or no longer in the
+    /// term it evaluated under (PD-610): the command provably never happened, so it is the
+    /// retryable `RGN-3001` of [`ReplicaError::NotLeader`], never an unknown outcome. The
+    /// transaction layer turns it into `NotLeader` before it leaves the evaluator.
+    #[error(
+        "range {range_id}: replica is not the leader (known leader: {leader:?}); nothing was proposed"
+    )]
+    Unproposed {
+        /// Range of the replica.
+        range_id: u64,
+        /// The leader's replica id, if this replica knows one.
+        leader: Option<u64>,
+    },
 }
 
 impl ReplicaError {
@@ -79,8 +109,38 @@ impl ReplicaError {
             Self::Mvcc(e) => e.code(),
             Self::Log(e) => e.code(),
             Self::Poisoned { .. } => ErrorCode::Internal,
+            Self::NotLeader { .. } | Self::Unproposed { .. } => ErrorCode::NotLeaseholder,
         }
     }
+
+    /// Whether the replica refused a proposal before anything was logged
+    /// ([`ReplicaError::Unproposed`]), and the [`ReplicaError::NotLeader`] it stands for.
+    #[must_use]
+    pub fn unproposed(&self) -> Option<Self> {
+        match *self {
+            Self::Unproposed { range_id, leader } => Some(Self::NotLeader { range_id, leader }),
+            _ => None,
+        }
+    }
+
+    /// Whether this is `RGN-3003`: the request named keys the range does not hold (any more),
+    /// refused before anything was logged; retried after refreshing the routing (PD-545).
+    #[must_use]
+    pub fn is_range_mismatch(&self) -> bool {
+        self.code() == ErrorCode::RangeKeyMismatch
+    }
+}
+
+/// `RGN-3003` (retryable): range `range_id` does not hold meta1 ([`Replica::meta_scan`]).
+#[must_use]
+pub fn no_meta(range_id: u64) -> ReplicaError {
+    ReplicaError::Log(
+        Error::new(
+            ErrorCode::RangeKeyMismatch,
+            format!("range {range_id} does not hold the meta1 entries"),
+        )
+        .with_retryable(true),
+    )
 }
 
 impl From<ReplicaError> for Error {
@@ -88,11 +148,29 @@ impl From<ReplicaError> for Error {
         match err {
             ReplicaError::Mvcc(e) => e.into(),
             ReplicaError::Log(e) => e,
-            other @ ReplicaError::Poisoned { .. } => {
+            other @ (ReplicaError::Poisoned { .. }
+            | ReplicaError::NotLeader { .. }
+            | ReplicaError::Unproposed { .. }) => {
                 Error::new(other.code(), other.to_string()).with_source(other)
             }
         }
     }
+}
+
+/// What a replica that may propose for its range proposes under ([`Replica::proposer_view`]):
+/// per-range closed timestamps (replication.md §5, PD-578 (a), PD-580) keep an index of the
+/// range's intents that is exact only while nobody else proposed and the range kept its span.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProposerView {
+    /// The Raft term this replica leads in with its own term applied: within one term only
+    /// this replica proposes, so the commands it saw succeed are every command of the term.
+    pub term: u64,
+    /// The generation of the range's applied descriptor (a split or merge raises it).
+    pub generation: u64,
+    /// First key of the range.
+    pub start: Vec<u8>,
+    /// End of the range (exclusive); empty: the end of the keyspace.
+    pub end: Vec<u8>,
 }
 
 /// A range's replica as seen by the transaction layer (module docs).
@@ -116,11 +194,25 @@ pub trait Replica: Send + Sync {
     /// have been logged; if it was, it is applied at the latest by the replay of the next open
     /// (never partially).
     ///
+    /// `deadline` is the request's deadline as a monotonic instant of the clock the store was
+    /// opened with (`rustegon_sim_api::Clock::monotonic`; PD-301): a replica whose outcome
+    /// depends on other nodes gives up waiting there and answers outcome unknown (`RGN-3002`,
+    /// not retryable; a commit then answers `RGN-2006`). `None`: no deadline. A replica whose
+    /// wait cannot hang (the single voter's own `fsync`) may ignore it.
+    ///
     /// # Errors
     /// [`MvccError::InvalidArgument`] for a command that cannot be logged (nothing happened);
-    /// [`ReplicaError::Log`] for log failures; storage errors; [`ReplicaError::Poisoned`] once
-    /// an apply failed (every later proposal fails until reopened).
-    fn propose(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError>;
+    /// [`ReplicaError::Log`] for log failures (and the outcome unknown at `deadline`); storage
+    /// errors; [`ReplicaError::Poisoned`] once an apply failed (every later proposal fails until
+    /// reopened); [`ReplicaError::Unproposed`] **only** for a refusal before the command was
+    /// appended to the log (it never happened: retryable, PD-610), whereas
+    /// [`ReplicaError::NotLeader`] here means a leader change dropped a logged command (outcome
+    /// unknown, PD-611).
+    fn propose(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError>;
 
     /// As [`Replica::propose`], but `Ok` does **not** promise durability: the command is applied
     /// and may become durable only with the next [`Replica::propose`] (which then makes every
@@ -133,8 +225,12 @@ pub trait Replica: Send + Sync {
     ///
     /// # Errors
     /// As [`Replica::propose`].
-    fn propose_deferred(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
-        self.propose(cmd)
+    fn propose_deferred(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
+        self.propose(cmd, deadline)
     }
 
     /// As [`Replica::propose`], but `Ok` does **not** promise durability: the command is applied
@@ -149,8 +245,12 @@ pub trait Replica: Send + Sync {
     ///
     /// # Errors
     /// As [`Replica::propose`].
-    fn propose_unsynced(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
-        self.propose(cmd)
+    fn propose_unsynced(
+        &self,
+        cmd: ReplicaCommand,
+        deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
+        self.propose(cmd, deadline)
     }
 
     /// Blocks until the command applied at log index `index`, and every command before it, is
@@ -185,6 +285,116 @@ pub trait Replica: Send + Sync {
     /// Index of the last applied log entry.
     fn applied_index(&self) -> u64 {
         self.applied_state().applied_index
+    }
+
+    /// Called by the range's only proposer when it starts evaluating a batch, under its write
+    /// latch and before its first read. A replicated replica remembers whether, and in which
+    /// leadership, the state it evaluates against is complete, and refuses the next proposal
+    /// (`NotLeader`) if that no longer holds (replication.md §2 "Raft replica", PD-271).
+    /// Returns the low-water mark the proposer must give its timestamp cache before it
+    /// evaluates: the start of the lease it evaluates under (replication.md §4 "Timestamp
+    /// cache"), below which another replica may have served reads this one knows nothing of.
+    /// The default (one voter, no leader change) does nothing and returns [`Timestamp::MIN`].
+    fn fence(&self) -> Timestamp {
+        Timestamp::MIN
+    }
+
+    /// Called before every read at `read_ts` that must be linearizable, under the range's read
+    /// latch: whether this replica may serve it now (replication.md §4 "Serving"). `Ok` is the
+    /// low-water mark for the timestamp cache, as for [`Replica::fence`]. The default (one
+    /// voter: its applied state is the range) always serves.
+    ///
+    /// # Errors
+    /// [`ReplicaError::NotLeader`] (`RGN-3001`, retryable on the leaseholder) on a replica
+    /// that holds no valid lease.
+    fn read_fence(&self, read_ts: Timestamp) -> std::result::Result<Timestamp, ReplicaError> {
+        let _ = read_ts;
+        Ok(Timestamp::MIN)
+    }
+
+    /// Whether the range still holds the logical keys `[start, end)` (`end = None`: the key
+    /// `start` alone) now, after a split or merge may have moved them (replication.md §2
+    /// "Splits and merges", PD-545). Called by the transaction layer **after** it registered a
+    /// read in the range's timestamp cache, and before it uses the result: a read that passes
+    /// was registered before the range changed, so the cache that takes the keys over
+    /// accounts for it. The default (a range that never splits) holds every key.
+    ///
+    /// # Errors
+    /// `RGN-3003` (`RangeKeyMismatch`, retryable after refreshing the routing; detail
+    /// `generation` = the range's descriptor generation) when a key is outside the range or
+    /// the range is frozen for a merge.
+    fn check_keys(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> std::result::Result<(), ReplicaError> {
+        let _ = (start, end);
+        Ok(())
+    }
+
+    /// Range addressing (distributed-architecture.md §3; PD-540 (d), PD-620): the meta1
+    /// entries (encoded range descriptors) whose end is past `key`, at most `limit`, read from
+    /// this replica's applied state. Only the replica of the range holding meta1 answers. The
+    /// default (a store without range addressing) refuses.
+    ///
+    /// # Errors
+    /// `RGN-3003` (retryable) on a replica of any other range; storage errors.
+    fn meta_scan(
+        &self,
+        key: &[u8],
+        limit: usize,
+    ) -> std::result::Result<Vec<Vec<u8>>, ReplicaError> {
+        let _ = (key, limit);
+        Err(no_meta(self.range_id()))
+    }
+
+    /// Writes the meta1 update record `update` through this range's log (the range holding
+    /// meta1; its leaseholder only) and waits, at most until `deadline` (as for
+    /// [`Replica::propose`]), until it applied here. The default refuses.
+    ///
+    /// # Errors
+    /// As [`Replica::meta_scan`]; [`ReplicaError::Unproposed`] on a replica without the
+    /// lease (nothing logged); the errors of [`Replica::propose`].
+    fn meta_put(
+        &self,
+        update: &[u8],
+        deadline: Option<Duration>,
+    ) -> std::result::Result<(), ReplicaError> {
+        let _ = (update, deadline);
+        Err(no_meta(self.range_id()))
+    }
+
+    /// Publishes `closed` as the range's closed timestamp for the other replicas
+    /// (replication.md §5) and waits, at most until `deadline`, until this replica applied it.
+    /// `closed` must be a timestamp at or below which the range's only proposer can commit
+    /// nothing any more, taken after its last [`Replica::fence`]
+    /// (`TxnCoordinator::resolved_timestamp`). Returns the closed timestamp this replica has
+    /// applied then: `closed`, or a later one published before. The default (one voter, nobody
+    /// to tell) publishes nothing and returns `None`.
+    ///
+    /// # Errors
+    /// [`ReplicaError::NotLeader`] on a replica that does not hold a lease it may publish
+    /// under; the errors of [`Replica::propose`].
+    ///
+    /// `generation` is the descriptor generation of the [`Replica::proposer_view`] `closed` was
+    /// computed under: nothing is published once the range split or merged since, or while a
+    /// split or merge is in flight (a bound computed over the old span would be applied to the
+    /// new one, PD-580).
+    fn publish_closed(
+        &self,
+        closed: Timestamp,
+        generation: u64,
+        deadline: Option<Duration>,
+    ) -> std::result::Result<Option<Timestamp>, ReplicaError> {
+        let _ = (closed, generation, deadline);
+        Ok(None)
+    }
+
+    /// The term, descriptor generation and span this replica proposes under now, `None` when
+    /// it may not propose (it does not lead with its own term applied). The default is a
+    /// single proposer over the whole keyspace that never splits (`LocalReplica`).
+    fn proposer_view(&self) -> Option<ProposerView> {
+        Some(ProposerView::default())
     }
 
     /// A writer that evaluates a batch against the current engine state (to be proposed).
@@ -227,6 +437,18 @@ pub fn read_applied_state(engine: &LsmEngine, range_id: u64) -> Result<RangeAppl
     }
 }
 
+/// The sideloaded files of a store (bulk-import.md §4.1): where the SSTs named by the
+/// `IngestSst` ops of command format v2 live, and how they are opened (with their DEK when the
+/// store is encrypted at rest).
+pub trait Sideload: Send + Sync {
+    /// Opens the file of `op` for ingestion, after checking its length and BLAKE3 against the
+    /// op (a mismatch is an error, which poisons the applying replica like any failed apply).
+    ///
+    /// # Errors
+    /// [`MvccError::Corruption`] for a missing or mismatching file; storage and I/O errors.
+    fn open(&self, op: &IngestSst) -> Result<SstReader>;
+}
+
 /// The apply path shared by every [`Replica`] implementation: applies committed entry
 /// `(index, term)` holding `cmd` on top of `state`. The command's operations and the advanced
 /// [`RangeAppliedState`] are written in **one** engine batch, so a crash keeps both or neither
@@ -243,10 +465,157 @@ pub fn apply_command(
     term: u64,
     cmd: ReplicaCommand,
 ) -> Result<(RangeAppliedState, SeqNo)> {
+    apply_command_with(engine, None, state, index, term, cmd)
+}
+
+/// [`apply_command`] for a replica that has sideloaded files: the batch ops of `cmd`, then its
+/// ingests (command format v2), then the advanced applied state.
+///
+/// The ingests are not atomic with the applied state (an ingest is its own MANIFEST edit): a
+/// crash in between leaves the files ingested and the entry unapplied, and the replay applies
+/// it again. That is harmless because an ingest is idempotent at the MVCC level (the same
+/// version keys with the same values at a newer seqno), and the bulk import only ingests into
+/// a span no reader or writer can reach until its publish transaction commits (bulk-import.md
+/// §2). Without `sideload`, a command with ingests is refused before anything is written: a
+/// replica that cannot apply op 6 (the Raft replica today) is poisoned by it deterministically.
+///
+/// # Errors
+/// As [`apply_command`]; [`MvccError::InvalidArgument`] for ingests without `sideload` or a file
+/// with a key outside its op's span (nothing written); the sideload's errors.
+pub fn apply_command_with(
+    engine: &LsmEngine,
+    sideload: Option<&dyn Sideload>,
+    state: &RangeAppliedState,
+    index: u64,
+    term: u64,
+    cmd: ReplicaCommand,
+) -> Result<(RangeAppliedState, SeqNo)> {
     let next = state.advance(index, term, cmd.ts)?;
-    let mut batch = cmd.batch;
+    let readers = open_ingests(sideload, &cmd)?;
+    if !cmd.batch.is_empty() && !readers.is_empty() {
+        // Batch ops first (module docs of the command): never both in one command today.
+        engine.write(&cmd.batch)?;
+    }
+    let mut batch = if readers.is_empty() {
+        cmd.batch
+    } else {
+        engine.ingest_readers(&readers)?;
+        rustegon_storage::WriteBatch::new()
+    };
     // Last in the batch: no command operation can overwrite it (the key is range-local).
     batch.put(&RangeAppliedState::engine_key(next.range_id), next.encode());
     let seqno = engine.write(&batch)?;
     Ok((next, seqno))
+}
+
+/// The sideloaded files of `cmd`'s ingests, checked (length, BLAKE3, span) and open.
+fn open_ingests(
+    sideload: Option<&dyn Sideload>,
+    cmd: &ReplicaCommand,
+) -> Result<Vec<(String, SstReader)>> {
+    let mut readers = Vec::with_capacity(cmd.ingests.len());
+    if cmd.ingests.is_empty() {
+        return Ok(readers);
+    }
+    let Some(sideload) = sideload else {
+        return Err(MvccError::InvalidArgument(
+            "this replica cannot apply sideloaded ingests (command format v2)".into(),
+        ));
+    };
+    for op in &cmd.ingests {
+        let reader = sideload.open(op)?;
+        // A file with keys outside its declared span could overwrite live data.
+        if let Some((lo, hi)) = file_range(&reader)?
+            && (lo < op.span_start || hi >= op.span_end)
+        {
+            return Err(MvccError::InvalidArgument(
+                "sideloaded file has keys outside its span".into(),
+            ));
+        }
+        readers.push((format!("sideload {}", hex(&op.file_id)), reader));
+    }
+    Ok(readers)
+}
+
+/// The work of `cmd`'s ingests that has no visible effect, done **before** a proposer takes
+/// its ordering lock (bulk import FR-BLK-002): the sideloaded files are checked (length,
+/// BLAKE3, span) and copied into the store at a reserved seqno
+/// ([`LsmEngine::prepare_ingest`]), while other proposals and writes go on.
+/// [`apply_prepared_command`] then installs them in index order. `None` for a command without
+/// ingests.
+///
+/// Only for ingests of the bulk import: their spans are unreachable until a later publish
+/// commits (bulk-import.md §2), which is the precondition of `prepare_ingest`.
+///
+/// # Errors
+/// As [`apply_command_with`] for the ingests (nothing applied; the files copied so far are
+/// removed).
+pub fn prepare_ingests(
+    engine: &LsmEngine,
+    sideload: Option<&dyn Sideload>,
+    cmd: &ReplicaCommand,
+) -> Result<Option<PreparedIngest>> {
+    let readers = open_ingests(sideload, cmd)?;
+    if readers.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(engine.prepare_ingest(&readers)?))
+}
+
+/// [`apply_command_with`] for a command whose ingests were prepared by [`prepare_ingests`]:
+/// the batch ops, the install of the prepared files (one MANIFEST edit), then the advanced
+/// applied state, in that order, as [`apply_command_with`] does; a replay applies the same
+/// command again through [`apply_command_with`].
+///
+/// # Errors
+/// As [`apply_command_with`]; [`MvccError::InvalidArgument`] when `prepared` does not match
+/// `cmd` (ingests without preparation, or the reverse). On error the prepared files are
+/// removed unless a MANIFEST write may have named them.
+pub fn apply_prepared_command(
+    engine: &LsmEngine,
+    state: &RangeAppliedState,
+    index: u64,
+    term: u64,
+    cmd: ReplicaCommand,
+    prepared: Option<PreparedIngest>,
+) -> Result<(RangeAppliedState, SeqNo)> {
+    let next = match state.advance(index, term, cmd.ts) {
+        Ok(next) if prepared.is_some() != cmd.ingests.is_empty() => next,
+        other => {
+            if let Some(p) = prepared {
+                engine.abort_ingest(p);
+            }
+            other?;
+            return Err(MvccError::InvalidArgument(
+                "the prepared ingest does not match the command".into(),
+            ));
+        }
+    };
+    let mut batch = cmd.batch;
+    if let Some(p) = prepared {
+        if !batch.is_empty() {
+            // Batch ops first (module docs of the command): never both in one command today.
+            if let Err(e) = engine.write(&batch) {
+                engine.abort_ingest(p);
+                return Err(e.into());
+            }
+        }
+        engine.install_ingest(p)?;
+        batch = rustegon_storage::WriteBatch::new();
+    }
+    // Last in the batch: no command operation can overwrite it (the key is range-local).
+    batch.put(&RangeAppliedState::engine_key(next.range_id), next.encode());
+    let seqno = engine.write(&batch)?;
+    Ok((next, seqno))
+}
+
+/// Lowercase hex of `bytes` (sideloaded file names, `<hex(file_id)>.sst`).
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }

@@ -346,7 +346,7 @@ impl PitrArchiver {
         if result.is_err() {
             self.metrics.failed_passes.fetch_add(1, Ordering::Relaxed);
         }
-        let sealed = self.db.replica().sealed_log_segments();
+        let sealed = self.db.replica()?.sealed_log_segments();
         let floor = self.floor.load(Ordering::Acquire);
         let mut unarchived: u64 = sealed.iter().filter(|s| s.id > floor).map(|s| s.size).sum();
         if unarchived > self.config.max_unarchived_bytes
@@ -377,12 +377,12 @@ impl PitrArchiver {
                     None
                 }
             };
-            outcome.rolled = self.db.replica().force_roll_log().map_err(Error::from)?;
+            outcome.rolled = self.db.replica()?.force_roll_log().map_err(Error::from)?;
             // Every entry up to the fence is now in a sealed segment: the newest one on disk,
             // or (idle store, the sealed ones already archived and purged) the newest archived.
             let newest = self
                 .db
-                .replica()
+                .replica()?
                 .sealed_log_segments()
                 .iter()
                 .map(|s| s.id)
@@ -398,7 +398,7 @@ impl PitrArchiver {
         let floor = self.floor.load(Ordering::Acquire);
         let mut todo: Vec<SealedSegment> = self
             .db
-            .replica()
+            .replica()?
             .sealed_log_segments()
             .into_iter()
             .filter(|s| s.id > floor)
@@ -471,7 +471,7 @@ impl PitrArchiver {
         let key = if segment.encrypted {
             let wrapped = self
                 .db
-                .replica()
+                .replica()?
                 .log_segment_key(segment.id)
                 .ok_or_else(|| {
                     Error::new(
@@ -593,7 +593,7 @@ impl PitrArchiver {
         self.state.archived_through = archived_through;
         write_state(self.fs.as_ref(), &self.state_path, &self.state)?;
         self.floor.store(archived_through, Ordering::Release);
-        self.db.replica().purge_flushed().map_err(Error::from)?;
+        self.db.replica()?.purge_flushed().map_err(Error::from)?;
         Ok(())
     }
 

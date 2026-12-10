@@ -22,7 +22,7 @@ use rustegon_doc::Value;
 
 use super::{QueryEngine, is_unsupported, multiset, row_key, write_target};
 use crate::{
-    ast::{BinaryOp, Expr, IsTest, OrderItem, Query, Segment, Select, Statement},
+    ast::{BinaryOp, Expr, IsTest, OrderItem, Query, Segment, Select, Stage, Statement},
     reference::{Output, Params},
 };
 
@@ -52,6 +52,16 @@ pub enum Comparison {
 #[must_use]
 pub fn comparison(stmt: &Statement) -> Comparison {
     match stmt {
+        // Grouped queries and pipelines: the generator emits `LIMIT` / `SKIP` and
+        // order-dependent aggregates only on ordered rows (`agggen`), so the result is one
+        // sequence when its order is defined and one multiset otherwise.
+        Statement::Query(q) if !q.group_by.is_empty() || !q.pipeline.is_empty() => {
+            if ordered(q) {
+                Comparison::Sequence
+            } else {
+                Comparison::Multiset
+            }
+        }
         Statement::Query(q) => {
             let total = q.order_by.last().is_some_and(|o| is_id_path(&o.expr, q));
             let bounded = q.limit.is_some() || q.offset.is_some();
@@ -64,6 +74,29 @@ pub fn comparison(stmt: &Statement) -> Comparison {
         // Writes visit documents in `_id` order, so `RETURNING` rows are ordered.
         _ => Comparison::Sequence,
     }
+}
+
+/// Whether the output rows of `q` are in an order query-language.md §7.1 defines: the base
+/// query is grouped (groups come out in key order) or totally ordered (`ORDER BY …, _id`), or
+/// a stage that fixes the order follows (`GROUP BY`, `COUNT`, `SORT BY COUNT`, the bucket
+/// stages, `FACET` with its single row); streaming
+/// stages, `LIMIT` / `SKIP` and the stable `SORT` keep a defined order, `SAMPLE` loses it, and
+/// a `UNION WITH` is ordered when both of its sides are.
+#[must_use]
+pub fn ordered(q: &Query) -> bool {
+    let base = !q.group_by.is_empty() || q.order_by.last().is_some_and(|o| is_id_path(&o.expr, q));
+    q.pipeline.iter().fold(base, |ordered, s| match s {
+        Stage::Group(_)
+        | Stage::Count { .. }
+        | Stage::SortByCount { .. }
+        | Stage::Bucket { .. }
+        | Stage::BucketAuto { .. }
+        | Stage::Facet { .. } => true,
+        // A sample comes out in an undefined order.
+        Stage::Sample { .. } => false,
+        Stage::UnionWith { query } => ordered && self::ordered(query),
+        _ => ordered,
+    })
 }
 
 fn is_id_path(e: &Expr, q: &Query) -> bool {

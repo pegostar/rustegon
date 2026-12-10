@@ -10,12 +10,21 @@
 //!   so it is atomic with the holder's own commit (`Pending → Committing`): a holder is either
 //!   pushed before it starts committing, or the pusher waits for the outcome.
 //! - **Unregistered holder** (its coordinator is gone, e.g. it ran before a crash): the
-//!   persisted `TxnRecord` decides. A missing record means aborted: a transaction writes its
+//!   persisted `TxnRecord` decides. It is read from the range holding the holder's anchor key,
+//!   which may differ from the intent's range (transaction-management.md §13 "M6:
+//!   range-scoped evaluation"). A missing record means aborted: a transaction writes its
 //!   record with its first intent and a one-phase commit resolves every intent in the command
 //!   that deletes the record, so an intent without a record can only belong to a transaction
 //!   that never committed. A `PENDING` record whose heartbeat is older than
 //!   `txn.liveness_timeout` is aborted by persisting `ABORTED` together with the resolution, in
-//!   one command evaluated under the range latch after re-checking the record.
+//!   one command evaluated under the range latch after re-checking the record. When the record
+//!   is in another range than the intent, `ABORTED` is persisted first (its range's command,
+//!   under its latch, after the re-check) and the intent is resolved after it in its own
+//!   range: an `ABORTED` record is final, so a crash in between leaves an intent anyone can
+//!   resolve the same way. A parallel commit keeps its record until every other intent is
+//!   resolved (`txn/parallel.rs`): a `COMMITTED` record resolves the intent at its timestamp,
+//!   epoch and savepoint rollbacks; an expired `STAGING` record is decided by status recovery
+//!   first (`recovery.rs`), a live one is waited for.
 //!
 //! # Push rules (§5.1)
 //! - An expired holder (no heartbeat for `txn.liveness_timeout`) is aborted by anyone.
@@ -25,18 +34,27 @@
 //!   makes long-retrying transactions win eventually.
 //! - Scans wait instead of pushing timestamps (M2 simplification: reading past several intents
 //!   of different holders would need MVCC reader support).
-
-use std::sync::Arc;
+//!
+//! A holder coordinated by another node is never in this node's registry: it is handled through
+//! its record, read and rewritten by range requests on the leaseholder of its anchor's range
+//! (`crate::eval`, PD-550, PD-553). Such a holder is waited for until it finishes or its
+//! persisted heartbeat expires; pushing it by priority and detecting deadlocks across nodes
+//! are later work (distributed deadlock detection, PD-555).
 
 use rustegon_mvcc::{
-    Intent, IntentResolution, MvccError, MvccWriter, Timestamp, TxnId, TxnRecord,
-    TxnStatus as RecordStatus,
+    Intent, IntentResolution, Timestamp, TxnId, TxnRecord, TxnStatus as RecordStatus,
 };
+
+use std::sync::Arc;
 
 use crate::{
     coordinator::Core,
     error::{AbortReason, Result, TxnError},
+    eval::{RangeRequest, RangeResponse},
+    fault,
+    range::Range,
     registry::{Status, TxnShared},
+    txn::unexpected,
 };
 
 /// The kind of access that met the intent.
@@ -77,9 +95,8 @@ impl Core {
     /// Decides about `intent` for a waiter of numeric priority `priority` (module docs).
     ///
     /// # Errors
-    /// [`TxnError::Conflict`] for a holder whose commit outcome is unknown;
-    /// [`TxnError::Internal`] for records of the distributed commit protocol (M6); storage
-    /// errors reading the record.
+    /// [`TxnError::Conflict`] for a holder whose commit outcome is unknown; storage and
+    /// replica errors reading the record or recovering it.
     pub(crate) fn decide(
         &self,
         intent: &Intent,
@@ -160,92 +177,112 @@ impl Core {
 
     fn decide_from_record(&self, intent: &Intent) -> Result<Decision> {
         let txn_id = intent.meta.txn_id;
-        let record = self
-            .replica
-            .reader()
-            .get_txn_record(&intent.meta.anchor_key, &txn_id)?;
+        let record = self.get_record(&intent.meta.anchor_key, &txn_id)?;
         let abort = IntentResolution::Abort { txn_id };
-        match record.map(|r| (r.status, self.record_expired(&r))) {
-            None | Some((RecordStatus::Aborted, _)) => Ok(Decision::Finished(abort)),
-            Some((RecordStatus::Pending, true)) => Ok(Decision::Pushed {
+        let record = match record {
+            // An expired STAGING record: its coordinator is gone, recover it (`recovery.rs`).
+            Some(r) if r.status == RecordStatus::Staging && self.record_expired(&r) => {
+                self.recover_staging(&intent.meta.anchor_key, &txn_id)?
+            }
+            other => other,
+        };
+        match record.map(|r| (r.status, self.record_expired(&r), r)) {
+            None | Some((RecordStatus::Aborted, _, _)) => Ok(Decision::Finished(abort)),
+            Some((RecordStatus::Pending, true, _)) => Ok(Decision::Pushed {
                 resolution: abort,
                 persist_abort: true,
             }),
-            Some((RecordStatus::Pending, false)) => Ok(Decision::Wait(None)),
-            Some((status @ (RecordStatus::Committed | RecordStatus::Staging), _)) => {
-                // One-phase commits never persist these; they belong to the parallel commit
-                // protocol and its status recovery (M6).
-                Err(TxnError::Internal(format!(
-                    "transaction record in status {status:?} needs status recovery (M6)"
-                )))
-            }
+            // A live coordinator may still prove (or lose) its writes: wait for it, or for
+            // its record to expire.
+            Some((RecordStatus::Pending | RecordStatus::Staging, _, _)) => Ok(Decision::Wait(None)),
+            Some((RecordStatus::Committed, _, r)) => Ok(Decision::Finished(committed(txn_id, &r))),
+        }
+    }
+
+    /// The record of `txn_id` at `anchor`, read in the anchor's range.
+    pub(crate) fn get_record(&self, anchor: &[u8], txn_id: &TxnId) -> Result<Option<TxnRecord>> {
+        let req = RangeRequest::GetRecord {
+            anchor: anchor.to_vec(),
+            txn_id: *txn_id,
+        };
+        match self.eval(&self.range_for(anchor)?, &req)? {
+            RangeResponse::Record(record) => Ok(record),
+            other => Err(unexpected(&other)),
         }
     }
 
     /// Whether a persisted record's heartbeat is older than `txn.liveness_timeout` (HLC wall
     /// time: records carry no monotonic time).
     fn record_expired(&self, record: &TxnRecord) -> bool {
-        let liveness = u64::try_from(self.config.liveness_timeout.as_nanos()).unwrap_or(u64::MAX);
-        let now = self.hlc.now();
-        now.wall.saturating_sub(record.heartbeat_ts.wall) > liveness
+        crate::eval::record_expired(self.hlc.now(), record, &self.config)
     }
 
-    /// Must hold the write latch. Re-reads the record of `txn_id` at `anchor` and, if it is
-    /// still `PENDING` and expired, stages it as `ABORTED` in `writer` (the caller proposes it
-    /// together with intent resolutions). Returns the record's status as of the staged batch
-    /// (`None`: no record).
-    fn stage_abort_if_expired(
+    /// [`RangeRequest::AbortExpired`] in the range holding `anchor`: the record's status after
+    /// it (`ABORTED` if it was `PENDING` and expired), with the intents at `resolve` resolved
+    /// as aborted once it is aborted or missing.
+    pub(crate) fn abort_expired(
         &self,
-        writer: &mut MvccWriter<'_>,
+        range: &Range,
         anchor: &[u8],
         txn_id: &TxnId,
+        resolve: Vec<Vec<u8>>,
     ) -> Result<Option<RecordStatus>> {
-        Ok(
-            match self.replica.reader().get_txn_record(anchor, txn_id)? {
-                Some(mut record)
-                    if record.status == RecordStatus::Pending && self.record_expired(&record) =>
-                {
-                    record.status = RecordStatus::Aborted;
-                    writer.put_txn_record(anchor, txn_id, &record);
-                    Some(RecordStatus::Aborted)
-                }
-                other => other.map(|r| r.status),
-            },
-        )
+        let req = RangeRequest::AbortExpired {
+            anchor: anchor.to_vec(),
+            txn_id: *txn_id,
+            resolve,
+        };
+        match self.eval(range, &req)? {
+            RangeResponse::Status(status) => Ok(status),
+            other => Err(unexpected(&other)),
+        }
     }
 
-    /// Resolves `intent` with `resolution` in one command under the write latch. With
-    /// `persist_abort`, the holder's record is re-read first and, if it is still `PENDING` and
-    /// expired, rewritten as `ABORTED` in the same command; if the holder heartbeated or
-    /// finished meanwhile, nothing is done (the caller decides again).
+    /// Resolves `intent` with `resolution` in one command under the write latch of the range
+    /// holding it. With `persist_abort`, the holder's record is re-read first and, if it is
+    /// still `PENDING` and expired, rewritten as `ABORTED` — in the same command when the
+    /// record is in the same range, before it otherwise (module docs); if the holder
+    /// heartbeated or finished meanwhile, nothing is done (the caller decides again).
     ///
     /// # Errors
-    /// MVCC and replica errors (nothing is resolved then).
+    /// MVCC and replica errors (nothing is resolved then; a persisted `ABORTED` stays).
     pub(crate) fn resolve(
         &self,
         intent: &Intent,
         resolution: &IntentResolution,
         persist_abort: bool,
     ) -> Result<()> {
-        let _latch = self.write_latch();
-        let mut writer = self.replica.writer();
+        let anchor = &intent.meta.anchor_key;
+        let txn_id = &intent.meta.txn_id;
+        let range = self.range_for(&intent.key)?;
         if persist_abort {
-            let anchor = &intent.meta.anchor_key;
-            match self.stage_abort_if_expired(&mut writer, anchor, &intent.meta.txn_id)? {
+            let record_range = self.range_for(anchor)?;
+            if record_range.range_id() == range.range_id() {
+                fault::hit("txn.resolve.before_intent", self.config.fault_node)?;
+                let status =
+                    self.abort_expired(&range, anchor, txn_id, vec![intent.key.clone()])?;
+                if matches!(status, None | Some(RecordStatus::Aborted)) {
+                    fault::hit("txn.resolve.after_intent", self.config.fault_node)?;
+                }
+                return Ok(());
+            }
+            match self.abort_expired(&record_range, anchor, txn_id, Vec::new())? {
                 None | Some(RecordStatus::Aborted) => {}
                 Some(_) => return Ok(()),
             }
+            fault::hit("txn.resolve.after_abort_record", self.config.fault_node)?;
         }
-        match writer.resolve_intent(&intent.key, resolution) {
-            Ok(_) => {}
-            Err(MvccError::InvalidArgument(msg)) => {
-                return Err(TxnError::Internal(format!(
-                    "intent resolution refused: {msg}"
-                )));
-            }
-            Err(e) => return Err(e.into()),
+        fault::hit("txn.resolve.before_intent", self.config.fault_node)?;
+        let req = RangeRequest::Resolve {
+            keys: vec![intent.key.clone()],
+            resolution: resolution.clone(),
+            delete_record: None,
+        };
+        match self.eval(&range, &req)? {
+            RangeResponse::Done => {}
+            other => return Err(unexpected(&other)),
         }
-        self.propose(writer)?;
+        fault::hit("txn.resolve.after_intent", self.config.fault_node)?;
         Ok(())
     }
 
@@ -264,15 +301,19 @@ impl Core {
     ///   concurrent commit or rollback: both delete the record under the same latch. Its other
     ///   intents are resolved lazily by whoever meets them (the record says `ABORTED`); a 1PC
     ///   record does not list them (`lock_spans` is empty).
-    /// - `PENDING` not yet expired, or `STAGING`: [`OrphanStatus::InDoubt`].
+    /// - `STAGING` and expired: decided by status recovery (`recovery.rs`), then what it decided
+    ///   (TC-TXN-010: the true outcome of an ambiguous parallel commit).
+    /// - `PENDING` or `STAGING` not yet expired: [`OrphanStatus::InDoubt`].
     /// - `ABORTED` / `COMMITTED`: what it says.
     ///
     /// A transaction still registered in this process is not an orphan: `None` (its handle's
     /// owner answers for it). An id is never registered again once unregistered, so the check
     /// needs no latch.
     ///
-    /// Cost: one scan of the transaction-record keyspace
-    /// ([`rustegon_mvcc::MvccReader::find_txn_record`]).
+    /// Cost: one scan of the transaction-record keyspace per range until the record is found
+    /// ([`rustegon_mvcc::MvccReader::find_txn_record`]); the record is then read again and
+    /// handled in its anchor's range (a range sharing its node's engine with others may have
+    /// found a follower's copy of another range's record).
     ///
     /// # Errors
     /// Storage, corruption and replica errors.
@@ -280,31 +321,38 @@ impl Core {
         if self.registry.get(txn_id).is_some() {
             return Ok(None);
         }
-        let Some((anchor, record)) = self.replica.reader().find_txn_record(txn_id)? else {
+        // shortcut: ranges sharing one engine (a store) scan the same keyspace again when the
+        // record is absent; a per-range record index replaces it if that shows in profiles.
+        let mut found = None;
+        for range in self.router.ranges() {
+            match self.eval(&range, &RangeRequest::FindRecord { txn_id: *txn_id })? {
+                RangeResponse::Found(Some((anchor, _))) => {
+                    found = Some(anchor);
+                    break;
+                }
+                RangeResponse::Found(None) => {}
+                other => return Err(unexpected(&other)),
+            }
+        }
+        let Some(anchor) = found else {
+            return Ok(None);
+        };
+        let Some(record) = self.get_record(&anchor, txn_id)? else {
             return Ok(None);
         };
         let status = match record.status {
+            // TxnStatus of an ambiguous parallel commit (TC-TXN-010): decided by recovery.
+            RecordStatus::Staging if self.record_expired(&record) => {
+                self.recover_staging(&anchor, txn_id)?.map(|r| r.status)
+            }
             RecordStatus::Pending if self.record_expired(&record) => {
-                let _latch = self.write_latch();
-                let mut writer = self.replica.writer();
-                let status = self.stage_abort_if_expired(&mut writer, &anchor, txn_id)?;
-                if status == Some(RecordStatus::Aborted) && !writer.is_empty() {
-                    // The anchor holds the transaction's first intent unless someone already
-                    // resolved it.
-                    if let Some(intent) = self.replica.reader().get_intent(&anchor)?
-                        && intent.meta.txn_id == *txn_id
-                    {
-                        let abort = IntentResolution::Abort { txn_id: *txn_id };
-                        writer
-                            .resolve_intent(&anchor, &abort)
-                            .map_err(|e| match e {
-                                MvccError::InvalidArgument(msg) => {
-                                    TxnError::Internal(format!("intent resolution refused: {msg}"))
-                                }
-                                e => e.into(),
-                            })?;
-                    }
-                    self.propose(writer)?;
+                fault::hit("txn.orphan.before_abort", self.config.fault_node)?;
+                let range = self.range_for(&anchor)?;
+                // The anchor holds the transaction's first intent unless someone already
+                // resolved it.
+                let status = self.abort_expired(&range, &anchor, txn_id, vec![anchor.clone()])?;
+                if status == Some(RecordStatus::Aborted) {
+                    fault::hit("txn.orphan.after_abort", self.config.fault_node)?;
                 }
                 status
             }
@@ -318,6 +366,17 @@ impl Core {
     }
 }
 
+/// The resolution of `txn_id`'s intents by its `COMMITTED` record (parallel commit: the
+/// record carries the commit timestamp, epoch and final savepoint rollbacks, PD-500).
+pub(crate) fn committed(txn_id: TxnId, record: &TxnRecord) -> IntentResolution {
+    IntentResolution::Commit {
+        txn_id,
+        epoch: record.epoch,
+        commit_ts: record.write_ts,
+        ignored_seq_ranges: record.ignored_seq_ranges.clone(),
+    }
+}
+
 /// The persisted outcome of a transaction whose coordinator is gone
 /// ([`crate::TxnCoordinator::orphan_status`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,7 +385,7 @@ pub enum OrphanStatus {
     Aborted,
     /// Its record says it committed (parallel commit records only; 1PC deletes the record).
     Committed,
-    /// Not decided yet: a `PENDING` record still within `txn.liveness_timeout` (it is aborted
-    /// once it expires), or a `STAGING` one.
+    /// Not decided yet: a `PENDING` or `STAGING` record still within `txn.liveness_timeout`
+    /// (aborted, or recovered, once it expires).
     InDoubt,
 }

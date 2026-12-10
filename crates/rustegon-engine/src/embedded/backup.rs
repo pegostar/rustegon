@@ -45,7 +45,7 @@ use std::{
 use rustegon_cluster::LocalReplica;
 use rustegon_common::{Error, ErrorCode};
 use rustegon_mvcc::{
-    GcPin, MvccKey, Replica, ReplicaCommand, Timestamp, gc_batch_limited, key::LOCAL_PREFIX,
+    GcPin, MvccKey, ReplicaCommand, Timestamp, gc_batch_limited, key::LOCAL_PREFIX,
 };
 use rustegon_raft::{LogStore, LogStoreOptions};
 use rustegon_sim_api::{Clock, FileSystem, OpenMode, Rng};
@@ -244,7 +244,7 @@ impl EmbeddedDb {
         if !self.is_healthy() {
             return Err(unhealthy());
         }
-        let cp = self.replica.checkpoint(target)?;
+        let cp = self.replica()?.checkpoint(target)?;
         Ok(ConsistentCheckpoint {
             ts: snapshot.ts(),
             applied_index: cp.applied.applied_index,
@@ -308,7 +308,7 @@ impl EmbeddedDb {
             }
             if !batch.is_empty() {
                 let cmd = ReplicaCommand::new(self.coord.hlc().now(), batch);
-                self.replica.propose(cmd)?;
+                self.replica.propose(cmd, None)?;
             }
             match resume {
                 Some(key) => start = key,
@@ -444,6 +444,7 @@ impl EmbeddedDb {
             options,
             kek,
             LogStoreOptions::default(),
+            None,
         )?;
         replay(&db)?;
         // Every later timestamp must be above every version the image keeps (<= ts); the
@@ -484,7 +485,7 @@ impl EmbeddedDb {
             ));
         }
         let cmd = ReplicaCommand::decode(payload)?;
-        let state = self.replica.propose(cmd)?;
+        let state = self.replica.propose(cmd, None)?;
         if state.applied_index != index {
             return Err(Error::new(
                 ErrorCode::Internal,
@@ -545,22 +546,65 @@ impl EmbeddedDb {
     /// # Errors
     /// Storage and replica errors.
     pub fn collect_garbage(&self, threshold: Timestamp) -> Result<GcOutcome, Error> {
-        let used = self.gc.advance(threshold);
-        let end = [0xFF_u8];
-        let mut start: Vec<u8> = Vec::new();
+        let used = self.advance_gc_threshold(threshold);
+        self.delete_garbage(used)
+    }
+
+    /// Advances the GC threshold to `threshold` (never past a pin) and returns the result.
+    /// Under the subscription lock, so that a subscription being created sees either the old
+    /// threshold and is in the store before the next advance reads the frontiers, or the new
+    /// one (`embedded/cdc.rs`, "Protected timestamps").
+    pub(super) fn advance_gc_threshold(&self, threshold: Timestamp) -> Timestamp {
+        let _held = self.cdc_gc_lock();
+        self.gc.advance(threshold)
+    }
+
+    /// Deletes what the threshold `used` (already advanced to) makes garbage.
+    pub(super) fn delete_garbage(&self, used: Timestamp) -> Result<GcOutcome, Error> {
+        // One range: its replica proposes the deletions of the whole key space. Several ranges
+        // (PD-570): each range this node serves deletes its own keys through its replica; the
+        // other ranges' leaseholders do theirs.
+        let mut ranges: Vec<GcSpan> = Vec::new();
+        match &self.raft {
+            Some(store) if self.is_split() => {
+                let handles = self.coord.router().ranges();
+                for d in store.descriptors() {
+                    if !store.serves(d.range_id) {
+                        continue;
+                    }
+                    let local = handles
+                        .iter()
+                        .find(|h| h.range_id() == d.range_id)
+                        .and_then(|h| h.local().cloned());
+                    if let Some(local) = local {
+                        let end = if d.end.is_empty() { vec![0xFF] } else { d.end };
+                        ranges.push((Arc::clone(local.replica()), d.start, end));
+                    }
+                }
+            }
+            _ => ranges.push((Arc::clone(&self.replica), Vec::new(), vec![0xFF])),
+        }
         let mut removed = 0u64;
-        loop {
-            let (batch, resume) =
-                gc_batch_limited(self.replica.engine(), &self.gc, &start, &end, MAX_BATCH_OPS)?;
-            if !batch.is_empty() {
-                removed += batch.len() as u64;
-                let cmd = ReplicaCommand::new(self.coord.hlc().now(), batch);
-                self.replica.propose(cmd)?;
+        for (replica, mut start, end) in ranges {
+            loop {
+                let (batch, resume) =
+                    gc_batch_limited(replica.engine(), &self.gc, &start, &end, MAX_BATCH_OPS)?;
+                if !batch.is_empty() {
+                    removed += batch.len() as u64;
+                    let cmd = ReplicaCommand::new(self.coord.hlc().now(), batch);
+                    replica.propose(cmd, None)?;
+                }
+                match resume {
+                    Some(key) => start = key,
+                    None => break,
+                }
             }
-            match resume {
-                Some(key) => start = key,
-                None => break,
-            }
+        }
+        // Transaction records and intents of dead transactions (PD-641): a failure leaves them
+        // to the next pass and never fails the MVCC GC that already happened.
+        match self.collect_txn_records() {
+            Ok(stats) => tracing::debug!(?stats, "transaction record GC"),
+            Err(e) => tracing::warn!(error = %e, "transaction record GC failed"),
         }
         Ok(GcOutcome {
             threshold: used,
@@ -568,6 +612,9 @@ impl EmbeddedDb {
         })
     }
 }
+
+/// A replica and the keys `[start, end)` it deletes garbage in.
+type GcSpan = (Arc<dyn rustegon_mvcc::Replica>, Vec<u8>, Vec<u8>);
 
 fn unhealthy() -> Error {
     Error::new(

@@ -1,0 +1,7 @@
+id = "BM-BLK-02"
+# NFR-PERF-009: fast-path import of 1 KiB documents. Payload 898 B + `_id`, `_rev`,
+# `_createdAt`, `_updatedAt` and framing ≈ 1024 B stored. 64 Mi documents ≈ 64 GiB, about the
+# RAM of the dev host: runs, sideloaded files and the store copy (~3x) fit the 256 GiB staging
+# cap and the disk.
+documents = 67108864
+payload_size = 898

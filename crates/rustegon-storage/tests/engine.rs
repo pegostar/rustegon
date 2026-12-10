@@ -1116,3 +1116,46 @@ fn write_batch_ops_lists_operations_in_insertion_order() {
     );
     assert_eq!(WriteBatch::new().ops(), []);
 }
+
+/// NFR-PERF-001 (point reads), FR-TXN-008: a bounded iterator stops at its upper bound instead
+/// of stepping over the deleted keys that follow it. A transaction aborted at
+/// `txn.max_write_keys` leaves 100 000 deleted intents, and every later point read of a key
+/// just before them walked all of them (PROGRESS Known Issue "large writes slow down sharply
+/// after a transaction aborted at `txn.max_write_keys`"). Timed against the same reads before
+/// a live key, with a generous margin: before the fix the ratio was in the thousands.
+#[test]
+fn nfr_perf_001_bounded_read_does_not_walk_deleted_keys_past_its_bound() {
+    use rustegon_sim_api::Clock as _;
+    let fs = Arc::new(SimFileSystem::new());
+    let engine = LsmEngine::open(fs, Path::new(DIR), EngineOptions::default()).unwrap();
+    let deleted = |i: u32| format!("d{i:06}").into_bytes();
+    let mut batch = WriteBatch::new();
+    for i in 0..100_000 {
+        batch.put(&deleted(i), b"intent".to_vec());
+    }
+    batch.put(b"z", b"live".to_vec());
+    engine.write(&batch).unwrap();
+    let mut batch = WriteBatch::new();
+    for i in 0..100_000 {
+        batch.delete(&deleted(i));
+    }
+    engine.write(&batch).unwrap();
+    let clock = rustegon_sim_api::SystemClock::new();
+    let reads = |key: &[u8]| {
+        let mut upper = key.to_vec();
+        upper.push(0);
+        let start = clock.monotonic();
+        for _ in 0..200 {
+            let mut it = engine.iterator_within(key, &upper, None, None).unwrap();
+            it.seek(key).unwrap();
+            assert!(!it.valid());
+        }
+        clock.monotonic().saturating_sub(start)
+    };
+    let baseline = reads(b"y");
+    let before_deleted = reads(b"c");
+    assert!(
+        before_deleted < baseline * 20 + std::time::Duration::from_millis(50),
+        "{before_deleted:?} vs {baseline:?}"
+    );
+}

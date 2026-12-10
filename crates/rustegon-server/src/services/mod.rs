@@ -23,12 +23,15 @@ pub mod auth;
 pub mod backup;
 pub mod backup_engine;
 pub mod backup_logical;
+pub mod change_stream;
 pub mod context;
 mod cursors;
 mod data;
 mod document;
+mod history;
 mod idempotency;
 mod identity;
+mod import;
 mod principal;
 pub mod privileges;
 mod query;
@@ -45,10 +48,15 @@ pub use context::{
 };
 pub use data::{DataPlaneConfig, ReadConsistency, WriteConcern};
 pub use document::{
-    BulkError, BulkOp, BulkWriteOutput, DeleteOutput, DocumentService, InsertOutput, ReadOptions,
-    ReturnDocument, Target, WriteOptions, WriteOutput, WriteResult,
+    AtomicMode, BulkError, BulkOp, BulkOptions, BulkWriteOutput, DEFAULT_CHUNK_SIZE, DeleteOutput,
+    DocumentService, InsertOutput, ReadOptions, ReturnDocument, Target, WriteOptions, WriteOutput,
+    WriteResult,
 };
 pub use identity::unauthenticated;
+pub use import::{
+    IMPORT_CHANNEL_DEPTH, ImportHeader, ImportItem, ImportMode, ImportService, ImportSummary,
+    import_channel,
+};
 pub use principal::{Anonymous, PrincipalResolver};
 pub use query::{
     ExecuteInput, ExecuteStream, ExplainInput, QueryOptions, QueryService, QueryStats, QueryText,
@@ -68,6 +76,7 @@ pub use self::{
     auth::AuthService,
     backup::{BackupBackend, BackupService},
 };
+
 use crate::{Executor, health::Readiness, metrics::ServerMetrics, security::Security};
 
 /// Shared dependencies of every service.
@@ -115,6 +124,8 @@ pub struct Services {
     data: Option<DataServices>,
     metrics: Arc<ServerMetrics>,
     readiness: Arc<Readiness>,
+    /// Cluster mode: forwards data-plane calls to the leaseholder (PD-480).
+    forwarder: Option<Arc<crate::grpc::forward::Forwarder>>,
 }
 
 /// The data-plane services over one engine (M4 wave 2b lane G, PD-053). They share the
@@ -129,6 +140,10 @@ pub struct DataServices {
     pub document: DocumentService,
     /// `SchemaService`.
     pub schema: SchemaService,
+    /// `ImportService` (bulk import fast path, FR-BLK-002).
+    pub import: ImportService,
+    /// `ChangeStreamService` (change streams and subscriptions, FR-CDC-001…005).
+    pub change_stream: change_stream::ChangeStreamService,
     plane: Arc<data::DataPlane>,
 }
 
@@ -191,6 +206,7 @@ impl Services {
             data: None,
             metrics: Arc::new(ServerMetrics::default()),
             readiness: Arc::new(Readiness::default()),
+            forwarder: None,
         }
     }
 
@@ -224,6 +240,11 @@ impl Services {
             query: QueryService::new(self.deps.clone(), Arc::clone(&plane)),
             document: DocumentService::new(self.deps.clone(), Arc::clone(&plane)),
             schema: SchemaService::new(self.deps.clone(), Arc::clone(&plane)),
+            import: ImportService::new(self.deps.clone(), Arc::clone(&plane)),
+            change_stream: change_stream::ChangeStreamService::new(
+                self.deps.clone(),
+                Arc::clone(&plane),
+            ),
             plane,
         });
         self
@@ -333,6 +354,26 @@ impl Services {
     #[must_use]
     pub fn with_node_control(mut self, control: Arc<dyn admin::NodeControl>) -> Self {
         self.admin = self.admin.clone().with_control(control);
+        self
+    }
+
+    /// Installs request forwarding (cluster mode, PD-480; `crate::grpc::ForwardRoute`): the
+    /// gRPC listener forwards the data-plane calls to the node `route` names.
+    #[must_use]
+    pub fn with_forwarding(mut self, route: Arc<dyn crate::grpc::ForwardRoute>) -> Self {
+        self.forwarder = Some(Arc::new(crate::grpc::forward::Forwarder::new(route)));
+        self
+    }
+
+    pub(crate) fn forwarder(&self) -> Option<&Arc<crate::grpc::forward::Forwarder>> {
+        self.forwarder.as_ref()
+    }
+
+    /// Installs the cluster membership API of the process (`rustegond` in cluster mode,
+    /// PD-380): without one `/cluster/members` fails with RGN-2009 `reason = single_node`.
+    #[must_use]
+    pub fn with_cluster_control(mut self, cluster: Arc<dyn admin::ClusterControl>) -> Self {
+        self.admin = self.admin.clone().with_cluster(cluster);
         self
     }
 

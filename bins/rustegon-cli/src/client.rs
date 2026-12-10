@@ -22,6 +22,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs as _},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 use clap::Args;
@@ -38,7 +39,9 @@ use rustegon_security::authn::{
     SecretString,
     scram::{ClientBinding, Mechanism, ScramClient},
 };
-use rustegon_sim_api::{Connection, Network as _, OsRng, StdFileSystem, SystemClock, TokioNetwork};
+use rustegon_sim_api::{
+    Clock, Connection, Network as _, OsRng, StdFileSystem, SystemClock, TokioNetwork,
+};
 use tonic::{
     Request,
     codegen::tokio_stream::wrappers::ReceiverStream,
@@ -176,6 +179,12 @@ impl Client {
         Ok(client)
     }
 
+    /// The `authorization` value of the requests (`Bearer …` or `ApiKey …`), for the REST-only
+    /// calls (`rustegon node`).
+    pub fn authorization(&self) -> &str {
+        self.authorization.to_str().unwrap_or_default()
+    }
+
     /// The channel, for building service clients.
     pub fn channel(&self) -> Channel {
         self.channel.clone()
@@ -192,6 +201,11 @@ impl Client {
     /// Runs one RPC future to completion.
     pub fn call<F: Future>(&self, f: F) -> F::Output {
         self.runtime.block_on(f)
+    }
+
+    /// Waits `duration` on `clock` from the command's thread (a retry pause).
+    pub fn sleep(&self, clock: &dyn Clock, duration: Duration) {
+        sleep_on(&self.runtime, clock, duration);
     }
 
     /// Starts `f` on the client's runtime without waiting for it (a client-streaming RPC fed
@@ -280,6 +294,15 @@ async fn open_channel(args: &ConnArgs, addr: SocketAddr) -> CliResult<Channel> {
         })
 }
 
+/// Sleeps `duration` on `clock`, driven by `runtime`. The sleep future is created inside the
+/// runtime: `SystemClock::sleep` builds a `tokio::time::Sleep` at once, which panics ("no
+/// reactor running") on the command's thread, outside any runtime context. `rustegon import
+/// --fallback-bulk` paused that way between retries and so panicked on its first retry
+/// (TC-SHD-006 under host load).
+fn sleep_on(runtime: &tokio::runtime::Runtime, clock: &dyn Clock, duration: Duration) {
+    runtime.block_on(async { clock.sleep(duration).await });
+}
+
 fn auth_failed(step: &str) -> CliError {
     CliError(format!("authentication failed ({step})"))
 }
@@ -342,4 +365,38 @@ async fn login(
         Zeroizing::new(success.session_token),
         success.must_change_password,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// TC-SHD-006 (`rustegon import --fallback-bulk` retry pause): the pause runs from the
+    /// command's thread, outside the runtime, and returns after the clock's sleep.
+    #[test]
+    fn tc_shd_006_retry_pause_sleeps_from_the_command_thread() {
+        let runtime = runtime();
+        let clock = SystemClock::new();
+        let before = clock.monotonic();
+        sleep_on(&runtime, &clock, Duration::from_millis(20));
+        assert!(clock.monotonic().saturating_sub(before) >= Duration::from_millis(20));
+    }
+
+    /// Negative control of the test above: building the sleep on the command's thread, as the
+    /// retry did before, panics there.
+    #[test]
+    #[should_panic(expected = "no reactor running")]
+    fn tc_shd_006_sleep_built_outside_the_runtime_panics() {
+        let runtime = runtime();
+        let clock = SystemClock::new();
+        runtime.block_on(clock.sleep(Duration::from_millis(1)));
+    }
 }

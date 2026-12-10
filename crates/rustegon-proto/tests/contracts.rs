@@ -162,6 +162,12 @@ const M4_SURFACE: &[(&str, &[&str])] = &[
             "Upsert",
             "Delete",
             "BulkWrite",
+            // M8a lane CV (PD-282, PD-283).
+            "Counters",
+            "ListRevisions",
+            "GetRevision",
+            "Revert",
+            "ListDeletedRevisions",
         ],
     ),
     (
@@ -227,6 +233,19 @@ const M4_SURFACE: &[(&str, &[&str])] = &[
             "GetRestoreStatus",
         ],
     ),
+    // M7a (FR-BLK-002, DEC-030): bulk import fast path, added additively.
+    ("ImportService", &["Import"]),
+    // M8a (FR-CDC-001…005): change streams and subscriptions, added additively.
+    (
+        "ChangeStreamService",
+        &[
+            "Watch",
+            "CreateSubscription",
+            "DeleteSubscription",
+            "ListSubscriptions",
+            "Consume",
+        ],
+    ),
 ];
 
 /// (service, rpc) -> (client streaming, server streaming).
@@ -269,6 +288,12 @@ fn tc_api_001_descriptors_expose_exactly_the_m4_rpc_surface() {
         surface[&key("BackupService", "LogicalRestore")],
         (true, false)
     );
+    assert_eq!(surface[&key("ImportService", "Import")], (true, false));
+    assert_eq!(surface[&key("ChangeStreamService", "Watch")], (false, true));
+    assert_eq!(
+        surface[&key("ChangeStreamService", "Consume")],
+        (true, true)
+    );
     let streaming: Vec<_> = surface
         .iter()
         .filter(|(_, (c, s))| *c || *s)
@@ -280,6 +305,9 @@ fn tc_api_001_descriptors_expose_exactly_the_m4_rpc_surface() {
             key("AuthService", "Authenticate"),
             key("BackupService", "Dump"),
             key("BackupService", "LogicalRestore"),
+            key("ChangeStreamService", "Consume"),
+            key("ChangeStreamService", "Watch"),
+            key("ImportService", "Import"),
             key("QueryService", "Execute")
         ]
     );
@@ -324,7 +352,9 @@ fn tc_api_001_generated_clients_and_servers_exist() {
         pb::admin_service_server::SERVICE_NAME,
         pb::auth_service_server::SERVICE_NAME,
         pb::backup_service_server::SERVICE_NAME,
+        pb::change_stream_service_server::SERVICE_NAME,
         pb::document_service_server::SERVICE_NAME,
+        pb::import_service_server::SERVICE_NAME,
         pb::query_service_server::SERVICE_NAME,
         pb::schema_service_server::SERVICE_NAME,
         pb::session_service_server::SERVICE_NAME,
@@ -341,7 +371,10 @@ fn tc_api_001_generated_clients_and_servers_exist() {
         std::any::type_name::<pb::admin_service_client::AdminServiceClient<Channel>>(),
         std::any::type_name::<pb::auth_service_client::AuthServiceClient<Channel>>(),
         std::any::type_name::<pb::backup_service_client::BackupServiceClient<Channel>>(),
+        std::any::type_name::<pb::change_stream_service_client::ChangeStreamServiceClient<Channel>>(
+        ),
         std::any::type_name::<pb::document_service_client::DocumentServiceClient<Channel>>(),
+        std::any::type_name::<pb::import_service_client::ImportServiceClient<Channel>>(),
         std::any::type_name::<pb::query_service_client::QueryServiceClient<Channel>>(),
         std::any::type_name::<pb::schema_service_client::SchemaServiceClient<Channel>>(),
         std::any::type_name::<pb::session_service_client::SessionServiceClient<Channel>>(),

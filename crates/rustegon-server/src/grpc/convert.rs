@@ -14,8 +14,8 @@ use rustegon_proto::v1 as pb;
 use rustegon_query::Params;
 
 use crate::services::{
-    QueryOptions, QueryStats, ReadConsistency, ResultBatch, ReturnDocument, Warning, WriteConcern,
-    WriteResult,
+    AtomicMode, QueryOptions, QueryStats, ReadConsistency, ResultBatch, ReturnDocument, Warning,
+    WriteConcern, WriteResult,
 };
 
 fn invalid(field: &str, message: impl Into<String>) -> Error {
@@ -174,6 +174,18 @@ pub fn write_concern_from_proto(raw: i32) -> Result<WriteConcern, Error> {
 pub fn write_options_from_proto(o: Option<&pb::WriteOptions>) -> Result<WriteConcern, Error> {
     o.map_or(Ok(WriteConcern::Default), |o| {
         write_concern_from_proto(o.write_concern)
+    })
+}
+
+/// Bulk atomicity (unset = `AUTO`, PD-272).
+///
+/// # Errors
+/// RGN-1001 for unknown values.
+pub fn bulk_atomic_from_proto(raw: i32) -> Result<AtomicMode, Error> {
+    Ok(match enum_value::<pb::BulkAtomicMode>(raw, "atomic")? {
+        pb::BulkAtomicMode::Unspecified | pb::BulkAtomicMode::Auto => AtomicMode::Auto,
+        pb::BulkAtomicMode::Atomic => AtomicMode::Atomic,
+        pb::BulkAtomicMode::NonAtomic => AtomicMode::NonAtomic,
     })
 }
 

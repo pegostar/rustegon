@@ -223,6 +223,7 @@ fn write_source(
         limit,
         offset: 0,
         options,
+        pipeline: Vec::new(),
     })
 }
 
@@ -331,7 +332,7 @@ fn target_path(eb: &mut ExprBinder<'_>, p: &Path) -> Result<Vec<Step>, Error> {
 }
 
 /// A path without computed steps.
-fn static_path(eb: &mut ExprBinder<'_>, p: &Path) -> Result<Vec<Step>, Error> {
+pub(super) fn static_path(eb: &mut ExprBinder<'_>, p: &Path) -> Result<Vec<Step>, Error> {
     let steps = target_path(eb, p)?;
     if steps.iter().any(|s| matches!(s, Step::Dyn(_))) {
         return Err(type_error("a computed [expr] step is not allowed here"));

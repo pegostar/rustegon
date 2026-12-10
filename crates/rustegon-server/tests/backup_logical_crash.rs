@@ -6,11 +6,16 @@
 //! file-system operations and the machine loses power in one of the crash modes (all in turn).
 //! - Dump: writes acknowledged while the dump ran survive; the interrupted stream (no
 //!   `dump.json`) is refused by a restore, which leaves the target empty.
-//! - Restore (`import_documents` batches into the live store): data that was in the target
-//!   before is never touched; a collection of the restore is absent or holds a subset of the
-//!   dump (committed batches survive a crash: PD-091, the "drop on failure" cleanup cannot run
-//!   in a dead process); a rerun without `--drop` is refused cleanly (`RGN-1031`) when such a
-//!   leftover exists and changes nothing; the rerun with `--drop` restores exactly the dump.
+//! - Restore (each collection through the bulk import fast path, FR-BLK-002, bulk-import.md
+//!   §8): data that was in the target before is never touched; a collection of the restore is
+//!   absent or holds the whole dump, never a subset (an unpublished fast import is undone at
+//!   the next open, which leaves no job record, staging or sideloaded file; before the fast
+//!   path, committed `import_documents` batches survived a crash, PD-091); a rerun without
+//!   `--drop` is refused cleanly (`RGN-1031`) when such a leftover exists and changes nothing;
+//!   the rerun with `--drop` restores exactly the dump.
+//! - TC-BKP-017 (dump format v2, PD-340): the same sweep over collections with TTL options,
+//!   counters and revisions: a collection is absent or complete **with** its counters and
+//!   revisions, whichever of its files was the last to arrive.
 
 #![allow(
     clippy::unwrap_used,
@@ -27,7 +32,10 @@ use std::{
 };
 
 use rustegon_backup::HlcTimestamp;
-use rustegon_catalog::{DatabaseOptions, IndexField, IndexSpec};
+use rustegon_catalog::{
+    CollectionOptions, CollectionSpec, DatabaseOptions, IndexField, IndexSpec, RevisionOptions,
+    TtlOptions,
+};
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     Document, Value,
@@ -52,8 +60,9 @@ const TARGET: &str = "/target";
 /// The dumped collections.
 const COLLECTIONS: [(&str, &str); 3] = [("shop", "orders"), ("shop", "users"), ("crm", "leads")];
 
-/// Documents (canonical JSON without `_rev`) and index names of one collection.
-type Contents = (Vec<String>, Vec<String>);
+/// Documents (canonical JSON without `_rev`), index names and records (counters, then
+/// revisions with their `_rev`) of one collection.
+type Contents = (Vec<String>, Vec<String>, Vec<String>);
 
 struct Never;
 
@@ -156,7 +165,60 @@ fn contents(db: &Arc<EmbeddedDb>, d: &str, c: &str) -> Option<Contents> {
         .map(|i| i.name)
         .collect();
     indexes.sort();
-    Some((docs, indexes))
+    let records = db
+        .scan_counters_at(&snapshot, d, c, ScanOptions::default())
+        .unwrap()
+        .chain(
+            db.scan_revisions_at(&snapshot, d, c, ScanOptions::default())
+                .unwrap(),
+        )
+        .flat_map(Result::unwrap)
+        .map(|record| to_json(&record, JsonMode::Canonical))
+        .collect();
+    Some((docs, indexes, records))
+}
+
+/// The collections of the TC-BKP-017 sweep, one per way a fast-loaded collection gets
+/// published: `docs` when its records file ends, `mid` when a later file arrives, `tail`
+/// when `dump.json` starts.
+const M8A: [(&str, &str); 3] = [("m8", "docs"), ("m8", "mid"), ("m8", "tail")];
+
+fn populate_m8a(db: &EmbeddedDb) {
+    db.create_database("m8", &DatabaseOptions::default())
+        .unwrap();
+    db.create_collection(
+        "m8",
+        &CollectionSpec {
+            options: CollectionOptions {
+                ttl: Some(TtlOptions {
+                    expire_after_secs: Some(86_400),
+                    reset_on_update: false,
+                }),
+                revisions: Some(RevisionOptions::default()),
+                ..CollectionOptions::default()
+            },
+            ..CollectionSpec::document("docs")
+        },
+    )
+    .unwrap();
+    for (_, c) in M8A {
+        for id in 0..40 {
+            db.insert("m8", c, &doc(id, c)).unwrap();
+        }
+    }
+    for n in 0..12 {
+        let id = Value::Int64(n);
+        for round in 0..2 {
+            let mut next = doc(n, "docs");
+            next.insert("round", Value::Int64(round));
+            db.replace("m8", "docs", &id, &next).unwrap();
+        }
+        db.increment_counter("m8", "docs", &id, "views", 3).unwrap();
+        db.increment_counter("m8", "docs", &id, "views", 4).unwrap();
+    }
+    for id in [20, 21] {
+        db.delete("m8", "docs", &Value::Int64(id)).unwrap();
+    }
 }
 
 #[derive(Default)]
@@ -201,7 +263,10 @@ fn small_chunks() -> DumpOptions {
 }
 
 /// The dump of a populated source store, as chunks.
-fn source_dump() -> (Vec<DumpChunk>, BTreeMap<String, Contents>) {
+fn source_dump(
+    populate: fn(&EmbeddedDb),
+    collections: &[(&str, &str)],
+) -> (Vec<DumpChunk>, BTreeMap<String, Contents>) {
     let world = World::new();
     let db = world.open("/source");
     populate(&db);
@@ -214,7 +279,7 @@ fn source_dump() -> (Vec<DumpChunk>, BTreeMap<String, Contents>) {
         &small_chunks(),
     )
     .unwrap();
-    let want = COLLECTIONS
+    let want = collections
         .iter()
         .map(|(d, c)| (format!("{d}.{c}"), contents(&db, d, c).unwrap()))
         .collect();
@@ -237,6 +302,9 @@ fn restore(db: &Arc<EmbeddedDb>, chunks: &[DumpChunk], drop_existing: bool) -> R
 
 /// Data of the target that is not part of the dump: never touched by the restore.
 fn target_with_own_data(world: &World) -> Arc<EmbeddedDb> {
+    // Every world starts at T0: the target's clock must be past the source's, as it is when a
+    // dump is restored after it was taken (dumped revisions are older than the restore).
+    world.clock.advance(Duration::from_secs(3600));
     let db = world.open(TARGET);
     db.create_database("keep", &DatabaseOptions::default())
         .unwrap();
@@ -246,20 +314,39 @@ fn target_with_own_data(world: &World) -> Arc<EmbeddedDb> {
     db
 }
 
-/// TC-BKP-013 crash variant (FR-BKP-007, PD-091): a crash at every operation of a logical
-/// restore never touches the target's own data, leaves each restored collection absent or a
-/// subset of the dump, and the rerun is refused cleanly without `--drop` (when a leftover
+/// TC-BKP-013 crash variant (FR-BKP-007, PD-091, FR-BLK-002): a crash at every operation of a
+/// logical restore never touches the target's own data, leaves each restored collection absent
+/// or complete (all or nothing per collection) and no fast import behind, and the rerun is refused cleanly without `--drop` (when a leftover
 /// exists) and exact with `--drop`.
 #[test]
 fn tc_bkp_013_crash_during_logical_restore_keeps_existing_data_and_rerun_with_drop_is_exact() {
-    let (chunks, want) = source_dump();
+    crash_during_restore(populate, &COLLECTIONS);
+}
+
+/// TC-BKP-017 crash variant (FR-BKP-007, FR-CNT-001, FR-REV-001, PD-340): the same sweep over
+/// collections with TTL options, counters and revisions. A restored collection is absent or
+/// holds the whole dump **with every counter and revision**: they are staged into the ingest
+/// that publishes it, never added afterwards.
+#[test]
+fn tc_bkp_017_crash_during_restore_leaves_counters_and_revisions_all_or_nothing() {
+    let (_, want) = source_dump(populate_m8a, &M8A);
+    let (_, _, records) = &want["m8.docs"];
+    // 12 counters, two revisions for each replaced document, one for each deleted one.
+    assert_eq!(records.len(), 12 + 12 * 2 + 2);
+    assert!(want["m8.mid"].2.is_empty() && want["m8.tail"].2.is_empty());
+    crash_during_restore(populate_m8a, &M8A);
+}
+
+/// The crash sweep of a logical restore of the dump of `populate`.
+fn crash_during_restore(populate: fn(&EmbeddedDb), collections: &[(&str, &str)]) {
+    let (chunks, want) = source_dump(populate, collections);
     let total = {
         let world = World::new();
         let db = target_with_own_data(&world);
         let before = world.fs.op_count();
         restore(&db, &chunks, false).unwrap();
         let ops = world.fs.op_count() - before;
-        for (d, c) in COLLECTIONS {
+        for (d, c) in collections {
             assert_eq!(
                 contents(&db, d, c).as_ref(),
                 Some(&want[&format!("{d}.{c}")])
@@ -269,7 +356,7 @@ fn tc_bkp_013_crash_during_logical_restore_keeps_existing_data_and_rerun_with_dr
     };
     assert!(total > 20, "restore ops: {total}");
     let stride = total.div_ceil(150).max(1);
-    let mut partial_seen = false;
+    let mut outcomes = [0usize; 2];
     for n in (0..=total).filter(|n| n % stride == 0 || total - n < 4) {
         let world = World::new();
         let db = target_with_own_data(&world);
@@ -287,23 +374,30 @@ fn tc_bkp_013_crash_during_logical_restore_keeps_existing_data_and_rerun_with_dr
             "{ctx}: own data"
         );
         let mut leftover = false;
-        for (d, c) in COLLECTIONS {
-            let Some((docs, _)) = contents(&db, d, c) else {
+        for (d, c) in collections {
+            let Some(got) = contents(&db, d, c) else {
                 continue;
             };
             leftover = true;
-            let (all, _) = &want[&format!("{d}.{c}")];
-            for got in &docs {
-                assert!(
-                    all.contains(got),
-                    "{ctx}: {d}.{c} holds {got} not in the dump"
-                );
-            }
-            if result.is_ok() {
-                assert_eq!(docs.len(), all.len(), "{ctx}: {d}.{c} lost documents");
-            } else if docs.len() < all.len() {
-                partial_seen = true;
-            }
+            // All or nothing per collection, whatever the crash point: documents, indexes,
+            // counters and revisions.
+            assert_eq!(
+                &got,
+                &want[&format!("{d}.{c}")],
+                "{ctx}: {d}.{c} is partial"
+            );
+        }
+        outcomes[usize::from(leftover)] += 1;
+        assert!(
+            db.import_jobs().unwrap().is_empty(),
+            "{ctx}: import job left"
+        );
+        for dir in ["import", "sideload"] {
+            let left = world
+                .fs
+                .read_dir(&Path::new(TARGET).join(dir))
+                .unwrap_or_default();
+            assert!(left.is_empty(), "{ctx}: {dir} files left: {left:?}");
         }
         if result.is_ok() {
             assert!(leftover, "{ctx}: a completed restore was lost");
@@ -320,7 +414,7 @@ fn tc_bkp_013_crash_during_logical_restore_keeps_existing_data_and_rerun_with_dr
                 }
             }
         }
-        for (d, c) in COLLECTIONS {
+        for (d, c) in collections {
             assert_eq!(
                 contents(&db, d, c).as_ref(),
                 Some(&want[&format!("{d}.{c}")]),
@@ -329,10 +423,8 @@ fn tc_bkp_013_crash_during_logical_restore_keeps_existing_data_and_rerun_with_dr
         }
         assert_eq!(contents(&db, "keep", "mine").as_ref(), Some(&own), "{ctx}");
     }
-    assert!(
-        partial_seen,
-        "no crash point left a partial collection behind"
-    );
+    // Both sides of a publish were reached.
+    assert!(outcomes[0] > 0 && outcomes[1] > 0, "{outcomes:?}");
 }
 
 fn names(db: &Arc<EmbeddedDb>) -> Vec<String> {

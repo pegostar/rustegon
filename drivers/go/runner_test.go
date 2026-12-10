@@ -5,6 +5,7 @@ package rustegon
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -58,6 +59,10 @@ func (r *run) close() {
 			_ = h.Close(r.ctx)
 		case *Transaction:
 			_ = h.Close(r.ctx)
+		case *ChangeStream:
+			_ = h.Close()
+		case *SubscriptionConsumer:
+			_ = h.Close()
 		}
 	}
 	for _, c := range r.opened {
@@ -67,7 +72,7 @@ func (r *run) close() {
 
 func isHandle(v any) bool {
 	switch v.(type) {
-	case *Client, *Session, *Cursor, *Transaction:
+	case *Client, *Session, *Cursor, *Transaction, *ChangeStream, *SubscriptionConsumer:
 		return true
 	}
 	return false
@@ -138,10 +143,30 @@ func (r *run) runOne(op *ymap, index int) error {
 }
 
 func (r *run) volatile(name string, v any) any {
-	if name == "causalityToken" {
+	if name == "causalityToken" || name == "resumeToken" {
 		if _, ok := v.(string); ok {
 			return "<volatile>"
 		}
+	}
+	if d, ok := v.(rdoc.Document); ok && name == "createSubscription" {
+		out := rdoc.Document{}
+		for _, f := range d {
+			if s, ok := f.Value.(string); ok && f.Name == "name" {
+				f.Value = strings.ReplaceAll(s, r.database, "<database>")
+			}
+			out = append(out, f)
+		}
+		return out
+	}
+	if arr, ok := v.([]any); ok && name == "listSubscriptions" {
+		out := []any{}
+		for _, n := range arr {
+			if s, ok := n.(string); ok {
+				n = strings.ReplaceAll(s, r.database, "<database>")
+			}
+			out = append(out, n)
+		}
+		return out
 	}
 	if name == "listDatabaseNames" {
 		if arr, ok := v.([]any); ok {
@@ -242,6 +267,13 @@ func checkError(label string, expected *ymap, err error) error {
 			return e2
 		}
 	}
+	if d := expected.mp("details"); d != nil {
+		for _, k := range d.keys {
+			if e2 := require(isR && e.Details[k] == d.str(k), fmt.Sprintf("expected detail %s=%s", k, d.str(k))); e2 != nil {
+				return e2
+			}
+		}
+	}
 	return nil
 }
 
@@ -299,6 +331,10 @@ func (r *run) dispatch(target, name string, op *ymap) (any, error) {
 			return nil, h.Close(r.ctx)
 		}
 		return nil, failf("unknown cursor operation %q", name)
+	case *ChangeStream:
+		return r.streamOp(h, name)
+	case *SubscriptionConsumer:
+		return r.consumerOp(h, name, args)
 	}
 	return nil, failf("unknown object %q", target)
 }
@@ -408,6 +444,15 @@ func (r *run) clientOp(c *Client, name string, op, args *ymap) (any, error) {
 		return nil, c.ChangePassword(r.ctx, args.str("currentPassword"), args.str("newPassword"))
 	case "close":
 		return nil, c.Close(r.ctx)
+	case "createSubscription", "deleteSubscription", "listSubscriptions", "consume":
+		return r.subscriptionOp(c, name, args)
+	}
+	if name == "watch" && op.str("collection") == "" {
+		o, err := r.watchOptions(args)
+		if err != nil {
+			return nil, err
+		}
+		return c.Watch(r.ctx, o...)
 	}
 	// README §5: collection operations are also available on a saved client.
 	coll, err := r.collName(op)
@@ -556,8 +601,188 @@ func (r *run) databaseOp(db *Database, name string, args *ymap) (any, error) {
 			return nil, err
 		}
 		return strs(names), nil
+	case "watch":
+		o, err := r.watchOptions(args)
+		if err != nil {
+			return nil, err
+		}
+		return db.Watch(r.ctx, o...)
 	}
 	return nil, failf("unknown database operation %q", name)
+}
+
+// ------------------------------------------------------------------ change streams
+
+// changeWait is the longest wait for a change event or a batch (README §5): a missing event
+// fails the test instead of hanging the run.
+const changeWait = 30 * time.Second
+
+// changeOptions are the options watch and createSubscription share (README §5).
+func (r *run) changeOptions(args *ymap) []OpOption {
+	var o []OpOption
+	if args.has("filter") {
+		o = append(o, ChangeFilter(r.substitute(args.str("filter"))))
+	}
+	if args.isTrue("fullDocument") {
+		o = append(o, FullDocument())
+	}
+	if args.isTrue("fullDocumentBeforeChange") {
+		o = append(o, FullDocumentBeforeChange())
+	}
+	return o
+}
+
+// watchOptions: resumeAfter is a saved token (or a literal), lowercase hex.
+func (r *run) watchOptions(args *ymap) ([]OpOption, error) {
+	o := r.changeOptions(args)
+	if s, ok := args.get("resumeAfter").(string); ok {
+		h, ok := r.resolveString(s).(string)
+		if !ok {
+			return nil, failf("resumeAfter is not a saved token")
+		}
+		token, err := hex.DecodeString(h)
+		if err != nil {
+			return nil, failf("resumeAfter is not hex: %s", h)
+		}
+		o = append(o, ResumeAfter(token))
+	}
+	return o, nil
+}
+
+// waitCtx bounds a wait for an event; expired reports whether the bound (not the run) ended it.
+func (r *run) waitCtx() (ctx context.Context, cancel context.CancelFunc, expired func() bool) {
+	ctx, cancel = context.WithTimeout(r.ctx, changeWait)
+	return ctx, cancel, func() bool { return errors.Is(ctx.Err(), context.DeadlineExceeded) && r.ctx.Err() == nil }
+}
+
+func (r *run) streamOp(s *ChangeStream, name string) (any, error) {
+	switch name {
+	case "next":
+		ctx, cancel, expired := r.waitCtx()
+		defer cancel()
+		e, err := s.Next(ctx)
+		if expired() {
+			return nil, failf("no change event within 30 s")
+		}
+		if err != nil || e == nil {
+			return nil, err
+		}
+		return eventValue(e), nil
+	case "resumeToken":
+		return hex.EncodeToString(s.ResumeToken()), nil
+	case "close":
+		return nil, s.Close()
+	}
+	return nil, failf("unknown change stream operation %q", name)
+}
+
+func (r *run) consumerOp(w *SubscriptionConsumer, name string, args *ymap) (any, error) {
+	switch name {
+	case "nextEvents":
+		count, ok := args.get("count").(int64)
+		if !ok {
+			count = 1
+		}
+		events := []any{}
+		for int64(len(events)) < count {
+			ctx, cancel, expired := r.waitCtx()
+			batch, err := w.Next(ctx)
+			cancel()
+			if expired() {
+				return nil, failf("no batch within 30 s")
+			}
+			if err != nil {
+				return nil, err
+			}
+			if batch == nil {
+				return nil, failf("the subscription ended")
+			}
+			for _, e := range batch.Events {
+				events = append(events, eventValue(e))
+			}
+			if args.get("ack") != false {
+				if err := w.Ack(batch); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return events, nil
+	case "close":
+		return nil, w.Close()
+	}
+	return nil, failf("unknown consumer operation %q", name)
+}
+
+func (r *run) subscriptionOp(c *Client, name string, args *ymap) (any, error) {
+	subName := r.substitute(args.str("name"))
+	switch name {
+	case "createSubscription":
+		o := append(r.changeOptions(args), Scope(r.substitute(args.str("database")), r.substitute(args.str("collection"))))
+		if args.str("mode") == "concurrent" {
+			partitions, _ := args.get("partitions").(int64)
+			o = append(o, Concurrent(int(partitions)))
+		}
+		i, err := c.CreateSubscription(r.ctx, subName, o...)
+		if err != nil {
+			return nil, err
+		}
+		mode := "single"
+		if i.Concurrent {
+			mode = "concurrent"
+		}
+		return doc("name", i.Name, "mode", mode, "partitions", int64(i.Partitions)), nil
+	case "deleteSubscription":
+		deleted, err := c.DeleteSubscription(r.ctx, subName)
+		if err != nil {
+			return nil, err
+		}
+		return doc("deleted", deleted), nil
+	case "listSubscriptions":
+		infos, err := c.ListSubscriptions(r.ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Other files and runners share the server: only this database's (README §6).
+		names := []any{}
+		for _, i := range infos {
+			if strings.HasPrefix(i.Name, r.database) {
+				names = append(names, i.Name)
+			}
+		}
+		return names, nil
+	}
+	return c.Consume(r.ctx, subName)
+}
+
+// eventValue is a change event as the tests see it (README §5): no database, timestamp or
+// token, and the documents without system fields.
+func eventValue(e *ChangeEvent) rdoc.Document {
+	plain := func(d rdoc.Document) rdoc.Document {
+		out := rdoc.Document{}
+		for _, f := range d {
+			if !systemFields[f.Name] {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	d := doc("op", e.Operation, "collection", e.Collection, "id", e.ID, "reason", e.Reason)
+	if e.Operation == "update" {
+		removed := []any{}
+		for _, n := range e.RemovedFields {
+			if !systemFields[n] {
+				removed = append(removed, n)
+			}
+		}
+		d = append(d, rdoc.Field{Name: "updatedFields", Value: plain(e.UpdatedFields)}, rdoc.Field{Name: "removedFields", Value: removed})
+	}
+	if e.FullDocument != nil {
+		d = append(d, rdoc.Field{Name: "fullDocument", Value: plain(e.FullDocument)})
+	}
+	if e.FullDocumentBeforeChange != nil {
+		d = append(d, rdoc.Field{Name: "fullDocumentBeforeChange", Value: plain(e.FullDocumentBeforeChange)})
+	}
+	return d
 }
 
 func counts(u UpdateResult) rdoc.Document {
@@ -701,6 +926,18 @@ func (r *run) collectionOp(c *Collection, name string, op, args *ymap) (any, err
 		if args.get("ordered") == false {
 			o = append(o, Unordered())
 		}
+		switch m := args.str("atomic"); m {
+		case "", "auto":
+		case "atomic":
+			o = append(o, Atomic(AtomicModeAtomic))
+		case "non_atomic":
+			o = append(o, Atomic(AtomicModeNonAtomic))
+		default:
+			return nil, fmt.Errorf("unknown atomic mode %q", m)
+		}
+		if n, ok := args.get("chunkSize").(int64); ok {
+			o = append(o, ChunkSize(int(n)))
+		}
 		res, err := c.BulkWrite(r.ctx, ops, o...)
 		if err != nil {
 			return nil, err
@@ -743,8 +980,69 @@ func (r *run) collectionOp(c *Collection, name string, op, args *ymap) (any, err
 			out = append(out, doc("name", i.Name, "keys", ks, "unique", i.Unique, "state", string(i.State)))
 		}
 		return out, nil
+	case "incrementCounter":
+		delta, _ := args.get("delta").(int64)
+		return nil, c.Counters(r.value(args.get("id"))).Increment(r.ctx, args.str("name"), delta, o...)
+	case "deleteCounter":
+		return nil, c.Counters(r.value(args.get("id"))).Delete(r.ctx, args.str("name"), o...)
+	case "getCounters":
+		var names []string
+		for _, n := range args.list("names") {
+			s, _ := n.(string)
+			names = append(names, s)
+		}
+		vs, err := c.Counters(r.value(args.get("id"))).Get(r.ctx, names...)
+		if err != nil {
+			return nil, err
+		}
+		out := []any{}
+		for _, v := range vs {
+			var value any
+			if v.Value != nil {
+				value = *v.Value
+			}
+			out = append(out, doc("name", v.Name, "value", value))
+		}
+		return out, nil
+	case "listRevisions":
+		limit, _ := args.get("limit").(int64)
+		docs, err := c.ListRevisions(r.ctx, r.value(args.get("id")), int(limit), o...)
+		return docList(docs, err)
+	case "getRevision":
+		rev, _ := r.value(args.get("rev")).(string)
+		d, found, err := c.GetRevision(r.ctx, r.value(args.get("id")), rev, o...)
+		if err != nil || !found {
+			return nil, err
+		}
+		return d, nil
+	case "revert":
+		rev, _ := r.value(args.get("rev")).(string)
+		res, err := c.Revert(r.ctx, r.value(args.get("id")), rev, o...)
+		if err != nil {
+			return nil, err
+		}
+		return doc("document", res.Document, "inserted", res.Inserted), nil
+	case "listDeletedRevisions":
+		return docList(c.ListDeletedRevisions(r.ctx, o...))
+	case "watch":
+		wo, err := r.watchOptions(args)
+		if err != nil {
+			return nil, err
+		}
+		return c.Watch(r.ctx, wo...)
 	}
 	return nil, failf("unknown collection operation %q", name)
+}
+
+func docList(docs []rdoc.Document, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	out := []any{}
+	for _, d := range docs {
+		out = append(out, d)
+	}
+	return out, nil
 }
 
 func (r *run) runner(name string, args *ymap) error {

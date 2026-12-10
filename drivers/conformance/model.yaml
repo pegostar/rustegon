@@ -179,12 +179,82 @@ operations:
     dotnet: "IRustegonDatabase.GetTimeSeries<T>(string)"
     java: "RustegonDatabase.timeSeries(String, Class<T>)"
     feature: timeseries
-  - id: Database.Subscriptions
+  # Change streams and data subscriptions (M8a lane CW, PD-356; data-model.md §9; protocol.md §2).
+  - id: Database.Watch
     kind: operation
-    status: deferred(M8a)
-    dotnet: "IRustegonDatabase.Subscriptions.OpenWorker<T>(...)"
-    java: "RustegonDatabase.subscriptions().worker(...)"
-    feature: cdc
+    status: r1
+    dotnet: "IRustegonDatabase.WatchAsync(ChangeStreamOptions? options = null)"
+    java: "RustegonDatabase.watch(ChangeStreamOptions)"
+    rpc: [ChangeStreamService.Watch]
+    notes: "Every collection of the database. Returns once the server accepted the stream."
+  - id: Client.Watch
+    kind: operation
+    status: r1
+    dotnet: "IRustegonClient.WatchAsync(ChangeStreamOptions? options = null)"
+    java: "RustegonClient.watch(ChangeStreamOptions)"
+    rpc: [ChangeStreamService.Watch]
+    notes: "The whole cluster."
+  - id: ChangeStream.Next
+    kind: operation
+    status: r1
+    dotnet: "IChangeStream.NextAsync()"
+    java: "ChangeStream.next()"
+    notes: "Waits for the next change; null when the server ended the stream. Resolved checkpoints are not surfaced. No automatic resume."
+  - id: ChangeStream.ResumeToken
+    kind: operation
+    status: r1
+    dotnet: "IChangeStream.ResumeToken"
+    java: "ChangeStream.resumeToken()"
+    notes: "No I/O: the token of the last event returned by Next, or of a later checkpoint it passed over."
+  - id: ChangeStream.Close
+    kind: operation
+    status: r1
+    dotnet: "IChangeStream.DisposeAsync()"
+    java: "ChangeStream.close()"
+    notes: "Cancels the call; idempotent; a later Next is InvalidState."
+  - id: Client.CreateSubscription
+    kind: operation
+    status: r1
+    dotnet: "IRustegonClient.CreateSubscriptionAsync(string name, SubscriptionOptions? options = null)"
+    java: "RustegonClient.createSubscription(String name, SubscriptionOptions)"
+    rpc: [ChangeStreamService.CreateSubscription]
+    notes: "Never retried alone."
+  - id: Client.DeleteSubscription
+    kind: operation
+    status: r1
+    dotnet: "IRustegonClient.DeleteSubscriptionAsync(string name)"
+    java: "RustegonClient.deleteSubscription(String name)"
+    rpc: [ChangeStreamService.DeleteSubscription]
+  - id: Client.ListSubscriptions
+    kind: operation
+    status: r1
+    dotnet: "IRustegonClient.ListSubscriptionsAsync()"
+    java: "RustegonClient.listSubscriptions()"
+    rpc: [ChangeStreamService.ListSubscriptions]
+  - id: Client.Consume
+    kind: operation
+    status: r1
+    dotnet: "IRustegonClient.ConsumeAsync(string name)"
+    java: "RustegonClient.consume(String name)"
+    rpc: [ChangeStreamService.Consume]
+    notes: "Attaches a worker; returns once the server accepted it. Never retried alone."
+  - id: SubscriptionConsumer.Next
+    kind: operation
+    status: r1
+    dotnet: "ISubscriptionConsumer.NextAsync()"
+    java: "SubscriptionConsumer.next()"
+    notes: "The next batch (id, events); null when the server ended the stream."
+  - id: SubscriptionConsumer.Ack
+    kind: operation
+    status: r1
+    dotnet: "ISubscriptionConsumer.AckAsync(ChangeBatch batch)"
+    java: "SubscriptionConsumer.ack(ChangeBatch batch)"
+  - id: SubscriptionConsumer.Close
+    kind: operation
+    status: r1
+    dotnet: "ISubscriptionConsumer.DisposeAsync()"
+    java: "SubscriptionConsumer.close()"
+    notes: "Ends the request stream and waits (at most 5 s) for the server to end the call, so the acknowledgements sent before are applied; idempotent."
   # ------------------------------------------------------------------ collection
   - id: Collection.InsertOne
     kind: operation
@@ -325,12 +395,62 @@ operations:
     java: "RustegonCollection<T>.listIndexes()"
     rpc: [SchemaService.ListIndexes]
     result: "[{name, keys: [{path, descending}], unique, state}] sorted by name"
+  # Counters and revisions (M8a lane CR, PD-323; data-model.md §10, §11; protocol.md §2).
   - id: Collection.Counters
     kind: operation
-    status: deferred(M8a)
-    dotnet: "IRustegonCollection<T>.Counters(object id).IncrementAsync(string, long)"
-    java: "RustegonCollection<T>.counters(Object id).increment(String, long)"
-    feature: counters
+    status: r1
+    dotnet: "IRustegonCollection<T>.Counters(RDocValue id)"
+    java: "RustegonCollection<T>.counters(Object id)"
+    notes: "No I/O: the counters handle of one document (DocumentCounters)."
+  - id: Counters.Increment
+    kind: operation
+    status: r1
+    dotnet: "IDocumentCounters.IncrementAsync(string name, long delta = 1)"
+    java: "DocumentCounters.increment(String name, long delta)"
+    rpc: [DocumentService.Counters]
+    result: "null"
+  - id: Counters.Get
+    kind: operation
+    status: r1
+    dotnet: "IDocumentCounters.GetAsync(IEnumerable<string>? names = null)"
+    java: "DocumentCounters.get(List<String> names)"
+    rpc: [DocumentService.Counters]
+    result: "[{name, value}] in request order (no names: every counter in name order); value null = never incremented"
+  - id: Counters.Delete
+    kind: operation
+    status: r1
+    dotnet: "IDocumentCounters.DeleteAsync(string name)"
+    java: "DocumentCounters.delete(String name)"
+    rpc: [DocumentService.Counters]
+    result: "null (an absent counter is no error)"
+  - id: Collection.ListRevisions
+    kind: operation
+    status: r1
+    dotnet: "IRustegonCollection<T>.ListRevisionsAsync(RDocValue id, int? limit = null)"
+    java: "RustegonCollection<T>.listRevisions(Object id, Integer limit)"
+    rpc: [DocumentService.ListRevisions]
+    result: "[document] newest first (the current version is not a revision)"
+  - id: Collection.GetRevision
+    kind: operation
+    status: r1
+    dotnet: "IRustegonCollection<T>.GetRevisionAsync(RDocValue id, string rev)"
+    java: "RustegonCollection<T>.getRevision(Object id, String rev)"
+    rpc: [DocumentService.GetRevision]
+    result: "document or null (Optional.empty())"
+  - id: Collection.Revert
+    kind: operation
+    status: r1
+    dotnet: "IRustegonCollection<T>.RevertAsync(RDocValue id, string rev)"
+    java: "RustegonCollection<T>.revert(Object id, String rev)"
+    rpc: [DocumentService.Revert]
+    result: "{document, inserted}"
+  - id: Collection.ListDeletedRevisions
+    kind: operation
+    status: r1
+    dotnet: "IRustegonCollection<T>.ListDeletedRevisionsAsync()"
+    java: "RustegonCollection<T>.listDeletedRevisions()"
+    rpc: [DocumentService.ListDeletedRevisions]
+    result: "[document] the newest revision of each deleted document, in _id order"
   - id: Collection.VectorSearch
     kind: operation
     status: deferred(M9)
@@ -339,10 +459,11 @@ operations:
     feature: vector
   - id: Collection.Watch
     kind: operation
-    status: deferred(M8a)
-    dotnet: "IRustegonCollection<T>.WatchAsync(ChangeStreamFilter, ChangeStreamOptions?)"
+    status: r1
+    dotnet: "IRustegonCollection<T>.WatchAsync(ChangeStreamOptions? options = null)"
     java: "RustegonCollection<T>.watch(ChangeStreamOptions)"
-    feature: cdc
+    rpc: [ChangeStreamService.Watch]
+    notes: "Options: filter (RGQL text over the event document), fullDocument, fullDocumentBeforeChange, resumeAfter, resolvedInterval. Not available on a transaction handle."
   - id: Collection.Query
     kind: builder
     status: deferred(M7a)

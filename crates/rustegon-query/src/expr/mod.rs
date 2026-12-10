@@ -26,7 +26,7 @@ use regex::Regex;
 use rustegon_doc::Value;
 
 pub use self::{
-    catalog::{Func, FuncClass, lookup_function},
+    catalog::{AggFunc, Func, FuncClass, lookup_function},
     eval::{EvalCtx, Scope, eval, eval_predicate},
 };
 
@@ -435,7 +435,26 @@ impl BExpr {
         }
     }
 
-    /// Whether the expression reads the current row (any `Field`, `id()` or `rev()`).
+    /// Whether the expression calls `counter(name)` (PD-321).
+    #[must_use]
+    pub fn uses_counter(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |e| {
+            if matches!(
+                e,
+                Self::Call {
+                    func: Func::Counter,
+                    ..
+                }
+            ) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Whether the expression reads the current row (any `Field`, `id()`, `rev()` or
+    /// `counter()`).
     #[must_use]
     pub fn reads_row(&self) -> bool {
         let mut found = false;

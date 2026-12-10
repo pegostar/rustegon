@@ -269,7 +269,7 @@ impl Parser<'_> {
         Ok(Statement::CreateTimeseries(t))
     }
 
-    fn duration(&mut self) -> PResult<Duration> {
+    pub(super) fn duration(&mut self) -> PResult<Duration> {
         let amount = self.expr()?;
         let unit = self.ident()?;
         Ok(Duration { amount, unit })
@@ -291,23 +291,48 @@ impl Parser<'_> {
         self.expect_kw("COLLECTION")?;
         let name = self.qualified_name()?;
         let action = if self.eat_kw("SET") {
+            if self.eat_kw("REVISIONS") {
+                let (disabled, max, max_age, purge_on_delete) = self.revision_items()?;
+                return Ok(Statement::AlterCollection {
+                    name,
+                    action: AlterCollectionAction::SetRevisions {
+                        disabled,
+                        max,
+                        max_age,
+                        purge_on_delete,
+                    },
+                });
+            }
             AlterCollectionAction::SetOptions {
                 options: self.option_list()?,
             }
+        } else if self.eat_kw("UNSPLIT") {
+            // PD-592: the inverse of `SPLIT AT`, same point list.
+            self.expect_kw("AT")?;
+            AlterCollectionAction::UnsplitAt {
+                points: self.split_points()?,
+            }
         } else {
             self.expect_kws(&["SPLIT", "AT"])?;
-            let mut points = Vec::new();
-            loop {
-                self.expect(&TokenKind::LParen, "'('")?;
-                points.push(self.expr_list()?);
-                self.expect(&TokenKind::RParen, "')'")?;
-                if !self.eat(&TokenKind::Comma, "','") {
-                    break;
-                }
+            AlterCollectionAction::SplitAt {
+                points: self.split_points()?,
             }
-            AlterCollectionAction::SplitAt { points }
         };
         Ok(Statement::AlterCollection { name, action })
+    }
+
+    /// `(k1, …), (…)` of `SPLIT AT` / `UNSPLIT AT`.
+    fn split_points(&mut self) -> PResult<Vec<Vec<crate::ast::Expr>>> {
+        let mut points = Vec::new();
+        loop {
+            self.expect(&TokenKind::LParen, "'('")?;
+            points.push(self.expr_list()?);
+            self.expect(&TokenKind::RParen, "')'")?;
+            if !self.eat(&TokenKind::Comma, "','") {
+                break;
+            }
+        }
+        Ok(points)
     }
 
     pub(super) fn drop_stmt(&mut self) -> PResult<Statement> {

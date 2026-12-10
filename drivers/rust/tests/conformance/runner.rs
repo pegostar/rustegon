@@ -13,10 +13,15 @@ use std::{
 };
 
 use rustegon::{
-    BulkOperation, Client, Collection, Cursor, Database, Document, Error, ErrorClass, Filter,
-    Isolation, Session, Transaction, TransactionOptions, Update, UpdateResult, ValidationAction,
-    ValidationLevel, Validator, Value,
-    codec::json::{self, JsonMode},
+    AtomicMode, BulkOperation, ChangeEvent, ChangeStream, Client, Collection, Cursor, Database,
+    Document, Error, ErrorClass, Filter, Isolation, Session, SubscriptionConsumer,
+    SubscriptionOptions, Transaction, TransactionOptions, Update, UpdateResult, ValidationAction,
+    ValidationLevel, Validator, Value, WatchOptions,
+    codec::{
+        from_hex,
+        json::{self, JsonMode},
+        to_hex,
+    },
 };
 
 use crate::{
@@ -26,6 +31,10 @@ use crate::{
 
 /// Fields the server maintains: dropped from observations, ignored by matching unless named.
 const SYSTEM_FIELDS: [&str; 3] = ["_rev", "_createdAt", "_updatedAt"];
+
+/// Longest wait for a change event or a batch (README §5): a missing event fails the test
+/// instead of hanging the run.
+const CHANGE_WAIT: Duration = Duration::from_secs(30);
 
 /// A failed expectation (never an observed driver error).
 #[derive(Debug)]
@@ -75,6 +84,8 @@ pub enum Saved {
     Session(Session),
     Cursor(Box<Cursor>),
     Txn(Transaction),
+    Stream(Box<ChangeStream>),
+    Consumer(Box<SubscriptionConsumer>),
 }
 
 /// Result of one operation.
@@ -138,6 +149,8 @@ impl<'a> Run<'a> {
                 Saved::Txn(t) => {
                     let _ = t.close().await;
                 }
+                Saved::Stream(mut s) => s.close(),
+                Saved::Consumer(mut w) => w.close().await,
                 _ => {}
             }
         }
@@ -231,7 +244,27 @@ impl<'a> Run<'a> {
 
     fn volatile(&self, name: &str, v: &Value) -> Value {
         match (name, v) {
-            ("causalityToken", Value::String(_)) => Value::String("<volatile>".into()),
+            ("causalityToken" | "resumeToken", Value::String(_)) => {
+                Value::String("<volatile>".into())
+            }
+            ("createSubscription", Value::Object(d)) => {
+                let mut d = d.clone();
+                if let Some(Value::String(n)) = d.get("name").cloned() {
+                    d.insert(
+                        "name",
+                        Value::String(n.replace(&self.database, "<database>")),
+                    );
+                }
+                Value::Object(d)
+            }
+            ("listSubscriptions", Value::Array(a)) => Value::Array(
+                a.iter()
+                    .map(|n| match n {
+                        Value::String(s) => Value::String(s.replace(&self.database, "<database>")),
+                        other => other.clone(),
+                    })
+                    .collect(),
+            ),
             ("listDatabaseNames", Value::Array(a)) => Value::Array(
                 a.iter()
                     .filter_map(|n| match n {
@@ -284,12 +317,16 @@ impl<'a> Run<'a> {
             Txn(Transaction),
             Session(Session),
             Cursor,
+            Stream,
+            Consumer,
         }
         let h = match self.saved.borrow().get(target) {
             Some(Saved::Client(c)) => H::Client(c.clone()),
             Some(Saved::Txn(t)) => H::Txn(t.clone()),
             Some(Saved::Session(s)) => H::Session(s.clone()),
             Some(Saved::Cursor(_)) => H::Cursor,
+            Some(Saved::Stream(_)) => H::Stream,
+            Some(Saved::Consumer(_)) => H::Consumer,
             _ => return fail(format!("unknown object {target}")),
         };
         match h {
@@ -328,6 +365,140 @@ impl<'a> Run<'a> {
                     .insert(target.to_owned(), Saved::Cursor(c));
                 Ok(r?)
             }
+            H::Stream => {
+                let Some(Saved::Stream(mut s)) = self.saved.borrow_mut().remove(target) else {
+                    return fail("stream vanished");
+                };
+                let r = self.stream_op(&mut s, name).await;
+                self.saved
+                    .borrow_mut()
+                    .insert(target.to_owned(), Saved::Stream(s));
+                r
+            }
+            H::Consumer => {
+                let Some(Saved::Consumer(mut w)) = self.saved.borrow_mut().remove(target) else {
+                    return fail("consumer vanished");
+                };
+                let r = self.consumer_op(&mut w, name, args).await;
+                self.saved
+                    .borrow_mut()
+                    .insert(target.to_owned(), Saved::Consumer(w));
+                r
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------- change streams
+
+    /// `watch` arguments (README §5).
+    fn watch_options(&self, args: &Yaml) -> Res<WatchOptions> {
+        let resume_after = match args.get("resumeAfter") {
+            Yaml::String(s) => match self.resolve_string(s) {
+                Some(Value::String(hex)) => match from_hex(&hex) {
+                    Some(t) => Some(t),
+                    None => return fail(format!("resumeAfter is not hex: {hex}")),
+                },
+                _ => return fail("resumeAfter is not a saved token"),
+            },
+            _ => None,
+        };
+        Ok(WatchOptions {
+            filter: args
+                .has("filter")
+                .then(|| (self.substitute)(args.str_("filter"))),
+            full_document: args.is_true("fullDocument"),
+            full_document_before_change: args.is_true("fullDocumentBeforeChange"),
+            resume_after,
+            resolved_interval: None,
+        })
+    }
+
+    async fn stream_op(&self, s: &mut ChangeStream, name: &str) -> Res<Out> {
+        match name {
+            "next" => match tokio::time::timeout(CHANGE_WAIT, s.next()).await {
+                Ok(e) => Ok(Out::Value(e?.as_ref().map_or(Value::Null, event_value))),
+                Err(_) => fail("no change event within 30 s"),
+            },
+            "resumeToken" => Ok(Out::Value(Value::String(to_hex(s.resume_token())))),
+            "close" => {
+                s.close();
+                Ok(Out::Value(Value::Null))
+            }
+            _ => fail(format!("unknown change stream operation {name}")),
+        }
+    }
+
+    async fn consumer_op(&self, w: &mut SubscriptionConsumer, name: &str, args: &Yaml) -> Res<Out> {
+        match name {
+            "nextEvents" => {
+                let count = usize::try_from(args.int("count").unwrap_or(1)).unwrap_or(1);
+                let ack = args.get("ack").as_bool() != Some(false);
+                let mut events = Vec::new();
+                while events.len() < count {
+                    let Ok(batch) = tokio::time::timeout(CHANGE_WAIT, w.next()).await else {
+                        return fail("no batch within 30 s");
+                    };
+                    let Some(batch) = batch? else {
+                        return fail("the subscription ended");
+                    };
+                    events.extend(batch.events.iter().map(event_value));
+                    if ack {
+                        w.ack(&batch).await?;
+                    }
+                }
+                Ok(Out::Value(Value::Array(events)))
+            }
+            "close" => {
+                w.close().await;
+                Ok(Out::Value(Value::Null))
+            }
+            _ => fail(format!("unknown consumer operation {name}")),
+        }
+    }
+
+    async fn subscription_op(&self, c: &Client, name: &str, args: &Yaml) -> Res<Out> {
+        let sub_name = (self.substitute)(args.str_("name"));
+        match name {
+            "createSubscription" => {
+                let text = |k: &str| args.has(k).then(|| (self.substitute)(args.str_(k)));
+                let partitions = args.int("partitions").unwrap_or(0);
+                let o = SubscriptionOptions {
+                    database: text("database"),
+                    collection: text("collection"),
+                    filter: text("filter"),
+                    full_document: args.is_true("fullDocument"),
+                    full_document_before_change: args.is_true("fullDocumentBeforeChange"),
+                    concurrent_partitions: (args.str_("mode") == "concurrent")
+                        .then(|| u32::try_from(partitions).unwrap_or(0)),
+                    ..SubscriptionOptions::default()
+                };
+                let i = c.create_subscription(&sub_name, o).await?;
+                Ok(Out::Value(Value::Object(rustegon::doc! {
+                    "name" => i.name,
+                    "mode" => if i.concurrent { "concurrent" } else { "single" },
+                    "partitions" => i64::from(i.partitions),
+                })))
+            }
+            "deleteSubscription" => {
+                let deleted = c.delete_subscription(&sub_name).await?;
+                Ok(Out::Value(Value::Object(
+                    rustegon::doc! { "deleted" => deleted },
+                )))
+            }
+            "listSubscriptions" => {
+                // Other files and runners share the server: only this database's (README §6).
+                let names = c
+                    .list_subscriptions()
+                    .await?
+                    .into_iter()
+                    .filter(|i| i.name.starts_with(&self.database))
+                    .map(|i| Value::String(i.name))
+                    .collect();
+                Ok(Out::Value(Value::Array(names)))
+            }
+            _ => Ok(Out::Handle(Saved::Consumer(Box::new(
+                c.consume(&sub_name).await?,
+            )))),
         }
     }
 
@@ -421,6 +592,12 @@ impl<'a> Run<'a> {
             "close" => {
                 c.close().await;
                 v(Value::Null)
+            }
+            "watch" if op.str_("collection").is_empty() => Ok(Out::Handle(Saved::Stream(
+                Box::new(c.watch(self.watch_options(args)?).await?),
+            ))),
+            "createSubscription" | "deleteSubscription" | "listSubscriptions" | "consume" => {
+                self.subscription_op(c, name, args).await
             }
             _ => {
                 // README §5: collection operations are also available on a saved client.
@@ -536,6 +713,9 @@ impl<'a> Run<'a> {
                 v(Value::Object(rustegon::doc! { "dropped" => ok }))
             }
             "listCollectionNames" => v(db.list_collection_names().await?.into()),
+            "watch" => Ok(Out::Handle(Saved::Stream(Box::new(
+                db.watch(self.watch_options(args)?).await?,
+            )))),
             _ => fail(format!("unknown database operation {name}")),
         }
     }
@@ -654,9 +834,19 @@ impl<'a> Run<'a> {
                     .iter()
                     .map(|b| self.bulk_of(b))
                     .collect::<Res<Vec<_>>>()?;
-                let r = with_opts!(c.bulk_write(ops))
+                let atomic = match args.str_("atomic") {
+                    "" | "auto" => AtomicMode::Auto,
+                    "atomic" => AtomicMode::Atomic,
+                    "non_atomic" => AtomicMode::NonAtomic,
+                    m => return fail(format!("unknown atomic mode {m}")),
+                };
+                let mut b = with_opts!(c.bulk_write(ops))
                     .ordered(args.get("ordered").as_bool() != Some(false))
-                    .await?;
+                    .atomic(atomic);
+                if let Some(n) = args.int("chunkSize") {
+                    b = b.chunk_size(u32::try_from(n).unwrap_or(0));
+                }
+                let r = b.await?;
                 let errors: Vec<Value> = r
                     .errors
                     .iter()
@@ -708,7 +898,70 @@ impl<'a> Run<'a> {
                         .collect(),
                 ))
             }
+            "incrementCounter" => {
+                let counters = c.counters(self.value(args.get("id")));
+                with_opts!(counters.increment(args.str_("name"), args.int("delta").unwrap_or(0)))
+                    .await?;
+                v(Value::Null)
+            }
+            "deleteCounter" => {
+                let counters = c.counters(self.value(args.get("id")));
+                with_opts!(counters.delete(args.str_("name"))).await?;
+                v(Value::Null)
+            }
+            "getCounters" => {
+                let counters = c.counters(self.value(args.get("id")));
+                let names: Vec<String> = args
+                    .list("names")
+                    .iter()
+                    .filter_map(|n| n.as_str().map(str::to_owned))
+                    .collect();
+                let list = with_opts!(counters.get(names)).await?;
+                v(Value::Array(
+                    list.into_iter()
+                        .map(|c| {
+                            Value::Object(rustegon::doc! {
+                                "name" => c.name,
+                                "value" => c.value.map_or(Value::Null, Value::Int64),
+                            })
+                        })
+                        .collect(),
+                ))
+            }
+            "listRevisions" => {
+                let limit = args.int("limit").map(|n| u32::try_from(n).unwrap_or(0));
+                let docs = with_opts!(c.list_revisions(self.value(args.get("id")), limit)).await?;
+                v(Value::Array(docs.into_iter().map(Value::Object).collect()))
+            }
+            "getRevision" => {
+                let rev = self.rev(args)?;
+                let d = with_opts!(c.get_revision(self.value(args.get("id")), &rev)).await?;
+                v(d.map_or(Value::Null, Value::Object))
+            }
+            "revert" => {
+                let rev = self.rev(args)?;
+                let r = with_opts!(c.revert(self.value(args.get("id")), &rev)).await?;
+                v(Value::Object(rustegon::doc! {
+                    "document" => r.document,
+                    "inserted" => r.inserted,
+                }))
+            }
+            "listDeletedRevisions" => {
+                let docs = with_opts!(c.list_deleted_revisions()).await?;
+                v(Value::Array(docs.into_iter().map(Value::Object).collect()))
+            }
+            "watch" => Ok(Out::Handle(Saved::Stream(Box::new(
+                c.watch(self.watch_options(args)?).await?,
+            )))),
             _ => fail(format!("unknown collection operation {name}")),
+        }
+    }
+
+    /// The `rev` argument (a `$$ref` resolves to the saved `_rev`).
+    fn rev(&self, args: &Yaml) -> Res<String> {
+        match self.value(args.get("rev")) {
+            Value::String(s) => Ok(s),
+            other => fail(format!("rev is not a string: {other:?}")),
         }
     }
 
@@ -1029,6 +1282,49 @@ pub fn validator_of(v: &Yaml) -> Validator {
     }
 }
 
+/// A change event as the tests see it (README §5): no database, timestamp or token, and the
+/// documents without system fields.
+fn event_value(e: &ChangeEvent) -> Value {
+    let plain = |d: &Document| {
+        let mut out = Document::new();
+        for (n, x) in d.iter().filter(|(n, _)| !SYSTEM_FIELDS.contains(n)) {
+            out.insert(n, x.clone());
+        }
+        Value::Object(out)
+    };
+    let mut d = rustegon::doc! {
+        "op" => e.operation.clone(),
+        "collection" => e.collection.clone(),
+        "id" => e.id.clone(),
+        "reason" => e.reason.clone(),
+    };
+    if e.operation == "update" {
+        d.insert(
+            "updatedFields",
+            e.updated_fields
+                .as_ref()
+                .map_or_else(|| Value::Object(Document::new()), plain),
+        );
+        d.insert(
+            "removedFields",
+            Value::Array(
+                e.removed_fields
+                    .iter()
+                    .filter(|n| !SYSTEM_FIELDS.contains(&n.as_str()))
+                    .map(|n| Value::String(n.clone()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(x) = &e.full_document {
+        d.insert("fullDocument", plain(x));
+    }
+    if let Some(x) = &e.full_document_before_change {
+        d.insert("fullDocumentBeforeChange", plain(x));
+    }
+    Value::Object(d)
+}
+
 /// The class id of an error (errors-map.yaml, plus `Argument` / `InvalidState`).
 fn class_id(e: &Error) -> &'static str {
     match e {
@@ -1105,6 +1401,15 @@ fn check_error(label: &str, expected: &Yaml, e: &Error) -> Result<(), String> {
             r.is_some_and(|r| r.committed == Some(b)),
             format!("expected committed {b}"),
         )?;
+    }
+    if let Some(h) = expected.get("details").as_hash() {
+        for (k, want) in h {
+            let (k, want) = (k.as_str().unwrap_or(""), want.as_str().unwrap_or(""));
+            require(
+                r.is_some_and(|r| r.details.get(k).map(String::as_str) == Some(want)),
+                format!("expected detail {k}={want}"),
+            )?;
+        }
     }
     Ok(())
 }

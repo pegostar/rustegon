@@ -30,12 +30,12 @@ use super::{
     access::{
         IndexMatch, KeyRange, Sarg, SargKind, extract_sargs, match_index, match_wildcard, same_path,
     },
-    logical::{render_keys, render_limit, render_select},
+    logical::{render_keys, render_limit, render_select, render_stage},
     rewrite::conjuncts,
 };
 use crate::{
-    bind::{BoundProjection, BoundQuery, BoundSelect, IndexHint, SortKey},
-    expr::{BExpr, Step, print::print_value, print_bexpr},
+    bind::{BoundProjection, BoundQuery, BoundSelect, BoundStage, IndexHint, SortKey},
+    expr::{BExpr, Func, Step, print::print_value, print_bexpr},
 };
 
 /// How rows are read.
@@ -109,6 +109,12 @@ pub struct PhysicalPlan {
     pub limit: Option<u64>,
     /// Output shape.
     pub select: BoundSelect,
+    /// The counters the output reads (`counter(name)`, PD-321), fetched for each projected row.
+    pub counters: Vec<String>,
+    /// Stages applied to the projected rows, in order (query-language.md §7.1).
+    pub pipeline: Vec<BoundStage>,
+    /// `OPTIONS (allow_disk_use = true)`: blocking operators may spill (§7.1 "Memory").
+    pub allow_disk_use: bool,
     /// Optimizer estimates of the chosen plan (for EXPLAIN, TC-QL-006); `None` when the plan
     /// was chosen without statistics (rule-based). Advisory only: never used by the executor.
     pub estimate: Option<PlanEstimate>,
@@ -470,8 +476,44 @@ fn finish(
         offset: q.offset,
         limit: q.limit,
         select: q.select.clone(),
+        counters: counter_names(&q.select),
+        pipeline: q.pipeline.clone(),
+        allow_disk_use: q.options.allow_disk_use,
         estimate: None,
     }
+}
+
+/// The distinct counter names `counter(name)` calls of `select` read (PD-321).
+fn counter_names(select: &BoundSelect) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |e: &BExpr| {
+        e.walk(&mut |x| {
+            if let BExpr::Call {
+                func: Func::Counter,
+                args,
+            } = x
+                && let [BExpr::Const(Some(Value::String(name)))] = args.as_slice()
+                && !out.contains(name)
+            {
+                out.push(name.clone());
+            }
+        });
+    };
+    match select {
+        BoundSelect::Document => {}
+        BoundSelect::Value(e) => add(e),
+        BoundSelect::Items(items) => {
+            for item in items {
+                match item {
+                    BoundProjection::Field { expr, .. } | BoundProjection::Wildcard(expr) => {
+                        add(expr);
+                    }
+                    BoundProjection::Exclude(_) => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Collects the top-level fields an expression reads; `false` when it reads anything else
@@ -541,6 +583,10 @@ impl PhysicalPlan {
     #[must_use]
     pub fn render(&self) -> String {
         let mut lines = Vec::new();
+        for stage in self.pipeline.iter().rev() {
+            let (op, detail) = render_stage(stage);
+            lines.push(format!("{op} {detail}").trim_end().to_owned());
+        }
         if self.select != BoundSelect::Document {
             lines.push(format!("Project {}", render_select(&self.select)));
         }

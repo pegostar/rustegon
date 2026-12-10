@@ -13,20 +13,25 @@
 //! newer, which is the source-ordering invariant reads rely on (`read.rs`). Overlapping memtable
 //! data must be flushed first (the engine does it).
 
-use std::path::Path;
+use std::{
+    io,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+};
 
-use rustegon_sim_api::{FileSystem, OpenMode};
+use rustegon_sim_api::{File, FileSystem, OpenMode};
 
 use crate::{
     error::{Result, StorageError},
     iter::InternalIterator,
     key::{InternalKey, ParsedKey, SeqNo},
     range_del::RangeTombstone,
-    sst::{SstInfo, SstReader, SstReaderOptions, SstWriter, SstWriterOptions},
+    sst::{SstInfo, SstReader, SstWriter, SstWriterOptions},
     version::{NUM_LEVELS, Version},
 };
 
-/// Copies the external SST `src` to `dst` with every entry and range tombstone at `seqno`.
+/// Copies the external SST read by `reader` (named `src` in errors) to `dst` with every entry
+/// and range tombstone at `seqno`.
 ///
 // shortcut: the data is rewritten (one sequential copy) instead of recording a global seqno in
 // the MANIFEST and substituting it in the reader; upgrade when bulk-import / snapshot-apply
@@ -37,16 +42,15 @@ use crate::{
 /// entries at all; corruption and I/O errors. A partial `dst` is left for the caller to remove.
 pub fn rewrite_with_seqno(
     fs: &dyn FileSystem,
-    src: &Path,
+    reader: &SstReader,
+    src: &str,
     dst: &Path,
     dst_number: u64,
     seqno: SeqNo,
     writer_options: &SstWriterOptions,
-    reader_options: &SstReaderOptions,
 ) -> Result<SstInfo> {
-    // External files are plaintext (written outside the store); the copy is encrypted with a
-    // fresh DEK of `dst_number` when the store is (§7).
-    let reader = SstReader::open(fs.open(src, OpenMode::Read)?, reader_options.clone())?;
+    // External files are plaintext (written outside the store, or in memory for a Raft
+    // snapshot); the copy is encrypted with a fresh DEK of `dst_number` when the store is (§7).
     let file = fs.open(dst, OpenMode::CreateNew)?;
     let mut writer = SstWriter::create(file, dst_number, writer_options.clone())?;
     let mut it = reader.new_iterator();
@@ -57,8 +61,7 @@ pub fn rewrite_with_seqno(
             .map_err(|e| StorageError::corruption(format!("ingested key: {e}")))?;
         if previous.as_deref() == Some(parsed.user_key) {
             return Err(StorageError::InvalidArgument(format!(
-                "ingested file {} holds several versions of one key",
-                src.display()
+                "ingested file {src} holds several versions of one key"
             )));
         }
         writer.add(
@@ -73,15 +76,92 @@ pub fn rewrite_with_seqno(
     }
     if previous.is_none() && reader.range_tombstones().is_empty() {
         return Err(StorageError::InvalidArgument(format!(
-            "ingested file {} is empty",
-            src.display()
+            "ingested file {src} is empty"
         )));
     }
     writer.finish()
 }
 
+/// An SST held in memory: what a Raft snapshot is made of on the sending node and handed to
+/// [`LsmEngine::ingest_files`](crate::LsmEngine::ingest_files) on the receiving one, so no
+/// plaintext copy of the range's data is ever written to either disk (replication.md §6).
+/// Clones share the buffer: write through one (an [`SstWriter`] owns its file), read the bytes
+/// through another.
+#[derive(Debug, Clone, Default)]
+pub struct MemFile(Arc<Mutex<Vec<u8>>>);
+
+impl MemFile {
+    /// A file holding `bytes`.
+    #[must_use]
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Mutex::new(bytes)))
+    }
+
+    /// A copy of the file's bytes.
+    #[must_use]
+    pub fn bytes(&self) -> Vec<u8> {
+        self.data().clone()
+    }
+
+    fn data(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+        // A buffer of bytes is consistent whatever a panicking holder did.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl File for MemFile {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let data = self.data();
+        let start = usize::try_from(offset).map_err(io::Error::other)?;
+        let src = start
+            .checked_add(buf.len())
+            .and_then(|end| data.get(start..end))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(src);
+        Ok(())
+    }
+
+    fn append(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.data().extend_from_slice(buf);
+        Ok(())
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.data().len() as u64)
+    }
+}
+
 /// User-key range `[lo, hi]` (inclusive) of the files being ingested and of running compactions.
 pub type KeyRange = (Vec<u8>, Vec<u8>);
+
+/// User-key range `[lo, hi]` of an SST (point entries and range tombstones), `None` when it
+/// holds neither.
+///
+/// # Errors
+/// Corruption and I/O errors reading the file.
+pub fn file_range(reader: &SstReader) -> Result<Option<KeyRange>> {
+    // The trailer of an internal key is 8 bytes (seqno and kind).
+    let user_key = |k: &[u8]| k[..k.len().saturating_sub(8)].to_vec();
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut it = reader.new_iterator();
+    it.seek_to_first()?;
+    if it.valid() {
+        keys.push(user_key(it.key()));
+        it.seek_to_last()?;
+        keys.push(user_key(it.key()));
+    }
+    for t in reader.range_tombstones() {
+        keys.push(t.start.clone());
+        keys.push(t.end.clone());
+    }
+    let lo = keys.iter().min().cloned();
+    let hi = keys.iter().max().cloned();
+    Ok(lo.zip(hi))
+}
 
 /// Deepest level for a file spanning `range` (see module docs). `running` lists the output
 /// level and key range of every running compaction.

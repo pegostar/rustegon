@@ -53,7 +53,8 @@ use crate::{
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Services that need the data plane (`Services::with_engine`).
-const DATA_PLANE: [&str; 4] = [
+const DATA_PLANE: [&str; 5] = [
+    "rustegon.v1.ChangeStreamService",
     "rustegon.v1.QueryService",
     "rustegon.v1.DocumentService",
     "rustegon.v1.TransactionService",

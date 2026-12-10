@@ -108,6 +108,7 @@ final class OwnedServer implements AutoCloseable {
                 "--stop-on-stdin-eof",
                 "--set", "auth.scram_iterations=100000",
                 "--set", "rate_limit.enabled=false",
+                "--set", "closed_ts.target_duration_ms=0",
                 "--set", "log.stderr=false",
                 "--set", "listen.shutdown_grace_secs=5"));
         if (grpc == null) {

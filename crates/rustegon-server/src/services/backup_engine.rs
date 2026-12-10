@@ -18,7 +18,10 @@ use std::{
 
 use rustegon_backup::{BackupId, Destination, Manifest, PhysicalBackups};
 use rustegon_common::Error;
-use rustegon_engine::{EmbeddedDb, embedded::CancelCheck};
+use rustegon_engine::{
+    EmbeddedDb, FastImportOptions,
+    embedded::{CancelCheck, ImportOptions},
+};
 
 use super::{
     Warning,
@@ -34,6 +37,8 @@ use crate::CancelToken;
 pub struct EngineBackupBackend {
     db: Arc<EmbeddedDb>,
     physical: PhysicalBackups,
+    /// Limits of the bulk import fast path the logical restore loads through (`[import]`).
+    import: FastImportOptions,
 }
 
 impl std::fmt::Debug for EngineBackupBackend {
@@ -49,7 +54,18 @@ impl EngineBackupBackend {
     /// the same store).
     #[must_use]
     pub fn new(db: Arc<EmbeddedDb>, physical: PhysicalBackups) -> Self {
-        Self { db, physical }
+        Self {
+            db,
+            physical,
+            import: FastImportOptions::default(),
+        }
+    }
+
+    /// The `[import]` limits of the logical restore's fast path (FR-BLK-002).
+    #[must_use]
+    pub fn with_import_options(mut self, import: FastImportOptions) -> Self {
+        self.import = import;
+        self
     }
 }
 
@@ -136,6 +152,13 @@ impl BackupBackend for EngineBackupBackend {
         source: &mut dyn DumpSource,
         cancel: &CancelToken,
     ) -> Result<LogicalRestoreSummary, Error> {
-        backup_logical::logical_restore(&self.db, options, source, cancel)
+        backup_logical::logical_restore_with(
+            &self.db,
+            options,
+            source,
+            cancel,
+            &ImportOptions::default(),
+            &self.import,
+        )
     }
 }

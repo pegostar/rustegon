@@ -3638,6 +3638,47 @@ export declare type AstSplitAt = Message<"rustegon.v1.AstSplitAt"> & {
 export declare const AstSplitAtSchema: GenMessage<AstSplitAt>;
 
 /**
+ * `SET REVISIONS (ENABLED|DISABLED, MAX n, MAX AGE d, PURGE ON DELETE b)` (data-model §11).
+ *
+ * @generated from message rustegon.v1.AstSetRevisions
+ */
+export declare type AstSetRevisions = Message<"rustegon.v1.AstSetRevisions"> & {
+  /**
+   * `DISABLED`.
+   *
+   * @generated from field: bool disabled = 1;
+   */
+  disabled: boolean;
+
+  /**
+   * `MAX n`.
+   *
+   * @generated from field: rustegon.v1.AstExpr max = 2;
+   */
+  max?: AstExpr | undefined;
+
+  /**
+   * `MAX AGE d`.
+   *
+   * @generated from field: rustegon.v1.AstDuration max_age = 3;
+   */
+  maxAge?: AstDuration | undefined;
+
+  /**
+   * `PURGE ON DELETE b`.
+   *
+   * @generated from field: rustegon.v1.AstExpr purge_on_delete = 4;
+   */
+  purgeOnDelete?: AstExpr | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstSetRevisions.
+ * Use `create(AstSetRevisionsSchema)` to create a new message.
+ */
+export declare const AstSetRevisionsSchema: GenMessage<AstSetRevisions>;
+
+/**
  * ALTER COLLECTION change.
  *
  * @generated from message rustegon.v1.AstAlterCollectionAction
@@ -3664,6 +3705,14 @@ export declare type AstAlterCollectionAction = Message<"rustegon.v1.AstAlterColl
      */
     value: AstSplitAt;
     case: "splitAt";
+  } | {
+    /**
+     * `SET REVISIONS (…)`.
+     *
+     * @generated from field: rustegon.v1.AstSetRevisions set_revisions = 3;
+     */
+    value: AstSetRevisions;
+    case: "setRevisions";
   } | { case: undefined; value?: undefined };
 };
 
@@ -4228,6 +4277,62 @@ export declare type AstStatement = Message<"rustegon.v1.AstStatement"> & {
      */
     value: AstEmpty;
     case: "rollback";
+  } | {
+    /**
+     * INCREMENT COUNTER (data-model §10).
+     *
+     * @generated from field: rustegon.v1.AstIncrementCounter increment_counter = 28;
+     */
+    value: AstIncrementCounter;
+    case: "incrementCounter";
+  } | {
+    /**
+     * GET COUNTERS.
+     *
+     * @generated from field: rustegon.v1.AstGetCounters get_counters = 29;
+     */
+    value: AstGetCounters;
+    case: "getCounters";
+  } | {
+    /**
+     * GET REVISIONS (data-model §11).
+     *
+     * @generated from field: rustegon.v1.AstGetRevisions get_revisions = 30;
+     */
+    value: AstGetRevisions;
+    case: "getRevisions";
+  } | {
+    /**
+     * GET REVISION.
+     *
+     * @generated from field: rustegon.v1.AstGetRevision get_revision = 31;
+     */
+    value: AstGetRevision;
+    case: "getRevision";
+  } | {
+    /**
+     * REVERT.
+     *
+     * @generated from field: rustegon.v1.AstRevert revert = 32;
+     */
+    value: AstRevert;
+    case: "revert";
+  } | {
+    /**
+     * LIST DELETED REVISIONS.
+     *
+     * @generated from field: rustegon.v1.AstListDeletedRevisions list_deleted_revisions = 33;
+     */
+    value: AstListDeletedRevisions;
+    case: "listDeletedRevisions";
+  } | {
+    /**
+     * DELETE COUNTER (PD-320).
+     *
+     * @generated from field: rustegon.v1.AstDeleteCounter delete_counter = 34;
+     */
+    value: AstDeleteCounter;
+    case: "deleteCounter";
   } | { case: undefined; value?: undefined };
 };
 
@@ -4236,6 +4341,237 @@ export declare type AstStatement = Message<"rustegon.v1.AstStatement"> & {
  * Use `create(AstStatementSchema)` to create a new message.
  */
 export declare const AstStatementSchema: GenMessage<AstStatement>;
+
+/**
+ * `INCREMENT COUNTER name ON coll WHERE _id = id BY delta`.
+ *
+ * @generated from message rustegon.v1.AstIncrementCounter
+ */
+export declare type AstIncrementCounter = Message<"rustegon.v1.AstIncrementCounter"> & {
+  /**
+   * Counter name.
+   *
+   * @generated from field: string counter = 1;
+   */
+  counter: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: rustegon.v1.AstQualifiedName collection = 2;
+   */
+  collection?: AstQualifiedName | undefined;
+
+  /**
+   * Document id.
+   *
+   * @generated from field: rustegon.v1.AstExpr id = 3;
+   */
+  id?: AstExpr | undefined;
+
+  /**
+   * Increment.
+   *
+   * @generated from field: rustegon.v1.AstExpr by = 4;
+   */
+  by?: AstExpr | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstIncrementCounter.
+ * Use `create(AstIncrementCounterSchema)` to create a new message.
+ */
+export declare const AstIncrementCounterSchema: GenMessage<AstIncrementCounter>;
+
+/**
+ * `GET COUNTERS [(names)] FROM coll WHERE _id = id`.
+ *
+ * @generated from message rustegon.v1.AstGetCounters
+ */
+export declare type AstGetCounters = Message<"rustegon.v1.AstGetCounters"> & {
+  /**
+   * Counter names (empty: every counter).
+   *
+   * @generated from field: repeated string names = 1;
+   */
+  names: string[];
+
+  /**
+   * Collection.
+   *
+   * @generated from field: rustegon.v1.AstQualifiedName collection = 2;
+   */
+  collection?: AstQualifiedName | undefined;
+
+  /**
+   * Document id.
+   *
+   * @generated from field: rustegon.v1.AstExpr id = 3;
+   */
+  id?: AstExpr | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstGetCounters.
+ * Use `create(AstGetCountersSchema)` to create a new message.
+ */
+export declare const AstGetCountersSchema: GenMessage<AstGetCounters>;
+
+/**
+ * `GET REVISIONS FROM coll WHERE _id = id [LIMIT n]`.
+ *
+ * @generated from message rustegon.v1.AstGetRevisions
+ */
+export declare type AstGetRevisions = Message<"rustegon.v1.AstGetRevisions"> & {
+  /**
+   * Collection.
+   *
+   * @generated from field: rustegon.v1.AstQualifiedName collection = 1;
+   */
+  collection?: AstQualifiedName | undefined;
+
+  /**
+   * Document id.
+   *
+   * @generated from field: rustegon.v1.AstExpr id = 2;
+   */
+  id?: AstExpr | undefined;
+
+  /**
+   * Maximum revisions.
+   *
+   * @generated from field: rustegon.v1.AstExpr limit = 3;
+   */
+  limit?: AstExpr | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstGetRevisions.
+ * Use `create(AstGetRevisionsSchema)` to create a new message.
+ */
+export declare const AstGetRevisionsSchema: GenMessage<AstGetRevisions>;
+
+/**
+ * `GET REVISION FROM coll WHERE _id = id AT rev`.
+ *
+ * @generated from message rustegon.v1.AstGetRevision
+ */
+export declare type AstGetRevision = Message<"rustegon.v1.AstGetRevision"> & {
+  /**
+   * Collection.
+   *
+   * @generated from field: rustegon.v1.AstQualifiedName collection = 1;
+   */
+  collection?: AstQualifiedName | undefined;
+
+  /**
+   * Document id.
+   *
+   * @generated from field: rustegon.v1.AstExpr id = 2;
+   */
+  id?: AstExpr | undefined;
+
+  /**
+   * The revision's `_rev`.
+   *
+   * @generated from field: rustegon.v1.AstExpr at = 3;
+   */
+  at?: AstExpr | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstGetRevision.
+ * Use `create(AstGetRevisionSchema)` to create a new message.
+ */
+export declare const AstGetRevisionSchema: GenMessage<AstGetRevision>;
+
+/**
+ * `REVERT coll WHERE _id = id TO rev`.
+ *
+ * @generated from message rustegon.v1.AstRevert
+ */
+export declare type AstRevert = Message<"rustegon.v1.AstRevert"> & {
+  /**
+   * Collection.
+   *
+   * @generated from field: rustegon.v1.AstQualifiedName collection = 1;
+   */
+  collection?: AstQualifiedName | undefined;
+
+  /**
+   * Document id.
+   *
+   * @generated from field: rustegon.v1.AstExpr id = 2;
+   */
+  id?: AstExpr | undefined;
+
+  /**
+   * The revision's `_rev`.
+   *
+   * @generated from field: rustegon.v1.AstExpr to = 3;
+   */
+  to?: AstExpr | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstRevert.
+ * Use `create(AstRevertSchema)` to create a new message.
+ */
+export declare const AstRevertSchema: GenMessage<AstRevert>;
+
+/**
+ * `LIST DELETED REVISIONS FROM coll`.
+ *
+ * @generated from message rustegon.v1.AstListDeletedRevisions
+ */
+export declare type AstListDeletedRevisions = Message<"rustegon.v1.AstListDeletedRevisions"> & {
+  /**
+   * Collection.
+   *
+   * @generated from field: rustegon.v1.AstQualifiedName collection = 1;
+   */
+  collection?: AstQualifiedName | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstListDeletedRevisions.
+ * Use `create(AstListDeletedRevisionsSchema)` to create a new message.
+ */
+export declare const AstListDeletedRevisionsSchema: GenMessage<AstListDeletedRevisions>;
+
+/**
+ * `DELETE COUNTER name ON coll WHERE _id = id` (PD-320).
+ *
+ * @generated from message rustegon.v1.AstDeleteCounter
+ */
+export declare type AstDeleteCounter = Message<"rustegon.v1.AstDeleteCounter"> & {
+  /**
+   * Counter name.
+   *
+   * @generated from field: string counter = 1;
+   */
+  counter: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: rustegon.v1.AstQualifiedName collection = 2;
+   */
+  collection?: AstQualifiedName | undefined;
+
+  /**
+   * Document id.
+   *
+   * @generated from field: rustegon.v1.AstExpr id = 3;
+   */
+  id?: AstExpr | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstDeleteCounter.
+ * Use `create(AstDeleteCounterSchema)` to create a new message.
+ */
+export declare const AstDeleteCounterSchema: GenMessage<AstDeleteCounter>;
 
 /**
  * Binary operators (§4.1).

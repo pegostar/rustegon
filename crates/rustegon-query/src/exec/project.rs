@@ -11,9 +11,12 @@
 use rustegon_common::Error;
 use rustegon_doc::{Document, Value};
 
+use super::ExecCtx;
 use crate::{
     bind::{BoundProjection, BoundSelect},
+    error::ExecResult,
     expr::{EvalCtx, Scope, Step, eval},
+    plan::PhysicalPlan,
 };
 
 /// Applies `select` to `row`.
@@ -58,6 +61,30 @@ pub(crate) fn project(select: &BoundSelect, row: &Value, ctx: &EvalCtx) -> Resul
             Ok(Value::Object(out))
         }
     }
+}
+
+/// [`project`] of a read plan's `SELECT`, with the counters it reads (`counter(name)`)
+/// fetched for the row's `_id` first (PD-321).
+///
+/// # Errors
+/// Counter reads (`RGN-1009`, transaction errors), evaluation errors.
+pub(crate) fn project_plan(
+    plan: &PhysicalPlan,
+    row: &Value,
+    cx: &mut ExecCtx<'_>,
+) -> ExecResult<Value> {
+    if !plan.counters.is_empty() {
+        let values = match row {
+            Value::Object(d) => match d.get("_id") {
+                Some(id) => cx.store.counters(&plan.collection, id, &plan.counters)?,
+                None => vec![None; plan.counters.len()],
+            },
+            _ => vec![None; plan.counters.len()],
+        };
+        cx.eval
+            .set_counters(plan.counters.iter().cloned().zip(values).collect());
+    }
+    Ok(project(&plan.select, row, cx.eval)?)
 }
 
 /// Removes the field at `steps` (objects only; a missing path is a no-op).

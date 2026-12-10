@@ -4,7 +4,8 @@
 //! Read queries (query-language.md §3 `query`, §5) of the reference interpreter.
 //!
 //! Evaluation order: scan the collection in `_id` order → `WHERE` (rows whose predicate is
-//! `true`) → `ORDER BY` → `OFFSET` / `LIMIT` → `SELECT`.
+//! `true`) → `ORDER BY` → `OFFSET` / `LIMIT` → `SELECT`, or, with `GROUP BY`, the grouped form
+//! of the `pipeline` module; then the `|>` stages in order.
 //!
 //! - **`ORDER BY`** keys are evaluated on the source row; a key that is a bare name equal to a
 //!   `SELECT … AS name` alias means that projected expression (§9 example `ORDER BY s`). Keys
@@ -28,14 +29,26 @@ use super::{
     Reference,
     error::{invalid, type_error, unsupported},
     eval::{Ctx, Env, Tri, eval, truth},
+    pipeline,
 };
-use crate::ast::{Expr, OrderItem, Projection, Query, Segment, Select, Source};
+use crate::ast::{Expr, OrderItem, Projection, Query, Segment, Select, Source, Stage};
 
 /// Runs a read query.
 ///
 /// # Errors
 /// Expression errors, `LIMIT`/`OFFSET` errors, unsupported clauses.
 pub fn run(r: &Reference, q: &Query, ctx: &Ctx<'_>) -> Result<Vec<Value>, Error> {
+    run_stages(r, q, &q.pipeline, ctx)
+}
+
+/// [`run`] with `stages` in place of the query's own `|>` stages (a statement ending in
+/// `OUT` / `MERGE` reads through the stages before it).
+pub(crate) fn run_stages(
+    r: &Reference,
+    q: &Query,
+    stages: &[Stage],
+    ctx: &Ctx<'_>,
+) -> Result<Vec<Value>, Error> {
     check_scope(q)?;
     if let Some(Select::Items { items }) = &q.select {
         check_names(items)?;
@@ -43,24 +56,63 @@ pub fn run(r: &Reference, q: &Query, ctx: &Ctx<'_>) -> Result<Vec<Value>, Error>
     let Source::Collection(name) = &q.from.source else {
         return Err(unsupported("sub-query and index sources"));
     };
+    // Without `GROUP BY`, a `HAVING` or an aggregate without scalar meaning makes the rows one
+    // group (query-language.md §7.1 "Implicit group").
+    let plain = q.group_by.is_empty()
+        && !q.implicit_group(&|name| {
+            super::agg::NAMES.contains(&name) && !matches!(name, "first" | "last")
+        });
+    pipeline::validate(stages, ctx)?;
+    check_sub_queries(stages)?;
     let alias = q.from.alias.as_deref();
     let rows = filter(r.collection(name), q.filter.as_ref(), alias, ctx)?;
-    let rows = order(rows, &q.order_by, q.select.as_ref(), alias, ctx)?;
-    let rows = limit(rows, q.limit.as_ref(), q.offset.as_ref(), ctx)?;
-    rows.iter()
-        .map(|row| select(q.select.as_ref(), row, alias, ctx))
-        .collect()
+    let mut rows = if plain {
+        let rows = order(rows, &q.order_by, q.select.as_ref(), alias, ctx)?;
+        let rows = limit(rows, q.limit.as_ref(), q.offset.as_ref(), ctx)?;
+        rows.iter()
+            .map(|row| {
+                let counters = r.counters_of(name, row);
+                let env = Env::new(ctx, row, alias).with_counters(&counters);
+                select_in(q.select.as_ref(), &env)
+            })
+            .collect::<Result<Vec<Value>, Error>>()?
+    } else {
+        pipeline::grouped_query(rows, q, alias, ctx)?
+    };
+    for stage in stages {
+        rows = pipeline::stage(r, rows, stage, alias, ctx)?;
+    }
+    Ok(rows)
+}
+
+/// The deadline belongs to the statement: `max_time_ms` in the `OPTIONS` of a sub-query is
+/// `RGN-1001` (query-language.md §7.1 "`UNION WITH`"). Checked before any row is read.
+fn check_sub_queries(stages: &[Stage]) -> Result<(), Error> {
+    for stage in stages {
+        if let Stage::UnionWith { query } = stage {
+            if query
+                .options
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case("max_time_ms"))
+            {
+                return Err(invalid("max_time_ms is not allowed in a sub-query"));
+            }
+            check_sub_queries(&query.pipeline)?;
+        }
+        if let Stage::Facet { facets } = stage {
+            for facet in facets {
+                check_sub_queries(&facet.pipeline)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_scope(q: &Query) -> Result<(), Error> {
     let what = if !q.lookups.is_empty() {
         "LOOKUP"
-    } else if !q.group_by.is_empty() || q.having.is_some() {
-        "GROUP BY / HAVING"
     } else if !q.include.is_empty() {
         "INCLUDE"
-    } else if !q.pipeline.is_empty() {
-        "pipeline stages"
     } else if q.from.as_of.is_some() {
         "AS OF SYSTEM TIME"
     } else {
@@ -132,7 +184,7 @@ fn order(
 }
 
 /// An `ORDER BY` key naming a `SELECT` alias stands for the aliased expression.
-fn resolve_alias<'q>(key: &'q Expr, select: Option<&'q Select>) -> &'q Expr {
+pub(crate) fn resolve_alias<'q>(key: &'q Expr, select: Option<&'q Select>) -> &'q Expr {
     let (Expr::Path { path }, Some(Select::Items { items })) = (key, select) else {
         return key;
     };
@@ -166,7 +218,8 @@ pub fn limit(
     Ok(rows.into_iter().skip(skip).take(take).collect())
 }
 
-fn count(e: Option<&Expr>, ctx: &Ctx<'_>) -> Result<Option<usize>, Error> {
+/// A `LIMIT` / `OFFSET` / `SKIP` count, evaluated without a row.
+pub(crate) fn count(e: Option<&Expr>, ctx: &Ctx<'_>) -> Result<Option<usize>, Error> {
     let Some(e) = e else { return Ok(None) };
     let empty = Value::Object(Document::new());
     match eval(e, &Env::new(ctx, &empty, None))? {
@@ -187,11 +240,16 @@ pub fn select(
     alias: Option<&str>,
     ctx: &Ctx<'_>,
 ) -> Result<Value, Error> {
-    let env = Env::new(ctx, row, alias);
+    select_in(select, &Env::new(ctx, row, alias))
+}
+
+/// [`select`] in `env`.
+fn select_in(select: Option<&Select>, env: &Env<'_>) -> Result<Value, Error> {
+    let row = env.row;
     match select {
         None | Some(Select::Star) => Ok(row.clone()),
-        Some(Select::Value { expr }) => Ok(eval(expr, &env)?.unwrap_or(Value::Null)),
-        Some(Select::Items { items }) => project(items, &env),
+        Some(Select::Value { expr }) => Ok(eval(expr, env)?.unwrap_or(Value::Null)),
+        Some(Select::Items { items }) => project(items, env),
     }
 }
 
@@ -238,7 +296,7 @@ pub fn project(items: &[Projection], env: &Env<'_>) -> Result<Value, Error> {
 }
 
 /// `RGN-1001` when two `expr [AS name]` items have the same output name.
-fn check_names(items: &[Projection]) -> Result<(), Error> {
+pub(crate) fn check_names(items: &[Projection]) -> Result<(), Error> {
     let mut seen: Vec<String> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         if let Projection::Expr { expr, alias } = item {
@@ -252,7 +310,8 @@ fn check_names(items: &[Projection]) -> Result<(), Error> {
     Ok(())
 }
 
-fn output_name(expr: &Expr, alias: Option<&str>, position: usize) -> String {
+/// The output name of an `expr [AS alias]` item at `position` (module docs).
+pub(crate) fn output_name(expr: &Expr, alias: Option<&str>, position: usize) -> String {
     if let Some(a) = alias {
         return a.to_owned();
     }

@@ -222,6 +222,173 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cluster/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The cluster's Raft configuration as the answering node applied it, with the nodes of its
+         *     peer list (PD-380; rule of `GetSettings`, `cluster_view`). RGN-2009 `single_node` outside
+         *     cluster mode.
+         */
+        get: operations["listClusterMembers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/members/{node_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Makes a node a voter or a learner of the cluster (PD-380; rule of `UpdateSettings`,
+         *     `cluster_manage`). On the leader only (RGN-3001 elsewhere). A new voter is added as a
+         *     learner and promoted once it caught up; the call waits for that up to 30 s and answers
+         *     RGN-3002 (retryable: call again) if the change is not in force by then. The node must be in
+         *     the peer list (`cluster.peers`) of every member.
+         */
+        put: operations["setClusterMember"];
+        post?: never;
+        /**
+         * Removes a node from the cluster's configuration (PD-380; rule of `UpdateSettings`,
+         *     `cluster_manage`). On the leader only (RGN-3001 elsewhere), which does not remove itself
+         *     (RGN-2009 `reason = leader`). Removing a voter while another one is down can leave the
+         *     group without a quorum. A removed node id must never be added again (replication.md §9).
+         */
+        delete: operations["removeClusterMember"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/nodes/{node_id}/decommission": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts decommissioning a node (FR-OPS-005, AC-OPS-005, PD-701; rule of `UpdateSettings`,
+         *     `cluster_manage`), on any node: it is drained, the allocator moves its replicas to other
+         *     nodes (never below the replication factor: with no other target the decommission waits),
+         *     then its liveness membership becomes `decommissioned`. Range 1 stays on every member of the
+         *     Raft configuration: remove the node with `DELETE /cluster/members/{node_id}` afterwards.
+         */
+        post: operations["decommissionNode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/nodes/{node_id}/drain": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts draining a node (FR-OPS-005, AC-OPS-005, PD-701; rule of `UpdateSettings`,
+         *     `cluster_manage`), on any node: its liveness record says draining, it hands every lease to
+         *     a voter that is not draining and receives none; its replicas stay. The drain ends with
+         *     `POST /cluster/nodes/{node_id}/undrain` or when the node restarts. Answers at once with the members as this node sees them (the record is
+         *     committed; the leases move within seconds).
+         */
+        post: operations["drainNode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/nodes/{node_id}/undrain": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ends a node's drain (FR-OPS-005, PD-701; rule of `UpdateSettings`, `cluster_manage`), on
+         *     any node: its liveness record no longer says draining; it receives leases again and its
+         *     readiness turns back to ready once every node saw its next heartbeat (about a second).
+         *     Refused for a decommissioning or decommissioned node (`RGN-2009`).
+         */
+        post: operations["undrainNode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/ranges": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The ranges of the answering node with their leases, and the valid leases per node
+         *     (FR-MM-002, AC-MM-003, PD-523; rule of `GetSettings`, `cluster_view`). The lease is
+         *     replicated state: every node answers with the holders its replicas applied. RGN-2009
+         *     `single_node` outside cluster mode.
+         */
+        get: operations["listClusterRanges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/ranges/{range_id}/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Moves a range's lease, and its Raft leadership, to another voter (FR-MM-002, PD-521; rule
+         *     of `UpdateSettings`, `cluster_manage`). On the current leaseholder only (RGN-3001 elsewhere,
+         *     `details.leader` naming it). The holder stops serving the range before the move is
+         *     proposed, so two nodes never serve it at once; the call waits until the move is applied
+         *     (up to 10 s, then RGN-3002 `reason = lease_transfer_pending`). RGN-3002 `reason =
+         *     target_not_ready` when the target is down or behind, `lease_change_pending` while another
+         *     lease change of the range is in flight (both retryable); RGN-1001 for a target that is not
+         *     another voter of the range. Lease balancing (every node, every second) may move the lease
+         *     again later.
+         */
+        post: operations["transferRangeLease"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cursors/{cursor_id}": {
         parameters: {
             query?: never;
@@ -338,8 +505,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Runs many writes in one call (`DocumentService.BulkWrite`; PD-053 atomicity rules). */
+        /** Runs many writes in one call (`DocumentService.BulkWrite`; atomicity modes of transactions.md §6, PD-272). */
         post: operations["bulkWrite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{db}/collections/{coll}/deleted-revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The revision bin of a collection (`DocumentService.ListDeletedRevisions`). */
+        get: operations["listDeletedRevisions"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -388,6 +572,75 @@ export interface paths {
         patch: operations["updateDocument"];
         trace?: never;
     };
+    "/api/v1/databases/{db}/collections/{coll}/documents/{id}/counters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads counters of a document (`DocumentService.Counters` without increments). */
+        get: operations["getCounters"];
+        put?: never;
+        /** Deletes, increments and reads counters of a document (`DocumentService.Counters`). */
+        post: operations["updateCounters"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the revisions of a document, newest first (`DocumentService.ListRevisions`). */
+        get: operations["listRevisions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads one revision by the `_rev` it had (`DocumentService.GetRevision`); 404 when none. */
+        get: operations["getRevision"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{db}/collections/{coll}/documents/{id}/revisions/{rev}/revert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Writes a revision back as the document's new version (`DocumentService.Revert`). */
+        post: operations["revertRevision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/databases/{db}/collections/{coll}/get-many": {
         parameters: {
             query?: never;
@@ -399,6 +652,27 @@ export interface paths {
         put?: never;
         /** Reads several documents at one snapshot (`DocumentService.GetMany`). */
         post: operations["getManyDocuments"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/databases/{db}/collections/{coll}/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Imports a stream of documents all at once (`ImportService.Import`, FR-BLK-002): nothing is
+         *     visible until the end, then every document at one commit timestamp; any error leaves
+         *     nothing behind.
+         */
+        post: operations["importDocuments"];
         delete?: never;
         options?: never;
         head?: never;
@@ -791,6 +1065,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Lists the data subscriptions (`ChangeStreamService.ListSubscriptions`). */
+        get: operations["listSubscriptions"];
+        put?: never;
+        /** Creates a data subscription (`ChangeStreamService.CreateSubscription`). */
+        post: operations["createSubscription"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subscriptions/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Deletes a data subscription (`ChangeStreamService.DeleteSubscription`). */
+        delete: operations["deleteSubscription"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/transactions": {
         parameters: {
             query?: never;
@@ -913,6 +1222,26 @@ export interface paths {
         patch: operations["updateUser"];
         trace?: never;
     };
+    "/api/v1/ws": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Opens the WebSocket (HTTP/1.1 upgrade): change streams as JSON text frames,
+         *     `WsClientFrame` from the client and `WsServerFrame` from the server (protocol.md §4.1).
+         */
+        get: operations["openWebSocket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/metrics": {
         parameters: {
             query?: never;
@@ -972,6 +1301,11 @@ export interface components {
             /** @description Keys. */
             keys: components["schemas"]["ApiKeyJson"][];
         };
+        /**
+         * @description Atomicity of a bulk write.
+         * @enum {string}
+         */
+        AtomicModeName: "auto" | "atomic" | "non_atomic";
         /**
          * @description Encryption scope of a backup (PD-064).
          * @enum {string}
@@ -1111,6 +1445,12 @@ export interface components {
         };
         /** @description `POST …/bulk` body. */
         BulkWriteRequest: {
+            atomic?: components["schemas"]["AtomicModeName"] | null;
+            /**
+             * Format: int32
+             * @description Operations per committed chunk with `non_atomic` (default 1000).
+             */
+            chunkSize?: number | null;
             /** @description Operations (≤ 100 000). */
             operations: components["schemas"]["BulkOperationJson"][];
             /** @description Options. */
@@ -1147,6 +1487,28 @@ export interface components {
             /** @description Warnings. */
             warnings: components["schemas"]["WarningJson"][];
         };
+        /** @description A change event (data-model.md §9), the JSON form of `rustegon.v1.ChangeEvent`. */
+        ChangeEventJson: {
+            /** @description Collection. */
+            collection: string;
+            /** @description Commit timestamp of the change. */
+            commitTs: components["schemas"]["HlcJson"];
+            /** @description Database. */
+            database: string;
+            /** @description The document after the change, when asked for (extended JSON). */
+            fullDocument?: Record<string, never> | null;
+            /** @description The document before the change, when asked for (extended JSON). */
+            fullDocumentBeforeChange?: Record<string, never> | null;
+            /** @description The document's `_id` (extended JSON value). */
+            key: Record<string, never>;
+            /** @description `insert`, `update` or `delete`. */
+            op: string;
+            /** @description `user` or `ttl`. */
+            reason: string;
+            /** @description Resumes after this event (base64url). */
+            resumeToken: string;
+            updateDescription?: components["schemas"]["UpdateDescriptionJson"] | null;
+        };
         /** @description `POST /auth/password` body. */
         ChangePasswordRequest: {
             /** @description Current password (a wrong one is RGN-4001 and counts towards lockout). */
@@ -1163,11 +1525,107 @@ export interface components {
             /** @description Driver version. */
             driverVersion?: string;
         };
+        /** @description One node of `GET /cluster/members`. */
+        ClusterMemberJson: {
+            /** @description It leads the Raft group, as the answering node knows. */
+            leader: boolean;
+            liveness?: components["schemas"]["MemberLivenessJson"] | null;
+            /** @description It is the answering node. */
+            local: boolean;
+            /** @description CN of its node certificate (from the answering node's `cluster.peers`). */
+            name?: string | null;
+            /**
+             * Format: int64
+             * @description Node id.
+             */
+            nodeId: number;
+            /** @description Its peer address (from the answering node's `cluster.peers`). */
+            peerAddress?: string | null;
+            /** @description Its role in the configuration the answering node applied. */
+            role: components["schemas"]["MemberRoleJson"];
+        };
+        /** @description The cluster's Raft configuration as the answering node applied it (PD-380). */
+        ClusterMembersResponse: {
+            /** @description A joint configuration change is in progress. */
+            joint: boolean;
+            /**
+             * Format: int64
+             * @description The leader as the answering node knows it.
+             */
+            leaderId?: number | null;
+            /** @description The configuration and the answering node's peer list, by node id. */
+            members: components["schemas"]["ClusterMemberJson"][];
+            /**
+             * Format: int64
+             * @description The answering node.
+             */
+            nodeId: number;
+        };
+        /**
+         * @description One range of `GET /cluster/ranges` (FR-MM-002, PD-523), as the answering node's replica
+         *     applied it.
+         */
+        ClusterRangeJson: {
+            /** @description Exclusive end key, lowercase hex (empty: the end of the key space). */
+            endKey: string;
+            /**
+             * Format: int64
+             * @description Descriptor generation (grows with splits and merges).
+             */
+            generation: number;
+            /**
+             * Format: int64
+             * @description Raft leader, as the answering node knows it.
+             */
+            leaderId?: number | null;
+            /**
+             * Format: int64
+             * @description Liveness epoch of the lease in force when it is an epoch lease (ADR-045); absent for an
+             *     expiration lease.
+             */
+            leaseEpoch?: number | null;
+            /**
+             * Format: int64
+             * @description Sequence of the lease in force (counts changes of holder).
+             */
+            leaseSequence?: number | null;
+            /**
+             * Format: int64
+             * @description Holder of the lease in force, if still valid by the answering node's clock.
+             */
+            leaseholderId?: number | null;
+            /** @description The answering node serves the range now (reads and writes). */
+            localServes: boolean;
+            /**
+             * Format: int64
+             * @description Range id.
+             */
+            rangeId: number;
+            /** @description First key, lowercase hex (empty: the start of the key space). */
+            startKey: string;
+            /** @description Voters of the range's Raft configuration. */
+            voters: number[];
+        };
+        /** @description `GET /cluster/ranges` (FR-MM-002, PD-523). */
+        ClusterRangesResponse: {
+            /** @description Valid leases per voter of any range, by node id. */
+            leaseCounts: components["schemas"]["LeaseCountJson"][];
+            /**
+             * Format: int64
+             * @description The answering node.
+             */
+            nodeId: number;
+            /** @description Its ranges, by range id. */
+            ranges: components["schemas"]["ClusterRangeJson"][];
+        };
         /** @description A collection. */
         CollectionJson: {
             /** @description Name. */
             name: string;
-            /** @description Options as extended-JSON values. */
+            /**
+             * @description Options as extended-JSON values: `shard_key = "range"` for a range-sharded collection
+             *     (the default `hashed` is not listed).
+             */
             options: Record<string, never>;
             validator?: components["schemas"]["ValidatorJson"] | null;
         };
@@ -1211,6 +1669,40 @@ export interface components {
          * @enum {string}
          */
         ConsistencyLevel: "linearizable" | "bounded_staleness" | "follower";
+        /** @description One increment. */
+        CounterIncrementJson: {
+            /**
+             * Format: int64
+             * @description Delta (negative decrements).
+             */
+            delta: number;
+            /** @description Counter name (1–1024 bytes). */
+            name: string;
+        };
+        /** @description A counter value. */
+        CounterJson: {
+            /** @description Counter name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Value; absent for a counter never incremented (or deleted).
+             */
+            value?: number | null;
+        };
+        /** @description `POST …/counters` body. */
+        CountersRequest: {
+            /** @description Counters deleted before the increments (PD-320). */
+            deletes?: string[];
+            /** @description Increments, applied in order. */
+            increments?: components["schemas"]["CounterIncrementJson"][];
+            /** @description Counters read after the increments, in the same transaction. */
+            names?: string[];
+        };
+        /** @description Counters response. */
+        CountersResponse: {
+            /** @description The counters read. */
+            counters: components["schemas"]["CounterJson"][];
+        };
         /** @description `POST /api-keys` body. */
         CreateApiKeyRequest: {
             /** @description Description. */
@@ -1252,7 +1744,11 @@ export interface components {
             ifNotExists?: boolean;
             /** @description Name. */
             name: string;
-            /** @description Options. */
+            /**
+             * @description Options: `shard_key`, `"hashed"` (the default) or `"range"` (`"hashed(_id)"` /
+             *     `"range(_id)"` too), immutable afterwards (FR-SHD-002, PD-601 (b)); any other name is
+             *     RGN-1001.
+             */
             options?: Record<string, never>;
             validator?: components["schemas"]["ValidatorJson"] | null;
         };
@@ -1293,6 +1789,40 @@ export interface components {
         CreateSnapshotRequest: {
             /** @description Name: 1 to 64 characters `[A-Za-z0-9._-]`, not starting with `.`. */
             name: string;
+        };
+        /** @description `POST /subscriptions` body. */
+        CreateSubscriptionRequest: {
+            /**
+             * Format: int32
+             * @description Milliseconds before an unacknowledged batch is delivered again (default 60000).
+             */
+            ackTimeoutMs?: number;
+            /**
+             * Format: int32
+             * @description Events per batch (default and maximum 4096).
+             */
+            batchMax?: number;
+            /** @description Collection of the scope; absent: the whole database. */
+            collection?: string | null;
+            /** @description Database of the scope; absent: the whole cluster. */
+            database?: string | null;
+            /** @description RGQL predicate over the event document. */
+            filter?: string | null;
+            /** @description Deliver the document after the change. */
+            fullDocument?: boolean;
+            /** @description Deliver the document before the change. */
+            fullDocumentBeforeChange?: boolean;
+            /** @description Delivery mode (default `single`). */
+            mode?: components["schemas"]["SubscriptionModeName"];
+            /** @description Subscription name (unique). */
+            name: string;
+            /**
+             * Format: int32
+             * @description Partitions of a `concurrent` subscription (default 8, at most 256).
+             */
+            partitions?: number;
+            /** @description Resume token to start after (base64url); absent: from now. */
+            startFrom?: string | null;
         };
         /** @description `POST /users` body. */
         CreateUserRequest: {
@@ -1335,6 +1865,16 @@ export interface components {
         DeleteSnapshotResponse: {
             /** @description False when no snapshot of that name existed. */
             deleted: boolean;
+        };
+        /** @description `DELETE /subscriptions/{name}` response. */
+        DeleteSubscriptionResponse: {
+            /** @description The subscription existed and was deleted. */
+            deleted: boolean;
+        };
+        /** @description The revision bin. */
+        DeletedRevisionsResponse: {
+            /** @description The newest revision of each deleted document (extended JSON), in `_id` order. */
+            documents: Record<string, never>[];
         };
         /**
          * @description How the session reaches the client (module docs).
@@ -1466,6 +2006,13 @@ export interface components {
             /** @description The plan in explain format 1 (query-language.md §5.1). */
             plan: Record<string, never>;
         };
+        /** @description The acknowledged position of one partition of a subscription. */
+        FrontierJson: {
+            /** @description The position as a resume token (base64url). */
+            resumeToken: string;
+            /** @description Every change at or below this timestamp was acknowledged (up to the token's key at it). */
+            timestamp: components["schemas"]["HlcJson"];
+        };
         /** @description `POST …/get-many` body. */
         GetManyRequest: {
             consistency?: components["schemas"]["Consistency"] | null;
@@ -1494,6 +2041,21 @@ export interface components {
             logical: number;
             /** @description Physical component: nanoseconds since the Unix epoch, as a decimal string. */
             wallNs: string;
+        };
+        /** @description `POST …/import` response. */
+        ImportResponseJson: {
+            /**
+             * Format: int64
+             * @description Bytes of the stored documents (`RDoc`).
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Documents imported.
+             */
+            documents: number;
+            /** @description Commit timestamp of the publish: every document is visible at it and above. */
+            visibleAt: components["schemas"]["HlcJson"];
         };
         /** @description An index. */
         IndexJson: {
@@ -1558,6 +2120,19 @@ export interface components {
             /** @description `false` if the cursor was unknown or already closed. */
             killed: boolean;
         };
+        /** @description Valid leases one node holds (AC-MM-003). */
+        LeaseCountJson: {
+            /**
+             * Format: int64
+             * @description Leases it holds.
+             */
+            leases: number;
+            /**
+             * Format: int64
+             * @description Node id.
+             */
+            nodeId: number;
+        };
         /** @description `GET /api/v1/health/live` response. */
         LiveResponse: {
             /**
@@ -1566,6 +2141,11 @@ export interface components {
              */
             status: string;
         };
+        /**
+         * @description A node's liveness status by the answering node's clock (distributed-architecture.md §2).
+         * @enum {string}
+         */
+        LivenessStatusJson: "live" | "suspect" | "dead";
         /** @description `POST /auth/login` body (plain password over TLS; module docs). */
         LoginRequest: {
             clientInfo?: components["schemas"]["ClientInfoJson"] | null;
@@ -1615,6 +2195,36 @@ export interface components {
          * @enum {string}
          */
         MechanismName: "unspecified" | "scram" | "x509" | "api_key";
+        /** @description A node's liveness record (PD-633; distributed-architecture.md §2 "Liveness"). */
+        MemberLivenessJson: {
+            /** @description It is draining. */
+            draining: boolean;
+            /**
+             * Format: int64
+             * @description Its incarnation: grows at every start of the node and when another node ends an
+             *     expired incarnation.
+             */
+            epoch: number;
+            /**
+             * Format: int64
+             * @description When its record expires, by its own clock at its last heartbeat (Unix ms).
+             */
+            expiresAtUnixMs: number;
+            /** @description Where it stands in the cluster. */
+            membership: components["schemas"]["NodeMembershipJson"];
+            /** @description Its status by the answering node's clock. */
+            status: components["schemas"]["LivenessStatusJson"];
+        };
+        /**
+         * @description A node's role in the cluster's Raft configuration (PD-380).
+         * @enum {string}
+         */
+        MemberRoleJson: "voter" | "learner" | "outgoing" | "none";
+        /**
+         * @description Where a node stands in the cluster (set by decommission).
+         * @enum {string}
+         */
+        NodeMembershipJson: "active" | "decommissioning" | "decommissioned";
         /** @description `GET /api/v1/ping` response (empty object, like gRPC `PingResponse`). */
         PingResponse: Record<string, never>;
         /**
@@ -1756,6 +2366,18 @@ export interface components {
          * @enum {string}
          */
         ReturnDocumentName: "none" | "before" | "after";
+        /** @description `POST …/revert` response. */
+        RevertResponse: {
+            /** @description The new version (extended JSON, new `_rev`). */
+            document: Record<string, never>;
+            /** @description The document was deleted and has been inserted again. */
+            inserted: boolean;
+        };
+        /** @description Revisions of a document. */
+        RevisionsResponse: {
+            /** @description Revisions (extended JSON), newest first. */
+            revisions: Record<string, never>[];
+        };
         /**
          * @description A role granted on a resource (protocol.md §8: `{r, "database:db"}` = `r@db`,
          *     `{r, "collection:db.c"}` = `r@db.c`, `{r, "" | "cluster" | "database:*"}` = `r`).
@@ -1828,6 +2450,11 @@ export interface components {
              * @example 0.1.0
              */
             serverVersion: string;
+        };
+        /** @description `PUT /cluster/members/{node_id}` body. */
+        SetClusterMemberRequest: {
+            /** @description `voter` (added as a learner first, promoted once caught up) or `learner`. */
+            role: components["schemas"]["MemberRoleJson"];
         };
         /** @description A runtime setting. */
         SettingJson: {
@@ -1912,11 +2539,73 @@ export interface components {
             /** @description State. */
             state: components["schemas"]["TransactionState"];
         };
+        /** @description A subscription and its acknowledged positions. */
+        SubscriptionJson: {
+            /**
+             * Format: int64
+             * @description Milliseconds before an unacknowledged batch is delivered again.
+             */
+            ackTimeoutMs: number;
+            /**
+             * Format: int64
+             * @description Events per batch.
+             */
+            batchMax: number;
+            /** @description Collection of the scope; absent: the whole database. */
+            collection?: string | null;
+            /**
+             * Format: int64
+             * @description Creation time (Unix milliseconds).
+             */
+            createdAtUnixMs: number;
+            /** @description Database of the scope; absent: the whole cluster. */
+            database?: string | null;
+            /** @description RGQL predicate over the event document. */
+            filter?: string | null;
+            /** @description One acknowledged position per partition; the oldest bounds the backlog. */
+            frontiers: components["schemas"]["FrontierJson"][];
+            /** @description Delivers the document after the change. */
+            fullDocument: boolean;
+            /** @description Delivers the document before the change. */
+            fullDocumentBeforeChange: boolean;
+            /** @description Delivery mode. */
+            mode: components["schemas"]["SubscriptionModeName"];
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Partitions (1 for `single`).
+             */
+            partitions: number;
+        };
+        /**
+         * @description How a subscription hands out its batches.
+         * @enum {string}
+         */
+        SubscriptionModeName: "single" | "concurrent";
+        /** @description `POST /subscriptions` response. */
+        SubscriptionResponse: {
+            /** @description The subscription created. */
+            subscription: components["schemas"]["SubscriptionJson"];
+        };
+        /** @description `GET /subscriptions` response. */
+        SubscriptionsResponse: {
+            /** @description The subscriptions whose scope the caller can see, in name order. */
+            subscriptions: components["schemas"]["SubscriptionJson"][];
+        };
         /**
          * @description Transaction state.
          * @enum {string}
          */
         TransactionState: "active" | "committing" | "committed" | "aborted";
+        /** @description `POST /cluster/ranges/{range_id}/lease` body. */
+        TransferLeaseRequest: {
+            /**
+             * Format: int64
+             * @description The voter of the range that takes the lease (and the Raft leadership).
+             */
+            targetNodeId: number;
+        };
         /** @description A complete backup whose manifest cannot be used. */
         UnreadableBackupJson: {
             /** @description Backup id. */
@@ -1930,6 +2619,13 @@ export interface components {
             dumpId: string;
             /** @description Why (the error body of protocol.md §7). */
             error: components["schemas"]["ErrorInfo"];
+        };
+        /** @description What an `update` changed. */
+        UpdateDescriptionJson: {
+            /** @description The paths removed. */
+            removed: string[];
+            /** @description The fields set, with their new values (extended JSON). */
+            updated: Record<string, never>;
         };
         /** @description `PATCH …/documents/{id}` body. */
         UpdateRequest: {
@@ -2079,6 +2775,75 @@ export interface components {
             id: unknown;
             /** @description New `_rev` (absent for deletes). */
             rev?: string | null;
+        };
+        /** @description A frame sent by the client (JSON text). */
+        WsClientFrame: {
+            /**
+             * @description The session's CSRF token: required in the first frame of a connection authenticated
+             *     by the session cookie.
+             */
+            csrf?: string | null;
+            /** @description Client-chosen id of the stream on this connection (1–64 characters). */
+            id: string;
+            payload?: components["schemas"]["WsWatchOptions"] | null;
+            /** @description `subscribe`: `changes:{db}.{coll}`, `changes:{db}` or `changes:*` (the cluster). */
+            topic?: string | null;
+            /** @description The request. */
+            type: components["schemas"]["WsClientFrameType"];
+        };
+        /**
+         * @description What a client frame asks for.
+         * @enum {string}
+         */
+        WsClientFrameType: "subscribe" | "unsubscribe";
+        /** @description A resolved checkpoint: every change up to `resolvedTs` was delivered. */
+        WsResolvedCheckpoint: {
+            /** @description The resolved timestamp. */
+            resolvedTs: components["schemas"]["HlcJson"];
+            /** @description Resumes after the checkpoint (base64url). */
+            resumeToken: string;
+        };
+        /** @description A frame sent by the server (JSON text). */
+        WsServerFrame: {
+            /** @description The stream the frame belongs to; absent for a frame that could not be read. */
+            id?: string | null;
+            payload?: components["schemas"]["WsServerPayload"] | null;
+            /** @description The stream's topic. */
+            topic?: string | null;
+            /** @description What the frame carries. */
+            type: components["schemas"]["WsServerFrameType"];
+        };
+        /**
+         * @description What a server frame carries.
+         * @enum {string}
+         */
+        WsServerFrameType: "subscribed" | "unsubscribed" | "event" | "error";
+        /** @description The payload of an `event` (exactly one of `event`, `resolved`) or `error` frame. */
+        WsServerPayload: {
+            error?: components["schemas"]["ErrorInfo"] | null;
+            event?: components["schemas"]["ChangeEventJson"] | null;
+            resolved?: components["schemas"]["WsResolvedCheckpoint"] | null;
+        };
+        /** @description Options of a `changes:` topic (the fields of `rustegon.v1.WatchRequest`). */
+        WsWatchOptions: {
+            /** @description RGQL predicate over the event document. */
+            filter?: string | null;
+            /** @description Include the document after the change. */
+            fullDocument?: boolean;
+            /** @description Include the document before the change. */
+            fullDocumentBeforeChange?: boolean;
+            /**
+             * Format: int32
+             * @description Events per poll (default 1000, at most 4096).
+             */
+            maxEventsPerPoll?: number | null;
+            /**
+             * Format: int32
+             * @description Checkpoint interval in milliseconds (default 1000, at most 60000).
+             */
+            resolvedIntervalMs?: number | null;
+            /** @description Resume after this token (base64url); absent: from now. */
+            resumeToken?: string | null;
         };
     };
     responses: {
@@ -2665,6 +3430,312 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listClusterMembers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The configuration. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterMembersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    setClusterMember: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Node id. */
+                node_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetClusterMemberRequest"];
+            };
+        };
+        responses: {
+            /** @description The configuration with the change in force. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterMembersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    removeClusterMember: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Node id. */
+                node_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The configuration with the node removed. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterMembersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    decommissionNode: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Node id. */
+                node_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The members, the node decommissioning. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterMembersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    drainNode: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Node id. */
+                node_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The members, the node draining. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterMembersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    undrainNode: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Node id. */
+                node_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The members, the node no longer draining. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterMembersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    listClusterRanges: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The ranges and lease counts. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterRangesResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    transferRangeLease: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Range id. */
+                range_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TransferLeaseRequest"];
+            };
+        };
+        responses: {
+            /** @description The range with its new leaseholder. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterRangeJson"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     killCursor: {
         parameters: {
             query?: never;
@@ -3148,6 +4219,46 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listDeletedRevisions: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The newest revision of each deleted document that has revisions. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletedRevisionsResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     listDocuments: {
         parameters: {
             query?: {
@@ -3458,6 +4569,233 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getCounters: {
+        parameters: {
+            query?: {
+                /** @description Comma-separated counter names; every counter when absent. */
+                names?: string;
+            };
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+                /** @description Document id (as in `…/documents/{id}`). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The counters, in request order (every counter: name order). */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CountersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    updateCounters: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+                /** @description Document id (as in `…/documents/{id}`). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CountersRequest"];
+            };
+        };
+        responses: {
+            /** @description The counters named in `names`, read after the deletes and increments. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CountersResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    listRevisions: {
+        parameters: {
+            query?: {
+                /** @description Maximum revisions returned. */
+                limit?: number;
+            };
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+                /** @description Document id (as in `…/documents/{id}`). */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The revisions; the current version is not one. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevisionsResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getRevision: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+                /** @description Document id (as in `…/documents/{id}`). */
+                id: string;
+                /** @description The revision's `_rev`. */
+                rev: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The revision. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    revertRevision: {
+        parameters: {
+            query?: {
+                /** @description Write concern (default majority). */
+                writeConcern?: components["schemas"]["WriteConcernName"];
+            };
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+                /** @description Document id (as in `…/documents/{id}`). */
+                id: string;
+                /** @description The `_rev` of the revision written back. */
+                rev: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The new version. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevertResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     getManyDocuments: {
         parameters: {
             query?: never;
@@ -3497,6 +4835,58 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GetManyResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    importDocuments: {
+        parameters: {
+            query?: {
+                /** @description Target mode (default `create`). */
+                target?: "create" | "replace_empty";
+                /** @description Documents without `_id` get a generated objectId (otherwise RGN-1001). */
+                generateIds?: boolean;
+                /** @description Skip the collection's validator (needs `restore` on `cluster`). */
+                skipValidation?: boolean;
+            };
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+            };
+            cookie?: never;
+        };
+        /** @description For `create`: the collection spec (`ImportSpecJson`) as the first line; then one extended-JSON document per line. */
+        requestBody: {
+            content: {
+                "application/x-ndjson": string;
+            };
+        };
+        responses: {
+            /** @description What became visible, and when. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportResponseJson"];
                 };
             };
             default: components["responses"]["Error"];
@@ -4663,6 +6053,118 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listSubscriptions: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The subscriptions whose scope the caller can see. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionsResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    createSubscription: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSubscriptionRequest"];
+            };
+        };
+        responses: {
+            /** @description The subscription, with its starting positions. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteSubscription: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Subscription name. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted; an unknown name is RGN-1030. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteSubscriptionResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     beginTransaction: {
         parameters: {
             query?: never;
@@ -5042,6 +6544,38 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["UserResponse"];
                 };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    openWebSocket: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching protocols; a request that is not a WebSocket upgrade is RGN-1001. */
+            101: {
+                headers: {
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             default: components["responses"]["Error"];
         };

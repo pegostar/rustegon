@@ -202,3 +202,106 @@ fn tc_ql_010_unsupported_write_skips_state_comparison() {
     let verdict = differential(&mut a, &mut b, &stmt, &Params::new()).unwrap();
     assert_eq!(verdict, Verdict::Unsupported);
 }
+
+/// TC-AGG-001 (generator part): with `agg_percent` the generator produces SQL `GROUP BY` /
+/// `HAVING` and every stage and aggregate of query-language.md §7.1, every statement survives
+/// the print / parse round trip, and the reference executes most of them.
+#[test]
+fn tc_agg_001_generator_covers_every_stage_and_aggregate() {
+    use rustegon_query::testkit::casegen::{COLLECTION, generate};
+    let config = GenConfig {
+        agg_percent: 100,
+        write_percent: 0,
+        ..GenConfig::default()
+    };
+    let (mut kinds, mut texts) = (std::collections::BTreeSet::new(), String::new());
+    let (mut grouped, mut having, mut ok, mut total) = (0, 0, 0, 0);
+    let mut implicit = 0;
+    let mut reference = Reference::new();
+    for seed in 0..300 {
+        let case = generate(seed, &config);
+        reference.clear();
+        reference.load(COLLECTION, case.documents.iter().cloned());
+        for step in &case.steps {
+            let stmt = step
+                .statement
+                .as_ref()
+                .unwrap_or_else(|e| panic!("{}: {e}", step.text));
+            let Statement::Query(q) = stmt else {
+                panic!("not a query: {}", step.text);
+            };
+            // An implicit group (no key, PD-237) always has a `SELECT` of aggregates.
+            let keyless = q.group_by.is_empty() && q.pipeline.is_empty();
+            assert!(!keyless || q.select.is_some(), "{}", step.text);
+            implicit += usize::from(q.implicit_group(&|name| {
+                [
+                    "count",
+                    "count_distinct",
+                    "sum",
+                    "avg",
+                    "min",
+                    "max",
+                    "set_agg",
+                ]
+                .contains(&name)
+            }));
+            grouped += usize::from(!q.group_by.is_empty());
+            having += usize::from(q.having.is_some());
+            for stage in &q.pipeline {
+                let json = serde_json::to_value(stage).unwrap();
+                kinds.insert(json["kind"].as_str().unwrap().to_owned());
+            }
+            texts.push_str(&step.text);
+            total += 1;
+            ok += usize::from(reference.execute(stmt, &step.params).is_ok());
+        }
+    }
+    let expected = [
+        "bucket",
+        "bucket_auto",
+        "count",
+        "facet",
+        "group",
+        "limit",
+        "match",
+        "project",
+        "replace_root",
+        "sample",
+        "set",
+        "skip",
+        "sort",
+        "sort_by_count",
+        "union_with",
+        "unset",
+        "unwind",
+        "window",
+    ];
+    assert_eq!(
+        kinds.iter().map(String::as_str).collect::<Vec<_>>(),
+        expected
+    );
+    for aggregate in [
+        "count(*)",
+        "count(",
+        "count_distinct(",
+        "sum(",
+        "avg(",
+        "min(",
+        "max(",
+        "first(",
+        "last(",
+        "array_agg(",
+        "set_agg(",
+        "stddev_pop(",
+        "stddev_samp(",
+        "var_pop(",
+        "var_samp(",
+    ] {
+        assert!(texts.contains(aggregate), "no {aggregate} generated");
+    }
+    assert!(
+        grouped > 100 && having > 20 && implicit > 20,
+        "{grouped} grouped, {having} having, {implicit} implicit"
+    );
+    assert!(ok * 10 > total * 8, "{ok} of {total} statements succeed");
+}

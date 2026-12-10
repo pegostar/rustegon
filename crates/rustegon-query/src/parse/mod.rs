@@ -18,6 +18,7 @@
 //! `.` (paths, qualified names) and as object keys any word is a name.
 
 mod ddl;
+mod doc_ops;
 mod error;
 mod expr;
 mod lexer;
@@ -401,7 +402,7 @@ impl<'s> Parser<'s> {
     // ---- statements -------------------------------------------------------------------------
 
     fn statement(&mut self) -> PResult<Statement> {
-        const STARTS: [&str; 16] = [
+        const STARTS: [&str; 20] = [
             "FROM",
             "INSERT",
             "UPDATE",
@@ -418,6 +419,10 @@ impl<'s> Parser<'s> {
             "ROLLBACK",
             "RELEASE",
             "COMMIT",
+            "INCREMENT",
+            "GET",
+            "REVERT",
+            "LIST",
         ];
         for kw in STARTS {
             self.note(kw);
@@ -430,6 +435,8 @@ impl<'s> Parser<'s> {
             "INSERT" => self.insert(),
             "UPDATE" => self.update(),
             "UPSERT" => self.upsert(),
+            // `DELETE COUNTER name ON …` (PD-320); `DELETE counter FROM t` stays a column delete.
+            "DELETE" if self.is_kw(1, "COUNTER") && self.is_kw(3, "ON") => self.delete_counter(),
             "DELETE" => self.delete(),
             "EXPLAIN" => self.explain(),
             "CREATE" => self.create(),
@@ -437,6 +444,10 @@ impl<'s> Parser<'s> {
             "DROP" => self.drop_stmt(),
             "SHOW" => self.show(),
             "KILL" => self.kill(),
+            "INCREMENT" => self.increment(),
+            "GET" => self.get(),
+            "REVERT" => self.revert(),
+            "LIST" => self.list(),
             "BEGIN" | "SAVEPOINT" | "ROLLBACK" | "RELEASE" | "COMMIT" => self.txn(),
             _ => Err(self.unexpected()),
         }

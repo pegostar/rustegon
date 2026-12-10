@@ -706,6 +706,444 @@
         }
       },
       "rpc": "rustegon.v1.DocumentService/Get"
+    },
+    {
+      "expect": {
+        "messages": [
+          {
+            "batch": {
+              "stats": {
+                "executionTimeUs": "<us>"
+              }
+            }
+          }
+        ]
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "revisions on",
+      "request": {
+        "database": "shop",
+        "rgql": "CREATE COLLECTION history WITH (revisions = {enabled: true, max: 10})"
+      },
+      "rpc": "rustegon.v1.QueryService/Execute"
+    },
+    {
+      "capture": {
+        "rev1": "/ok/results/0/rev"
+      },
+      "expect": {
+        "ok": {
+          "results": [
+            {
+              "id": {
+                "rdocValue": {
+                  "$rdocValue": 100
+                }
+              },
+              "rev": "${rev1}"
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "insert a versioned document",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "documents": [
+          {
+            "rdoc": {
+              "$rdoc": {
+                "_id": 100,
+                "v": 1
+              }
+            }
+          }
+        ]
+      },
+      "rpc": "rustegon.v1.DocumentService/Insert"
+    },
+    {
+      "expect": {
+        "ok": {
+          "matched": true,
+          "result": {
+            "id": {
+              "rdocValue": {
+                "$rdocValue": 100
+              }
+            },
+            "rev": "<rev>"
+          }
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "second version",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "document": {
+          "rdoc": {
+            "$rdoc": {
+              "_id": 100,
+              "v": 2
+            }
+          }
+        },
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 100
+          }
+        }
+      },
+      "rpc": "rustegon.v1.DocumentService/Replace"
+    },
+    {
+      "expect": {
+        "ok": {
+          "counters": [
+            {
+              "name": "views",
+              "value": "2"
+            },
+            {
+              "name": "never"
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "increment counters and read one back",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 100
+          }
+        },
+        "increments": [
+          {
+            "delta": "2",
+            "name": "views"
+          },
+          {
+            "delta": "-1",
+            "name": "likes"
+          }
+        ],
+        "names": [
+          "views",
+          "never"
+        ]
+      },
+      "rpc": "rustegon.v1.DocumentService/Counters"
+    },
+    {
+      "expect": {
+        "ok": {
+          "counters": [
+            {
+              "name": "likes",
+              "value": "-1"
+            },
+            {
+              "name": "views",
+              "value": "2"
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "read every counter",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 100
+          }
+        }
+      },
+      "rpc": "rustegon.v1.DocumentService/Counters"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 1030,
+            "details": {
+              "kind": "document"
+            },
+            "name": "NotFound",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "NotFound",
+          "message": "document not found in history"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "counters of a missing document",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 999
+          }
+        },
+        "increments": [
+          {
+            "delta": "1",
+            "name": "views"
+          }
+        ]
+      },
+      "rpc": "rustegon.v1.DocumentService/Counters"
+    },
+    {
+      "expect": {
+        "ok": {
+          "revisions": [
+            {
+              "rdoc": {
+                "$rdoc": {
+                  "_createdAt": "<datetime>",
+                  "_id": 100,
+                  "_rev": "${rev1}",
+                  "_updatedAt": "<datetime>",
+                  "v": 1
+                }
+              }
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "list revisions",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 100
+          }
+        },
+        "limit": 5
+      },
+      "rpc": "rustegon.v1.DocumentService/ListRevisions"
+    },
+    {
+      "expect": {
+        "ok": {
+          "revision": {
+            "rdoc": {
+              "$rdoc": {
+                "_createdAt": "<datetime>",
+                "_id": 100,
+                "_rev": "${rev1}",
+                "_updatedAt": "<datetime>",
+                "v": 1
+              }
+            }
+          }
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "get a revision",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 100
+          }
+        },
+        "rev": "${rev1}"
+      },
+      "rpc": "rustegon.v1.DocumentService/GetRevision"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 1001,
+            "name": "InvalidArgument",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "InvalidArgument",
+          "message": "not a _rev: \"nope\""
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "malformed revision",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 100
+          }
+        },
+        "rev": "nope"
+      },
+      "rpc": "rustegon.v1.DocumentService/GetRevision"
+    },
+    {
+      "expect": {
+        "ok": {
+          "document": {
+            "rdoc": {
+              "$rdoc": {
+                "_createdAt": "<datetime>",
+                "_id": 100,
+                "_rev": "<rev>",
+                "_updatedAt": "<datetime>",
+                "v": 1
+              }
+            }
+          }
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "revert to the first version",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 100
+          }
+        },
+        "rev": "${rev1}"
+      },
+      "rpc": "rustegon.v1.DocumentService/Revert"
+    },
+    {
+      "expect": {
+        "ok": {
+          "deleted": true
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "delete the versioned document",
+      "request": {
+        "collection": "history",
+        "database": "shop",
+        "id": {
+          "rdocValue": {
+            "$rdocValue": 100
+          }
+        }
+      },
+      "rpc": "rustegon.v1.DocumentService/Delete"
+    },
+    {
+      "expect": {
+        "ok": {
+          "documents": [
+            {
+              "rdoc": {
+                "$rdoc": {
+                  "_createdAt": "<datetime>",
+                  "_id": 100,
+                  "_rev": "<rev>",
+                  "_updatedAt": "<datetime>",
+                  "v": 1
+                }
+              }
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "revision bin",
+      "request": {
+        "collection": "history",
+        "database": "shop"
+      },
+      "rpc": "rustegon.v1.DocumentService/ListDeletedRevisions"
+    },
+    {
+      "expect": {
+        "ok": {
+          "bytes": "357",
+          "documents": "3",
+          "visibleAt": "<volatile>"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "bulk import fast path (FR-BLK-002)",
+      "requests": [
+        {
+          "header": {
+            "collection": "imported",
+            "database": "shop",
+            "generateIds": true,
+            "target": "IMPORT_TARGET_CREATE"
+          }
+        },
+        {
+          "batch": {
+            "documents": [
+              {
+                "$rdoc": {
+                  "_id": 1,
+                  "sku": "a"
+                }
+              },
+              {
+                "$rdoc": {
+                  "_id": 2,
+                  "sku": "b"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "batch": {
+            "documents": [
+              {
+                "$rdoc": {
+                  "_id": 3,
+                  "sku": "c"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "rpc": "rustegon.v1.ImportService/Import",
+      "volatile": [
+        "visibleAt"
+      ]
     }
   ]
 }

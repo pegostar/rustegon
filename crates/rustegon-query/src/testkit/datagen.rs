@@ -30,6 +30,10 @@ pub struct GenConfig {
     pub time_dependent: bool,
     /// Percentage of write statements among the steps.
     pub write_percent: usize,
+    /// Percentage of the read steps that are grouped queries or pipelines (query-language.md
+    /// §7.1, TC-AGG-001). `0` (the default) leaves the M3 statement stream of every seed
+    /// unchanged.
+    pub agg_percent: usize,
 }
 
 impl Default for GenConfig {
@@ -40,6 +44,7 @@ impl Default for GenConfig {
             max_depth: 3,
             time_dependent: false,
             write_percent: 35,
+            agg_percent: 0,
         }
     }
 }
@@ -234,14 +239,14 @@ pub fn path(dotted: &str) -> Path {
     )
 }
 
-fn call(name: &str, args: Vec<Expr>) -> Expr {
+pub(super) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Call {
         name: name.to_owned(),
         args,
     }
 }
 
-fn bin(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+pub(super) fn bin(op: BinaryOp, l: Expr, r: Expr) -> Expr {
     Expr::Binary {
         op,
         left: Box::new(l),
@@ -253,7 +258,7 @@ fn lit_str(s: &str) -> Expr {
     Expr::Literal(Literal::String(s.to_owned()))
 }
 
-fn lit_int(i: i64) -> Expr {
+pub(super) fn lit_int(i: i64) -> Expr {
     Expr::Literal(Literal::Int(i))
 }
 

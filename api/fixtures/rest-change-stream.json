@@ -1,0 +1,395 @@
+{
+  "description": "TC-API-003 change streams over REST and WebSocket (FR-CDC-001…005, PD-355): the WebSocket upgrade refused without credentials, a watch of a collection from the start of the history read up to its first checkpoint, refused frames, and a subscription created, listed and deleted.",
+  "steps": [
+    {
+      "body": {
+        "delivery": "token",
+        "password": "q7Vz!m2Lp#9Rx4Tk",
+        "user": "admin"
+      },
+      "capture": {
+        "token": "/body/sessionToken"
+      },
+      "expect": {
+        "body": {
+          "expiresAtUnixMs": "<unix-ms>",
+          "mustChangePassword": false,
+          "sessionToken": "${token}",
+          "user": "admin"
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "method": "POST",
+      "name": "login",
+      "path": "/api/v1/auth/login"
+    },
+    {
+      "body": {
+        "name": "shop"
+      },
+      "expect": {
+        "body": {
+          "created": true
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "create database",
+      "path": "/api/v1/databases"
+    },
+    {
+      "body": {
+        "documents": [
+          {
+            "_id": 1,
+            "sku": "a"
+          }
+        ]
+      },
+      "expect": {
+        "body": {
+          "results": [
+            {
+              "id": 1,
+              "rev": "<rev>"
+            }
+          ],
+          "warnings": []
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "insert one document",
+      "path": "/api/v1/databases/shop/collections/items/documents"
+    },
+    {
+      "expect": {
+        "status": 401
+      },
+      "name": "upgrade without credentials is refused",
+      "ws": {
+        "maxFrames": 0,
+        "send": []
+      }
+    },
+    {
+      "expect": {
+        "frames": [
+          {
+            "id": "w1",
+            "topic": "changes:shop.items",
+            "type": "subscribed"
+          },
+          {
+            "id": "w1",
+            "payload": {
+              "event": {
+                "collection": "items",
+                "commitTs": "<volatile>",
+                "database": "shop",
+                "fullDocument": {
+                  "_createdAt": "<datetime>",
+                  "_id": 1,
+                  "_rev": "<rev>",
+                  "_updatedAt": "<datetime>",
+                  "sku": "a"
+                },
+                "key": 1,
+                "op": "insert",
+                "reason": "user",
+                "resumeToken": "<volatile>"
+              }
+            },
+            "topic": "changes:shop.items",
+            "type": "event"
+          },
+          {
+            "id": "w1",
+            "payload": {
+              "resolved": {
+                "resolvedTs": "<volatile>",
+                "resumeToken": "<volatile>"
+              }
+            },
+            "topic": "changes:shop.items",
+            "type": "event"
+          }
+        ]
+      },
+      "name": "watch the collection from the start of the history over the WebSocket",
+      "volatile": [
+        "commitTs",
+        "resolvedTs",
+        "resumeToken"
+      ],
+      "ws": {
+        "headers": {
+          "authorization": "Bearer ${token}"
+        },
+        "maxFrames": 3,
+        "send": [
+          {
+            "id": "w1",
+            "payload": {
+              "fullDocument": true,
+              "resumeToken": "AQEAAAAAAAAAAAAAAAA"
+            },
+            "topic": "changes:shop.items",
+            "type": "subscribe"
+          }
+        ]
+      }
+    },
+    {
+      "expect": {
+        "frames": [
+          {
+            "id": "a",
+            "payload": {
+              "error": {
+                "code": 1001,
+                "details": {
+                  "field": "topic"
+                },
+                "message": "unknown topic",
+                "name": "InvalidArgument",
+                "retryable": false,
+                "traceId": "<trace-id>"
+              }
+            },
+            "topic": "logs",
+            "type": "error"
+          },
+          {
+            "id": "a",
+            "payload": {
+              "error": {
+                "code": 1030,
+                "details": {
+                  "kind": "stream"
+                },
+                "message": "no stream with this id",
+                "name": "NotFound",
+                "retryable": false,
+                "traceId": "<trace-id>"
+              }
+            },
+            "type": "error"
+          }
+        ]
+      },
+      "name": "refused frames: unknown topic, unknown stream id",
+      "ws": {
+        "headers": {
+          "authorization": "Bearer ${token}"
+        },
+        "maxFrames": 2,
+        "send": [
+          {
+            "id": "a",
+            "topic": "logs",
+            "type": "subscribe"
+          },
+          {
+            "id": "a",
+            "type": "unsubscribe"
+          }
+        ]
+      }
+    },
+    {
+      "body": {
+        "collection": "items",
+        "database": "shop",
+        "mode": "concurrent",
+        "name": "items_feed",
+        "partitions": 2
+      },
+      "expect": {
+        "body": {
+          "subscription": {
+            "ackTimeoutMs": 60000,
+            "batchMax": 4096,
+            "collection": "items",
+            "createdAtUnixMs": "<unix-ms>",
+            "database": "shop",
+            "frontiers": "<volatile>",
+            "fullDocument": false,
+            "fullDocumentBeforeChange": false,
+            "mode": "concurrent",
+            "name": "items_feed",
+            "partitions": 2
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "create a subscription",
+      "path": "/api/v1/subscriptions",
+      "volatile": [
+        "frontiers"
+      ]
+    },
+    {
+      "body": {
+        "collection": "items",
+        "database": "shop",
+        "name": "items_feed"
+      },
+      "expect": {
+        "body": {
+          "error": {
+            "code": 1031,
+            "details": {
+              "kind": "subscription"
+            },
+            "message": "subscription \"items_feed\" already exists",
+            "name": "AlreadyExists",
+            "retryable": false,
+            "traceId": "<trace-id>"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 409
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "the same name again",
+      "path": "/api/v1/subscriptions"
+    },
+    {
+      "expect": {
+        "body": {
+          "subscriptions": [
+            {
+              "ackTimeoutMs": 60000,
+              "batchMax": 4096,
+              "collection": "items",
+              "createdAtUnixMs": "<unix-ms>",
+              "database": "shop",
+              "frontiers": "<volatile>",
+              "fullDocument": false,
+              "fullDocumentBeforeChange": false,
+              "mode": "concurrent",
+              "name": "items_feed",
+              "partitions": 2
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "list subscriptions",
+      "path": "/api/v1/subscriptions",
+      "volatile": [
+        "frontiers"
+      ]
+    },
+    {
+      "expect": {
+        "body": {
+          "deleted": true
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "DELETE",
+      "name": "delete the subscription",
+      "path": "/api/v1/subscriptions/items_feed"
+    },
+    {
+      "expect": {
+        "body": {
+          "error": {
+            "code": 1030,
+            "details": {
+              "kind": "subscription"
+            },
+            "message": "subscription \"items_feed\" does not exist",
+            "name": "NotFound",
+            "retryable": false,
+            "traceId": "<trace-id>"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 404
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "DELETE",
+      "name": "delete it again",
+      "path": "/api/v1/subscriptions/items_feed"
+    }
+  ]
+}

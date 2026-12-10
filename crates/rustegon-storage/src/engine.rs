@@ -32,15 +32,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 use bytes::Bytes;
 use rustegon_sim_api::FileSystem;
 
-/// Default memtable size that triggers rotation (`storage.memtable_size`).
-pub use crate::settings::DEFAULT_MEMTABLE_SIZE;
 use crate::{
     admission::{AdmissionOptions, WriteCondition, write_condition},
     checkpoint::{CheckpointInfo, CheckpointSource, create_checkpoint},
@@ -51,7 +49,7 @@ use crate::{
     encryption::KeyManager,
     error::{Result, StorageError},
     flush::flush_memtable,
-    ingest::{KeyRange, pick_level, rewrite_with_seqno},
+    ingest::{KeyRange, file_range, pick_level, rewrite_with_seqno},
     iter::InternalIterator,
     key::{MAX_SEQNO, SeqNo, ValueKind, seek_key},
     memtable::Memtable,
@@ -61,9 +59,13 @@ use crate::{
     sst::{SstReader, SstReaderOptions},
     table_cache::TableCache,
     version::{
-        FileKind, FileMeta, Version, VersionEdit, VersionSet, parse_file_name, sst_file_name,
+        FileKind, FileMeta, NUM_LEVELS, Version, VersionEdit, VersionSet, parse_file_name,
+        sst_file_name,
     },
 };
+
+/// Default memtable size that triggers rotation (`storage.memtable_size`).
+pub use crate::settings::DEFAULT_MEMTABLE_SIZE;
 /// Immutable memtables kept before writes are signalled to stall (§3: "≤ 3").
 pub const DEFAULT_MAX_IMMUTABLE_MEMTABLES: usize = 3;
 
@@ -588,21 +590,40 @@ impl LsmEngine {
     /// [`StorageError::InvalidArgument`] for overlapping, empty or multi-version inputs;
     /// corruption and I/O errors (created store files are removed).
     pub fn ingest(&self, files: &[PathBuf]) -> Result<SeqNo> {
-        let mut ranges = Vec::with_capacity(files.len());
+        let mut open = Vec::with_capacity(files.len());
         for path in files {
             let file = self.fs.open(path, rustegon_sim_api::OpenMode::Read)?;
-            let reader = SstReader::open(file, self.options.reader.clone())?;
-            ranges.push(file_range(&reader)?.ok_or_else(|| {
-                StorageError::InvalidArgument(format!("ingested file {} is empty", path.display()))
-            })?);
+            open.push((path.display().to_string(), file));
         }
-        let mut sorted: Vec<&KeyRange> = ranges.iter().collect();
-        sorted.sort();
-        if sorted.windows(2).any(|w| w[0].1 >= w[1].0) {
-            return Err(StorageError::InvalidArgument(
-                "ingested files overlap".into(),
-            ));
+        self.ingest_files(open)
+    }
+
+    /// As [`LsmEngine::ingest`], from files already open, each with a name for errors: the
+    /// in-memory SSTs of a Raft snapshot ([`crate::ingest::MemFile`], replication.md §6) never
+    /// touch the disk in plaintext. All files become visible in one MANIFEST edit, so a crash
+    /// leaves either none or all of them.
+    ///
+    /// # Errors
+    /// As [`LsmEngine::ingest`].
+    pub fn ingest_files(
+        &self,
+        files: Vec<(String, Box<dyn rustegon_sim_api::File>)>,
+    ) -> Result<SeqNo> {
+        let mut readers = Vec::with_capacity(files.len());
+        for (name, file) in files {
+            readers.push((name, SstReader::open(file, self.options.reader.clone())?));
         }
+        self.ingest_readers(&readers)
+    }
+
+    /// As [`LsmEngine::ingest_files`], from SSTs already open: the sideloaded files of a bulk
+    /// import (FR-BLK-002) are encrypted with their own DEKs when the store is (EAR), so the
+    /// caller opens them with their cipher ([`SstReader::open_numbered`]).
+    ///
+    /// # Errors
+    /// As [`LsmEngine::ingest`].
+    pub fn ingest_readers(&self, readers: &[(String, SstReader)]) -> Result<SeqNo> {
+        let ranges = ingest_ranges(readers)?;
         loop {
             if self.memtables_overlap(&ranges) {
                 self.flush()?;
@@ -620,7 +641,7 @@ impl LsmEngine {
                 ));
             }
             let mut created = Vec::new();
-            let result = self.ingest_locked(&mut versions, files, &ranges, seqno, &mut created);
+            let result = self.ingest_locked(&mut versions, readers, &ranges, seqno, &mut created);
             for number in &created {
                 versions.in_flight.remove(number);
             }
@@ -641,11 +662,240 @@ impl LsmEngine {
         }
     }
 
+    /// The copy of an ingest done **without** the engine's write lock (bulk import fast path,
+    /// FR-BLK-002): reserves a seqno `G`, rewrites every file into the store at `G` and syncs
+    /// it, all while writes go on; [`LsmEngine::install_ingest`] later places and installs
+    /// the files with one MANIFEST edit, which is what makes them visible.
+    ///
+    /// Why it is safe, and the precondition that makes it so: `G` is taken under the write
+    /// lock after the memtables were flushed of any data in the files' ranges, so every entry
+    /// already in those ranges is older than `G` and every later write gets a seqno above it;
+    /// the caller guarantees that **nothing reads or writes the ranges until the install**
+    /// (the bulk import's reserved collection span, bulk-import.md §2), so a snapshot taken
+    /// between the two calls, which may see the data appear at the install, never looks at
+    /// it. The install refuses (rather than misorders) data that reached the ranges anyway.
+    /// The rewritten files are in flight until installed or [`LsmEngine::abort_ingest`]ed; a
+    /// crash leaves them unreferenced, deleted at the next open (§9).
+    ///
+    /// # Errors
+    /// As [`LsmEngine::ingest_readers`] (created files are removed).
+    pub fn prepare_ingest(&self, readers: &[(String, SstReader)]) -> Result<PreparedIngest> {
+        let ranges = ingest_ranges(readers)?;
+        let (seqno, numbers) = loop {
+            if self.memtables_overlap(&ranges) {
+                self.flush()?;
+            }
+            let _serial = checked(&self.write)?;
+            if self.memtables_overlap(&ranges) {
+                continue;
+            }
+            let seqno = self.visible.load(Ordering::Relaxed) + 1;
+            if seqno > MAX_SEQNO {
+                return Err(StorageError::InvalidArgument(
+                    "seqno space exhausted".into(),
+                ));
+            }
+            let mut versions = checked(&self.versions)?;
+            let numbers: Vec<u64> = readers
+                .iter()
+                .map(|_| {
+                    let n = versions.set.new_file_number();
+                    versions.in_flight.insert(n);
+                    n
+                })
+                .collect();
+            // `G` belongs to the ingest from now on: the next write takes `G + 1`. Publishing
+            // it before the data exists is what lets writes go on during the copy (above).
+            self.visible.store(seqno, Ordering::Release);
+            break (seqno, numbers);
+        };
+        let prepared = PreparedIngest {
+            seqno,
+            files: numbers
+                .iter()
+                .zip(ranges)
+                .map(|(n, r)| (*n, r, None))
+                .collect(),
+        };
+        self.copy_prepared(readers, prepared)
+    }
+
+    /// The copy of [`Self::prepare_ingest`], outside every engine lock.
+    ///
+    /// The files are independent (disjoint ranges, one output each) and a copy is CPU bound
+    /// (every block is decoded, re-encoded, compressed and checksummed), so up to
+    /// `max_subcompactions` scoped threads each take the next file from a shared counter
+    /// (BM-BLK-02, NFR-PERF-009). With `parallel_subcompactions` off the files are copied in
+    /// order on the calling thread, like subcompactions and for the same reason: crash sweeps
+    /// need a reproducible order of file-system operations. The outputs are the same.
+    fn copy_prepared(
+        &self,
+        readers: &[(String, SstReader)],
+        mut prepared: PreparedIngest,
+    ) -> Result<PreparedIngest> {
+        let seqno = prepared.seqno;
+        let numbers: Vec<u64> = prepared.files.iter().map(|(n, ..)| *n).collect();
+        let copy = |(name, reader): &(String, SstReader), number: u64| {
+            let info = rewrite_with_seqno(
+                self.fs.as_ref(),
+                reader,
+                name,
+                &self.dir.join(sst_file_name(number)),
+                number,
+                seqno,
+                &self.options.compaction.writer,
+            )?;
+            let (Some(smallest), Some(largest)) = (info.smallest, info.largest) else {
+                return Err(StorageError::InvalidArgument(
+                    "ingested file is empty".into(),
+                ));
+            };
+            Ok(FileMeta {
+                number,
+                size: info.file_size,
+                smallest,
+                largest,
+                smallest_seqno: seqno,
+                largest_seqno: seqno,
+            })
+        };
+        let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let worker = || {
+            let mut done = Vec::new();
+            // After a failure nothing more is started: every file is removed anyway.
+            while !failed.load(Ordering::Relaxed) {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let (Some(reader), Some(number)) = (readers.get(i), numbers.get(i)) else {
+                    break;
+                };
+                let result = copy(reader, *number);
+                failed.fetch_or(result.is_err(), Ordering::Relaxed);
+                done.push((i, result));
+            }
+            done
+        };
+        let options = &self.options.compaction;
+        let threads = if options.parallel_subcompactions {
+            options.max_subcompactions.min(readers.len())
+        } else {
+            1
+        };
+        let done = std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..threads).map(|_| scope.spawn(worker)).collect();
+            // The calling thread copies too instead of idling.
+            let mut done = worker();
+            for handle in handles {
+                match handle.join() {
+                    Ok(more) => done.extend(more),
+                    // The scope joins the other threads before the panic leaves it.
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            done
+        });
+        let result = (|| {
+            for (i, copied) in done {
+                if let Some((_, _, meta)) = prepared.files.get_mut(i) {
+                    *meta = Some(copied?);
+                }
+            }
+            // §9: the new names are durable before the MANIFEST refers to them.
+            Ok(self.fs.sync_dir(&self.dir)?)
+        })();
+        match result {
+            Ok(()) => Ok(prepared),
+            Err(e) => {
+                self.abort_ingest(prepared);
+                Err(e)
+            }
+        }
+    }
+
+    /// Places the files of [`Self::prepare_ingest`] (deepest level without overlap, as
+    /// [`Self::ingest_readers`]) and installs them with one MANIFEST edit: a crash leaves all
+    /// of them or none. Holds the engine locks only for that edit, not for any copy.
+    ///
+    /// # Errors
+    /// [`StorageError::InvalidArgument`] when a memtable or a file newer than the reserved
+    /// seqno holds data in the files' ranges (the caller broke the precondition of
+    /// [`Self::prepare_ingest`]; nothing installed, the files removed); MANIFEST errors.
+    pub fn install_ingest(&self, prepared: PreparedIngest) -> Result<SeqNo> {
+        let seqno = prepared.seqno;
+        let result = (|| {
+            let _serial = checked(&self.write)?;
+            let ranges: Vec<KeyRange> = prepared.files.iter().map(|(_, r, _)| r.clone()).collect();
+            if self.memtables_overlap(&ranges) {
+                return Err(StorageError::InvalidArgument(
+                    "a write reached the ranges of a prepared ingest".into(),
+                ));
+            }
+            let mut versions = checked(&self.versions)?;
+            let current = versions.set.current();
+            let newer = (0..NUM_LEVELS).any(|level| {
+                current.files(level).iter().any(|f| {
+                    f.largest_seqno > seqno
+                        && ranges.iter().any(|(lo, hi)| {
+                            f.smallest.user_key() <= hi.as_slice()
+                                && f.largest.user_key() >= lo.as_slice()
+                        })
+                })
+            });
+            if newer {
+                return Err(StorageError::InvalidArgument(
+                    "newer data reached the ranges of a prepared ingest".into(),
+                ));
+            }
+            let mut edit = VersionEdit {
+                last_seqno: Some(seqno),
+                ..VersionEdit::default()
+            };
+            for (_, range, meta) in &prepared.files {
+                let Some(meta) = meta else {
+                    return Err(StorageError::InvalidArgument(
+                        "prepared ingest without its file".into(),
+                    ));
+                };
+                EngineCounters::add(&self.counters.ingest_bytes, meta.size);
+                let level = pick_level(&versions.set.current(), range, &versions.running);
+                edit.added.push((level, meta.clone()));
+            }
+            let logged = versions.set.log_and_apply(edit);
+            for (number, ..) in &prepared.files {
+                versions.in_flight.remove(number);
+            }
+            logged?;
+            lock(&self.mem).version = versions.set.current();
+            Ok(seqno)
+        })();
+        if let Err(e) = &result
+            && !matches!(e, StorageError::Io(_))
+        {
+            // After a failed MANIFEST write the record may be durable and name the files.
+            self.abort_ingest(prepared);
+        }
+        result
+    }
+
+    /// Drops a prepared ingest that will not be installed: its files are removed (best effort:
+    /// a leftover is an orphan deleted at the next open, §9).
+    pub fn abort_ingest(&self, prepared: PreparedIngest) {
+        // A poisoned version set is refused by every later call; its files go at reopen.
+        let Ok(mut versions) = checked(&self.versions) else {
+            return;
+        };
+        for (number, ..) in prepared.files {
+            let number = &number;
+            if versions.in_flight.remove(number) {
+                drop(self.fs.remove_file(&self.dir.join(sst_file_name(*number))));
+            }
+        }
+    }
+
     /// Rewrites, syncs and installs the files; caller holds `write` and `versions`.
     fn ingest_locked(
         &self,
         versions: &mut VersionState,
-        files: &[PathBuf],
+        files: &[(String, SstReader)],
         ranges: &[KeyRange],
         seqno: SeqNo,
         created: &mut Vec<u64>,
@@ -654,18 +904,18 @@ impl LsmEngine {
             last_seqno: Some(seqno),
             ..VersionEdit::default()
         };
-        for (path, range) in files.iter().zip(ranges) {
+        for ((name, reader), range) in files.iter().zip(ranges) {
             let number = versions.set.new_file_number();
             versions.in_flight.insert(number);
             created.push(number);
             let info = rewrite_with_seqno(
                 self.fs.as_ref(),
-                path,
+                reader,
+                name,
                 &self.dir.join(sst_file_name(number)),
                 number,
                 seqno,
                 &self.options.compaction.writer,
-                &self.options.reader,
             )?;
             let (Some(smallest), Some(largest)) = (info.smallest, info.largest) else {
                 return Err(StorageError::InvalidArgument(
@@ -850,6 +1100,40 @@ impl LsmEngine {
     }
 }
 
+/// An ingest copied by [`LsmEngine::prepare_ingest`], not yet installed: its reserved seqno
+/// and, per file, the store file number, its key range and its metadata.
+#[derive(Debug)]
+pub struct PreparedIngest {
+    seqno: SeqNo,
+    files: Vec<(u64, KeyRange, Option<FileMeta>)>,
+}
+
+impl PreparedIngest {
+    /// The seqno every entry of the files carries.
+    #[must_use]
+    pub fn seqno(&self) -> SeqNo {
+        self.seqno
+    }
+}
+
+/// The key ranges of the files of one ingest, checked non-empty and mutually disjoint.
+fn ingest_ranges(readers: &[(String, SstReader)]) -> Result<Vec<KeyRange>> {
+    let mut ranges = Vec::with_capacity(readers.len());
+    for (name, reader) in readers {
+        ranges.push(file_range(reader)?.ok_or_else(|| {
+            StorageError::InvalidArgument(format!("ingested file {name} is empty"))
+        })?);
+    }
+    let mut sorted: Vec<&KeyRange> = ranges.iter().collect();
+    sorted.sort();
+    if sorted.windows(2).any(|w| w[0].1 >= w[1].0) {
+        return Err(StorageError::InvalidArgument(
+            "ingested files overlap".into(),
+        ));
+    }
+    Ok(ranges)
+}
+
 /// Locks `mutex`, ignoring poisoning. Only for `mem` and the snapshot registry: their critical
 /// sections are single `Arc` swaps, vector pushes/pops and counter updates, which a panic cannot
 /// leave half-applied.
@@ -881,24 +1165,6 @@ fn hull(inputs: &[(usize, Arc<FileMeta>)]) -> KeyRange {
 
 /// User-key hull of an SST's entries and tombstones (a tombstone's exclusive end counts as
 /// covered: a harmless over-approximation), or `None` for an empty file.
-fn file_range(reader: &SstReader) -> Result<Option<KeyRange>> {
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    let mut it = reader.new_iterator();
-    it.seek_to_first()?;
-    if it.valid() {
-        keys.push(user_key_of(it.key()).to_vec());
-        it.seek_to_last()?;
-        keys.push(user_key_of(it.key()).to_vec());
-    }
-    for t in reader.range_tombstones() {
-        keys.push(t.start.clone());
-        keys.push(t.end.clone());
-    }
-    let lo = keys.iter().min().cloned();
-    let hi = keys.iter().max().cloned();
-    Ok(lo.zip(hi))
-}
-
 /// User key of an encoded internal key (the trailer is 8 bytes; shorter input yields itself).
 fn user_key_of(key: &[u8]) -> &[u8] {
     &key[..key.len().saturating_sub(8)]

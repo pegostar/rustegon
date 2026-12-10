@@ -8,7 +8,10 @@
 //!   (simulated time);
 //! - corrupted, truncated, out-of-order and newer-format streams refused, with the partial
 //!   restore undone; `--drop` and scope filters; cancellation;
-//! - the format v1 fixture (implementation-rules.md §6);
+//! - the format v1 and v2 fixtures (implementation-rules.md §6);
+//! - TC-BKP-017 (dump format v2, PD-340): TTL options and TTL indexes, counters, revisions and
+//!   the revision bin through dump → restore on both restore paths, expiry enforced and swept
+//!   after the restore, bad records refused;
 //! - the whole path through gRPC with a `BackupBackend` over the real engine.
 //!
 //! The engine runs on the simulated file system and clock of `rustegon-sim`.
@@ -35,8 +38,8 @@ use std::{
 use common::{Harness, authed, base_flags, bearer, code_of};
 use rustegon_backup::HlcTimestamp;
 use rustegon_catalog::{
-    CollectionOptions, CollectionSpec, DatabaseOptions, IndexField, IndexSpec, ShardKey,
-    ShardStrategy, ValidationAction, ValidationLevel,
+    CollectionOptions, CollectionSpec, DatabaseOptions, IndexField, IndexKind, IndexSpec,
+    RevisionOptions, ShardKey, ShardStrategy, TtlOptions, ValidationAction, ValidationLevel,
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
@@ -329,6 +332,8 @@ fn populate(db: &EmbeddedDb) {
         validator: Some(r#"{"$jsonSchema":{"properties":{"bal":{"minimum":0}}}}"#.into()),
         validation_level: ValidationLevel::Moderate,
         validation_action: ValidationAction::Error,
+        ttl: None,
+        revisions: None,
     };
     db.set_collection_options("shop", "acct", &validator)
         .unwrap();
@@ -536,6 +541,49 @@ fn tc_bkp_013_round_trip_restores_equal_collections_validators_and_indexes() {
         .insert("shop", "acct", &doc(r#"{"_id":1001,"bal":5,"code":"c3"}"#))
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::DuplicateKey, "{err}");
+}
+
+/// FR-BLK-002 (bulk-import.md §8): the restore loads through the bulk import fast path, and
+/// where the fast path is refused (PITR archiving on, `reason=pitr_archiving`) it falls back to
+/// `import_documents`; both give the same collections.
+#[test]
+fn tc_bkp_013_restore_falls_back_to_import_documents_while_pitr_archiving() {
+    let (source, _) = store(21);
+    populate(&source);
+    let files = dump_files(&source);
+    let fs = Arc::new(SimFileSystem::new());
+    let target = Arc::new(
+        EmbeddedDb::open_with_log_options(
+            Arc::clone(&fs) as Arc<dyn FileSystem>,
+            Path::new("/store"),
+            clock(),
+            Arc::new(SimRng::new(22)),
+            rustegon_storage::EngineOptions::default(),
+            None,
+            rustegon_raft::LogStoreOptions {
+                archive_floor: Some(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+                ..rustegon_raft::LogStoreOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    target
+        .create_database("probe", &DatabaseOptions::default())
+        .unwrap();
+    let refused = target
+        .start_fast_import(
+            "probe",
+            "c",
+            &rustegon_engine::ImportTarget::Create {
+                spec: rustegon_catalog::CollectionSpec::document("c"),
+                indexes: Vec::new(),
+            },
+            rustegon_engine::FastImportOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(refused.details().get("reason").unwrap(), "pitr_archiving");
+    restore(&target, &files, &LogicalRestoreOptions::default()).unwrap();
+    assert_same(&source, &target, &COLLECTIONS);
 }
 
 /// Scope filters on both sides: a dump of selected objects, a restore of a subset.
@@ -956,7 +1004,7 @@ fn tc_bkp_013_corrupt_truncated_and_out_of_order_streams_are_refused() {
             &files,
             DUMP_MANIFEST,
             manifest
-                .replacen("\"format_version\": 1", "\"format_version\": 2", 1)
+                .replacen("\"format_version\": 2", "\"format_version\": 3", 1)
                 .into_bytes(),
         ),
         ErrorCode::VersionIncompatible,
@@ -968,7 +1016,7 @@ fn tc_bkp_013_corrupt_truncated_and_out_of_order_streams_are_refused() {
             replace_file(
                 &files,
                 "shop/acct.metadata.json",
-                meta.replacen("\"format_version\": 1", "\"format_version\": 2", 1)
+                meta.replacen("\"format_version\": 2", "\"format_version\": 3", 1)
                     .into_bytes(),
             ),
             ErrorCode::VersionIncompatible,
@@ -1115,6 +1163,7 @@ fn tc_bkp_013_cancel_stops_dump_and_restore() {
                 batch_docs: 7,
                 batch_bytes: 1 << 20,
             },
+            &rustegon_engine::FastImportOptions::default(),
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Cancelled, "after {after}");
@@ -1130,11 +1179,12 @@ fn tc_bkp_013_cancel_stops_dump_and_restore() {
 // Format fixture (implementation-rules.md §6)
 // ---------------------------------------------------------------------------------------------
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats/dump/1")
+fn fixture_dir(version: u32) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/formats/dump/{version}"))
 }
 
-/// A small deterministic source (simulated clock and RNG): the content of the v1 fixture.
+/// A small deterministic source (simulated clock and RNG): the content of the v1 fixture, and
+/// with [`add_m8a_state`] of the v2 fixture.
 fn fixture_source() -> Arc<EmbeddedDb> {
     let (db, _) = store(42);
     db.create_database("shop", &DatabaseOptions::default())
@@ -1171,7 +1221,8 @@ fn fixture_source() -> Arc<EmbeddedDb> {
     db
 }
 
-fn read_fixture() -> Vec<(String, Vec<u8>)> {
+fn read_fixture(version: u32) -> Vec<(String, Vec<u8>)> {
+    let fixture_dir = || fixture_dir(version);
     let manifest_path = fixture_dir().join(DUMP_MANIFEST);
     let norm = |p: &Path| {
         let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
@@ -1191,31 +1242,11 @@ fn read_fixture() -> Vec<(String, Vec<u8>)> {
     files
 }
 
-/// The v1 fixture restores forever; the current writer reproduces it byte for byte (a failure
-/// means the format changed: bump the version and add a fixture, never edit this one). Bless
-/// with `RGN_FIXTURES_BLESS=1`.
+/// The v1 fixture restores forever (it was written by the v1 writer, which reproduced it byte
+/// for byte until format v2 replaced it; never edit it).
 #[test]
 fn tc_bkp_013_dump_format_v1_fixture() {
-    let current = dump_files(&fixture_source());
-    if std::env::var("RGN_FIXTURES_BLESS").as_deref() == Ok("1") {
-        for (path, data) in &current {
-            let target = fixture_dir().join(path);
-            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::write(&target, data).unwrap();
-        }
-    }
-    let fixture = read_fixture();
-    assert_eq!(
-        current.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
-        fixture.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()
-    );
-    for ((path, now), (_, then)) in current.iter().zip(&fixture) {
-        assert_eq!(
-            String::from_utf8_lossy(now),
-            String::from_utf8_lossy(then),
-            "{path} changed: dump format v1 is frozen"
-        );
-    }
+    let fixture = read_fixture(1);
     // Compatibility: the fixture restores into an empty store.
     let manifest = manifest_of(&fixture);
     assert_eq!(manifest.format_version, 1);
@@ -1236,6 +1267,599 @@ fn tc_bkp_013_dump_format_v1_fixture() {
     let idx = target.list_indexes("shop", "items").unwrap();
     assert_eq!(idx.len(), 1);
     assert!(idx[0].unique);
+}
+
+// ---------------------------------------------------------------------------------------------
+// TC-BKP-017: dump format v2 — TTL, counters, revisions (PD-340)
+// ---------------------------------------------------------------------------------------------
+
+const DAY: u64 = 86_400;
+
+fn millis(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap()
+}
+
+fn with_date(text: &str, field: &str, at: Duration) -> Document {
+    let mut d = doc(text);
+    d.insert(field, Value::DateTime(millis(at)));
+    d
+}
+
+/// The M8a state of a collection: `m8.docs` with a default TTL, revisions (max 3) and
+/// counters, `m8.sessions` with `_expiresAt` and a TTL index, `m8.plain` with none of it.
+fn add_m8a_state(db: &EmbeddedDb) {
+    db.create_database("m8", &DatabaseOptions::default())
+        .unwrap();
+    db.create_collection(
+        "m8",
+        &CollectionSpec {
+            options: CollectionOptions {
+                ttl: Some(TtlOptions {
+                    expire_after_secs: Some(DAY),
+                    reset_on_update: true,
+                }),
+                revisions: Some(RevisionOptions {
+                    max_revisions: 3,
+                    max_age_secs: Some(30 * DAY),
+                    purge_on_delete: false,
+                }),
+                ..CollectionOptions::default()
+            },
+            ..CollectionSpec::document("docs")
+        },
+    )
+    .unwrap();
+    for i in 0..12i64 {
+        db.insert("m8", "docs", &doc(&format!(r#"{{"_id":{i},"v":0}}"#)))
+            .unwrap();
+    }
+    db.insert("m8", "docs", &doc(r#"{"_id":"s","v":0}"#))
+        .unwrap();
+    // Documents 0..3: five versions each, so more revisions than `max` were written.
+    for i in 0..3i64 {
+        for v in 1..=4 {
+            db.replace(
+                "m8",
+                "docs",
+                &Value::Int64(i),
+                &doc(&format!(r#"{{"v":{v}}}"#)),
+            )
+            .unwrap();
+        }
+    }
+    // Counters: several increments each, a negative one, a huge one, a dotted name.
+    for i in 0..6i64 {
+        for _ in 0..=i {
+            db.increment_counter("m8", "docs", &Value::Int64(i), "views", 7)
+                .unwrap();
+        }
+    }
+    db.increment_counter("m8", "docs", &Value::Int64(2), "likes", -3)
+        .unwrap();
+    let s = Value::String("s".into());
+    db.increment_counter("m8", "docs", &s, "a.b", i64::MAX)
+        .unwrap();
+    db.increment_counter("m8", "docs", &s, "a.b", -1).unwrap();
+    // A deleted counter is absent; deleted documents leave the revision bin.
+    assert!(
+        db.delete_counter("m8", "docs", &Value::Int64(3), "views")
+            .unwrap()
+    );
+    for i in [7i64, 8] {
+        db.delete("m8", "docs", &Value::Int64(i)).unwrap();
+    }
+
+    db.create_collection(
+        "m8",
+        &CollectionSpec {
+            options: CollectionOptions {
+                ttl: Some(TtlOptions::default()),
+                ..CollectionOptions::default()
+            },
+            ..CollectionSpec::document("sessions")
+        },
+    )
+    .unwrap();
+    db.create_index(
+        "m8",
+        "sessions",
+        &IndexSpec {
+            kind: IndexKind::Ttl {
+                expire_after_secs: 60,
+            },
+            ..IndexSpec::new("by_seen", vec![IndexField::asc("seen")])
+        },
+    )
+    .unwrap();
+    for d in [
+        with_date(r#"{"_id":"old"}"#, "seen", T0),
+        with_date(
+            r#"{"_id":"new"}"#,
+            "seen",
+            T0 + Duration::from_secs(10 * DAY),
+        ),
+        with_date(
+            r#"{"_id":"exp"}"#,
+            "_expiresAt",
+            T0 + Duration::from_secs(30),
+        ),
+        with_date(
+            r#"{"_id":"later"}"#,
+            "_expiresAt",
+            T0 + Duration::from_secs(2 * DAY),
+        ),
+        doc(r#"{"_id":"keep"}"#),
+    ] {
+        db.insert("m8", "sessions", &d).unwrap();
+    }
+    db.increment_counter("m8", "sessions", &Value::String("exp".into()), "hits", 5)
+        .unwrap();
+    db.insert("m8", "plain", &doc(r#"{"_id":1}"#)).unwrap();
+}
+
+const M8A: [&str; 3] = ["docs", "plain", "sessions"];
+
+/// Everything a restore must give back for one collection of `m8`, read below every
+/// visibility rule: options, index kinds, stored documents without `_rev` (expired ones
+/// included), counters, revisions with their `_rev`.
+#[derive(Debug, PartialEq)]
+struct Stored {
+    options: CollectionOptions,
+    indexes: Vec<(String, IndexKind)>,
+    documents: Vec<String>,
+    counters: Vec<String>,
+    revisions: Vec<String>,
+}
+
+fn stored(db: &Arc<EmbeddedDb>, coll: &str) -> Stored {
+    let snapshot = Arc::new(db.pin_snapshot(&FenceOptions::default()).unwrap());
+    let json = |scan: rustegon_engine::embedded::SnapshotScan| {
+        let mut out: Vec<String> = scan
+            .flat_map(Result::unwrap)
+            .map(|d| to_json(&d, JsonMode::Canonical))
+            .collect();
+        out.sort();
+        out
+    };
+    let o = ScanOptions::default();
+    let mut documents: Vec<String> = db
+        .scan_at(&snapshot, "m8", coll, o)
+        .unwrap()
+        .flat_map(Result::unwrap)
+        .map(|d| without_rev(&d))
+        .collect();
+    documents.sort();
+    Stored {
+        options: db.collection("m8", coll).unwrap().unwrap().options,
+        indexes: db
+            .list_indexes("m8", coll)
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.name, i.kind))
+            .collect(),
+        documents,
+        counters: json(db.scan_counters_at(&snapshot, "m8", coll, o).unwrap()),
+        revisions: json(db.scan_revisions_at(&snapshot, "m8", coll, o).unwrap()),
+    }
+}
+
+/// A target of a restore whose clock is `ahead` of a fresh source's: `fallback` = PITR
+/// archiving on, where the fast path is refused and the restore goes through transactions.
+fn target_ahead(seed: u64, ahead: Duration, fallback: bool) -> (Arc<EmbeddedDb>, Arc<SimClock>) {
+    let fs = Arc::new(SimFileSystem::new());
+    let clock = clock();
+    clock.advance(ahead);
+    if !fallback {
+        return (open_at(&fs, "/store", Arc::clone(&clock), seed), clock);
+    }
+    let db = EmbeddedDb::open_with_log_options(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Path::new("/store"),
+        Arc::clone(&clock) as Arc<dyn rustegon_sim_api::Clock>,
+        Arc::new(SimRng::new(seed)),
+        rustegon_storage::EngineOptions::default(),
+        None,
+        rustegon_raft::LogStoreOptions {
+            archive_floor: Some(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            ..rustegon_raft::LogStoreOptions::default()
+        },
+    )
+    .unwrap();
+    (Arc::new(db), clock)
+}
+
+fn rev_of(d: &Document) -> String {
+    match d.get("_rev") {
+        Some(Value::String(r)) => r.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Dump → restore keeps the M8a state and it keeps working: the body of the two round-trip
+/// tests (fast path and fallback path).
+fn v2_round_trip(fallback: bool) {
+    let (source, _) = store(71);
+    add_m8a_state(&source);
+    let files = dump_files(&source);
+    let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "m8.database.json",
+            "m8/docs.metadata.json",
+            "m8/docs.ndjson",
+            "m8/docs.records.jsonl",
+            "m8/plain.metadata.json",
+            "m8/plain.ndjson",
+            "m8/sessions.metadata.json",
+            "m8/sessions.ndjson",
+            "m8/sessions.records.jsonl",
+            "dump.json",
+        ],
+        "a records file only where there are counters or revisions"
+    );
+    let manifest = manifest_of(&files);
+    assert_eq!(manifest.format_version, 2);
+    let docs = &manifest.databases[0].collections[0];
+    assert_eq!(docs.records.as_deref(), Some("m8/docs.records.jsonl"));
+    // views of 0..6 without the deleted one, likes, a.b; 3 revisions for each of 0..3 (max),
+    // one for each deleted document.
+    assert_eq!((docs.counters, docs.revisions), (5 + 1 + 1, 3 * 3 + 2));
+    assert_eq!(manifest.databases[0].collections[1].records, None);
+    let want: Vec<Stored> = M8A.iter().map(|c| stored(&source, c)).collect();
+    assert!(
+        want[0]
+            .counters
+            .iter()
+            .any(|c| c.contains(r#""name":"a.b""#) && c.contains(&(i64::MAX - 1).to_string()))
+    );
+
+    let (target, _) = target_ahead(72, Duration::from_secs(3600), fallback);
+    restore(&target, &files, &LogicalRestoreOptions::default()).unwrap();
+    for (coll, want) in M8A.iter().zip(&want) {
+        assert_eq!(&stored(&target, coll), want, "m8.{coll}");
+    }
+    // A dump of the restored store holds the same records.
+    let again = manifest_of(&dump_files(&target));
+    let counts = |m: &DumpManifest| {
+        m.databases[0]
+            .collections
+            .iter()
+            .map(|c| (c.name.clone(), c.documents, c.counters, c.revisions))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(&manifest), counts(&again));
+
+    // Counters are exact and go on counting; a deleted one stays absent.
+    for (id, name) in [(Value::Int64(4), "views"), (Value::Int64(2), "likes")] {
+        let before = source.get_counters("m8", "docs", &id, &[name]).unwrap();
+        assert_eq!(
+            target.get_counters("m8", "docs", &id, &[name]).unwrap(),
+            before
+        );
+        target
+            .increment_counter("m8", "docs", &id, name, 5)
+            .unwrap();
+        assert_eq!(
+            target.get_counters("m8", "docs", &id, &[name]).unwrap()[0].1,
+            before[0].1.map(|v| v + 5)
+        );
+    }
+    assert_eq!(
+        target
+            .get_counters("m8", "docs", &Value::Int64(3), &["views"])
+            .unwrap()[0]
+            .1,
+        None
+    );
+
+    // Revisions answer by the `_rev` they had on the source, newest first.
+    let zero = Value::Int64(0);
+    let revs = |db: &Arc<EmbeddedDb>| -> Vec<String> {
+        db.revisions("m8", "docs", &zero, None)
+            .unwrap()
+            .iter()
+            .map(rev_of)
+            .collect()
+    };
+    let source_revs = revs(&source);
+    assert_eq!(source_revs.len(), 3);
+    assert_eq!(revs(&target), source_revs);
+    assert_eq!(
+        target
+            .revision("m8", "docs", &zero, &source_revs[2])
+            .unwrap(),
+        source
+            .revision("m8", "docs", &zero, &source_revs[2])
+            .unwrap()
+    );
+    // Retention applies again at the next write: the restored current version becomes the
+    // newest revision and the oldest restored one goes (max 3).
+    let current = rev_of(&target.get("m8", "docs", &zero).unwrap().unwrap());
+    assert!(!source_revs.contains(&current), "_rev is regenerated");
+    target
+        .replace("m8", "docs", &zero, &doc(r#"{"v":99}"#))
+        .unwrap();
+    assert_eq!(
+        revs(&target),
+        [current, source_revs[0].clone(), source_revs[1].clone()]
+    );
+    // The revision bin: deleted documents are listed and can be brought back.
+    let bin = target.deleted_revisions("m8", "docs").unwrap();
+    assert_eq!(bin.len(), 2);
+    let back = target
+        .revert("m8", "docs", &Value::Int64(7), &rev_of(&bin[0]))
+        .unwrap();
+    assert_eq!(back.get("v"), Some(&Value::Int64(0)));
+    assert_eq!(target.deleted_revisions("m8", "docs").unwrap().len(), 1);
+}
+
+/// TC-BKP-017 (FR-BKP-007, FR-CNT-001, FR-REV-001/002, FR-TTL-001): through the bulk import
+/// fast path.
+#[test]
+fn tc_bkp_017_round_trip_keeps_ttl_counters_and_revisions() {
+    v2_round_trip(false);
+}
+
+/// TC-BKP-017: through the fallback path (`import_documents`, `import_counters`,
+/// `import_revisions`, then options and indexes).
+#[test]
+fn tc_bkp_017_fallback_path_keeps_ttl_counters_and_revisions() {
+    v2_round_trip(true);
+}
+
+/// TC-BKP-017 (FR-TTL-001/002): documents expired at T are dumped, hidden again after the
+/// restore and deleted by the sweeper; documents expiring later still do; a TTL delete after
+/// the restore files a revision. Both restore paths.
+#[test]
+fn tc_bkp_017_expiry_is_enforced_and_swept_after_restore() {
+    let (source, clock) = store(73);
+    add_m8a_state(&source);
+    // `old` (TTL index, 60 s) and `exp` (`_expiresAt`, 30 s) expire; nothing sweeps them.
+    clock.advance(Duration::from_secs(120));
+    let sessions = |db: &Arc<EmbeddedDb>| -> Vec<bool> {
+        ["old", "exp", "new", "later", "keep"]
+            .iter()
+            .map(|id| {
+                db.get("m8", "sessions", &Value::String((*id).into()))
+                    .unwrap()
+                    .is_some()
+            })
+            .collect()
+    };
+    assert_eq!(sessions(&source), [false, false, true, true, true]);
+    let files = dump_files(&source);
+    let (_, data) = files
+        .iter()
+        .find(|(p, _)| p == "m8/sessions.ndjson")
+        .unwrap();
+    assert_eq!(
+        data.split_inclusive(|b| *b == b'\n').count(),
+        5,
+        "expired documents are dumped"
+    );
+
+    for fallback in [false, true] {
+        let (target, clock) = target_ahead(74, Duration::from_secs(3600), fallback);
+        restore(&target, &files, &LogicalRestoreOptions::default()).unwrap();
+        assert_eq!(
+            sessions(&target),
+            [false, false, true, true, true],
+            "hidden from the first read (fallback: {fallback})"
+        );
+        assert_eq!(stored(&target, "sessions").documents.len(), 5);
+        assert_eq!(target.ttl_sweep(usize::MAX).unwrap().deleted, 2);
+        let after = stored(&target, "sessions");
+        assert_eq!(after.documents.len(), 3);
+        assert!(
+            after.counters.is_empty(),
+            "the counter of `exp` went with it"
+        );
+        // Later expiries were kept: `later` after two days, the default TTL of `docs` one day
+        // after `_updatedAt`.
+        clock.advance(Duration::from_secs(3 * DAY));
+        assert_eq!(sessions(&target), [false, false, true, false, true]);
+        let live = stored(&target, "docs").documents.len();
+        assert_eq!(live, 11);
+        assert_eq!(
+            target.ttl_sweep(usize::MAX).unwrap().deleted,
+            1 + 11,
+            "fallback: {fallback}"
+        );
+        assert_eq!(stored(&target, "docs").documents.len(), 0);
+        // Revisions are on without purge: every TTL delete filed the version it removed.
+        assert_eq!(
+            target.deleted_revisions("m8", "docs").unwrap().len(),
+            2 + 11
+        );
+    }
+}
+
+/// TC-BKP-017 / implementation-rules.md §6: the current writer reproduces the v2 fixture byte
+/// for byte (a failure means the format changed: bump the version and add a fixture, never
+/// edit this one), and the fixture restores. Bless with `RGN_FIXTURES_BLESS=1`.
+#[test]
+fn tc_bkp_017_dump_format_v2_fixture() {
+    let source = fixture_source();
+    add_m8a_state(&source);
+    let current = dump_files(&source);
+    if std::env::var("RGN_FIXTURES_BLESS").as_deref() == Ok("1") {
+        for (path, data) in &current {
+            let target = fixture_dir(2).join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, data).unwrap();
+        }
+    }
+    let fixture = read_fixture(2);
+    assert_eq!(
+        current.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+        fixture.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()
+    );
+    for ((path, now), (_, then)) in current.iter().zip(&fixture) {
+        assert_eq!(
+            String::from_utf8_lossy(now),
+            String::from_utf8_lossy(then),
+            "{path} changed: dump format v2 is frozen"
+        );
+    }
+    assert_eq!(manifest_of(&fixture).format_version, 2);
+    let (target, _) = target_ahead(44, Duration::from_secs(3600), false);
+    restore(&target, &fixture, &LogicalRestoreOptions::default()).unwrap();
+    for coll in M8A {
+        assert_eq!(stored(&target, coll), stored(&source, coll), "m8.{coll}");
+    }
+    assert_eq!(read_all(&target, "shop", "items").len(), 3);
+}
+
+/// TC-BKP-017: records that cannot be trusted are refused and the restore undone.
+#[test]
+fn tc_bkp_017_bad_records_are_refused_and_undone() {
+    let (source, _) = store(75);
+    add_m8a_state(&source);
+    let files = dump_files(&source);
+    let records = "m8/docs.records.jsonl";
+    let edit_manifest = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut m: serde_json::Value = serde_json::from_slice(file(&files, DUMP_MANIFEST)).unwrap();
+        f(&mut m["databases"][0]["collections"][0]);
+        replace_file(
+            &files,
+            DUMP_MANIFEST,
+            serde_json::to_vec_pretty(&m).unwrap(),
+        )
+    };
+    let mut unknown = file(&files, records).to_vec();
+    unknown.extend_from_slice(b"{\"tombstone\":{\"_id\":1}}\n");
+    let mut bad_counter = file(&files, records).to_vec();
+    bad_counter.extend_from_slice(b"{\"counter\":{\"_id\":1,\"name\":\"n\",\"value\":\"7\"}}\n");
+    let cases: Vec<(&str, Files, ErrorCode)> = vec![
+        (
+            "unknown record",
+            replace_file(&files, records, unknown),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            "counter value that is not an int64",
+            replace_file(&files, records, bad_counter),
+            ErrorCode::InvalidArgument,
+        ),
+        (
+            "counter count",
+            edit_manifest(&|c| c["counters"] = serde_json::json!(99)),
+            ErrorCode::StorageCorruption,
+        ),
+        (
+            "revision count",
+            edit_manifest(&|c| c["revisions"] = serde_json::json!(0)),
+            ErrorCode::StorageCorruption,
+        ),
+        (
+            "records file not announced",
+            edit_manifest(&|c| {
+                c.as_object_mut().unwrap().remove("records");
+            }),
+            ErrorCode::StorageCorruption,
+        ),
+        (
+            "records file missing",
+            files
+                .iter()
+                .filter(|(p, _)| p != records)
+                .cloned()
+                .collect(),
+            ErrorCode::StorageCorruption,
+        ),
+    ];
+    for fallback in [false, true] {
+        for (seed, (what, stream, code)) in (200u64..).zip(&cases) {
+            let (target, _) = target_ahead(seed, Duration::from_secs(3600), fallback);
+            let err = restore(&target, stream, &LogicalRestoreOptions::default()).unwrap_err();
+            assert_eq!(err.code(), *code, "{what}: {err}");
+            assert_eq!(
+                err.details().get("cleanup").map(String::as_str),
+                Some("done"),
+                "{what}"
+            );
+            assert!(names(&target).is_empty(), "{what}: {:?}", names(&target));
+        }
+        // A target whose clock is behind the source's: its revisions would be newer than the
+        // documents the restore writes.
+        let (target, _) = target_ahead(300, Duration::ZERO, fallback);
+        let err = restore(&target, &files, &LogicalRestoreOptions::default()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument, "{err}");
+        assert_eq!(
+            err.details().get("reason").map(String::as_str),
+            Some("revision_from_the_future")
+        );
+        assert!(names(&target).is_empty(), "{:?}", names(&target));
+    }
+}
+
+/// TC-BKP-017: path order can put the files of another collection between a collection's
+/// data file and its records file (`a.o.*` sorts between `a.ndjson` and `a.records.jsonl`):
+/// the first one stays unpublished until its records arrived, on both restore paths.
+#[test]
+fn tc_bkp_017_records_file_after_another_collections_files() {
+    let (source, _) = store(77);
+    source
+        .create_database("m8", &DatabaseOptions::default())
+        .unwrap();
+    for (coll, n) in [("a", 3), ("a.o", 4)] {
+        source.insert("m8", coll, &doc(r#"{"_id":1}"#)).unwrap();
+        source
+            .increment_counter("m8", coll, &Value::Int64(1), "n", n)
+            .unwrap();
+    }
+    let files = dump_files(&source);
+    let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "m8.database.json",
+            "m8/a.metadata.json",
+            "m8/a.ndjson",
+            "m8/a.o.metadata.json",
+            "m8/a.o.ndjson",
+            "m8/a.o.records.jsonl",
+            "m8/a.records.jsonl",
+            "dump.json",
+        ]
+    );
+    for fallback in [false, true] {
+        let (target, _) = target_ahead(78, Duration::from_secs(3600), fallback);
+        restore(&target, &files, &LogicalRestoreOptions::default()).unwrap();
+        for (coll, n) in [("a", 3), ("a.o", 4)] {
+            assert_eq!(stored(&target, coll), stored(&source, coll));
+            assert_eq!(
+                target
+                    .get_counters("m8", coll, &Value::Int64(1), &["n"])
+                    .unwrap(),
+                [("n".to_owned(), Some(n))],
+                "{coll} (fallback: {fallback})"
+            );
+        }
+    }
+}
+
+/// TC-BKP-017: a restore scope applies to records as to documents.
+#[test]
+fn tc_bkp_017_scope_skips_records_of_other_collections() {
+    let (source, _) = store(76);
+    add_m8a_state(&source);
+    let files = dump_files(&source);
+    for (seed, (coll, absent)) in (400u64..).zip([("docs", "sessions"), ("sessions", "docs")]) {
+        let (target, _) = target_ahead(seed, Duration::from_secs(3600), false);
+        let options = LogicalRestoreOptions {
+            drop_existing: false,
+            scope: DumpScope {
+                databases: Vec::new(),
+                collections: vec![("m8".into(), coll.into())],
+            },
+        };
+        restore(&target, &files, &options).unwrap();
+        assert_eq!(names(&target), ["m8".to_owned(), format!("m8.{coll}")]);
+        assert_eq!(stored(&target, coll), stored(&source, coll));
+        assert!(target.collection("m8", absent).unwrap().is_none());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

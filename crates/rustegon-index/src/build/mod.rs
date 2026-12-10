@@ -397,8 +397,14 @@ pub fn cancel_build(
     cancelled
 }
 
+/// Index id of the expiry index of collection TTL (reserved, catalog ids start at 100). Its
+/// re-index after a TTL change keeps its checkpoint in a build record of this index id, which is
+/// driven by the engine's TTL code, not by [`IndexBuild`] (data-model.md §8).
+pub const EXPIRY_INDEX_ID: u32 = 0;
+
 /// Handles on every unfinished build job (recovery after a restart: each resumes from its
-/// persisted checkpoint), in key order.
+/// persisted checkpoint), in key order. Expiry re-index records ([`EXPIRY_INDEX_ID`]) are left
+/// to their own driver.
 ///
 /// # Errors
 /// Transaction errors; `RGN-5002` for a corrupt record.
@@ -412,12 +418,14 @@ pub fn pending_builds(
     let (rows, _) = coord.run(&TxnOptions::default(), MAX_ATTEMPTS, |txn| {
         txn.scan(&prefix, &end, usize::MAX)
     })?;
-    rows.iter()
-        .map(|(_, v)| {
-            let r = decode_build_record(v)?;
-            Ok(IndexBuild::new(r.collection_id, r.index_id, config.clone()))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (_, v) in &rows {
+        let r = decode_build_record(v)?;
+        if r.index_id != EXPIRY_INDEX_ID {
+            out.push(IndexBuild::new(r.collection_id, r.index_id, config.clone()));
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

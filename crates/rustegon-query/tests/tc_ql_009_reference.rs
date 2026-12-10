@@ -293,9 +293,8 @@ fn tc_ql_009_parameters_bind_by_name_and_position() {
 fn tc_ql_009_unsupported_features_are_flagged() {
     let mut r = store(&[r#"{"_id":1}"#]);
     for text in [
-        "FROM t GROUP BY a",
-        "FROM t SELECT VALUE count(*)",
-        "FROM t |> LIMIT 1",
+        "FROM t |> WINDOW ORDER BY a COMPUTE r = rate(a)",
+        "FROM t |> LOOKUP u ON a = b INTO x",
         "FROM t WHERE search(b, 'x')",
         "CREATE COLLECTION x",
     ] {

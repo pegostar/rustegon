@@ -1,0 +1,95 @@
+description: "Document counters (DocumentService.Counters; data-model.md §10, FR-CNT-001, PD-282, PD-320…PD-323): increment, read, delete, transactions and the counter(name) projection."
+setup:
+  collections: [{name: items}]
+  data:
+    items:
+      - {"_id": 1, "k": "a"}
+      - {"_id": 2, "k": "b"}
+tests:
+  - id: TC-DRV-CONF-COUNTERS-001
+    description: "Increments add up (negative deltas decrement); get reads the named counters in request order (null = never incremented) or every counter in name order; counters are not fields of the document."
+    covers: [Collection.Counters, Counters.Increment, Counters.Get, Collection.FindById]
+    operations:
+      - {object: collection, name: incrementCounter, args: {id: 1, name: "views", delta: 5}, expect: {result: null}}
+      - {object: collection, name: incrementCounter, args: {id: 1, name: "views", delta: -2}, expect: {result: null}}
+      - {object: collection, name: incrementCounter, args: {id: 1, name: "likes", delta: 1}, expect: {result: null}}
+      - object: collection
+        name: getCounters
+        args: {id: 1, names: ["views", "nope"]}
+        expect: {result: [{"name": "views", "value": 3}, {"name": "nope", "value": null}]}
+      - object: collection
+        name: getCounters
+        args: {id: 1}
+        expect: {result: [{"name": "likes", "value": 1}, {"name": "views", "value": 3}]}
+      - {object: collection, name: getCounters, args: {id: 2}, expect: {result: []}}
+      - {object: collection, name: findById, args: {id: 1}, expect: {result: {"_id": 1, "k": "a"}}}
+    outcome:
+      items: [{"_id": 1, "k": "a"}, {"_id": 2, "k": "b"}]
+
+  - id: TC-DRV-CONF-COUNTERS-002
+    description: "Deleting a counter removes it (an absent counter is no error); a later increment starts again from zero."
+    covers: [Counters.Delete, Counters.Increment, Counters.Get]
+    operations:
+      - {object: collection, name: incrementCounter, args: {id: 1, name: "views", delta: 10}}
+      - {object: collection, name: deleteCounter, args: {id: 1, name: "views"}, expect: {result: null}}
+      - {object: collection, name: deleteCounter, args: {id: 1, name: "views"}, expect: {result: null}}
+      - {object: collection, name: getCounters, args: {id: 1, names: ["views"]}, expect: {result: [{"name": "views", "value": null}]}}
+      - {object: collection, name: incrementCounter, args: {id: 1, name: "views", delta: 2}}
+      - {object: collection, name: getCounters, args: {id: 1, names: ["views"]}, expect: {result: [{"name": "views", "value": 2}]}}
+
+  - id: TC-DRV-CONF-COUNTERS-003
+    description: "The document must exist: increment, get and delete of a missing document fail with RGN-1030."
+    covers: [Counters.Increment, Counters.Get, Counters.Delete]
+    operations:
+      - object: collection
+        name: incrementCounter
+        args: {id: 9, name: "views", delta: 1}
+        expect: {error: {code: 1030, name: "NotFound", exception: Client, retryable: false}}
+      - object: collection
+        name: getCounters
+        args: {id: 9}
+        expect: {error: {code: 1030, exception: Client}}
+      - object: collection
+        name: deleteCounter
+        args: {id: 9, name: "views"}
+        expect: {error: {code: 1030, exception: Client}}
+
+  - id: TC-DRV-CONF-COUNTERS-004
+    description: "In a transaction, several writes of one counter add up (PD-322): increment + increment, delete + increment (a reset)."
+    covers: [Client.WithTransaction, Transaction.GetCollection, Counters.Increment, Counters.Delete, Counters.Get]
+    operations:
+      - {object: collection, name: incrementCounter, args: {id: 1, name: "c", delta: 100}}
+      - object: client
+        name: withTransaction
+        args:
+          callback:
+            - {object: transaction, name: incrementCounter, collection: items, args: {id: 1, name: "c", delta: 2}}
+            - {object: transaction, name: incrementCounter, collection: items, args: {id: 1, name: "c", delta: 3}}
+            - {object: transaction, name: getCounters, collection: items, args: {id: 1, names: ["c"]}, expect: {result: [{"name": "c", "value": 105}]}}
+        expect: {result: null}
+      - {object: collection, name: getCounters, args: {id: 1, names: ["c"]}, expect: {result: [{"name": "c", "value": 105}]}}
+      - object: client
+        name: withTransaction
+        args:
+          callback:
+            - {object: transaction, name: deleteCounter, collection: items, args: {id: 1, name: "c"}}
+            - {object: transaction, name: incrementCounter, collection: items, args: {id: 1, name: "c", delta: 7}}
+        expect: {result: null}
+      - {object: collection, name: getCounters, args: {id: 1, names: ["c"]}, expect: {result: [{"name": "c", "value": 7}]}}
+
+  - id: TC-DRV-CONF-COUNTERS-005
+    description: "RGQL: INCREMENT COUNTER / DELETE COUNTER statements and the counter(name) projection in the SELECT list (PD-320, PD-321)."
+    covers: [Database.Query, Counters.Get]
+    operations:
+      - {object: database, name: query, args: {rgql: "INCREMENT COUNTER views ON items WHERE _id = 1 BY 4"}, expect: {result: []}}
+      - {object: database, name: query, args: {rgql: "INCREMENT COUNTER views ON items WHERE _id = $id BY $d", params: {id: 2, d: 6}}, expect: {result: []}}
+      - {object: database, name: query, args: {rgql: "DELETE COUNTER views ON items WHERE _id = 2"}, expect: {result: []}}
+      - object: database
+        name: query
+        args: {rgql: "FROM items SELECT _id, to_int(counter('views')) AS v ORDER BY _id"}
+        expect: {result: [{"_id": 1, "v": 4}, {"_id": 2, "v": null}]}
+      - object: database
+        name: query
+        args: {rgql: "FROM items WHERE counter('views') > 1"}
+        expect: {error: {code: 1011, exception: QuerySyntax}}
+      - {object: collection, name: getCounters, args: {id: 1}, expect: {result: [{"name": "views", "value": 4}]}}

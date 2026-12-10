@@ -39,6 +39,11 @@ internal sealed class ConformanceFailure : Exception
 /// </summary>
 internal sealed class ConformanceRun : IAsyncDisposable
 {
+    /// <summary>Longest wait for a change event or a batch (README §5): a missing event fails the test instead of hanging the run.</summary>
+    private static readonly TimeSpan ChangeWait = TimeSpan.FromSeconds(30);
+
+    private static readonly string[] SystemFields = ["_rev", "_createdAt", "_updatedAt"];
+
     private readonly Dictionary<string, object?> _saved = new(StringComparer.Ordinal);
     private readonly List<RustegonClient> _opened = [];
     private readonly Normalizer _normalizer;
@@ -184,9 +189,25 @@ internal sealed class ConformanceRun : IAsyncDisposable
     /// </summary>
     private RDocValue VolatileResult(string name, RDocValue r)
     {
-        if (name == "causalityToken" && r.Type == RDocType.String)
+        if (name is "causalityToken" or "resumeToken" && r.Type == RDocType.String)
         {
             return RDocValue.FromString("<volatile>");
+        }
+
+        if (name == "createSubscription" && r.Type == RDocType.Object)
+        {
+            var d = new RDocument();
+            foreach (KeyValuePair<string, RDocValue> f in r.AsDocument())
+            {
+                d.Add(f.Key, f.Key == "name" ? f.Value.AsString().Replace(Database, "<database>", StringComparison.Ordinal) : f.Value);
+            }
+
+            return RDocValue.FromDocument(d);
+        }
+
+        if (name == "listSubscriptions" && r.Type == RDocType.Array)
+        {
+            return Array(r.AsArray().Select(n => (RDocValue)n.AsString().Replace(Database, "<database>", StringComparison.Ordinal)));
         }
 
         if (name == "listDatabaseNames" && r.Type == RDocType.Array)
@@ -247,6 +268,14 @@ internal sealed class ConformanceRun : IAsyncDisposable
         {
             Require(r?.Committed == committed, $"expected committed {committed}");
         }
+
+        if (expected.GetValueOrDefault("details") is Dictionary<string, object?> details)
+        {
+            foreach (var (k, v) in details)
+            {
+                Require(r is not null && r.Details.TryGetValue(k, out string? got) && got == (string?)v, $"expected detail {k}={v}");
+            }
+        }
     }
 
     /// <summary>The observation of an error (README §6): code, class id, retryable.</summary>
@@ -283,6 +312,8 @@ internal sealed class ConformanceRun : IAsyncDisposable
             ITransaction t => await TransactionAsync(t, name, op, args).ConfigureAwait(false),
             IClientSession s => await SessionAsync(s, name).ConfigureAwait(false),
             IAsyncCursor<RDocument> cur => await CursorAsync(cur, name).ConfigureAwait(false),
+            IChangeStream stream => await StreamAsync(stream, name).ConfigureAwait(false),
+            ISubscriptionConsumer consumer => await ConsumerAsync(consumer, name, args).ConfigureAwait(false),
             _ => throw new ConformanceFailure($"unknown object '{target}'"),
         };
     }
@@ -333,6 +364,32 @@ internal sealed class ConformanceRun : IAsyncDisposable
             case "close":
                 await client.DisposeAsync().ConfigureAwait(false);
                 return RDocValue.Null;
+            case "watch" when op.GetValueOrDefault("collection") is not string:
+                return await client.WatchAsync(WatchOptions(args), Ct).ConfigureAwait(false);
+            case "createSubscription":
+                string? Text(string k) => args.GetValueOrDefault(k) is string t ? Substitute(t) : null;
+                SubscriptionInfo sub = await client.CreateSubscriptionAsync(
+                    Substitute(Str(args, "name")),
+                    new SubscriptionOptions
+                    {
+                        Database = Text("database"),
+                        Collection = Text("collection"),
+                        Filter = Text("filter"),
+                        FullDocument = args.GetValueOrDefault("fullDocument") is true,
+                        FullDocumentBeforeChange = args.GetValueOrDefault("fullDocumentBeforeChange") is true,
+                        ConcurrentPartitions = args.GetValueOrDefault("mode") as string == "concurrent" ? (int)(args.GetValueOrDefault("partitions") as long? ?? 0) : null,
+                    },
+                    Ct).ConfigureAwait(false);
+                return Doc(("name", sub.Name), ("mode", sub.Concurrent ? "concurrent" : "single"), ("partitions", (long)sub.Partitions));
+            case "deleteSubscription":
+                return Doc(("deleted", await client.DeleteSubscriptionAsync(Substitute(Str(args, "name")), Ct).ConfigureAwait(false)));
+            case "listSubscriptions":
+                // Other files and runners share the server: only this database's (README §6).
+                return Array((await client.ListSubscriptionsAsync(Ct).ConfigureAwait(false))
+                    .Where(i => i.Name.StartsWith(Database, StringComparison.Ordinal))
+                    .Select(i => (RDocValue)i.Name));
+            case "consume":
+                return await client.ConsumeAsync(Substitute(Str(args, "name")), Ct).ConfigureAwait(false);
             default:
                 // README §5: collection operations are also available on a saved client.
                 return await CollectionAsync(client.GetDatabase(Database).GetCollection<RDocument>(CollectionName(op)), name, op, args).ConfigureAwait(false);
@@ -424,10 +481,140 @@ internal sealed class ConformanceRun : IAsyncDisposable
         }
     }
 
+    // ------------------------------------------------------------------ change streams
+
+    /// <summary><c>watch</c> arguments (README §5); tokens are lowercase hex.</summary>
+    private ChangeStreamOptions WatchOptions(Dictionary<string, object?> args)
+    {
+        var options = new ChangeStreamOptions
+        {
+            Filter = args.GetValueOrDefault("filter") is string f ? Substitute(f) : null,
+            FullDocument = args.GetValueOrDefault("fullDocument") is true,
+            FullDocumentBeforeChange = args.GetValueOrDefault("fullDocumentBeforeChange") is true,
+        };
+        if (args.GetValueOrDefault("resumeAfter") is string token)
+        {
+            RDocValue hex = ResolveString(token);
+            if (hex.Type != RDocType.String)
+            {
+                throw new ConformanceFailure("resumeAfter is not a saved token");
+            }
+
+            try
+            {
+                options.ResumeAfter = Convert.FromHexString(hex.AsString());
+            }
+            catch (FormatException)
+            {
+                throw new ConformanceFailure($"resumeAfter is not hex: {hex.AsString()}");
+            }
+        }
+
+        return options;
+    }
+
+    private static async Task<T> WithinAsync<T>(Task<T> wait, string what)
+    {
+        try
+        {
+            return await wait.WaitAsync(ChangeWait, Ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            throw new ConformanceFailure($"no {what} within 30 s");
+        }
+    }
+
+    private static async Task<object?> StreamAsync(IChangeStream stream, string name)
+    {
+        switch (name)
+        {
+            case "next":
+                return await WithinAsync(stream.NextAsync(Ct), "change event").ConfigureAwait(false) is { } e ? EventValue(e) : RDocValue.Null;
+            case "resumeToken":
+                return (RDocValue)Convert.ToHexStringLower(stream.ResumeToken.Span);
+            case "close":
+                await stream.DisposeAsync().ConfigureAwait(false);
+                return RDocValue.Null;
+            default:
+                throw new ConformanceFailure($"unknown change stream operation '{name}'");
+        }
+    }
+
+    private static async Task<object?> ConsumerAsync(ISubscriptionConsumer consumer, string name, Dictionary<string, object?> args)
+    {
+        switch (name)
+        {
+            case "nextEvents":
+                long count = args.GetValueOrDefault("count") as long? ?? 1;
+                var events = new RDocArray();
+                while (events.Count < count)
+                {
+                    ChangeBatch batch = await WithinAsync(consumer.NextAsync(Ct), "batch").ConfigureAwait(false)
+                        ?? throw new ConformanceFailure("the subscription ended");
+                    foreach (ChangeEvent e in batch.Events)
+                    {
+                        events.Add(EventValue(e));
+                    }
+
+                    if (args.GetValueOrDefault("ack") is not false)
+                    {
+                        await consumer.AckAsync(batch, Ct).ConfigureAwait(false);
+                    }
+                }
+
+                return RDocValue.FromArray(events);
+            case "close":
+                await consumer.DisposeAsync().ConfigureAwait(false);
+                return RDocValue.Null;
+            default:
+                throw new ConformanceFailure($"unknown consumer operation '{name}'");
+        }
+    }
+
+    /// <summary>A change event as the tests see it (README §5): no database, timestamp or token, and the documents without system fields.</summary>
+    private static RDocValue EventValue(ChangeEvent e)
+    {
+        static RDocValue Plain(RDocument? d)
+        {
+            var o = new RDocument();
+            foreach (KeyValuePair<string, RDocValue> f in d ?? [])
+            {
+                if (!SystemFields.Contains(f.Key))
+                {
+                    o.Add(f.Key, f.Value);
+                }
+            }
+
+            return RDocValue.FromDocument(o);
+        }
+
+        RDocument v = Doc(("op", e.Operation), ("collection", e.Collection), ("id", e.Id), ("reason", e.Reason));
+        if (e.Operation == "update")
+        {
+            v.Add("updatedFields", Plain(e.UpdatedFields));
+            v.Add("removedFields", Array(e.RemovedFields.Where(n => !SystemFields.Contains(n)).Select(n => (RDocValue)n)));
+        }
+
+        if (e.FullDocument is not null)
+        {
+            v.Add("fullDocument", Plain(e.FullDocument));
+        }
+
+        if (e.FullDocumentBeforeChange is not null)
+        {
+            v.Add("fullDocumentBeforeChange", Plain(e.FullDocumentBeforeChange));
+        }
+
+        return RDocValue.FromDocument(v);
+    }
+
     private async Task<object?> DatabaseAsync(IRustegonDatabase db, string name, Dictionary<string, object?> args)
     {
         switch (name)
         {
+            case "watch":
+                return await db.WatchAsync(WatchOptions(args), Ct).ConfigureAwait(false);
             case "query":
                 return await ToArrayAsync(db.QueryAsync<RDocument>(Str(args, "rgql"), Params(args), BatchSize(args))).ConfigureAwait(false);
             case "createCollection":
@@ -540,7 +727,19 @@ internal sealed class ConformanceRun : IAsyncDisposable
             case "bulkWrite":
                 BulkWriteResult b = await c.BulkWriteAsync(
                     ((List<object?>)args["operations"]!).Select(o => BulkOf((Dictionary<string, object?>)o!)),
-                    new BulkWriteOptions { Session = session, Ordered = args.GetValueOrDefault("ordered") is not false },
+                    new BulkWriteOptions
+                    {
+                        Session = session,
+                        Ordered = args.GetValueOrDefault("ordered") is not false,
+                        Atomic = args.GetValueOrDefault("atomic") switch
+                        {
+                            null or "auto" => AtomicMode.Auto,
+                            "atomic" => AtomicMode.Atomic,
+                            "non_atomic" => AtomicMode.NonAtomic,
+                            var m => throw new InvalidOperationException($"unknown atomic mode {m}"),
+                        },
+                        ChunkSize = args.GetValueOrDefault("chunkSize") is long chunk ? (int)chunk : null,
+                    },
                     Ct).ConfigureAwait(false);
                 return Doc(
                     ("insertedCount", b.InsertedCount),
@@ -563,6 +762,30 @@ internal sealed class ConformanceRun : IAsyncDisposable
                     ("keys", Array(i.Keys.Select(k => (RDocValue)Doc(("path", k.Path), ("descending", k.Descending))))),
                     ("unique", i.Unique),
                     ("state", StateName(i.State)))));
+            case "incrementCounter":
+                await c.Counters(Value(args["id"])).IncrementAsync(Str(args, "name"), (long)args["delta"]!, Ct).ConfigureAwait(false);
+                return RDocValue.Null;
+            case "deleteCounter":
+                await c.Counters(Value(args["id"])).DeleteAsync(Str(args, "name"), Ct).ConfigureAwait(false);
+                return RDocValue.Null;
+            case "getCounters":
+                IReadOnlyList<CounterValue> counters = await c.Counters(Value(args["id"])).GetAsync(
+                    (args.GetValueOrDefault("names") as List<object?>)?.Select(n => (string)n!),
+                    Ct).ConfigureAwait(false);
+                return Array(counters.Select(v => (RDocValue)Doc(("name", v.Name), ("value", v.Value is { } n ? (RDocValue)n : RDocValue.Null))));
+            case "listRevisions":
+                int? revLimit = args.GetValueOrDefault("limit") is long rl ? (int)rl : null;
+                return Array((await c.ListRevisionsAsync(Value(args["id"]), revLimit, Ct).ConfigureAwait(false)).Select(RDocValue.FromDocument));
+            case "getRevision":
+                RDocument? revision = await c.GetRevisionAsync(Value(args["id"]), Value(args["rev"]).AsString(), Ct).ConfigureAwait(false);
+                return revision is null ? RDocValue.Null : RDocValue.FromDocument(revision);
+            case "revert":
+                RevertResult<RDocument> reverted = await c.RevertAsync(Value(args["id"]), Value(args["rev"]).AsString(), Ct).ConfigureAwait(false);
+                return Doc(("document", RDocValue.FromDocument(reverted.Document)), ("inserted", reverted.Inserted));
+            case "listDeletedRevisions":
+                return Array((await c.ListDeletedRevisionsAsync(Ct).ConfigureAwait(false)).Select(RDocValue.FromDocument));
+            case "watch":
+                return await c.WatchAsync(WatchOptions(args), Ct).ConfigureAwait(false);
             default:
                 throw new ConformanceFailure($"unknown collection operation '{name}'");
         }
@@ -722,6 +945,12 @@ internal sealed class ConformanceRun : IAsyncDisposable
                     break;
                 case ITransaction t:
                     await t.DisposeAsync().ConfigureAwait(false);
+                    break;
+                case IChangeStream s:
+                    await s.DisposeAsync().ConfigureAwait(false);
+                    break;
+                case ISubscriptionConsumer w:
+                    await w.DisposeAsync().ConfigureAwait(false);
                     break;
             }
         }

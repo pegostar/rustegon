@@ -69,6 +69,10 @@ class ReconnectTest {
             items.insertMany(docs);
             Transaction open = client.beginTransaction();
             open.collection("reconnect.items").insertOne(RDocument.of("_id", "in-flight"));
+            // The intents and the record of an open transaction reach the log with the next
+            // durable command (ADR-038): without one the crash leaves no record and Status
+            // answers RGN-1030 (PD-121), not ABORTED.
+            items.insertOne(RDocument.of("_id", "durable-after-open"));
 
             server.kill();
 
@@ -84,7 +88,7 @@ class ReconnectTest {
             long recoveredMs = awaitRecovery(() -> items.findById("c-0").orElseThrow());
             System.out.println("TC-DRV-JAVA-030: client recovered " + recoveredMs
                     + " ms after the node was ready");
-            assertEquals(DOCS, items.find(Filters.empty()).toList().size());
+            assertEquals(DOCS + 1, items.find(Filters.empty()).toList().size());
             for (int i = 0; i < DOCS; i += 17) {
                 assertEquals((long) i, items.findById("c-" + i).orElseThrow().get("n"));
             }

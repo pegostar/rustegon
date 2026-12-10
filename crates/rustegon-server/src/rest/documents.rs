@@ -42,8 +42,8 @@ use super::{
 use crate::{
     grpc::ast::update_ops_from_json,
     services::{
-        BulkOp, ExecuteInput, QueryOptions, QueryText, ReadOptions, Target, WriteOptions,
-        WriteOutput,
+        AtomicMode, BulkOp, BulkOptions, ExecuteInput, QueryOptions, QueryText, ReadOptions,
+        Target, WriteOptions, WriteOutput,
     },
 };
 
@@ -305,6 +305,24 @@ pub struct BulkWriteRequest {
     /// Options.
     #[serde(default)]
     pub options: WriteOptionsJson,
+    /// Atomicity (default `auto`; transactions.md §6, PD-272).
+    #[serde(default)]
+    pub atomic: Option<AtomicModeName>,
+    /// Operations per committed chunk with `non_atomic` (default 1000).
+    #[serde(default)]
+    pub chunk_size: Option<u32>,
+}
+
+/// Atomicity of a bulk write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AtomicModeName {
+    /// One transaction, failed operations reported in `errors`; RGN-2004 over the limits.
+    Auto,
+    /// One transaction, all or nothing: any failure fails the call.
+    Atomic,
+    /// Independently committed chunks of `chunkSize` operations.
+    NonAtomic,
 }
 
 /// A failed bulk operation.
@@ -849,7 +867,7 @@ fn bulk_op(op: &BulkOperationJson) -> Result<BulkOp, Error> {
     })
 }
 
-/// Runs many writes in one call (`DocumentService.BulkWrite`; PD-053 atomicity rules).
+/// Runs many writes in one call (`DocumentService.BulkWrite`; atomicity modes of transactions.md §6, PD-272).
 #[utoipa::path(
     post,
     path = "/api/v1/databases/{db}/collections/{coll}/bulk",
@@ -884,7 +902,15 @@ async fn bulk_write(
                 &ctx,
                 &target(db, coll),
                 ops,
-                body.ordered,
+                BulkOptions {
+                    ordered: body.ordered,
+                    atomic: match body.atomic {
+                        None | Some(AtomicModeName::Auto) => AtomicMode::Auto,
+                        Some(AtomicModeName::Atomic) => AtomicMode::Atomic,
+                        Some(AtomicModeName::NonAtomic) => AtomicMode::NonAtomic,
+                    },
+                    chunk_size: body.chunk_size.unwrap_or(0),
+                },
                 params,
                 WriteOptions {
                     write_concern: write_concern_in(body.options.write_concern),

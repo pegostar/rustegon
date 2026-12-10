@@ -29,6 +29,13 @@ pub const DEFAULT_TS_CACHE_CAPACITY: usize = 100_000;
 pub const DEFAULT_WAIT_SLICE: Duration = Duration::from_millis(2);
 /// Re-evaluations of one READ COMMITTED statement before `RGN-2008` (transactions.md §4).
 pub const DEFAULT_RC_STATEMENT_RETRIES: u32 = 100;
+/// Clock uncertainty of a single node: none (transaction-management.md §1.1). A cluster sets
+/// `cluster.max_clock_offset_ms` ([`TxnConfig::max_clock_offset`]).
+pub const DEFAULT_MAX_CLOCK_OFFSET: Duration = Duration::ZERO;
+/// How long record garbage collection keeps a decided (`COMMITTED`, `ABORTED`) transaction
+/// record after its last heartbeat (`TxnCoordinator::collect_txn_records`, PD-641): what
+/// `TxnStatus` answers for an ambiguous commit is "available for 24 h" (transactions.md §4).
+pub const DEFAULT_RECORD_RETENTION: Duration = Duration::from_hours(24);
 
 /// Coordinator settings (transaction-management.md §9).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +58,19 @@ pub struct TxnConfig {
     pub wait_slice: Duration,
     /// READ COMMITTED statement re-evaluations before `RGN-2008`.
     pub rc_statement_retries: u32,
+    /// Node the coordinator runs on, as its fault points report it (`crate::FAULT_POINTS`;
+    /// 0: none, simulations set it).
+    pub fault_node: u64,
+    /// The bound on the offset between two nodes' clocks (`cluster.max_clock_offset_ms`,
+    /// consistency.md §6): the width of a read's uncertainty interval (`crate::uncertainty`,
+    /// transaction-management.md §4.2, PD-452). Zero on a single node: one clock, no
+    /// uncertainty restarts (§1.1).
+    pub max_clock_offset: Duration,
+    /// Parallel commit acknowledges once its record is durably `COMMITTED` and leaves the
+    /// resolution of its intents to [`crate::TxnCoordinator::resolve_deferred`] (a background
+    /// drainer) instead of resolving them before the acknowledgement (PD-640,
+    /// transaction-management.md §13.7). `false`: the M6 wave 2 behaviour (PD-502 (a)).
+    pub deferred_resolution: bool,
 }
 
 impl Default for TxnConfig {
@@ -65,6 +85,9 @@ impl Default for TxnConfig {
             ts_cache_capacity: DEFAULT_TS_CACHE_CAPACITY,
             wait_slice: DEFAULT_WAIT_SLICE,
             rc_statement_retries: DEFAULT_RC_STATEMENT_RETRIES,
+            fault_node: 0,
+            max_clock_offset: DEFAULT_MAX_CLOCK_OFFSET,
+            deferred_resolution: false,
         }
     }
 }

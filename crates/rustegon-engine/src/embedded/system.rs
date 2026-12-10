@@ -144,6 +144,9 @@ impl EmbeddedDb {
         mut body: impl FnMut(&mut SystemTxnHandle<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.run(|txn: &mut Txn| {
+            // System state is read on every node (a follower checks sessions and settings
+            // against what it has applied); a body that writes still needs the lease.
+            txn.allow_local_reads();
             let (result, pending, failed) = {
                 let mut handle = SystemTxnHandle {
                     reader: TxnReader {

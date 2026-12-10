@@ -18,14 +18,14 @@ use tonic::{Request, Response, Status};
 use super::{
     ast::update_ops_from_proto,
     convert::{
-        consistency_from_proto, document_from_proto, document_to_proto, opt_document_to_proto,
-        params_from_proto, return_document_from_proto, value_from_proto, warning_to_proto,
-        write_options_from_proto, write_result_to_proto,
+        bulk_atomic_from_proto, consistency_from_proto, document_from_proto, document_to_proto,
+        opt_document_to_proto, params_from_proto, return_document_from_proto, value_from_proto,
+        warning_to_proto, write_options_from_proto, write_result_to_proto,
     },
     data::DataGrpc,
     metadata::{context_from_request, respond, status_of},
 };
-use crate::services::{BulkOp, ReadOptions, Target, WriteOptions, WriteOutput};
+use crate::services::{BulkOp, BulkOptions, ReadOptions, Target, WriteOptions, WriteOutput};
 
 /// `rustegon.v1.DocumentService` over the data services.
 #[derive(Debug, Clone)]
@@ -372,6 +372,11 @@ impl document_service_server::DocumentService for DocumentGrpc {
             .map_err(fail)?;
         let params = params_from_proto(&r.params).map_err(fail)?;
         let options = write_opts(r.options.as_ref()).map_err(fail)?;
+        let bulk = BulkOptions {
+            ordered: r.ordered,
+            atomic: bulk_atomic_from_proto(r.atomic).map_err(fail)?,
+            chunk_size: r.chunk_size,
+        };
         let out = self
             .0
             .data()?
@@ -380,7 +385,7 @@ impl document_service_server::DocumentService for DocumentGrpc {
                 &ctx,
                 &target(r.database, r.collection, r.txn_id),
                 ops,
-                r.ordered,
+                bulk,
                 params,
                 options,
             )
@@ -403,6 +408,145 @@ impl document_service_server::DocumentService for DocumentGrpc {
                     .collect(),
                 warnings: out.warnings.iter().map(warning_to_proto).collect(),
             },
+            self.0.trailers(&ctx),
+        ))
+    }
+
+    async fn counters(
+        &self,
+        request: Request<pb::CountersRequest>,
+    ) -> Result<Response<pb::CountersResponse>, Status> {
+        let ctx = context_from_request(&request, self.0.services.deps())?;
+        let fail = |e| status_of(&e, &ctx.trace_id_hex());
+        let r = request.into_inner();
+        let id = value_from_proto(r.id.as_ref(), "id").map_err(fail)?;
+        let increments = r
+            .increments
+            .into_iter()
+            .map(|i| (i.name, i.delta))
+            .collect();
+        let counters = self
+            .0
+            .data()?
+            .document
+            .counters(
+                &ctx,
+                &target(r.database, r.collection, r.txn_id),
+                id,
+                increments,
+                r.names,
+                r.deletes,
+            )
+            .await
+            .map_err(fail)?;
+        Ok(respond(
+            pb::CountersResponse {
+                counters: counters
+                    .into_iter()
+                    .map(|(name, value)| pb::CounterValue { name, value })
+                    .collect(),
+            },
+            self.0.trailers(&ctx),
+        ))
+    }
+
+    async fn list_revisions(
+        &self,
+        request: Request<pb::ListRevisionsRequest>,
+    ) -> Result<Response<pb::ListRevisionsResponse>, Status> {
+        let ctx = context_from_request(&request, self.0.services.deps())?;
+        let fail = |e| status_of(&e, &ctx.trace_id_hex());
+        let r = request.into_inner();
+        let id = value_from_proto(r.id.as_ref(), "id").map_err(fail)?;
+        let revisions = self
+            .0
+            .data()?
+            .document
+            .list_revisions(
+                &ctx,
+                &target(r.database, r.collection, r.txn_id),
+                id,
+                r.limit,
+            )
+            .await
+            .and_then(|docs| docs.iter().map(document_to_proto).collect())
+            .map_err(fail)?;
+        Ok(respond(
+            pb::ListRevisionsResponse { revisions },
+            self.0.trailers(&ctx),
+        ))
+    }
+
+    async fn get_revision(
+        &self,
+        request: Request<pb::GetRevisionRequest>,
+    ) -> Result<Response<pb::GetRevisionResponse>, Status> {
+        let ctx = context_from_request(&request, self.0.services.deps())?;
+        let fail = |e| status_of(&e, &ctx.trace_id_hex());
+        let r = request.into_inner();
+        let id = value_from_proto(r.id.as_ref(), "id").map_err(fail)?;
+        let revision = self
+            .0
+            .data()?
+            .document
+            .get_revision(&ctx, &target(r.database, r.collection, r.txn_id), id, r.rev)
+            .await
+            .and_then(|d| opt_document_to_proto(d.as_ref()))
+            .map_err(fail)?;
+        Ok(respond(
+            pb::GetRevisionResponse { revision },
+            self.0.trailers(&ctx),
+        ))
+    }
+
+    async fn revert(
+        &self,
+        request: Request<pb::RevertRequest>,
+    ) -> Result<Response<pb::RevertResponse>, Status> {
+        let ctx = context_from_request(&request, self.0.services.deps())?;
+        let fail = |e| status_of(&e, &ctx.trace_id_hex());
+        let r = request.into_inner();
+        let id = value_from_proto(r.id.as_ref(), "id").map_err(fail)?;
+        let options = write_opts(r.options.as_ref()).map_err(fail)?;
+        let (document, inserted) = self
+            .0
+            .data()?
+            .document
+            .revert(
+                &ctx,
+                &target(r.database, r.collection, r.txn_id),
+                id,
+                r.rev,
+                options,
+            )
+            .await
+            .map_err(fail)?;
+        Ok(respond(
+            pb::RevertResponse {
+                document: Some(document_to_proto(&document).map_err(fail)?),
+                inserted,
+            },
+            self.0.trailers(&ctx),
+        ))
+    }
+
+    async fn list_deleted_revisions(
+        &self,
+        request: Request<pb::ListDeletedRevisionsRequest>,
+    ) -> Result<Response<pb::ListDeletedRevisionsResponse>, Status> {
+        let ctx = context_from_request(&request, self.0.services.deps())?;
+        let fail = |e| status_of(&e, &ctx.trace_id_hex());
+        let r = request.into_inner();
+        let documents = self
+            .0
+            .data()?
+            .document
+            .list_deleted_revisions(&ctx, &target(r.database, r.collection, r.txn_id))
+            .await
+            .and_then(|docs| docs.iter().map(document_to_proto).collect())
+            .map_err(fail)?;
+        Ok(respond(
+            pb::ListDeletedRevisionsResponse { documents },
             self.0.trailers(&ctx),
         ))
     }

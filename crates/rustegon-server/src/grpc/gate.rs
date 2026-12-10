@@ -45,6 +45,8 @@ const DATA_PLANE: &[&str] = &[
     "rustegon.v1.DocumentService",
     "rustegon.v1.TransactionService",
     "rustegon.v1.SchemaService",
+    "rustegon.v1.ImportService",
+    "rustegon.v1.ChangeStreamService",
 ];
 
 fn is_served(services: &Services, service: &str) -> bool {

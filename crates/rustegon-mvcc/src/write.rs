@@ -23,7 +23,10 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use rustegon_storage::{LsmEngine, SeqNo, WriteBatch};
+use rustegon_storage::{
+    LsmEngine, SeqNo, StorageError, WriteBatch,
+    merge::{full_merge, partial_merge},
+};
 
 use crate::{
     error::{MvccError, Result},
@@ -33,6 +36,35 @@ use crate::{
     read::key_iterator,
     value::{Intent, IntentValue, SeqRange, TxnId, TxnMeta, TxnRecord, VersionValue},
 };
+
+/// `value` written over `own`, the transaction's own visible earlier write of the key (PD-322).
+/// An intent holds one visible value, so a merge operand must absorb that write or the
+/// earlier write would be lost: over a value or a tombstone it becomes the merged value, over
+/// another operand the combined operand. Any other write replaces `own` as before.
+///
+/// # Errors
+/// [`MvccError`] from the merge: undecodable operands, or a sum outside i64 (`RGN-1009`; two
+/// writes of one counter in one transaction must stay in range).
+fn fold_own(own: Option<&VersionValue>, value: &VersionValue) -> Result<VersionValue> {
+    let VersionValue::MergeOperand(op) = value else {
+        return Ok(value.clone());
+    };
+    Ok(match own {
+        None => value.clone(),
+        Some(VersionValue::Value(base)) => {
+            VersionValue::Value(full_merge(Some(base), [op.as_ref()])?.into())
+        }
+        Some(VersionValue::Tombstone) => {
+            VersionValue::Value(full_merge(None, [op.as_ref()])?.into())
+        }
+        Some(VersionValue::MergeOperand(prev)) => {
+            match partial_merge([prev.as_ref(), op.as_ref()])? {
+                Some(sum) => VersionValue::MergeOperand(sum.into()),
+                None => return Err(StorageError::CounterOverflow.into()),
+            }
+        }
+    })
+}
 
 /// Final outcome of a transaction, applied to one of its intents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +257,7 @@ impl<'a> MvccWriter<'a> {
     pub fn put_intent(&mut self, key: &[u8], meta: &TxnMeta, value: VersionValue) -> Result<()> {
         self.check_write_ts(meta.write_ts)?;
         let mut meta = meta.clone();
+        let mut value = value;
         let history = match self.intent(key)? {
             None => Vec::new(),
             Some(old) if old.meta.txn_id != meta.txn_id => {
@@ -250,8 +283,16 @@ impl<'a> MvccWriter<'a> {
                         .find(|(s, _)| *s == meta.seq)
                         .map(|(_, v)| v)
                 };
+                // A merge operand is stored folded into this transaction's own earlier write
+                // (PD-322), so a replay compares against that fold.
+                let below = |seq: u32| {
+                    old.visible(seq.saturating_sub(1), &meta.ignored_seq_ranges)
+                        .map(|(_, v)| v)
+                };
                 match replayed {
-                    Some(v) if *v == value => return Ok(()),
+                    Some(v) if *v == value || *v == fold_own(below(meta.seq), &value)? => {
+                        return Ok(());
+                    }
                     Some(_) => {
                         return Err(MvccError::InvalidArgument(format!(
                             "sequence {} rewritten with a different value",
@@ -266,6 +307,7 @@ impl<'a> MvccWriter<'a> {
                     }
                     None => {}
                 }
+                value = fold_own(below(meta.seq), &value)?;
                 meta.write_ts = meta.write_ts.max(old.meta.write_ts);
                 let mut history = old.history;
                 history.push((old.meta.seq, old.value));

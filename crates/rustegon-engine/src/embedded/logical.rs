@@ -25,9 +25,21 @@
 //! "create collection without validator → import → set validator → build indexes" (PD-067)
 //! and any other order both leave consistent indexes. [`EmbeddedDb::prepare_import_target`]
 //! refuses a non-empty target unless asked to drop it.
+//!
+//! # Counters and revisions (dump format v2, PD-340)
+//! A dump also reads, at the same T, the counters of a collection
+//! ([`EmbeddedDb::scan_counters_at`]: each counter's value, the sum of its operands up to T)
+//! and its revisions ([`EmbeddedDb::scan_revisions_at`]: the stored previous versions, the
+//! revision bin included). A restore writes them back **raw**: a counter as the base value of
+//! its key (later increments merge onto it, so the value is exact), a revision under the
+//! timestamp of the `_rev` it carries (so it is addressed as on the source). Invariant kept by
+//! [`EmbeddedDb::import_revisions`] and the fast path alike: a revision is older than the
+//! current version of its document, otherwise the next replace would file the present before
+//! the past and retention would prune the wrong end.
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use rustegon_catalog::{
     CatalogRead, CollectionDescriptor, CollectionSpec, DatabaseDescriptor, Descriptor,
     DescriptorState, IndexDescriptor, IndexState, create_collection, get_collection, get_database,
@@ -36,18 +48,30 @@ use rustegon_catalog::{
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     Document, Value,
-    keyspace::{Family, family_prefix},
+    keyspace::{
+        COUNTER_SUFFIX, Family, document_counter_key, family_prefix, is_document_key, revision_key,
+    },
     limits::validate_user_document,
     rdoc,
 };
-use rustegon_mvcc::{Replica, Timestamp, key::next_logical_key};
+use rustegon_mvcc::{Timestamp, key::next_logical_key};
+use rustegon_storage::merge::MergeOperand;
 use rustegon_txn::Txn;
 
 use super::{
     Body, CREATED_AT, EmbeddedDb, ID, LOCAL_SITE_ID, NANOS_PER_MILLI, REV, UPDATED_AT, apply,
-    catalog, doc_key, encode_rev, existing_collection, prefix_end, require_database, version_ts,
+    catalog,
+    counters::{check_name, counter_name, counter_value},
+    decode_rev, doc_key, encode_rev, existing_collection, prefix_end, require_database,
+    revisions::{to_doc_ts, version_of},
+    version_ts,
 };
 use crate::embedded::backup::PinnedSnapshot;
+
+/// Field of a counter record ([`EmbeddedDb::scan_counters_at`]): the counter's name.
+pub const COUNTER_NAME: &str = "name";
+/// Field of a counter record: its value at the snapshot (`int64`).
+pub const COUNTER_VALUE: &str = "value";
 
 /// Batch bounds of a [`SnapshotScan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +92,26 @@ impl Default for ScanOptions {
     }
 }
 
+/// What a [`SnapshotScan`] yields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanKind {
+    /// The documents of the document span.
+    Documents,
+    /// The counters of the document span, as `{_id, name, value}` records.
+    Counters,
+    /// The stored revisions of the revision span.
+    Revisions,
+}
+
+/// The document whose counters a counter scan is reading: counter keys follow their
+/// document's key, possibly in a later batch.
+struct CounterOwner {
+    key: Vec<u8>,
+    doc: Bytes,
+    /// The stored `_id`, decoded when the first counter of the document is met.
+    id: Option<Value>,
+}
+
 /// A streaming scan of one collection at a pinned snapshot ([`EmbeddedDb::scan_at`]); holds
 /// the snapshot (and so its GC pin) until dropped. Documents come in key order (hash of `_id`
 /// first for hashed collections), each exactly once.
@@ -75,6 +119,10 @@ pub struct SnapshotScan {
     db: Arc<EmbeddedDb>,
     snapshot: Arc<PinnedSnapshot>,
     collection: CollectionDescriptor,
+    kind: ScanKind,
+    /// A document scan met a counter key (the collection has counters at the snapshot).
+    saw_counters: bool,
+    owner: Option<CounterOwner>,
     /// Where the next batch starts; `None` once the scan is complete.
     next: Option<Vec<u8>>,
     end: Vec<u8>,
@@ -112,25 +160,65 @@ impl SnapshotScan {
         self.returned
     }
 
+    /// Whether this scan of the documents has passed a counter key so far: after the last
+    /// batch, whether the collection holds any counter at the snapshot (a dump then reads them
+    /// with [`EmbeddedDb::scan_counters_at`]; counters share the document span, so a
+    /// collection without any costs no second pass).
+    #[must_use]
+    pub fn saw_counters(&self) -> bool {
+        self.saw_counters
+    }
+
     /// The next batch, `None` at the end.
     ///
     /// # Errors
     /// Storage errors, `RGN-5002` for a stored document that does not decode.
     pub fn next_batch(&mut self) -> Result<Option<Vec<Document>>, Error> {
-        let Some(start) = self.next.take() else {
-            return Ok(None);
-        };
+        // A batch of counter keys only (PD-282) yields no document: read on.
+        loop {
+            let Some(start) = self.next.take() else {
+                return Ok(None);
+            };
+            if let Some(docs) = self.batch_from(&start)? {
+                return Ok(Some(docs));
+            }
+        }
+    }
+
+    /// One read from `start`: `None` when it found no document.
+    fn batch_from(&mut self, start: &[u8]) -> Result<Option<Vec<Document>>, Error> {
         let max = self.options.batch_docs.max(1);
         let rows =
             self.db
                 .replica
                 .reader()
-                .scan_committed(&start, &self.end, self.snapshot.ts(), max)?;
+                .scan_committed(start, &self.end, self.snapshot.ts(), max)?;
         let mut docs = Vec::with_capacity(rows.len());
         let mut bytes = 0usize;
         let mut resume = (rows.len() == max).then(|| rows.last().map(|(k, _)| next_logical_key(k)));
+        let shard = self.collection.shard_key.shard_hash();
         for (i, (key, value)) in rows.iter().enumerate() {
-            docs.push(rdoc::decode(value).map_err(Error::from)?);
+            // The revision span holds revisions only; the document span also counters.
+            let document = self.kind == ScanKind::Revisions || is_document_key(key, shard);
+            match (self.kind, document) {
+                (ScanKind::Counters, true) => {
+                    self.owner = Some(CounterOwner {
+                        key: key.clone(),
+                        doc: value.clone(),
+                        id: None,
+                    });
+                    continue;
+                }
+                (ScanKind::Counters, false) => match self.counter(key, value)? {
+                    Some(record) => docs.push(record),
+                    None => continue,
+                },
+                (_, true) => docs.push(rdoc::decode(value).map_err(Error::from)?),
+                (_, false) => {
+                    self.saw_counters = true;
+                    continue;
+                }
+            }
             bytes += value.len();
             if bytes >= self.options.batch_bytes && i + 1 < rows.len() {
                 resume = Some(Some(next_logical_key(key)));
@@ -143,6 +231,46 @@ impl SnapshotScan {
             return Ok(None);
         }
         Ok(Some(docs))
+    }
+}
+
+impl SnapshotScan {
+    /// The record `{_id, name, value}` of the counter at `key`, which belongs to the last
+    /// document passed; `None` for a counter without its document.
+    fn counter(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Document>, Error> {
+        let Some(owner) = self
+            .owner
+            .as_mut()
+            .filter(|o| key.starts_with(&o.key) && key.get(o.key.len()) == Some(&COUNTER_SUFFIX))
+        else {
+            // Cannot happen: a document and its counters are deleted by one transaction, so
+            // they are there or gone together at any timestamp. Left out rather than failing
+            // every dump of the collection (PD-340).
+            tracing::warn!(
+                collection = %self.collection.name,
+                "logical dump: a counter without its document was skipped"
+            );
+            return Ok(None);
+        };
+        if owner.id.is_none() {
+            owner.id = rdoc::decode(&owner.doc)
+                .map_err(Error::from)?
+                .get(ID)
+                .cloned();
+        }
+        let Some(id) = owner.id.clone() else {
+            return Err(Error::new(
+                ErrorCode::StorageCorruption,
+                "stored document without _id",
+            ));
+        };
+        let name = counter_name(owner.key.len(), key)?;
+        let value = counter_value(value)?;
+        Ok(Some(Document::try_from_fields(vec![
+            (ID.to_owned(), id),
+            (COUNTER_NAME.to_owned(), Value::String(name)),
+            (COUNTER_VALUE.to_owned(), Value::Int64(value)),
+        ])?))
     }
 }
 
@@ -163,9 +291,10 @@ impl Iterator for SnapshotScan {
 }
 
 /// [`CatalogRead`] at a pinned snapshot: committed-only reads at its timestamp.
-struct SnapshotCatalog<'a> {
-    db: &'a EmbeddedDb,
-    ts: Timestamp,
+/// The catalog as committed at a closed timestamp (also read by change windows, `cdc.rs`).
+pub(super) struct SnapshotCatalog<'a> {
+    pub(super) db: &'a EmbeddedDb,
+    pub(super) ts: Timestamp,
 }
 
 impl CatalogRead for SnapshotCatalog<'_> {
@@ -213,6 +342,71 @@ impl Default for ImportOptions {
     }
 }
 
+/// One counter of a logical dump (dump format v2, PD-340): its value at the dump timestamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DumpedCounter {
+    /// `_id` of the counter's document.
+    pub id: Value,
+    /// Counter name.
+    pub name: String,
+    /// Value at the dump timestamp.
+    pub value: i64,
+}
+
+/// Key and value of a dumped counter in `coll`: the counter's **base value**, which later
+/// increments merge onto.
+pub(super) fn counter_entry(
+    coll: &CollectionDescriptor,
+    counter: &DumpedCounter,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    check_name(&counter.name)?;
+    if matches!(counter.id, Value::Array(_)) {
+        return Err(invalid("_id cannot be an array"));
+    }
+    let key = document_counter_key(&doc_key(coll, &counter.id)?, &counter.name);
+    Ok((key, MergeOperand::CounterDelta(counter.value).encode()))
+}
+
+/// A dumped revision ready to be stored in a collection.
+pub(super) struct RevisionEntry {
+    pub(super) key: Vec<u8>,
+    /// The revision as it was stored (`_rev`, `_createdAt`, `_updatedAt` included).
+    pub(super) bytes: Vec<u8>,
+    pub(super) id: Value,
+    /// The version timestamp, from its `_rev`.
+    pub(super) ts: Timestamp,
+}
+
+/// Checks a dumped revision (the fields of a dumped document, plus the `_rev` it is filed
+/// under) and gives its key in `coll`.
+pub(super) fn revision_entry(
+    coll: &CollectionDescriptor,
+    doc: &Document,
+) -> Result<RevisionEntry, Error> {
+    let ts = match doc.get(REV) {
+        Some(Value::String(rev)) => decode_rev(rev).map(|(ts, _)| ts),
+        _ => None,
+    }
+    .ok_or_else(|| invalid("a dumped revision has no valid _rev"))?;
+    let id = Imported::from_dump(doc.clone())?.id;
+    Ok(RevisionEntry {
+        key: revision_key(coll.database_id, coll.id, &id, to_doc_ts(ts))?,
+        bytes: rdoc::encode(doc)?,
+        id,
+        ts,
+    })
+}
+
+/// `RGN-1001` for a dumped revision that is not older than the version it would precede
+/// (module docs).
+pub(super) fn future_revision() -> Error {
+    invalid(
+        "a dumped revision is not older than the restored version of its document: the clock \
+         of this server is behind the clock of the dump's source",
+    )
+    .with_detail("reason", "revision_from_the_future")
+}
+
 /// What [`EmbeddedDb::import_documents`] loaded.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImportOutcome {
@@ -237,6 +431,17 @@ impl EmbeddedDb {
         collection: &str,
         options: ScanOptions,
     ) -> Result<SnapshotScan, Error> {
+        self.scan_kind_at(snapshot, database, collection, options, ScanKind::Documents)
+    }
+
+    fn scan_kind_at(
+        self: &Arc<Self>,
+        snapshot: &Arc<PinnedSnapshot>,
+        database: &str,
+        collection: &str,
+        options: ScanOptions,
+        kind: ScanKind,
+    ) -> Result<SnapshotScan, Error> {
         let reader = SnapshotCatalog {
             db: self,
             ts: snapshot.ts(),
@@ -244,18 +449,60 @@ impl EmbeddedDb {
         let db = get_database(&reader, database)?.ok_or_else(|| missing("database", database))?;
         let coll = get_collection(&reader, db.id, collection)?
             .ok_or_else(|| missing("collection", collection))?;
-        let start = family_prefix(coll.database_id, coll.id, Family::Document);
+        let family = match kind {
+            ScanKind::Documents | ScanKind::Counters => Family::Document,
+            ScanKind::Revisions => Family::Revision,
+        };
+        let start = family_prefix(coll.database_id, coll.id, family);
         let end = prefix_end(&start)
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "document span without end"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "collection span without end"))?;
         Ok(SnapshotScan {
             db: Arc::clone(self),
             snapshot: Arc::clone(snapshot),
             collection: coll,
+            kind,
+            saw_counters: false,
+            owner: None,
             next: Some(start),
             end,
             options,
             returned: 0,
         })
+    }
+
+    /// A streaming scan of the counters of `database.collection` at `snapshot` (dump format
+    /// v2, PD-340), in document-key then name order: one record
+    /// `{_id, name:` [`COUNTER_NAME`]`, value:` [`COUNTER_VALUE`]`}` per counter, the value
+    /// being the sum of its increments up to the snapshot. It reads the document span again;
+    /// [`SnapshotScan::saw_counters`] of the document scan tells whether that is needed.
+    ///
+    /// # Errors
+    /// As [`EmbeddedDb::scan_at`]; a batch fails with `RGN-1009` at a counter whose value is
+    /// outside int64.
+    pub fn scan_counters_at(
+        self: &Arc<Self>,
+        snapshot: &Arc<PinnedSnapshot>,
+        database: &str,
+        collection: &str,
+        options: ScanOptions,
+    ) -> Result<SnapshotScan, Error> {
+        self.scan_kind_at(snapshot, database, collection, options, ScanKind::Counters)
+    }
+
+    /// A streaming scan of the stored revisions of `database.collection` at `snapshot` (dump
+    /// format v2, PD-340): every previous version kept at the snapshot, of live and of deleted
+    /// documents, in `_id` order and newest first within a document.
+    ///
+    /// # Errors
+    /// As [`EmbeddedDb::scan_at`].
+    pub fn scan_revisions_at(
+        self: &Arc<Self>,
+        snapshot: &Arc<PinnedSnapshot>,
+        database: &str,
+        collection: &str,
+        options: ScanOptions,
+    ) -> Result<SnapshotScan, Error> {
+        self.scan_kind_at(snapshot, database, collection, options, ScanKind::Revisions)
     }
 
     /// The public databases at `snapshot`, in name order.
@@ -426,6 +673,74 @@ impl EmbeddedDb {
         Ok(outcome)
     }
 
+    /// Writes dumped counters into the existing collection `database.collection` in one
+    /// transaction (the restore path where the bulk import fast path is refused; dump format
+    /// v2, PD-340): each as the base value of its key, replacing whatever the counter held, so
+    /// it reads exactly `value` and later increments add to it. The documents are not read:
+    /// the dump holds the counters of its own documents.
+    ///
+    /// # Errors
+    /// `RGN-1030` (database or collection missing), `RGN-1001` (a name that is empty or too
+    /// long, an array `_id`), transaction errors.
+    pub fn import_counters(
+        &self,
+        database: &str,
+        collection: &str,
+        counters: &[DumpedCounter],
+    ) -> Result<(), Error> {
+        self.run(|txn| {
+            let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
+                return Ok(Err(missing("collection", collection)));
+            };
+            for counter in counters {
+                let (key, value) = req!(counter_entry(&coll, counter));
+                txn.put(&key, value)?;
+            }
+            Ok(Ok(()))
+        })
+    }
+
+    /// Writes dumped revisions into the existing collection `database.collection` in one
+    /// transaction (the restore path where the bulk import fast path is refused; dump format
+    /// v2, PD-340): each as stored, under the timestamp of its `_rev`. No retention is applied
+    /// (it applies at the next write of the document and in the prune pass), and the
+    /// collection's revision option need not be on yet.
+    ///
+    /// # Errors
+    /// `RGN-1030` (database or collection missing), `RGN-1001` (no `_id` or `_rev`, a system
+    /// field of the wrong type; a revision not older than the current version of its document,
+    /// or than this transaction when the document is deleted: `reason`
+    /// `revision_from_the_future`), document limits, transaction errors.
+    pub fn import_revisions(
+        &self,
+        database: &str,
+        collection: &str,
+        revisions: &[Document],
+    ) -> Result<(), Error> {
+        self.run(|txn| {
+            let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
+                return Ok(Err(missing("collection", collection)));
+            };
+            let now = txn.read_ts();
+            for doc in revisions {
+                let entry = req!(revision_entry(&coll, doc));
+                // Read raw: the collection's TTL is not restored yet, and an expired
+                // document's version bounds its revisions all the same.
+                let current = match txn.get(&req!(doc_key(&coll, &entry.id)))? {
+                    Some(bytes) => {
+                        req!(version_of(&req!(rdoc::decode(&bytes).map_err(Error::from))))
+                    }
+                    None => now,
+                };
+                if entry.ts >= current {
+                    return Ok(Err(future_revision()));
+                }
+                txn.put(&entry.key, entry.bytes)?;
+            }
+            Ok(Ok(()))
+        })
+    }
+
     /// One import transaction.
     fn import_batch(
         &self,
@@ -452,6 +767,15 @@ impl EmbeddedDb {
                 let ts = version_ts(txn);
                 let (stored, encoded) = req!(doc.encode(ts));
                 req!(self.write_indexes(txn, &current, &doc.id, None, Some(&stored))?);
+                // The expiry index too, as every write maintains it: without its entry a
+                // document of a collection with TTL would be hidden but never swept (PD-306).
+                req!(super::ttl::write_expiry(
+                    txn,
+                    &current,
+                    &doc.id,
+                    None,
+                    Some(&stored)
+                )?);
                 txn.put(&key, encoded)?;
             }
             Ok(Ok(()))
@@ -459,9 +783,10 @@ impl EmbeddedDb {
     }
 }
 
-/// A dumped document split into what the import keeps and what it regenerates.
-struct Imported {
-    id: Value,
+/// A dumped document split into what the import keeps and what it regenerates (also the
+/// fast path's `keep_timestamps` mode, `embedded/import.rs`).
+pub(super) struct Imported {
+    pub(super) id: Value,
     /// The user fields (system fields removed), checked by `validate_user_document`.
     user: Document,
     created: Option<Value>,
@@ -470,7 +795,7 @@ struct Imported {
 }
 
 impl Imported {
-    fn from_dump(mut doc: Document) -> Result<Self, Error> {
+    pub(super) fn from_dump(mut doc: Document) -> Result<Self, Error> {
         let id = doc
             .get(ID)
             .cloned()
@@ -500,7 +825,7 @@ impl Imported {
 
     /// The stored document (`_id` first, the user fields, `_rev`, `_createdAt`, `_updatedAt`,
     /// as every write stores it) and its encoding.
-    fn encode(&self, ts: Timestamp) -> Result<(Document, Vec<u8>), Error> {
+    pub(super) fn encode(&self, ts: Timestamp) -> Result<(Document, Vec<u8>), Error> {
         let millis = i64::try_from(ts.wall / NANOS_PER_MILLI).unwrap_or(i64::MAX);
         let now = Value::DateTime(millis);
         let mut fields = Vec::with_capacity(self.user.len() + 4);
@@ -524,7 +849,7 @@ impl Imported {
 }
 
 /// Whether the collection holds no document (a one-key read of its document span).
-fn collection_is_empty(txn: &mut Txn, coll: &CollectionDescriptor) -> Body<bool> {
+pub(super) fn collection_is_empty(txn: &mut Txn, coll: &CollectionDescriptor) -> Body<bool> {
     let start = family_prefix(coll.database_id, coll.id, Family::Document);
     let Some(end) = prefix_end(&start) else {
         return Ok(Err(Error::new(

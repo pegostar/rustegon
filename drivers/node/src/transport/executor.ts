@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { randomInt } from 'node:crypto';
 import type { DescMessage, DescMethod, MessageShape } from '@bufbuild/protobuf';
 import { ChannelPool, type Slot } from './channel-pool.ts';
-import { CAUSALITY_TOKEN_HEADER, REQUEST_ID_HEADER, errorFromServiceError, isServiceError, newRequestId, serverStreamCall, unaryCall } from './calls.ts';
+import { CAUSALITY_TOKEN_HEADER, REQUEST_ID_HEADER, clientStreamCall, errorFromServiceError, isServiceError, newRequestId, serverStreamCall, unaryCall } from './calls.ts';
 import { SessionAuthenticator } from '../auth/session.ts';
 import { InvalidStateError, RateLimitedError, RustegonError } from '../errors/errors.ts';
 import type { ResolvedSettings } from '../settings.ts';
@@ -95,6 +95,23 @@ export class OperationExecutor {
     });
   }
 
+  /**
+   * A client stream (bulk import, FR-BLK-002); never retried: the first attempt consumes the
+   * input, which cannot be replayed.
+   */
+  async clientStream<I extends DescMessage, O extends DescMessage>(
+    method: DescMethod & { input: I; output: O; methodKind: 'client_streaming' },
+    requests: AsyncIterable<MessageShape<I>>,
+    call: CallSpec,
+  ): Promise<MessageShape<O>> {
+    return this.run(call, async (slot, md, options, attempt) => {
+      attempt.noRetry = true;
+      const r = await clientStreamCall(slot.client, method, requests, md, options, call.signal);
+      call.session?.observe(r.trailers);
+      return r.value;
+    });
+  }
+
   /** A server stream read to the end; never retried once a message arrived (R3). */
   async serverStream<I extends DescMessage, O extends DescMessage>(
     method: DescMethod & { input: I; output: O; methodKind: 'server_streaming' },
@@ -114,6 +131,15 @@ export class OperationExecutor {
         throw e;
       }
     });
+  }
+
+  /**
+   * Opens a long-lived stream (change streams, subscription consumers) under the same policy:
+   * `open` gets the attempt's channel and headers, starts the call without a deadline and
+   * resolves once the server accepted it. `call.timeoutMs` bounds the retries only.
+   */
+  openStream<T>(call: CallSpec, open: (client: grpc.Client, md: grpc.Metadata) => Promise<T>): Promise<T> {
+    return this.run(call, (slot, md) => open(slot.client, md));
   }
 
   private async run<T>(

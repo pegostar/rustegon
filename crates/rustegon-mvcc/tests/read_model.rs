@@ -182,12 +182,30 @@ fn model(k: &KeyGen, read_ts: Timestamp, reader: Option<&ReaderGen>) -> Expect {
                 }
                 if i.epoch == r.epoch {
                     let ignored = |s: u32| r.ignored.is_some_and(|(a, b)| a <= s && s <= b);
-                    let visible = i
-                        .writes
-                        .iter()
+                    // Each write is stored folded into the visible write before it (PD-322;
+                    // the writes here carry no ignored ranges).
+                    let mut stored: Vec<(u32, VersionValue)> = Vec::new();
+                    for (s, v) in &i.writes {
+                        let v = v.version(k.counter);
+                        let folded = match (stored.last().map(|(_, p)| p), &v) {
+                            (Some(prev), VersionValue::MergeOperand(_)) => match prev {
+                                VersionValue::MergeOperand(_) => VersionValue::MergeOperand(
+                                    sum_counter(None, &[prev.clone(), v.clone()]),
+                                ),
+                                base => VersionValue::Value(sum_counter(
+                                    Some(base),
+                                    std::slice::from_ref(&v),
+                                )),
+                            },
+                            _ => v,
+                        };
+                        stored.push((*s, folded));
+                    }
+                    let visible = stored
+                        .into_iter()
                         .rev()
                         .find(|(s, _)| *s <= r.seq && !ignored(*s));
-                    match visible.map(|(_, v)| v.version(k.counter)) {
+                    match visible.map(|(_, v)| v) {
                         Some(VersionValue::Value(v)) => return Expect::Value(Some(v)),
                         Some(VersionValue::Tombstone) => return Expect::Value(None),
                         Some(op @ VersionValue::MergeOperand(_)) => operands.push(op),

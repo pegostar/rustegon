@@ -92,6 +92,8 @@ pub struct Scheduler {
     data_dir: PathBuf,
     /// The node's KEK id: an encrypted backup is accepted only under the same KEK.
     kek_id: Option<String>,
+    /// Cluster mode: restores are refused (one node's image is not the cluster's; M13b).
+    cluster: bool,
     wake: Mutex<Option<oneshot::Sender<ScheduledRestore>>>,
 }
 
@@ -108,6 +110,7 @@ pub fn scheduler(
     fs: Arc<dyn FileSystem>,
     data_dir: PathBuf,
     kek_id: Option<String>,
+    cluster: bool,
 ) -> (Arc<Scheduler>, oneshot::Receiver<ScheduledRestore>) {
     let (tx, rx) = oneshot::channel();
     (
@@ -115,6 +118,7 @@ pub fn scheduler(
             fs,
             data_dir,
             kek_id,
+            cluster,
             wake: Mutex::new(Some(tx)),
         }),
         rx,
@@ -123,6 +127,13 @@ pub fn scheduler(
 
 impl RestoreScheduler for Scheduler {
     fn schedule(&self, restore: ScheduledRestore) -> Result<()> {
+        if self.cluster {
+            return Err(Error::new(
+                ErrorCode::PreconditionFailed,
+                "online restore is not available in cluster mode (cluster backup arrives with M13b)",
+            )
+            .with_detail("reason", "cluster_mode"));
+        }
         if let Encryption::Kek { kek_id } = &restore.manifest.encryption
             && self.kek_id.as_deref() != Some(kek_id.as_str())
         {
@@ -445,7 +456,12 @@ mod tests {
     fn fr_bkp_001_scheduler_records_one_restore_and_checks_the_kek() {
         let dir = tempfile::tempdir().unwrap();
         let fs: Arc<dyn FileSystem> = Arc::new(StdFileSystem);
-        let (s, mut rx) = scheduler(Arc::clone(&fs), dir.path().to_path_buf(), Some("k1".into()));
+        let (s, mut rx) = scheduler(
+            Arc::clone(&fs),
+            dir.path().to_path_buf(),
+            Some("k1".into()),
+            false,
+        );
         let other = Encryption::Kek {
             kek_id: "k2".into(),
         };
@@ -472,6 +488,20 @@ mod tests {
         assert!(matches!(s.status().unwrap(), RestoreOutcome::None));
     }
 
+    /// Cluster mode (M5 lane WR): an online restore is refused with RGN-2009
+    /// (`reason = cluster_mode`) and nothing is recorded.
+    #[test]
+    fn fr_rep_001_scheduler_refuses_a_restore_in_cluster_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs: Arc<dyn FileSystem> = Arc::new(StdFileSystem);
+        let (s, mut rx) = scheduler(Arc::clone(&fs), dir.path().to_path_buf(), None, true);
+        let err = s.schedule(restore(Encryption::Plaintext)).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PreconditionFailed);
+        assert!(err.message().contains("cluster mode"), "{err}");
+        assert!(!dir.path().join(PENDING_FILE).exists());
+        assert!(rx.try_recv().is_err());
+    }
+
     /// The status record round-trips both outcomes, and the pending record is gone after each.
     #[test]
     fn fr_bkp_001_status_records_completed_and_failed_restores() {
@@ -483,7 +513,7 @@ mod tests {
             destination: "/b".into(),
             backup_id: "20261109T101500Z-3fa85f64".into(),
         };
-        let (s, _rx) = scheduler(Arc::clone(&fs), dir.path().to_path_buf(), None);
+        let (s, _rx) = scheduler(Arc::clone(&fs), dir.path().to_path_buf(), None, false);
         write_record(fs.as_ref(), dir.path(), PENDING_FILE, &pending).unwrap();
         finish(
             fs.as_ref(),

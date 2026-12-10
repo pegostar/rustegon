@@ -5,6 +5,7 @@ package rustegon
 
 import (
 	"context"
+	"math"
 	"sort"
 	"time"
 
@@ -419,6 +420,22 @@ func (c *Collection) BulkWrite(ctx context.Context, ops []BulkOperation, opts ..
 	}
 	o := collect(opts)
 	req := &pb.BulkWriteRequest{Database: c.ctx.database, Collection: c.name, Ordered: !o.unordered, Options: c.ctx.writeOptions(o), TxnId: c.ctx.txnID()}
+	// AtomicModeAuto stays unset (BULK_ATOMIC_MODE_UNSPECIFIED = AUTO on the server).
+	switch o.atomic {
+	case AtomicModeAuto:
+	case AtomicModeAtomic:
+		req.Atomic = pb.BulkAtomicMode_BULK_ATOMIC_MODE_ATOMIC
+	case AtomicModeNonAtomic:
+		req.Atomic = pb.BulkAtomicMode_BULK_ATOMIC_MODE_NON_ATOMIC
+	default:
+		return BulkWriteResult{}, argumentError("unknown atomic mode %d", o.atomic)
+	}
+	if o.chunkSize != nil {
+		if *o.chunkSize <= 0 || int64(*o.chunkSize) > math.MaxUint32 {
+			return BulkWriteResult{}, argumentError("chunk size must be positive")
+		}
+		req.ChunkSize = uint32(*o.chunkSize)
+	}
 	// One sink: BulkWriteRequest.params is shared by every update, numbered u0, u1, … across them.
 	s := newSink()
 	for _, op := range ops {

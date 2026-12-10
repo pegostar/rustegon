@@ -1,0 +1,141 @@
+{
+  "format": "rustegon-dump",
+  "format_version": 2,
+  "timestamp": {
+    "wall": 1700000000012930000,
+    "logical": 0
+  },
+  "databases": [
+    {
+      "name": "m8",
+      "file": "m8.database.json",
+      "collections": [
+        {
+          "name": "docs",
+          "metadata": "m8/docs.metadata.json",
+          "data": "m8/docs.ndjson",
+          "documents": 11,
+          "checksum": "f0455e9e096e8c561467aaeea84f0df655d842edeebb79cae387211fd586ba81",
+          "records": "m8/docs.records.jsonl",
+          "counters": 7,
+          "revisions": 11
+        },
+        {
+          "name": "plain",
+          "metadata": "m8/plain.metadata.json",
+          "data": "m8/plain.ndjson",
+          "documents": 1,
+          "checksum": "d394896eedfbeb31f17b5a5a76e184fa929813097a8676c863dcf9f3d48018c5",
+          "counters": 0,
+          "revisions": 0
+        },
+        {
+          "name": "sessions",
+          "metadata": "m8/sessions.metadata.json",
+          "data": "m8/sessions.ndjson",
+          "documents": 5,
+          "checksum": "61f1fdf7fce03b0a8b337df6ab8624be7681d5f06709642be4e3013c25b0df88",
+          "records": "m8/sessions.records.jsonl",
+          "counters": 1,
+          "revisions": 0
+        }
+      ]
+    },
+    {
+      "name": "shop",
+      "file": "shop.database.json",
+      "collections": [
+        {
+          "name": "Items",
+          "metadata": "shop/Items.metadata.json",
+          "data": "shop/Items.ndjson",
+          "documents": 1,
+          "checksum": "e90cba077bcc51881bb488b5abc1b4a7250f17313a6d4d06a366a342f28fd9ce",
+          "counters": 0,
+          "revisions": 0
+        },
+        {
+          "name": "items",
+          "metadata": "shop/case-1/items.metadata.json",
+          "data": "shop/case-1/items.ndjson",
+          "documents": 3,
+          "checksum": "35a8b2e5cbbb84cc4915ba32b9049ff8aae0f1ec3d9e59588f5748471352878b",
+          "counters": 0,
+          "revisions": 0
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "m8.database.json",
+      "bytes": 107,
+      "blake3": "792c80cb1ad19fef4f6255bb0bbecae50ce6322fc3ec40933a508a4f41a74fa1"
+    },
+    {
+      "path": "m8/docs.metadata.json",
+      "bytes": 499,
+      "blake3": "7f5ddd54b98d8095d2a3853d081e981af0730aa70ce9e1ac5de31062b2b063e4"
+    },
+    {
+      "path": "m8/docs.ndjson",
+      "bytes": 1643,
+      "blake3": "13cc5f429ae948adceb3439522f431c9f4be94c19e51bcce349b8927efa70535"
+    },
+    {
+      "path": "m8/docs.records.jsonl",
+      "bytes": 2147,
+      "blake3": "f076c12c2264e113620100b3dd7cdd9a67f3e0aad04de232d6798a895e0a48a5"
+    },
+    {
+      "path": "m8/plain.metadata.json",
+      "bytes": 342,
+      "blake3": "d4afe6f74a8c022b3a69ea947cad71687bed8309b8b94de5a1c99526a9f6d5af"
+    },
+    {
+      "path": "m8/plain.ndjson",
+      "bytes": 143,
+      "blake3": "3992803b8d48f2be0b03eb8aec0332990eacd378d5f8453a11a6eea0cb1f3bbd"
+    },
+    {
+      "path": "m8/sessions.metadata.json",
+      "bytes": 803,
+      "blake3": "0dd99a637f1c5fead5cd7142c4cc60b7cd5970ede15ada5fa39958fde3b5ad34"
+    },
+    {
+      "path": "m8/sessions.ndjson",
+      "bytes": 926,
+      "blake3": "10061ff88b3bfcca6fd4a946fd8c609fab6de89545b4d96323c415e6c02ad8dc"
+    },
+    {
+      "path": "m8/sessions.records.jsonl",
+      "bytes": 50,
+      "blake3": "d303b55d33907ffd631e8d856745cba03c8ef20b17d02e09afe6ca5e17aa755c"
+    },
+    {
+      "path": "shop.database.json",
+      "bytes": 109,
+      "blake3": "4d256b684791a00c4b9efa9692333e5a8b6676dba7165474a14a8eba7c3534af"
+    },
+    {
+      "path": "shop/Items.metadata.json",
+      "bytes": 344,
+      "blake3": "2eafd06af8e15dc4b7d449f6e2c3d866b7ba39439eaa1ece9df6d8cbd0dac9a3"
+    },
+    {
+      "path": "shop/Items.ndjson",
+      "bytes": 153,
+      "blake3": "a20aa6834cc5ab7c3d4c21e8905d2b0200fa65e42dcb4914a0edaac9f21765c7"
+    },
+    {
+      "path": "shop/case-1/items.metadata.json",
+      "bytes": 783,
+      "blake3": "a447ac4e23396ce671993881bf5264cdb932c062155a631b01a034461b4668e4"
+    },
+    {
+      "path": "shop/case-1/items.ndjson",
+      "bytes": 552,
+      "blake3": "c984ebc0a17883f9fd954584e63c10b9505981fa068842e64fc14a66963f4298"
+    }
+  ]
+}

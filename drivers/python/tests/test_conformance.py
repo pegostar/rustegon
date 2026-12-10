@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright The Rustegon Authors
-"""The conformance runner of the Python driver (TC-DRV-PY-011…020, TC-DRV-CONF-*; FR-DRV-003,
+"""The conformance runner of the Python driver (TC-DRV-PY-011…020, 035, 039, TC-DRV-CONF-*; FR-DRV-003,
 AC-DRV-003): every test file of drivers/conformance runs per README §5-§7 against the
 ``rustegond`` fixture (PD-072): a fresh database per file; collections, indexes, data and users
 per test; then the operations and the ``outcome``. The results go to
@@ -22,8 +22,10 @@ from urllib.parse import quote
 import pytest
 
 from rustegon import (
+    AsyncChangeStream,
     AsyncCursor,
     AsyncRustegonClient,
+    AsyncSubscriptionConsumer,
     AsyncTransaction,
     ClientSession,
     Credential,
@@ -52,6 +54,8 @@ FILES = {
     "016_transactions": ["txn/transactions.yaml"],
     "018_auth": ["auth/auth.yaml"],
     "020_client_and_errors": ["client/vectors.yaml", "errors/errors.yaml"],
+    "035_counters_and_revisions": ["counters/counters.yaml", "revisions/revisions.yaml"],
+    "039_changes": ["changes/changes.yaml"],
 }
 CAPABILITIES = {"admin", "api-key", "x509-client-cert", "slow", "fixture-connection-string"}
 RESULTS: dict[str, dict[str, Any]] = {}
@@ -379,7 +383,8 @@ class _Tokens:
             iso = extjson.dumps(v)
             inner = iso[iso.index(':"') + 2 : iso.rindex('"')]
             return iso if inner in self.text else '"<datetime>"'
-        if isinstance(v, (AsyncRustegonClient, AsyncCursor, ClientSession, AsyncTransaction)):
+        handles = (AsyncRustegonClient, AsyncCursor, ClientSession, AsyncTransaction, AsyncChangeStream)
+        if isinstance(v, (*handles, AsyncSubscriptionConsumer)):
             return '"<handle>"'
         try:
             return extjson.dumps(v)

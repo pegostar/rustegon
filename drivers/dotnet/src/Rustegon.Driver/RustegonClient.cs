@@ -256,6 +256,67 @@ public sealed class RustegonClient : IAsyncDisposable, IDisposable
             cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Watches the whole cluster (FR-CDC-001): the committed changes of every collection, from
+    /// now or after <see cref="ChangeStreamOptions.ResumeAfter"/>. Returns once the server accepted
+    /// the stream. Needs <c>change_stream</c> on <c>cluster</c>.
+    /// </summary>
+    /// <param name="options">Options.</param>
+    /// <param name="cancellationToken">Cancels the open (not the stream: dispose it).</param>
+    /// <returns>The stream; dispose it.</returns>
+    /// <exception cref="RustegonException">RGN-1001/1010…1012 (options, filter), RGN-1032 (expired token), RGN-4002.</exception>
+    public Task<IChangeStream> WatchAsync(ChangeStreamOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return ChangeStreams.WatchAsync(_executor, string.Empty, string.Empty, options, cancellationToken);
+    }
+
+    /// <summary>Creates the data subscription <paramref name="name"/> (FR-CDC-005). Never retried alone.</summary>
+    /// <param name="name">Subscription name.</param>
+    /// <param name="options">The definition; null = the whole cluster, <c>single</c> mode, server defaults.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The subscription as stored.</returns>
+    /// <exception cref="RustegonException">RGN-1031 for a taken name, RGN-1030 for an unknown scope, RGN-1032 for an expired <see cref="SubscriptionOptions.StartAfter"/>, RGN-4002.</exception>
+    public Task<SubscriptionInfo> CreateSubscriptionAsync(string name, SubscriptionOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return ChangeStreams.CreateAsync(_executor, name, options, cancellationToken);
+    }
+
+    /// <summary>Deletes the subscription <paramref name="name"/>. Never retried alone.</summary>
+    /// <param name="name">Subscription name.</param>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>Whether it was deleted.</returns>
+    /// <exception cref="RustegonException">RGN-1030 for an unknown name, RGN-4002.</exception>
+    public Task<bool> DeleteSubscriptionAsync(string name, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return ChangeStreams.DeleteAsync(_executor, name, cancellationToken);
+    }
+
+    /// <summary>The subscriptions the caller can see, in name order.</summary>
+    /// <param name="cancellationToken">Cancellation.</param>
+    /// <returns>The subscriptions.</returns>
+    public Task<IReadOnlyList<SubscriptionInfo>> ListSubscriptionsAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return ChangeStreams.ListAsync(_executor, cancellationToken);
+    }
+
+    /// <summary>
+    /// Attaches a worker to the subscription <paramref name="name"/>; returns once the server
+    /// accepted it. Never retried alone.
+    /// </summary>
+    /// <param name="name">Subscription name.</param>
+    /// <param name="cancellationToken">Cancels the open (not the consumer: dispose it).</param>
+    /// <returns>The consumer; dispose it.</returns>
+    /// <exception cref="RustegonException">RGN-1030 for an unknown name, RGN-4002.</exception>
+    public Task<ISubscriptionConsumer> ConsumeAsync(string name, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return ChangeStreams.ConsumeAsync(_executor, name, cancellationToken);
+    }
+
     /// <summary>Identity of the session (<c>AuthService.WhoAmI</c>); not in the R1 model (driver internal).</summary>
     internal Task<V1.WhoAmIResponse> WhoAmIAsync(CancellationToken cancellationToken = default)
     {

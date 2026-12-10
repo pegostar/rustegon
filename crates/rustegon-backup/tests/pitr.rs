@@ -561,7 +561,7 @@ fn tc_bkp_004_replay_stops_at_t_plus_max_duration_without_closed_timestamps() {
         transfer(&source.db, &rng);
     }
     // Before the margin has passed, T is beyond the archive (no closed timestamp either).
-    source.db.replica().force_roll_log().unwrap();
+    source.db.replica().unwrap().force_roll_log().unwrap();
     source.archiver.pass(false).unwrap();
     let backups = LocalDestination::open(sim(&fs), BACKUPS).unwrap();
     let err = pitr_restore(&fs, &backups, archive.as_ref(), t, "/early", None).unwrap_err();
@@ -572,7 +572,7 @@ fn tc_bkp_004_replay_stops_at_t_plus_max_duration_without_closed_timestamps() {
     for _ in 0..20 {
         transfer(&source.db, &rng);
     }
-    source.db.replica().force_roll_log().unwrap();
+    source.db.replica().unwrap().force_roll_log().unwrap();
     source.archiver.pass(false).unwrap();
     let want = state_at(&source.db, t);
     let ts_rule = index_of(archive.as_ref(), source.archiver.timeline());
@@ -775,10 +775,11 @@ fn outage(kek: Option<Arc<dyn KekProvider>>) {
     assert!(broke, "continuity never broke");
     assert!(metrics.failed_passes.load(Ordering::Relaxed) > 0);
     // The held segments were released: the local log is back under the bound.
-    source.db.replica().purge_flushed().unwrap();
+    source.db.replica().unwrap().purge_flushed().unwrap();
     let held: u64 = source
         .db
         .replica()
+        .unwrap()
         .sealed_log_segments()
         .iter()
         .map(|s| s.size)
@@ -922,12 +923,12 @@ fn tc_bkp_004_hanging_destination_never_blocks_commits() {
         thread::sleep(Duration::from_millis(1));
     }
     // The pass now waits inside the destination: commits must go on regardless.
-    let before = db.replica().log_bounds().1;
+    let before = db.replica().unwrap().log_bounds().1;
     for _ in 0..200 {
         transfer(&db, &rng);
     }
     assert!(!pass.is_finished(), "the destination still hangs");
-    let committed = db.replica().log_bounds().1 - before;
+    let committed = db.replica().unwrap().log_bounds().1 - before;
     assert!(committed >= 100, "commits during the stall: {committed}");
     let t = now_ts();
     for _ in 0..20 {
@@ -1155,15 +1156,15 @@ fn fr_bkp_004_floor_holds_segments_until_archived() {
         transfer(&source.db, &rng);
     }
     source.db.flush().unwrap();
-    source.db.replica().purge_flushed().unwrap();
-    let held = source.db.replica().sealed_log_segments().len();
+    source.db.replica().unwrap().purge_flushed().unwrap();
+    let held = source.db.replica().unwrap().sealed_log_segments().len();
     assert!(held > 2, "segments held by the floor: {held}");
     let outcome = source.archiver.pass(true).unwrap();
     assert!(outcome.archived >= held, "{outcome:?}");
     assert_eq!(outcome.unarchived_bytes, 0);
     source.db.flush().unwrap();
-    source.db.replica().purge_flushed().unwrap();
-    assert!(source.db.replica().sealed_log_segments().len() < held);
+    source.db.replica().unwrap().purge_flushed().unwrap();
+    assert!(source.db.replica().unwrap().sealed_log_segments().len() < held);
     // Idle: nothing to roll, nothing archived.
     let idle = source.archiver.pass(true).unwrap();
     assert_eq!((idle.archived, idle.rolled), (0, None));

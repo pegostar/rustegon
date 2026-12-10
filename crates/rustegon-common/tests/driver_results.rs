@@ -36,7 +36,18 @@ use serde_json::Value as Json;
 const RESULTS_ENV: &str = "RGN_DRIVER_RESULTS";
 
 const CATEGORIES: &[&str] = &[
-    "crud", "query", "cursor", "bulk", "txn", "errors", "schema", "auth", "client",
+    "crud",
+    "query",
+    "cursor",
+    "bulk",
+    "txn",
+    "errors",
+    "schema",
+    "auth",
+    "client",
+    "counters",
+    "revisions",
+    "changes",
 ];
 
 /// One runner's file: label (driver + path) and results by test id.

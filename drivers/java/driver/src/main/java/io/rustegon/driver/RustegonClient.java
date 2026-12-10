@@ -10,12 +10,15 @@ import io.rustegon.driver.internal.proto.AstIsolation;
 import io.rustegon.driver.internal.proto.BeginRequest;
 import io.rustegon.driver.internal.proto.BeginResponse;
 import io.rustegon.driver.internal.proto.ChangePasswordRequest;
+import io.rustegon.driver.internal.proto.ChangeStreamServiceGrpc;
 import io.rustegon.driver.internal.proto.CreateDatabaseRequest;
 import io.rustegon.driver.internal.proto.DatabaseInfo;
+import io.rustegon.driver.internal.proto.DeleteSubscriptionRequest;
 import io.rustegon.driver.internal.proto.DropDatabaseRequest;
 import io.rustegon.driver.internal.proto.GetServerInfoRequest;
 import io.rustegon.driver.internal.proto.GetServerInfoResponse;
 import io.rustegon.driver.internal.proto.ListDatabasesRequest;
+import io.rustegon.driver.internal.proto.ListSubscriptionsRequest;
 import io.rustegon.driver.internal.proto.PingRequest;
 import io.rustegon.driver.internal.proto.SchemaServiceGrpc;
 import io.rustegon.driver.internal.proto.SessionServiceGrpc;
@@ -231,6 +234,77 @@ public final class RustegonClient implements AutoCloseable {
         return ops.unary(SchemaServiceGrpc.getDropDatabaseMethod(), DropDatabaseRequest
                 .newBuilder().setName(name).setIfExists(options.ifExists()).build(),
                 Operations.Kind.NONE, OpContext.NONE).getDropped();
+    }
+
+    // ------------------------------------------------------------------ change streams
+
+    /**
+     * Watches the whole cluster (FR-CDC-001, PD-356): the changes of every collection, from now
+     * or after {@link ChangeStreamOptions#resumeAfter()}. Returns once the server accepted the
+     * stream. Needs {@code change_stream} on {@code cluster}.
+     *
+     * @param options the options
+     * @return the stream (close it)
+     * @throws RustegonException RGN-1001/1010…1012 (options, filter), RGN-1032 (expired token),
+     *     RGN-4002
+     */
+    public ChangeStream watch(ChangeStreamOptions options) {
+        return ChangeStream.open(ops, "", "", options, OpContext.NONE);
+    }
+
+    /**
+     * Creates the data subscription {@code name} (FR-CDC-005): a named, durable position
+     * consumed in batches by {@link #consume(String)}. Never retried alone.
+     *
+     * @param name the name
+     * @param options scope, filter, mode and limits
+     * @return the subscription as the server stores it
+     * @throws RustegonException RGN-1031 for a taken name, RGN-1030 for an unknown scope,
+     *     RGN-1032 for an expired {@code startAfter}, RGN-4002
+     */
+    public SubscriptionInfo createSubscription(String name, SubscriptionOptions options) {
+        return SubscriptionInfo.of(ops.unary(
+                ChangeStreamServiceGrpc.getCreateSubscriptionMethod(),
+                options.request(Objects.requireNonNull(name, "name")), Operations.Kind.NONE,
+                OpContext.NONE).getSubscription());
+    }
+
+    /**
+     * Deletes the subscription {@code name}. Never retried alone.
+     *
+     * @param name the name
+     * @return {@code true}
+     * @throws RustegonException RGN-1030 for an unknown name, RGN-4002
+     */
+    public boolean deleteSubscription(String name) {
+        return ops.unary(ChangeStreamServiceGrpc.getDeleteSubscriptionMethod(),
+                DeleteSubscriptionRequest.newBuilder().setName(name).build(),
+                Operations.Kind.NONE, OpContext.NONE).getDeleted();
+    }
+
+    /**
+     * The subscriptions the caller can see, in name order.
+     *
+     * @return the subscriptions
+     * @throws RustegonException on failure
+     */
+    public List<SubscriptionInfo> listSubscriptions() {
+        return ops.unary(ChangeStreamServiceGrpc.getListSubscriptionsMethod(),
+                ListSubscriptionsRequest.getDefaultInstance(), Operations.Kind.READ,
+                OpContext.NONE).getSubscriptionsList().stream().map(SubscriptionInfo::of)
+                .toList();
+    }
+
+    /**
+     * Attaches a worker to the subscription {@code name}; returns once the server accepted it.
+     * Never retried alone.
+     *
+     * @param name the name
+     * @return the consumer (close it)
+     * @throws RustegonException RGN-1030 for an unknown name, RGN-4002
+     */
+    public SubscriptionConsumer consume(String name) {
+        return SubscriptionConsumer.open(ops, Objects.requireNonNull(name, "name"));
     }
 
     // ------------------------------------------------------------------ sessions

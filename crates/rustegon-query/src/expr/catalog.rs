@@ -5,8 +5,9 @@
 //! milestones.
 //!
 //! Every normative name of §4.2 is known here: a scalar function evaluable per row is a [`Func`]
-//! with an arity range checked at bind time (`RGN-1011`); aggregate, window, search and
-//! document/system functions that need M7/M8 machinery are recognised and rejected as
+//! with an arity range checked at bind time (`RGN-1011`); the aggregates of M7a are
+//! [`AggFunc`]s (query-language.md §7.1); the remaining aggregate, window, search and
+//! document/system functions that need later machinery are recognised and rejected as
 //! unsupported (not as unknown); any other name is `RGN-1012 UnknownFunction`.
 
 /// A scalar function (query-language.md §4.2).
@@ -96,6 +97,86 @@ pub enum Func {
     // Document.
     Id,
     Rev,
+    /// `counter(name)`: bound only by the binder's SELECT-list rule (PD-321), not in `SCALARS`.
+    Counter,
+}
+
+/// An aggregate function (query-language.md §4.2 "Aggregates", §7.1).
+#[allow(missing_docs)] // One variant per normative aggregate name, documented in the spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFunc {
+    Count,
+    CountDistinct,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    First,
+    Last,
+    ArrayAgg,
+    SetAgg,
+    StddevPop,
+    StddevSamp,
+    VarPop,
+    VarSamp,
+    CountDistinctApprox,
+    Percentile,
+    TopK,
+}
+
+/// Aggregates: name and function.
+const AGGREGATES: &[(&str, AggFunc)] = &[
+    ("count", AggFunc::Count),
+    ("count_distinct", AggFunc::CountDistinct),
+    ("sum", AggFunc::Sum),
+    ("avg", AggFunc::Avg),
+    ("min", AggFunc::Min),
+    ("max", AggFunc::Max),
+    ("first", AggFunc::First),
+    ("last", AggFunc::Last),
+    ("array_agg", AggFunc::ArrayAgg),
+    ("set_agg", AggFunc::SetAgg),
+    ("stddev_pop", AggFunc::StddevPop),
+    ("stddev_samp", AggFunc::StddevSamp),
+    ("var_pop", AggFunc::VarPop),
+    ("var_samp", AggFunc::VarSamp),
+    ("count_distinct_approx", AggFunc::CountDistinctApprox),
+    ("percentile", AggFunc::Percentile),
+    ("top_k", AggFunc::TopK),
+];
+
+impl AggFunc {
+    /// The aggregate named `name` (case-insensitive).
+    #[must_use]
+    pub fn lookup(name: &str) -> Option<Self> {
+        let lower = name.to_ascii_lowercase();
+        AGGREGATES
+            .iter()
+            .find(|(n, _)| *n == lower)
+            .map(|&(_, f)| f)
+    }
+
+    /// The normative name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        AGGREGATES
+            .iter()
+            .find(|(_, f)| *f == self)
+            .map_or("?", |(n, _)| n)
+    }
+
+    /// Whether the name is also a scalar function (`first`, `last`: PD-238).
+    #[must_use]
+    pub fn has_scalar_form(self) -> bool {
+        matches!(self, Self::First | Self::Last)
+    }
+
+    /// Whether the aggregate takes a constant second argument (`percentile(e, p)`,
+    /// `top_k(e, k)`: query-language.md §7.2).
+    #[must_use]
+    pub fn has_param(self) -> bool {
+        matches!(self, Self::Percentile | Self::TopK)
+    }
 }
 
 /// Classification of a function name.
@@ -184,34 +265,24 @@ const SCALARS: &[(&str, Func, usize, usize)] = &[
     ("rev", Func::Rev, 0, 0),
 ];
 
+/// The window functions of `WINDOW … COMPUTE` (query-language.md §7.1): valid only as a
+/// `COMPUTE` item, where the binder interprets them; anywhere else they are `RGN-1011`.
+pub const WINDOW_FUNCTIONS: &[&str] = &[
+    "row_number",
+    "rank",
+    "dense_rank",
+    "lag",
+    "lead",
+    "cumulative_sum",
+    "moving_avg",
+];
+
 /// Names recognised but executed by later milestones (§4.2): feature and milestone.
 const DEFERRED: &[(&str, &str, &str)] = &[
-    ("count", "aggregate functions", "M7"),
-    ("count_distinct", "aggregate functions", "M7"),
-    ("count_distinct_approx", "aggregate functions", "M7"),
-    ("sum", "aggregate functions", "M7"),
-    ("avg", "aggregate functions", "M7"),
-    ("min", "aggregate functions", "M7"),
-    ("max", "aggregate functions", "M7"),
-    ("array_agg", "aggregate functions", "M7"),
-    ("set_agg", "aggregate functions", "M7"),
-    ("percentile", "aggregate functions", "M7"),
-    ("stddev_pop", "aggregate functions", "M7"),
-    ("stddev_samp", "aggregate functions", "M7"),
-    ("var_pop", "aggregate functions", "M7"),
-    ("var_samp", "aggregate functions", "M7"),
-    ("top_k", "aggregate functions", "M7"),
-    ("row_number", "window functions", "M7"),
-    ("rank", "window functions", "M7"),
-    ("dense_rank", "window functions", "M7"),
-    ("lag", "window functions", "M7"),
-    ("lead", "window functions", "M7"),
-    ("moving_avg", "window functions", "M7"),
-    ("rate", "window functions", "M7"),
-    ("cumulative_sum", "window functions", "M7"),
-    ("derivative", "window functions", "M7"),
-    ("interpolate", "window functions", "M7"),
-    ("gap_fill", "window functions", "M7"),
+    ("rate", "time-series window functions", "M8b"),
+    ("derivative", "time-series window functions", "M8b"),
+    ("interpolate", "time-series window functions", "M8b"),
+    ("gap_fill", "time-series window functions", "M8b"),
     ("search", "full-text search", "M7"),
     ("score", "full-text search", "M7"),
     ("highlight", "full-text search", "M7"),
@@ -226,7 +297,6 @@ const DEFERRED: &[(&str, &str, &str)] = &[
     ("geo_circle", "geospatial queries", "M7"),
     ("geo_box", "geospatial queries", "M7"),
     ("load", "document dereference load()", "M7"),
-    ("counter", "counters", "M8"),
     ("writetime", "wide-column tables", "M8"),
     ("ttl", "wide-column tables", "M8"),
     ("metadata", "document metadata()", "M8"),
@@ -253,6 +323,9 @@ impl Func {
         if self == Self::Extract {
             return "extract";
         }
+        if self == Self::Counter {
+            return "counter";
+        }
         SCALARS
             .iter()
             .find(|(_, f, ..)| *f == self)
@@ -262,7 +335,7 @@ impl Func {
     /// Whether the function reads the current row itself (not through its arguments).
     #[must_use]
     pub fn reads_row(self) -> bool {
-        matches!(self, Self::Id | Self::Rev)
+        matches!(self, Self::Id | Self::Rev | Self::Counter)
     }
 
     /// Whether the result may differ between two calls with equal arguments in one statement
@@ -270,7 +343,7 @@ impl Func {
     /// fixed per statement but unknown at bind time.
     #[must_use]
     pub fn is_volatile(self) -> bool {
-        matches!(self, Self::Now | Self::Id | Self::Rev)
+        matches!(self, Self::Now | Self::Id | Self::Rev | Self::Counter)
     }
 
     /// Indexes of arguments that must be lambdas, with their parameter count.

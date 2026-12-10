@@ -74,6 +74,13 @@ pub(super) fn call(f: Func, args: &[BExpr], s: &Scope<'_>) -> Result<Val, Error>
         Func::Now => return Ok(Some(Value::DateTime(s.ctx.now_ms))),
         Func::Id => return Ok(row_field(s, "_id")),
         Func::Rev => return Ok(row_field(s, "_rev")),
+        // The value was fetched for the current row before projecting it (PD-321).
+        Func::Counter => {
+            return Ok(match args.first() {
+                Some(BExpr::Const(Some(Value::String(name)))) => Some(s.ctx.counter(name)),
+                _ => Some(Value::Null),
+            });
+        }
         Func::TypeOf => {
             return Ok(Some(Value::String(
                 type_name(eval(&args[0], s)?.as_ref()).into(),

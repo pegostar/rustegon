@@ -179,11 +179,15 @@ pub(crate) struct TxnRegistry {
     max_global: usize,
     max_per_owner: usize,
     retention: Duration,
+    /// Cluster mode: a transaction lives on the node that held the lease when it began
+    /// ([`TxnRegistry::statement_lease`], PD-481).
+    cluster: bool,
 }
 
 impl TxnRegistry {
-    pub(crate) fn new(clock: Arc<dyn Clock>, config: &DataPlaneConfig) -> Self {
+    pub(crate) fn new(clock: Arc<dyn Clock>, config: &DataPlaneConfig, cluster: bool) -> Self {
         Self {
+            cluster,
             map: Mutex::new(HashMap::new()),
             clock,
             max_global: config.max_transactions,
@@ -258,6 +262,33 @@ impl TxnRegistry {
             entry,
             clock: Arc::clone(&self.clock),
         })
+    }
+
+    /// [`TxnRegistry::lease`] for a statement of a transaction (document and query calls). In
+    /// cluster mode a transaction lives on the node that held the lease at its `Begin`, and
+    /// every later call reaches that node only while it keeps the lease (forwarding, PD-480):
+    /// an id this node does not hold at all belongs to a transaction begun under another lease,
+    /// which can no longer commit (its node lost the lease, PD-481). Such a statement fails
+    /// with the retryable RGN-2002 `coordinator_lost`, as after a restart, so the client runs
+    /// the transaction again; `Commit`, `Rollback` and `Status` keep their store lookup.
+    ///
+    /// # Errors
+    /// As [`TxnRegistry::lease`].
+    pub(crate) fn statement_lease(
+        &self,
+        ctx: &RequestContext,
+        txn_id: &str,
+    ) -> Result<TxnLease, Error> {
+        match self.lease(ctx, txn_id) {
+            Err(e)
+                if self.cluster
+                    && e.code() == ErrorCode::NotFound
+                    && parse_txn_id(txn_id).is_ok_and(|id| !self.holds(&id)) =>
+            {
+                Err(coordinator_lost_error())
+            }
+            other => other,
+        }
     }
 
     /// Whether the registry holds `id` at all, for any owner (an id it holds is never looked

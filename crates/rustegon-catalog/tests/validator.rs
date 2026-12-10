@@ -292,6 +292,8 @@ fn options(level: ValidationLevel, action: ValidationAction) -> CollectionOption
         validator: Some(r#"{"$jsonSchema":{"required":["email"]}}"#.into()),
         validation_level: level,
         validation_action: action,
+        ttl: None,
+        revisions: None,
     }
 }
 

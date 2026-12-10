@@ -8,7 +8,10 @@
 //! - `keys/registry.enc` for the LSM (`lsm/`: SSTs and MANIFESTs, numbered by LSM file
 //!   numbers);
 //! - `keys/raft-log/registry.enc` for the Raft log store (`raft-log/`: segments, numbered by
-//!   segment ids).
+//!   segment ids);
+//! - `keys/import/registry.enc` for the bulk import's staging and sideloaded SSTs (`import/`,
+//!   `sideload/`: numbered by random ids carried in their file names, FR-BLK-002,
+//!   `embedded/import.rs`); their DEKs are forgotten when the files are deleted.
 //!
 //! They are separate because the two number spaces overlap and each owner drops the DEKs of
 //! numbers it does not know (the LSM forgets every registered number without a live file), so a
@@ -32,12 +35,15 @@ use rustegon_storage::encryption::{KekProvider, KeyManager};
 pub(super) const KEYS_DIR: &str = "keys";
 /// The log store's registry directory, under [`KEYS_DIR`].
 pub(super) const LOG_KEYS_DIR: &str = "raft-log";
+/// The bulk import files' registry directory, under [`KEYS_DIR`].
+pub(super) const IMPORT_KEYS_DIR: &str = "import";
 
-/// The store's two key managers.
+/// The store's key managers.
 #[derive(Debug, Clone)]
 pub(super) struct StoreKeys {
     pub(super) lsm: Arc<KeyManager>,
     pub(super) log: Arc<KeyManager>,
+    pub(super) import: Arc<KeyManager>,
 }
 
 /// Opens (or creates) the store's key managers under `kek`, or checks that a store opened
@@ -68,10 +74,18 @@ pub(super) fn open_store_keys(
     };
     let lsm =
         KeyManager::open_or_create(Arc::clone(fs), &lsm_dir, Arc::clone(&kek), Arc::clone(rng))?;
-    let log = KeyManager::open_or_create(Arc::clone(fs), &log_dir, kek, Arc::clone(rng))?;
+    let log =
+        KeyManager::open_or_create(Arc::clone(fs), &log_dir, Arc::clone(&kek), Arc::clone(rng))?;
+    let import = KeyManager::open_or_create(
+        Arc::clone(fs),
+        &lsm_dir.join(IMPORT_KEYS_DIR),
+        kek,
+        Arc::clone(rng),
+    )?;
     Ok(Some(StoreKeys {
         lsm: Arc::new(lsm),
         log: Arc::new(log),
+        import: Arc::new(import),
     }))
 }
 

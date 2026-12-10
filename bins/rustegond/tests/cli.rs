@@ -184,7 +184,8 @@ fn tc_ops_002_startup_writes_json_log_in_data_dir() {
 }
 
 /// FR-INS-003 (PD-148): `--config-from-env` needs no file; the image defaults apply and the
-/// environment overrides them; an unsupported `RUSTEGON_MODE` fails the start with its reason.
+/// environment overrides them; `RUSTEGON_MODE=cluster` turns cluster mode on; an unknown mode
+/// fails the start with its reason.
 #[test]
 fn fr_ins_003_config_from_env_defaults_and_mode() {
     let (out, stdout, stderr) = run(rustegond()
@@ -199,9 +200,21 @@ fn fr_ins_003_config_from_env_defaults_and_mode() {
     assert!(stdout.contains("http = \"0.0.0.0:7780\""), "{stdout}");
     assert!(stdout.contains("grpc = \"127.0.0.1:7701\""), "{stdout}");
 
-    let (out, _, stderr) = run(rustegond()
+    // M5 lane WR: cluster mode is accepted, with cluster mode and TLS on by default.
+    let (out, stdout, stderr) = run(rustegond()
         .env("RUSTEGON_MODE", "cluster")
         .args(["--config-from-env", "--print-config"]));
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("enabled = true"), "{stdout}");
+    assert!(stdout.contains("listen = \"0.0.0.0:7710\""), "{stdout}");
+    assert!(stdout.contains("tls = true"), "{stdout}");
+
+    let (out, _, stderr) = run(rustegond()
+        .env("RUSTEGON_MODE", "multi")
+        .args(["--config-from-env", "--print-config"]));
     assert_eq!(out.status.code(), Some(2));
-    assert!(stderr.contains("RUSTEGON_MODE=cluster"), "{stderr}");
+    assert!(
+        stderr.contains("expected single-node or cluster"),
+        "{stderr}"
+    );
 }

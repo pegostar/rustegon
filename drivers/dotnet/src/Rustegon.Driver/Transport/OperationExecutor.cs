@@ -33,6 +33,12 @@ internal enum OperationKind
 /// <param name="Session">Session whose causality token is sent and updated, or null.</param>
 internal readonly record struct CallSpec(OperationKind Kind, TimeSpan? Timeout = null, ClientSession? Session = null);
 
+/// <summary>A long-lived streaming call being opened by <see cref="OperationExecutor.OpenStreamAsync"/>.</summary>
+/// <param name="Call">The call (disposed by the executor when the open fails).</param>
+/// <param name="Accepted">Completes when the server answered the call (response headers).</param>
+/// <param name="Read">Reads the response stream once (<c>MoveNext</c>): on a refused call it throws the call's status.</param>
+internal sealed record StreamOpen(IDisposable Call, Task<Metadata> Accepted, Func<Task<bool>> Read);
+
 /// <summary>
 /// Runs one operation: picks a channel, attaches request id, authorization, causality token and
 /// deadline, maps failures to the exception hierarchy, and applies the retry policy of
@@ -59,6 +65,9 @@ internal sealed class OperationExecutor
 
     /// <summary>Backoff cap.</summary>
     internal static readonly TimeSpan BackoffCap = TimeSpan.FromSeconds(1);
+
+    /// <summary>The header carrying <c>google.rpc.Status</c> with the server's <c>ErrorDetail</c> (protocol.md §7).</summary>
+    private const string StatusDetailsHeader = "grpc-status-details-bin";
 
     private readonly ChannelPool _pool;
     private readonly SessionAuthenticator _auth;
@@ -222,6 +231,118 @@ internal sealed class OperationExecutor
         }
     }
 
+    /// <summary>
+    /// Runs a client-streaming call once: never retried, whatever <paramref name="spec"/> says,
+    /// because the input has been consumed (FR-BLK-002). <paramref name="write"/> sends the
+    /// messages; the stream is then completed and the response awaited. If writing fails (a
+    /// local error or a server that already failed the call), the call is cancelled on dispose
+    /// and the server's status, when it has one, wins over the local write error.
+    /// </summary>
+    internal async Task<TResponse> ClientStreamAsync<TRequest, TResponse>(
+        Func<CallInvoker, CallOptions, AsyncClientStreamingCall<TRequest, TResponse>> call,
+        Func<IClientStreamWriter<TRequest>, Task> write,
+        CallSpec spec,
+        CancellationToken cancellationToken)
+    {
+        ThrowIfClosed();
+        var attempt = new Attempts(this, spec);
+        using ChannelPool.Lease lease = _pool.Acquire();
+        try
+        {
+            string? authorization = await _auth.GetAuthorizationAsync(lease.Invoker, cancellationToken).ConfigureAwait(false);
+            using AsyncClientStreamingCall<TRequest, TResponse> pending = call(lease.Invoker, attempt.Options(authorization, cancellationToken));
+            try
+            {
+                await write(pending.RequestStream).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is RpcException or InvalidOperationException)
+            {
+                // The server ended the call while we were writing: its status is the real error.
+                await pending.ResponseAsync.ConfigureAwait(false);
+                throw;
+            }
+
+            await pending.RequestStream.CompleteAsync().ConfigureAwait(false);
+            TResponse response = await pending.ResponseAsync.ConfigureAwait(false);
+            spec.Session?.Observe(pending.GetTrailers());
+            return response;
+        }
+        catch (RpcException e) when (e.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("The operation was cancelled.", e, cancellationToken);
+        }
+        catch (RpcException e)
+        {
+            throw ErrorMapper.FromRpcException(e);
+        }
+    }
+
+    /// <summary>
+    /// Opens a long-lived streaming call (a change stream, a subscription consumer; PD-356) and
+    /// returns once the server accepted it, so an error of the open surfaces here and what is
+    /// committed afterwards is delivered. The open follows the retry policy of
+    /// <paramref name="spec"/>; the call carries the usual headers and no deadline, and it is
+    /// not bound to <paramref name="cancellationToken"/>, which only cancels the open.
+    /// </summary>
+    /// <param name="start">Starts the call; the caller keeps the typed call of the last invocation.</param>
+    /// <param name="spec">Retry class of the open.</param>
+    /// <param name="cancellationToken">Cancels the open.</param>
+    internal async Task OpenStreamAsync(Func<CallInvoker, CallOptions, StreamOpen> start, CallSpec spec, CancellationToken cancellationToken)
+    {
+        ThrowIfClosed();
+        var attempt = new Attempts(this, spec);
+        ChannelPool.Slot? failed = null;
+        while (true)
+        {
+            ChannelPool.Lease lease = _pool.Acquire(failed);
+            string? authorization = null;
+            StreamOpen? open = null;
+            RustegonException failure;
+            try
+            {
+                authorization = await _auth.GetAuthorizationAsync(lease.Invoker, cancellationToken).ConfigureAwait(false);
+                open = start(lease.Invoker, attempt.Options(authorization, CancellationToken.None, deadline: false));
+                Metadata headers = await open.Accepted.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+                // A refused call is a trailers-only response: the server's error detail is then
+                // among the response headers and the stream has no message, so reading it throws
+                // the status at once. An accepted call has no detail there and is not read here.
+                // shortcut: a refusal without ErrorDetail (not from a Rustegon server) surfaces
+                // at the first read instead; upgrade if Grpc.Net exposes the call's end at headers.
+                if (headers.Get(StatusDetailsHeader) is not null)
+                {
+                    await open.Read().WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                open?.Call.Dispose();
+                throw;
+            }
+            catch (RpcException e)
+            {
+                failure = ErrorMapper.FromRpcException(e);
+            }
+            catch (RustegonException e)
+            {
+                failure = e;
+            }
+            finally
+            {
+                lease.Dispose();
+            }
+
+            open?.Call.Dispose();
+            failed = lease.Slot;
+            if (!await attempt.RetryAsync(failure, authorization, cancellationToken).ConfigureAwait(false))
+            {
+                throw failure;
+            }
+        }
+    }
+
     /// <summary>A channel for calls that manage their own lifecycle (logout on dispose).</summary>
     internal CallInvoker AnyInvoker()
     {
@@ -297,7 +418,9 @@ internal sealed class OperationExecutor
             _deadline = DateTime.UtcNow + (spec.Timeout ?? executor._settings.DefaultOperationTimeout);
         }
 
-        internal CallOptions Options(string? authorization, CancellationToken cancellationToken)
+        // deadline false = a long-lived stream: DateTime.MaxValue means no deadline to gRPC and
+        // keeps the interceptor from adding the default one.
+        internal CallOptions Options(string? authorization, CancellationToken cancellationToken, bool deadline = true)
         {
             var headers = new Metadata { { RustegonInterceptor.RequestIdHeader, _requestId } };
             if (authorization is not null)
@@ -310,7 +433,7 @@ internal sealed class OperationExecutor
                 headers.Add(ClientSession.CausalityTokenHeader, token);
             }
 
-            return new CallOptions(headers, _deadline, cancellationToken);
+            return new CallOptions(headers, deadline ? _deadline : DateTime.MaxValue, cancellationToken);
         }
 
         /// <summary>Whether to resend after <paramref name="failure"/> (after the backoff wait).</summary>

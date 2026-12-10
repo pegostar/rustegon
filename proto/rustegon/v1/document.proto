@@ -12,8 +12,8 @@ import "rustegon/v1/query_ast.proto";
 // Key-based document operations (protocol.md §2, data-model.md). Documents are addressed by
 // `_id` (an RDoc Value). `if_rev` is the optimistic-concurrency precondition (REST `If-Match`):
 // a mismatch fails with RGN-2009 PreconditionFailed. `txn_id` (or `rgn-txn-id` metadata) runs
-// the operation inside a transaction. The `Counters` RPC of protocol.md §2 is not part of this
-// version yet: the engine has no document-counter API (PD-045); it will be added additively.
+// the operation inside a transaction. Counters (data-model.md §10, PD-282) and revisions
+// (data-model.md §11, PD-283) were added in M8a.
 service DocumentService {
   // Reads one document by id.
   rpc Get(GetRequest) returns (GetResponse);
@@ -31,6 +31,17 @@ service DocumentService {
   rpc Delete(DeleteRequest) returns (DeleteResponse);
   // Mixed batch of writes on one collection (≤ 100 000 ops, ≤ 48 MiB; protocol.md §5.4).
   rpc BulkWrite(BulkWriteRequest) returns (BulkWriteResponse);
+  // Increments and reads the counters of one document (FR-CNT-001; `update` to increment,
+  // `find` to read).
+  rpc Counters(CountersRequest) returns (CountersResponse);
+  // The revisions of one document, newest first (FR-REV-002).
+  rpc ListRevisions(ListRevisionsRequest) returns (ListRevisionsResponse);
+  // One revision of a document by the `_rev` it had.
+  rpc GetRevision(GetRevisionRequest) returns (GetRevisionResponse);
+  // Writes a revision back as the document's new version (`update` and `insert`).
+  rpc Revert(RevertRequest) returns (RevertResponse);
+  // The revision bin: the newest revision of every deleted document that has revisions.
+  rpc ListDeletedRevisions(ListDeletedRevisionsRequest) returns (ListDeletedRevisionsResponse);
 }
 
 // Which version of the document a write returns.
@@ -317,6 +328,24 @@ message BulkWriteRequest {
   WriteOptions options = 6;
   // Parameters referenced by update operators.
   map<string, Value> params = 7;
+  // Atomicity (transactions.md §6, PD-272). Ignored inside a transaction, which is atomic.
+  BulkAtomicMode atomic = 8;
+  // Operations per committed chunk with BULK_ATOMIC_MODE_NON_ATOMIC (0: 1000).
+  uint32 chunk_size = 9;
+}
+
+// Atomicity of a BulkWrite (transactions.md §6, PD-272).
+enum BulkAtomicMode {
+  // Not set: AUTO.
+  BULK_ATOMIC_MODE_UNSPECIFIED = 0;
+  // One transaction: a failed operation is rolled back alone and reported in `errors`, the
+  // others commit together; over the transaction limits the call fails with RGN-2004.
+  BULK_ATOMIC_MODE_AUTO = 1;
+  // All or nothing: one transaction, and any failed operation fails the call (detail `index`).
+  BULK_ATOMIC_MODE_ATOMIC = 2;
+  // Chunks of `chunk_size` operations committed independently; failures reported in `errors`.
+  // A call failing as a whole after a chunk committed is RGN-2006 (detail `chunks_committed`).
+  BULK_ATOMIC_MODE_NON_ATOMIC = 3;
 }
 
 // Failure of one bulk operation.
@@ -343,4 +372,126 @@ message BulkWriteResponse {
   repeated BulkWriteError errors = 5;
   // Warnings.
   repeated Warning warnings = 6;
+}
+
+// One counter increment.
+message CounterIncrement {
+  // Counter name (1–1024 bytes).
+  string name = 1;
+  // Delta (negative decrements).
+  int64 delta = 2;
+}
+
+// Request of DocumentService.Counters: the deletes, then the increments are applied in order,
+// then the counters named in `names` are read in the same transaction. Without increments and
+// deletes, empty `names` reads every counter of the document.
+message CountersRequest {
+  // Database.
+  string database = 1;
+  // Collection.
+  string collection = 2;
+  // Document id (the document must exist: RGN-1030).
+  Value id = 3;
+  // Increments.
+  repeated CounterIncrement increments = 4;
+  // Counters to read.
+  repeated string names = 5;
+  // Transaction.
+  optional string txn_id = 6;
+  // Counters deleted before the increments are applied (PD-320; a later increment restarts at 0).
+  repeated string deletes = 7;
+}
+
+// A counter value.
+message CounterValue {
+  // Counter name.
+  string name = 1;
+  // Value; absent for a counter never incremented (or deleted).
+  optional int64 value = 2;
+}
+
+// Response of DocumentService.Counters.
+message CountersResponse {
+  // The counters read, in request order (every counter: name order).
+  repeated CounterValue counters = 1;
+}
+
+// Request of DocumentService.ListRevisions.
+message ListRevisionsRequest {
+  // Database.
+  string database = 1;
+  // Collection.
+  string collection = 2;
+  // Document id (also of a deleted document whose revisions are kept).
+  Value id = 3;
+  // Maximum revisions returned.
+  optional uint32 limit = 4;
+  // Transaction.
+  optional string txn_id = 5;
+}
+
+// Response of DocumentService.ListRevisions.
+message ListRevisionsResponse {
+  // Revisions, newest first; the current version is not a revision.
+  repeated Document revisions = 1;
+}
+
+// Request of DocumentService.GetRevision.
+message GetRevisionRequest {
+  // Database.
+  string database = 1;
+  // Collection.
+  string collection = 2;
+  // Document id.
+  Value id = 3;
+  // The `_rev` the revision had (RGN-1001 if it is not a `_rev`).
+  string rev = 4;
+  // Transaction.
+  optional string txn_id = 5;
+}
+
+// Response of DocumentService.GetRevision.
+message GetRevisionResponse {
+  // The revision; absent when there is none (not an error).
+  optional Document revision = 1;
+}
+
+// Request of DocumentService.Revert.
+message RevertRequest {
+  // Database.
+  string database = 1;
+  // Collection.
+  string collection = 2;
+  // Document id.
+  Value id = 3;
+  // The `_rev` of the revision written back (RGN-1030 when there is none).
+  string rev = 4;
+  // Transaction.
+  optional string txn_id = 5;
+  // Write concern outside transactions.
+  WriteOptions options = 6;
+}
+
+// Response of DocumentService.Revert.
+message RevertResponse {
+  // The new version (a new `_rev`).
+  Document document = 1;
+  // The document was deleted and has been inserted again.
+  bool inserted = 2;
+}
+
+// Request of DocumentService.ListDeletedRevisions.
+message ListDeletedRevisionsRequest {
+  // Database.
+  string database = 1;
+  // Collection.
+  string collection = 2;
+  // Transaction.
+  optional string txn_id = 3;
+}
+
+// Response of DocumentService.ListDeletedRevisions.
+message ListDeletedRevisionsResponse {
+  // The newest revision of each deleted document, in `_id` order.
+  repeated Document documents = 1;
 }

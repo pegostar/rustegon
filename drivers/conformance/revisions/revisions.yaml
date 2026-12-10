@@ -1,0 +1,66 @@
+description: "Document revisions (DocumentService.ListRevisions / GetRevision / Revert / ListDeletedRevisions; data-model.md §11, FR-REV-001/002, PD-283, PD-323). Each test turns revisions on with ALTER COLLECTION … SET REVISIONS first."
+setup:
+  collections: [{name: items}]
+  data:
+    items:
+      - {"_id": 1, "n": 0}
+      - {"_id": 2, "n": 0}
+tests:
+  - id: TC-DRV-CONF-REVISIONS-001
+    description: "Replaces keep the previous versions newest first (the current version is not a revision); a revision is addressed by the _rev it had; revert writes it back as a new version."
+    covers: [Collection.ListRevisions, Collection.GetRevision, Collection.Revert, Collection.ReplaceOne]
+    operations:
+      - {object: database, name: query, args: {rgql: "ALTER COLLECTION items SET REVISIONS (ENABLED, MAX 10)"}}
+      - {object: collection, name: findById, args: {id: 1}, saveAs: v0}
+      - {object: collection, name: replaceOne, args: {filter: {id: 1}, replacement: {"n": 1}}}
+      - {object: collection, name: replaceOne, args: {filter: {id: 1}, replacement: {"n": 2}}}
+      - {object: collection, name: findById, args: {id: 1}, saveAs: v2}
+      - object: collection
+        name: listRevisions
+        args: {id: 1}
+        expect: {result: [{"_id": 1, "n": 1}, {"_id": 1, "n": 0}]}
+      - {object: collection, name: listRevisions, args: {id: 1, limit: 1}, expect: {result: [{"_id": 1, "n": 1}]}}
+      - {object: collection, name: listRevisions, args: {id: 2}, expect: {result: []}}
+      - {object: collection, name: getRevision, args: {id: 1, rev: "$$ref:v0._rev"}, expect: {result: {"_id": 1, "n": 0}}}
+      - {object: collection, name: getRevision, args: {id: 1, rev: "$$ref:v2._rev"}, expect: {result: null}}
+      - object: collection
+        name: revert
+        args: {id: 1, rev: "$$ref:v0._rev"}
+        expect: {result: {"document": {"_id": 1, "n": 0}, "inserted": false}}
+      - {object: collection, name: listRevisions, args: {id: 1, limit: 1}, expect: {result: [{"_id": 1, "n": 2}]}}
+    outcome:
+      items: [{"_id": 1, "n": 0}, {"_id": 2, "n": 0}]
+
+  - id: TC-DRV-CONF-REVISIONS-002
+    description: "A deleted document keeps its revisions (revision bin); reverting it inserts it again."
+    covers: [Collection.ListDeletedRevisions, Collection.Revert, Collection.DeleteOne]
+    operations:
+      - {object: database, name: query, args: {rgql: "ALTER COLLECTION items SET REVISIONS (ENABLED)"}}
+      - {object: collection, name: findById, args: {id: 1}, saveAs: v0}
+      - {object: collection, name: listDeletedRevisions, expect: {result: []}}
+      - {object: collection, name: deleteOne, args: {filter: {id: 1}}, expect: {result: {"deletedCount": 1}}}
+      - {object: collection, name: listDeletedRevisions, expect: {result: [{"_id": 1, "n": 0}]}}
+      - object: collection
+        name: revert
+        args: {id: 1, rev: "$$ref:v0._rev"}
+        expect: {result: {"document": {"_id": 1, "n": 0}, "inserted": true}}
+      - {object: collection, name: listDeletedRevisions, expect: {result: []}}
+    outcome:
+      items: [{"_id": 1, "n": 0}, {"_id": 2, "n": 0}]
+
+  - id: TC-DRV-CONF-REVISIONS-003
+    description: "Errors: reverting to a _rev that is no revision fails with RGN-1030; a rev that is not a _rev is RGN-1001."
+    covers: [Collection.Revert, Collection.GetRevision]
+    operations:
+      - {object: database, name: query, args: {rgql: "ALTER COLLECTION items SET REVISIONS (ENABLED)"}}
+      - {object: collection, name: findById, args: {id: 1}, saveAs: v0}
+      - object: collection
+        name: revert
+        args: {id: 1, rev: "$$ref:v0._rev"}
+        expect: {error: {code: 1030, name: "NotFound", exception: Client, retryable: false}}
+      - object: collection
+        name: getRevision
+        args: {id: 1, rev: "not-a-rev"}
+        expect: {error: {code: 1001, exception: Client}}
+    outcome:
+      items: [{"_id": 1, "n": 0}, {"_id": 2, "n": 0}]

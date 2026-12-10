@@ -20,7 +20,7 @@ namespace Rustegon.Driver.Tests.Conformance;
 /// <summary>
 /// TC-DRV-NET-020 (FR-DRV-003, AC-DRV-001, AC-DRV-003): the runner of the shared conformance suite
 /// (README §5–§7): every test of <c>crud/ query/ cursor/ bulk/ txn/ errors/ schema/ auth/ client/</c>
-/// is one case, run against the fixture's <c>rustegond</c> (PD-072) with a fresh database per file
+/// (and <c>counters/ revisions/</c>, PD-323, <c>changes/</c>, PD-356) is one case, run against the fixture's <c>rustegond</c> (PD-072) with a fresh database per file
 /// and a reset of its collections per test, or without a server when it consists of runner
 /// operations only. Every case is recorded in <c>conformance-results.json</c> (README §6;
 /// <c>RUSTEGON_CONFORMANCE_RESULTS</c> overrides the path, default next to the test binaries).
@@ -28,7 +28,7 @@ namespace Rustegon.Driver.Tests.Conformance;
 [Collection(ServerGroup.Name)]
 public sealed class ConformanceSuiteTests
 {
-    private static readonly string[] Categories = ["crud", "query", "cursor", "bulk", "txn", "errors", "schema", "auth", "client"];
+    private static readonly string[] Categories = ["crud", "query", "cursor", "bulk", "txn", "errors", "schema", "auth", "client", "counters", "revisions", "changes"];
 
     /// <summary><c>requires</c> values this runner provides (README §5).</summary>
     private static readonly string[] Capabilities = ["admin", "api-key", "x509-client-cert", "slow", "fixture-connection-string"];

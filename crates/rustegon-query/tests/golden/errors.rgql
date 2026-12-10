@@ -1,11 +1,11 @@
 === empty_input
 
 --- error
-RGN-1010 QuerySyntaxError: syntax error at line 1, column 1: found end of input, expected one of: FROM, INSERT, UPDATE, UPSERT, DELETE, EXPLAIN, CREATE, ALTER, DROP, SHOW, KILL, BEGIN, SAVEPOINT, ROLLBACK, RELEASE, COMMIT
+RGN-1010 QuerySyntaxError: syntax error at line 1, column 1: found end of input, expected one of: FROM, INSERT, UPDATE, UPSERT, DELETE, EXPLAIN, CREATE, ALTER, DROP, SHOW, KILL, BEGIN, SAVEPOINT, ROLLBACK, RELEASE, COMMIT, INCREMENT, GET, REVERT, LIST
 === unknown_statement
 SELECT * FROM t
 --- error
-RGN-1010 QuerySyntaxError: syntax error at line 1, column 1: found "SELECT", expected one of: FROM, INSERT, UPDATE, UPSERT, DELETE, EXPLAIN, CREATE, ALTER, DROP, SHOW, KILL, BEGIN, SAVEPOINT, ROLLBACK, RELEASE, COMMIT
+RGN-1010 QuerySyntaxError: syntax error at line 1, column 1: found "SELECT", expected one of: FROM, INSERT, UPDATE, UPSERT, DELETE, EXPLAIN, CREATE, ALTER, DROP, SHOW, KILL, BEGIN, SAVEPOINT, ROLLBACK, RELEASE, COMMIT, INCREMENT, GET, REVERT, LIST
 === missing_from_source
 FROM WHERE a = 1
 --- error
@@ -209,3 +209,11 @@ RGN-1013 QueryTooComplex: query too complex at line 1, column 134: nesting deepe
 FROM t SELECT VALUE a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a
 --- error
 RGN-1013 QueryTooComplex: query too complex at line 1, column 259: nesting deeper than 128 levels
+=== doc_op_needs_id_filter
+GET REVISIONS FROM c WHERE x = 1
+--- error
+RGN-1010 QuerySyntaxError: syntax error at line 1, column 28: found "x" (these statements address one document: WHERE _id = …)
+=== revision_item_twice
+ALTER COLLECTION c SET REVISIONS (MAX 1, MAX 2)
+--- error
+RGN-1010 QuerySyntaxError: syntax error at line 1, column 42: found "MAX" (revision item given twice)

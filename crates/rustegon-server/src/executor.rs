@@ -13,7 +13,10 @@
 //!    bounded by the deadline, not as an unbounded number of blocking threads);
 //! 3. runs the closure on Tokio's blocking pool with a [`CancelToken`], inside one
 //!    `rustegon_engine::settled` scope: what the closure read becomes durable before its result
-//!    leaves (the read rule of group commit, ADR-040), with one wait per request;
+//!    leaves (the read rule of group commit, ADR-040), with one wait per request; and inside
+//!    `rustegon_engine::with_deadline`, so the replica stops waiting for a proposal's outcome
+//!    at the request deadline (PD-301; the deadline is on this executor's clock, which must be
+//!    the clock the engine was opened with);
 //! 4. races it against the deadline and the caller dropping the request future.
 //!
 //! The engine has no preemption, so cancellation is cooperative: the token flips to cancelled
@@ -251,7 +254,11 @@ impl Executor {
             // `work` do not wait for durability one by one; the scope waits when `work`
             // returns, before its result can leave this thread. `work` must not hand results
             // out earlier (the dump, which streams, reads at a closed timestamp).
-            rustegon_engine::settled(|| work(&task_token))
+            // The request deadline also bounds every Raft proposal of `work` (PD-301): a
+            // cut-off leader answers outcome unknown at the deadline instead of holding the
+            // request (and, with `Completion::Await`, its handler) forever.
+            let at = task_token.deadline().map(|d| d.at);
+            rustegon_engine::with_deadline(at, || rustegon_engine::settled(|| work(&task_token)))
         });
 
         let joined = tokio::select! {
@@ -292,14 +299,12 @@ impl Executor {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        },
-        time::Duration,
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
     };
+    use std::time::Duration;
 
     use rustegon_sim_api::{OsRng, SystemClock};
 

@@ -22,6 +22,10 @@
 //! the keepalive and stream limits of protocol.md §5.3. Shutdown stops accepting, lets
 //! in-flight requests finish (HTTP/2 GOAWAY) for up to [`GrpcServerOptions::shutdown_grace`],
 //! then aborts what is left.
+//!
+//! In cluster mode a node that does not hold the lease forwards the data-plane calls to the
+//! leaseholder ([`super::forward`], PD-480); the leaseholder serves them on a
+//! [`ForwardedServer`] per peer tunnel, with the same routes and gate.
 
 use std::{
     convert::Infallible,
@@ -37,14 +41,16 @@ use std::{
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 use http_body::{Body, Frame, SizeHint};
-use hyper::{body::Incoming, server::conn::http2};
+use hyper::server::conn::http2;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
 use rustegon_proto::v1::{
     admin_service_server::AdminServiceServer, auth_service_server::AuthServiceServer,
-    backup_service_server::BackupServiceServer, document_service_server::DocumentServiceServer,
+    backup_service_server::BackupServiceServer,
+    change_stream_service_server::ChangeStreamServiceServer,
+    document_service_server::DocumentServiceServer, import_service_server::ImportServiceServer,
     query_service_server::QueryServiceServer, schema_service_server::SchemaServiceServer,
     session_service_server::SessionServiceServer,
     transaction_service_server::TransactionServiceServer,
@@ -53,9 +59,10 @@ use rustegon_sim_api::{BoxFuture, Clock, Network};
 use tonic::service::Routes;
 
 use super::{
-    AdminGrpc, AuthGrpc, BackupGrpc, DocumentGrpc, QueryGrpc, SchemaGrpc, SessionGrpc,
-    TransactionGrpc,
+    AdminGrpc, AuthGrpc, BackupGrpc, ChangeStreamGrpc, DocumentGrpc, ImportGrpc, QueryGrpc,
+    SchemaGrpc, SessionGrpc, TransactionGrpc,
     data::DataGrpc,
+    forward::{FORWARDED_CONNECTION, Forwarder, MAX_FORWARDED_STREAMS, decode_connection},
     gate,
     metadata::{CAUSALITY_TOKEN, NODE_ID, ResponseTrailers, SERVER_TIME},
 };
@@ -168,7 +175,19 @@ fn routes(services: &Services, options: &GrpcServerOptions) -> Routes {
                         .max_encoding_message_size(max),
                 )
                 .add_service(
-                    SchemaServiceServer::new(SchemaGrpc(data))
+                    SchemaServiceServer::new(SchemaGrpc(data.clone()))
+                        .max_decoding_message_size(max)
+                        .max_encoding_message_size(max),
+                )
+                // Bulk import fast path (FR-BLK-002).
+                .add_service(
+                    ImportServiceServer::new(ImportGrpc(data.clone()))
+                        .max_decoding_message_size(max)
+                        .max_encoding_message_size(max),
+                )
+                // Change streams and subscriptions (FR-CDC-001…005).
+                .add_service(
+                    ChangeStreamServiceServer::new(ChangeStreamGrpc(data))
                         .max_decoding_message_size(max)
                         .max_encoding_message_size(max),
                 );
@@ -191,13 +210,7 @@ impl GrpcServer {
     ) -> Result<Self, ServerError> {
         let bound = Bound::bind(network, addr).await?;
         let clock = Arc::clone(&services.deps().clock);
-        let service = RgnService {
-            routes: routes(services, &options),
-            services: services.clone(),
-            node_id: HeaderValue::from(services.node().node_id),
-            clock: Arc::clone(&clock),
-            conn: None,
-        };
+        let service = RgnService::new(services, &options, false);
         Ok(Self {
             bound,
             security,
@@ -253,9 +266,50 @@ impl GrpcServer {
     }
 }
 
-/// The tower service of one connection: tags requests with [`ConnectionInfo`], admits them
-/// through the security gate (`gate`, PD-051), routes them, and wraps responses in
-/// [`TrailerBody`].
+/// The forwarded calls of one peer tunnel, served by the leaseholder (module docs): the same
+/// routes and gate as the client listener, the client's connection taken from the call's
+/// `rgn-forwarded-connection` header, and never forwarded again.
+#[derive(Clone)]
+pub struct ForwardedServer {
+    service: RgnService,
+}
+
+impl fmt::Debug for ForwardedServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForwardedServer").finish_non_exhaustive()
+    }
+}
+
+impl ForwardedServer {
+    /// A server of forwarded calls over `services`, with the client listener's `options`.
+    #[must_use]
+    pub fn new(services: &Services, options: &GrpcServerOptions) -> Self {
+        Self {
+            service: RgnService::new(services, options, true),
+        }
+    }
+
+    /// Serves one tunnel until it ends. At most [`MAX_FORWARDED_STREAMS`] calls run at once
+    /// on it: the bound of forwarded calls in flight from one peer.
+    pub async fn serve(&self, conn: Box<dyn rustegon_sim_api::Connection>) {
+        let mut h2 = http2::Builder::new(TokioExecutor::new());
+        h2.timer(TokioTimer::new())
+            .max_concurrent_streams(MAX_FORWARDED_STREAMS)
+            // The forwarded connection header carries the client's certificate chain.
+            .max_header_list_size(64 << 10);
+        let connection = h2.serve_connection(
+            TokioIo::new(conn),
+            TowerToHyperService::new(self.service.clone()),
+        );
+        if let Err(e) = connection.await {
+            tracing::debug!(error = %e, "forwarding tunnel closed with error");
+        }
+    }
+}
+
+/// The tower service of one connection: tags requests with [`ConnectionInfo`], forwards the
+/// data-plane calls of a node without the lease ([`super::forward`]), admits the others through
+/// the security gate (`gate`, PD-051), routes them, and wraps responses in [`TrailerBody`].
 #[derive(Clone)]
 struct RgnService {
     routes: Routes,
@@ -263,29 +317,78 @@ struct RgnService {
     node_id: HeaderValue,
     clock: Arc<dyn Clock>,
     conn: Option<ConnectionInfo>,
+    /// Serves a peer tunnel: the connection comes with each call, which is never forwarded.
+    forwarded: bool,
 }
 
-impl tower_service::Service<http::Request<Incoming>> for RgnService {
+impl RgnService {
+    fn new(services: &Services, options: &GrpcServerOptions, forwarded: bool) -> Self {
+        Self {
+            routes: routes(services, options),
+            services: services.clone(),
+            node_id: HeaderValue::from(services.node().node_id),
+            clock: Arc::clone(&services.deps().clock),
+            conn: None,
+            forwarded,
+        }
+    }
+}
+
+impl<B> tower_service::Service<http::Request<B>> for RgnService
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<tonic::codegen::StdError>,
+{
     type Response = http::Response<TrailerBody>;
     type Error = Infallible;
     type Future = BoxFuture<'static, Result<Self::Response, Infallible>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        tower_service::Service::<http::Request<Incoming>>::poll_ready(&mut self.routes, cx)
+        tower_service::Service::<http::Request<B>>::poll_ready(&mut self.routes, cx)
     }
 
-    fn call(&mut self, mut request: http::Request<Incoming>) -> Self::Future {
-        if let Some(conn) = &self.conn {
+    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        let conn = if self.forwarded {
+            // Trusted only here: a tunnel is opened by an authenticated node.
+            let conn = request
+                .headers()
+                .get(FORWARDED_CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|t| decode_connection(t).ok());
+            request.headers_mut().remove(FORWARDED_CONNECTION);
+            conn
+        } else {
+            self.conn.clone()
+        };
+        if let Some(conn) = &conn {
             request.extensions_mut().insert(conn.clone());
         }
         let mut routes = self.routes.clone();
         let services = self.services.clone();
-        let conn = self.conn.clone();
         let node_id = self.node_id.clone();
         let clock = Arc::clone(&self.clock);
+        let forwarded = self.forwarded;
         Box::pin(async move {
             let path = request.uri().path().to_owned();
             let timer = services.metrics().start(Route::grpc(&path), &clock);
+            // The internal range protocol (PD-551): only on a peer tunnel, whose peer proved the
+            // node role (ADR-035); the client listener never serves it, so no client can send
+            // internal range requests.
+            if forwarded && path == super::range_rpc::RANGE_RPC_PATH {
+                let response = super::range_rpc::serve(&services, request).await;
+                return Ok(with_trailers(response, node_id, clock.as_ref(), timer));
+            }
+            // At most one hop (module docs of `forward`).
+            if !forwarded
+                && Forwarder::applies(&path)
+                && let Some(forwarder) = services.forwarder()
+                && let Some(node) = forwarder.target().await
+            {
+                let response = forwarder
+                    .forward(node, request, conn.as_ref(), services.deps())
+                    .await;
+                return Ok(with_trailers(response, node_id, clock.as_ref(), timer));
+            }
             let started = clock.monotonic();
             let admitted = gate::admit(&services, &path, request.headers(), conn.as_ref()).await;
             let admit_took = clock.monotonic().saturating_sub(started);
@@ -300,10 +403,7 @@ impl tower_service::Service<http::Request<Incoming>> for RgnService {
                     // The clone was not polled for readiness; tonic's router is always ready,
                     // but the tower contract is honoured anyway.
                     std::future::poll_fn(|cx| {
-                        tower_service::Service::<http::Request<Incoming>>::poll_ready(
-                            &mut routes,
-                            cx,
-                        )
+                        tower_service::Service::<http::Request<B>>::poll_ready(&mut routes, cx)
                     })
                     .await?;
                     routes.call(request).await?

@@ -8,7 +8,7 @@
 //! # Durability (ADR-009, storage-engine.md §9)
 //! The LSM has no WAL; the Raft log is the write-ahead log.
 //! - **Propose** = apply the entry (its operations and the new [`RangeAppliedState`] in one
-//!   atomic engine batch, [`apply_command`]), then append it (and the hard state committing it)
+//!   atomic engine batch, [`apply_command_with`]), then append it (and the hard state committing it)
 //!   to the log store in one batch with one `fdatasync` ("Group commit" below). For a single
 //!   voter, durable *is* committed (the voter is the majority). `Ok` is returned only after the
 //!   sync. Until then the entry is in a memtable only, and no memtable is flushed before the
@@ -72,6 +72,17 @@
 //! the close hold both across a write. `applied` is a copy of the applied state for readers,
 //! updated under `inner`, so [`Replica::applied_state`] never waits for an `fsync`. Reads go to
 //! the engine directly and see whole batches only (the engine publishes a batch atomically).
+//!
+//! A bulk import ingest (command format v2, FR-BLK-002) does its slow part before `inner`:
+//! the sideloaded files are checked (length, BLAKE3) and copied into the store at a reserved
+//! seqno ([`prepare_ingests`], `LsmEngine::prepare_ingest`) while other proposals apply and
+//! sync; under `inner` it only installs the copied files (one MANIFEST edit) and writes its
+//! applied state, in index order like every command. Nothing of the ordering argument
+//! changes: the install and the applied state happen under `inner` exactly where the whole
+//! ingest used to, and the copied files are unreferenced until then (a crash before leaves
+//! orphans the engine deletes at open, and an unlogged command the import's open-time undo
+//! covers, bulk-import.md §9a). What makes the early copy safe is that nothing reads or writes
+//! the import's reserved span before its publish commits (bulk-import.md §2).
 
 use std::{
     collections::VecDeque,
@@ -81,11 +92,12 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use rustegon_mvcc::{
-    GcThreshold, MvccError, RangeAppliedState, Replica, ReplicaCommand, ReplicaError,
-    replica::{apply_command, read_applied_state},
+    GcThreshold, MvccError, RangeAppliedState, Replica, ReplicaCommand, ReplicaError, Sideload,
+    replica::{apply_command_with, apply_prepared_command, prepare_ingests, read_applied_state},
 };
 use rustegon_raft::{HardState, LogBatch, LogStore, LogStoreError, LogStoreOptions, SealedSegment};
 use rustegon_sim_api::FileSystem;
@@ -129,6 +141,9 @@ pub struct LocalReplicaConfig {
     pub gc: Option<Arc<GcThreshold>>,
     /// The range (= Raft group id in the log store).
     pub range_id: u64,
+    /// Where the SSTs of ingest commands (command format v2, bulk import FR-BLK-002) live;
+    /// `None` refuses such commands (the replica is poisoned by one).
+    pub sideload: Option<Arc<dyn Sideload>>,
 }
 
 impl fmt::Debug for LocalReplicaConfig {
@@ -301,6 +316,8 @@ pub struct LocalReplica {
     range_id: u64,
     engine: Arc<LsmEngine>,
     gc: Option<Arc<GcThreshold>>,
+    /// See [`LocalReplicaConfig::sideload`].
+    sideload: Option<Arc<dyn Sideload>>,
     /// Shared with the engine's flush barrier (weakly).
     shared: Arc<Shared>,
     applied: Mutex<RangeAppliedState>,
@@ -361,6 +378,7 @@ impl LocalReplica {
             engine,
             gc,
             range_id,
+            sideload,
         } = config;
         let log = LogStore::open(fs, &log_dir, log_options).map_err(log_err)?;
         let persisted = read_applied_state(&engine, range_id)?;
@@ -377,7 +395,7 @@ impl LocalReplica {
             pending: Vec::new(),
             pending_bytes: 0,
         };
-        let replayed = replay(&engine, &log, &mut inner)?;
+        let replayed = replay(&engine, sideload.as_deref(), &log, &mut inner)?;
         info!(
             range_id,
             applied_index = inner.state.applied_index,
@@ -405,6 +423,7 @@ impl LocalReplica {
             range_id,
             engine,
             gc,
+            sideload,
             shared,
             applied: Mutex::new(state),
         })
@@ -419,15 +438,34 @@ impl LocalReplica {
     ) -> Result<RangeAppliedState, ReplicaError> {
         // Validated and encoded before anything is applied: a refused command leaves no trace.
         let payload = cmd.encode()?;
-        let (state, full) = {
-            let mut inner = self.shared.lock_inner()?;
+        // An ingest's check and copy, before `inner` (module docs, "Concurrency"): a failure
+        // here applied nothing and poisons nothing.
+        let prepared = if cmd.ingests.is_empty() {
+            None
+        } else {
             self.shared.check_usable()?;
+            prepare_ingests(&self.engine, self.sideload.as_deref(), &cmd)?
+        };
+        let (state, full) = {
+            let locked = self
+                .shared
+                .lock_inner()
+                .and_then(|inner| self.shared.check_usable().map(|()| inner));
+            let mut inner = match locked {
+                Ok(inner) => inner,
+                Err(e) => {
+                    if let Some(p) = prepared {
+                        self.engine.abort_ingest(p);
+                    }
+                    return Err(e);
+                }
+            };
             let index = inner.state.applied_index + 1;
             if awaited {
                 // Before the command is visible, so that whoever sees it finds it here too.
                 self.shared.awaited.store(index, Ordering::Release);
             }
-            let state = self.apply(&mut inner, index, cmd)?;
+            let state = self.apply(&mut inner, index, cmd, prepared)?;
             inner.pending_bytes += payload.len();
             inner.pending.push((index, payload));
             (state, inner.pending_bytes >= MAX_PENDING_BYTES)
@@ -438,14 +476,16 @@ impl LocalReplica {
         Ok(state)
     }
 
-    /// Applies `cmd` at `index` under `inner`; a failure poisons the replica.
+    /// Applies `cmd` at `index` under `inner` (its ingests `prepared` before, see
+    /// [`prepare_ingests`]); a failure poisons the replica.
     fn apply(
         &self,
         inner: &mut Inner,
         index: u64,
         cmd: ReplicaCommand,
+        prepared: Option<rustegon_storage::PreparedIngest>,
     ) -> Result<RangeAppliedState, ReplicaError> {
-        match apply_command(&self.engine, &inner.state, index, LOCAL_TERM, cmd) {
+        match apply_prepared_command(&self.engine, &inner.state, index, LOCAL_TERM, cmd, prepared) {
             Ok((state, seqno)) => {
                 inner.state = state;
                 inner.unflushed.push_back((index, seqno));
@@ -738,7 +778,12 @@ fn check_log_covers(log: &LogStore, state: &RangeAppliedState) -> Result<(), Rep
 /// Applies every logged entry after the applied state, in order; returns how many. A single
 /// voter's durable entries are all committed (each was logged with the hard state committing
 /// it), so replay runs to the end of the log.
-fn replay(engine: &LsmEngine, log: &LogStore, inner: &mut Inner) -> Result<u64, ReplicaError> {
+fn replay(
+    engine: &LsmEngine,
+    sideload: Option<&dyn Sideload>,
+    log: &LogStore,
+    inner: &mut Inner,
+) -> Result<u64, ReplicaError> {
     let group = inner.state.range_id;
     let last = log.last_index(group);
     let mut replayed = 0;
@@ -747,7 +792,8 @@ fn replay(engine: &LsmEngine, log: &LogStore, inner: &mut Inner) -> Result<u64, 
         let hi = last.min(next + REPLAY_CHUNK - 1) + 1;
         for entry in log.entries(group, next, hi).map_err(log_err)? {
             let cmd = ReplicaCommand::decode(&entry.payload)?;
-            let (state, seqno) = apply_command(engine, &inner.state, entry.index, entry.term, cmd)?;
+            let (state, seqno) =
+                apply_command_with(engine, sideload, &inner.state, entry.index, entry.term, cmd)?;
             inner.state = state;
             inner.unflushed.push_back((entry.index, seqno));
             replayed += 1;
@@ -791,19 +837,32 @@ impl Replica for LocalReplica {
         self.gc.as_deref()
     }
 
-    fn propose(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
-        let state = self.propose_unsynced(cmd)?;
+    // The deadline is ignored: the single voter waits only for its own log write (PD-301).
+    fn propose(
+        &self,
+        cmd: ReplicaCommand,
+        _deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
+        let state = self.apply_pending(cmd, true)?;
         // One fsync, shared with whatever else was applied by then: durable = committed for
         // the single voter (module docs).
         self.sync_through(state.applied_index)?;
         Ok(state)
     }
 
-    fn propose_deferred(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
+    fn propose_deferred(
+        &self,
+        cmd: ReplicaCommand,
+        _deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
         self.apply_pending(cmd, false)
     }
 
-    fn propose_unsynced(&self, cmd: ReplicaCommand) -> Result<RangeAppliedState, ReplicaError> {
+    fn propose_unsynced(
+        &self,
+        cmd: ReplicaCommand,
+        _deadline: Option<Duration>,
+    ) -> Result<RangeAppliedState, ReplicaError> {
         self.apply_pending(cmd, true)
     }
 

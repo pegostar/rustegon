@@ -1,0 +1,580 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The Rustegon Authors
+
+//! The allocator's decisions (distributed-architecture.md §5; FR-SHD-003, FR-REP-002;
+//! PD-672…PD-674): for one range whose lease this node holds, the one replica change to make
+//! next, from the range's replicas, every node's liveness status, locality and replica count.
+//! Pure: the caller gathers the inputs (`rustegon-engine` `embedded/allocator.rs`) and carries
+//! the decision out through the range's membership changes (`raft_replica` `replicas`
+//! module), one change at a time.
+//!
+//! **Order** (the first rule that applies decides):
+//! 1. a *learner* left by an interrupted move is removed (the add restarts later, cleanly);
+//! 2. *over-replicated* (more voters than `num_replicas`): the worst voter is removed — dead,
+//!    then outside the constraints, then suspect, then the one adding the least locality
+//!    diversity, then the one on the node with the most replicas; never the leaseholder;
+//! 3. *under-replicated*: the best target is added;
+//! 4. a *dead* voter, or one outside the constraints, is *replaced*: the best target is added
+//!    first (the next pass, now over-replicated, removes the dead one: add-then-remove);
+//! 5. *rebalance by replica count*: when the best target holds at least two replicas fewer
+//!    than the most loaded voter and either is outside ±`rebalance_threshold` of the mean, a
+//!    move from that voter to the target (add, then remove).
+//!
+//! **Targets** are live nodes only (never suspect, dead, draining or decommissioning), not
+//! holding a replica of the range, satisfying every constraint; the best maximizes locality
+//! diversity against the voters that stay, then has the fewest replicas, then the lowest id.
+//!
+//! **Never below quorum.** An add is planned only if the voters that are live, plus the new
+//! one, are a majority of the configuration after it; a removal only if the live voters that
+//! stay are a majority of the configuration after it. The store checks the same against
+//! Raft's own view of its followers before it proposes (`propose_replica_change`).
+//!
+//! Not yet (PD-673): zone configs per database/collection (one cluster-wide `num_replicas`
+//! and constraint list), lease preferences, disk fullness, QPS/CPU load convergence (leases
+//! are balanced by count, `lease_balance`).
+
+use crate::liveness::LivenessStatus;
+
+/// A node as the allocator sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeInfo {
+    /// The node.
+    pub node_id: u64,
+    /// Its liveness status (`None`: no record yet, treated as not live).
+    pub status: Option<LivenessStatus>,
+    /// Decommissioning or decommissioned (liveness record): receives no replica and its
+    /// voters are replaced (FR-OPS-005, PD-701). A drain alone keeps the node's replicas.
+    pub leaving: bool,
+    /// Its locality, ordered tiers (`region=eu`, `zone=a`, …).
+    pub locality: Vec<(String, String)>,
+    /// Replicas it holds (all ranges), as this node knows.
+    pub replicas: usize,
+}
+
+impl NodeInfo {
+    fn live(&self) -> bool {
+        self.status == Some(LivenessStatus::Live)
+    }
+}
+
+/// A constraint on the localities of a range's replicas (`+tier=value` required,
+/// `-tier=value` prohibited).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Constraint {
+    /// `true` for required (`+`), `false` for prohibited (`-`).
+    pub required: bool,
+    /// The tier (`region`).
+    pub key: String,
+    /// Its value (`eu`).
+    pub value: String,
+}
+
+impl Constraint {
+    /// Parses `+tier=value` or `-tier=value`.
+    ///
+    /// # Errors
+    /// A message naming what is wrong.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = || format!("constraint {text:?}: expected +tier=value or -tier=value");
+        let (required, rest) = match text.as_bytes().first() {
+            Some(b'+') => (true, &text[1..]),
+            Some(b'-') => (false, &text[1..]),
+            _ => return Err(bad()),
+        };
+        let (key, value) = rest.split_once('=').ok_or_else(bad)?;
+        if key.is_empty() || value.is_empty() {
+            return Err(bad());
+        }
+        Ok(Self {
+            required,
+            key: key.to_owned(),
+            value: value.to_owned(),
+        })
+    }
+
+    fn holds(&self, node: &NodeInfo) -> bool {
+        let has = node
+            .locality
+            .iter()
+            .any(|(k, v)| *k == self.key && *v == self.value);
+        has == self.required
+    }
+}
+
+/// Parses a locality `tier=value,tier=value` (empty: no locality).
+///
+/// # Errors
+/// A message naming what is wrong.
+pub fn parse_locality(text: &str) -> Result<Vec<(String, String)>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(',')
+        .map(|tier| {
+            let (k, v) = tier
+                .trim()
+                .split_once('=')
+                .ok_or_else(|| format!("locality {text:?}: expected tier=value,…"))?;
+            if k.is_empty() || v.is_empty() {
+                return Err(format!("locality {text:?}: empty tier or value"));
+            }
+            Ok((k.to_owned(), v.to_owned()))
+        })
+        .collect()
+}
+
+/// What the allocator works towards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AllocatorOptions {
+    /// Voters per range (`range.num_replicas`).
+    pub num_replicas: usize,
+    /// Constraints every replica satisfies (`range.constraints`).
+    pub constraints: Vec<Constraint>,
+    /// Replica counts converge to the mean ± this fraction (§5: 5 %).
+    pub rebalance_threshold: f64,
+}
+
+impl Default for AllocatorOptions {
+    fn default() -> Self {
+        Self {
+            num_replicas: 3,
+            constraints: Vec::new(),
+            rebalance_threshold: 0.05,
+        }
+    }
+}
+
+/// One range as the allocator sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeReplicas {
+    /// The range.
+    pub range_id: u64,
+    /// Nodes of its voters.
+    pub voters: Vec<u64>,
+    /// Nodes of its learners.
+    pub learners: Vec<u64>,
+    /// The node holding its lease (the one deciding).
+    pub leaseholder: u64,
+}
+
+/// The allocator's decision for a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Nothing to do.
+    Keep,
+    /// Add a voter on the node (learner, catch-up, promotion).
+    Add(u64),
+    /// Remove the replica on the node.
+    Remove(u64),
+    /// Move a voter: add on `to`, then remove on `from`.
+    Move {
+        /// The node losing the replica.
+        from: u64,
+        /// The node getting it.
+        to: u64,
+    },
+}
+
+/// Locality diversity of two nodes: the fraction of tiers below their longest common prefix
+/// (1 when they share none or have no locality: distinct nodes are diverse already).
+fn diversity(a: &NodeInfo, b: &NodeInfo) -> f64 {
+    let tiers = a.locality.len().max(b.locality.len());
+    if tiers == 0 {
+        return 1.0;
+    }
+    let common = a
+        .locality
+        .iter()
+        .zip(&b.locality)
+        .take_while(|(x, y)| x == y)
+        .count();
+    #[allow(clippy::cast_precision_loss)]
+    {
+        (tiers - common) as f64 / tiers as f64
+    }
+}
+
+/// The sum of `node`'s diversity against `others` (higher: better spread).
+fn spread(node: &NodeInfo, others: &[&NodeInfo]) -> f64 {
+    others
+        .iter()
+        .filter(|o| o.node_id != node.node_id)
+        .map(|o| diversity(node, o))
+        .sum()
+}
+
+fn majority(n: usize) -> usize {
+    n / 2 + 1
+}
+
+/// The decision for `range` (module docs). `nodes` lists every member node; a voter missing
+/// from it counts as dead.
+#[must_use]
+// The rules in their order (module docs), each a few lines: kept in one place to be read top
+// to bottom.
+#[allow(clippy::too_many_lines)]
+pub fn plan(range: &RangeReplicas, nodes: &[NodeInfo], options: &AllocatorOptions) -> Decision {
+    if let Some(learner) = range.learners.first() {
+        return Decision::Remove(*learner);
+    }
+    let node = |id: u64| nodes.iter().find(|n| n.node_id == id);
+    let status = |id: u64| node(id).and_then(|n| n.status);
+    let live_voters = range
+        .voters
+        .iter()
+        .filter(|v| node(**v).is_some_and(NodeInfo::live))
+        .count();
+    let dead = |id: u64| matches!(status(id), Some(LivenessStatus::Dead)) || node(id).is_none();
+    let fits = |n: &NodeInfo| options.constraints.iter().all(|c| c.holds(n));
+    let misplaced = |id: u64| node(id).is_none_or(|n| !fits(n) || n.leaving);
+    let voters_info: Vec<&NodeInfo> = range.voters.iter().filter_map(|v| node(*v)).collect();
+    let wanted = options.num_replicas.max(1);
+
+    // Best target against the voters that stay (`staying`).
+    let target = |staying: &[&NodeInfo]| -> Option<&NodeInfo> {
+        nodes
+            .iter()
+            .filter(|n| {
+                n.live()
+                    && !n.leaving
+                    && fits(n)
+                    && !range.voters.contains(&n.node_id)
+                    && !range.learners.contains(&n.node_id)
+            })
+            .max_by(|a, b| {
+                spread(a, staying)
+                    .total_cmp(&spread(b, staying))
+                    .then(b.replicas.cmp(&a.replicas))
+                    .then(b.node_id.cmp(&a.node_id))
+            })
+    };
+    // An add keeps a live majority: the live voters and the new one.
+    let can_add = live_voters + 1 >= majority(range.voters.len() + 1);
+
+    // 2. Over-replicated: the worst voter goes.
+    if range.voters.len() > wanted {
+        let rank = |id: u64| -> (u8, i64, usize) {
+            let class = if dead(id) {
+                0
+            } else if misplaced(id) {
+                1
+            } else if status(id) != Some(LivenessStatus::Live) {
+                2
+            } else {
+                3
+            };
+            // Lower spread first (adds the least diversity), then more replicas first.
+            #[allow(clippy::cast_possible_truncation)]
+            let spread_key = node(id).map_or(0, |n| (spread(n, &voters_info) * 1000.0) as i64);
+            let load = node(id).map_or(usize::MAX, |n| n.replicas);
+            (class, spread_key, usize::MAX - load)
+        };
+        let victim = range
+            .voters
+            .iter()
+            .copied()
+            .filter(|v| *v != range.leaseholder)
+            .min_by_key(|v| (rank(*v), *v));
+        if let Some(victim) = victim {
+            let staying_live = range
+                .voters
+                .iter()
+                .filter(|v| **v != victim && node(**v).is_some_and(NodeInfo::live))
+                .count();
+            if staying_live >= majority(range.voters.len() - 1) {
+                return Decision::Remove(victim);
+            }
+        }
+        return Decision::Keep;
+    }
+
+    // 3. Under-replicated.
+    if range.voters.len() < wanted {
+        return match target(&voters_info) {
+            Some(t) if can_add => Decision::Add(t.node_id),
+            _ => Decision::Keep,
+        };
+    }
+
+    // 4. Replace a dead or misplaced voter (add first).
+    if let Some(bad) = range
+        .voters
+        .iter()
+        .copied()
+        .find(|v| *v != range.leaseholder && (dead(*v) || misplaced(*v)))
+    {
+        let staying: Vec<&NodeInfo> = voters_info
+            .iter()
+            .copied()
+            .filter(|n| n.node_id != bad)
+            .collect();
+        return match target(&staying) {
+            Some(t) if can_add => Decision::Add(t.node_id),
+            _ => Decision::Keep,
+        };
+    }
+
+    // 5. Rebalance by replica count, only with every voter live.
+    if live_voters < range.voters.len() {
+        return Decision::Keep;
+    }
+    let eligible: Vec<&NodeInfo> = nodes
+        .iter()
+        .filter(|n| n.live() && !n.leaving && fits(n))
+        .collect();
+    if eligible.is_empty() {
+        return Decision::Keep;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let mean = eligible.iter().map(|n| n.replicas).sum::<usize>() as f64 / eligible.len() as f64;
+    let Some(from) = voters_info
+        .iter()
+        .copied()
+        .filter(|n| n.node_id != range.leaseholder)
+        .max_by(|a, b| a.replicas.cmp(&b.replicas).then(b.node_id.cmp(&a.node_id)))
+    else {
+        return Decision::Keep;
+    };
+    let staying: Vec<&NodeInfo> = voters_info
+        .iter()
+        .copied()
+        .filter(|n| n.node_id != from.node_id)
+        .collect();
+    let Some(to) = target(&staying) else {
+        return Decision::Keep;
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let outside = from.replicas as f64 > mean * (1.0 + options.rebalance_threshold)
+        || (to.replicas as f64) < mean * (1.0 - options.rebalance_threshold);
+    // Never trade diversity for count.
+    let keeps_spread = spread(to, &staying) >= spread(from, &staying);
+    if to.replicas + 2 <= from.replicas && outside && keeps_spread {
+        return Decision::Move {
+            from: from.node_id,
+            to: to.node_id,
+        };
+    }
+    Decision::Keep
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn node(id: u64, status: LivenessStatus, replicas: usize, zone: &str) -> NodeInfo {
+        NodeInfo {
+            node_id: id,
+            status: Some(status),
+            leaving: false,
+            locality: vec![("zone".into(), zone.into())],
+            replicas,
+        }
+    }
+
+    fn range(voters: &[u64], leaseholder: u64) -> RangeReplicas {
+        RangeReplicas {
+            range_id: 7,
+            voters: voters.to_vec(),
+            learners: Vec::new(),
+            leaseholder,
+        }
+    }
+
+    use LivenessStatus::{Dead, Live, Suspect};
+
+    #[test]
+    fn fr_shd_003_over_replicated_removes_one_but_never_the_leaseholder() {
+        let nodes: Vec<NodeInfo> = (1..=4).map(|i| node(i, Live, 4, "a")).collect();
+        let d = plan(
+            &range(&[1, 2, 3, 4], 4),
+            &nodes,
+            &AllocatorOptions::default(),
+        );
+        assert!(matches!(d, Decision::Remove(v) if v != 4), "{d:?}");
+    }
+
+    #[test]
+    fn fr_shd_003_under_replicated_adds_on_the_most_diverse_least_loaded_node() {
+        let nodes = vec![
+            node(1, Live, 5, "a"),
+            node(2, Live, 5, "b"),
+            node(3, Live, 1, "a"),
+            node(4, Live, 3, "c"),
+        ];
+        // Zone c is new for the range: diversity beats the lower count of node 3.
+        let d = plan(&range(&[1, 2], 1), &nodes, &AllocatorOptions::default());
+        assert_eq!(d, Decision::Add(4));
+    }
+
+    #[test]
+    fn fr_rep_002_never_places_on_suspect_or_dead_nodes() {
+        let nodes = vec![
+            node(1, Live, 3, "a"),
+            node(2, Live, 3, "b"),
+            node(3, Suspect, 0, "c"),
+            node(4, Dead, 0, "d"),
+        ];
+        let d = plan(&range(&[1, 2], 1), &nodes, &AllocatorOptions::default());
+        assert_eq!(d, Decision::Keep);
+    }
+
+    #[test]
+    fn fr_rep_002_dead_voter_is_replaced_add_then_remove() {
+        let mut nodes = vec![
+            node(1, Live, 3, "a"),
+            node(2, Live, 3, "b"),
+            node(3, Dead, 3, "c"),
+            node(4, Live, 0, "d"),
+        ];
+        let d = plan(&range(&[1, 2, 3], 1), &nodes, &AllocatorOptions::default());
+        assert_eq!(d, Decision::Add(4));
+        nodes[3].replicas = 1;
+        let d = plan(
+            &range(&[1, 2, 3, 4], 1),
+            &nodes,
+            &AllocatorOptions::default(),
+        );
+        assert_eq!(d, Decision::Remove(3));
+    }
+
+    #[test]
+    fn fr_rep_002_suspect_voter_is_kept_until_dead() {
+        let nodes = vec![
+            node(1, Live, 3, "a"),
+            node(2, Live, 3, "b"),
+            node(3, Suspect, 3, "c"),
+            node(4, Live, 0, "d"),
+        ];
+        let d = plan(&range(&[1, 2, 3], 1), &nodes, &AllocatorOptions::default());
+        assert_eq!(d, Decision::Keep);
+    }
+
+    #[test]
+    fn fr_shd_003_without_a_live_majority_nothing_changes() {
+        let nodes = vec![
+            node(1, Live, 3, "a"),
+            node(2, Dead, 3, "b"),
+            node(3, Dead, 3, "c"),
+            node(4, Live, 0, "d"),
+        ];
+        let d = plan(&range(&[1, 2, 3], 1), &nodes, &AllocatorOptions::default());
+        assert_eq!(d, Decision::Keep, "1 live of 3: an add would need 3 of 4");
+    }
+
+    #[test]
+    fn fr_shd_003_constraints_exclude_targets_and_replace_misplaced_voters() {
+        let options = AllocatorOptions {
+            constraints: vec![Constraint::parse("-zone=c").unwrap()],
+            ..AllocatorOptions::default()
+        };
+        let nodes = vec![
+            node(1, Live, 3, "a"),
+            node(2, Live, 3, "b"),
+            node(3, Live, 3, "c"),
+            node(4, Live, 3, "d"),
+        ];
+        assert_eq!(
+            plan(&range(&[1, 2, 3], 1), &nodes, &options),
+            Decision::Add(4)
+        );
+        assert_eq!(
+            plan(&range(&[1, 2, 3, 4], 1), &nodes, &options),
+            Decision::Remove(3)
+        );
+        assert_eq!(
+            plan(&range(&[1, 2], 1), &nodes[..3], &options),
+            Decision::Keep
+        );
+        assert!(Constraint::parse("zone=c").is_err());
+        assert!(Constraint::parse("+zone").is_err());
+        assert_eq!(
+            parse_locality("region=eu, zone=a").unwrap(),
+            vec![("region".into(), "eu".into()), ("zone".into(), "a".into())]
+        );
+    }
+
+    #[test]
+    fn fr_shd_003_rebalances_by_count_and_leftover_learners_go_first() {
+        let nodes = vec![
+            node(1, Live, 10, "a"),
+            node(2, Live, 10, "a"),
+            node(3, Live, 10, "a"),
+            node(4, Live, 0, "a"),
+        ];
+        let d = plan(&range(&[1, 2, 3], 1), &nodes, &AllocatorOptions::default());
+        assert!(
+            matches!(d, Decision::Move { to: 4, from } if from != 1),
+            "{d:?}"
+        );
+        let mut r = range(&[1, 2, 3], 1);
+        r.learners = vec![4];
+        assert_eq!(
+            plan(&r, &nodes, &AllocatorOptions::default()),
+            Decision::Remove(4)
+        );
+        // Balanced: nothing moves.
+        let even: Vec<NodeInfo> = (1..=4).map(|i| node(i, Live, 3, "a")).collect();
+        assert_eq!(
+            plan(&range(&[1, 2, 3], 1), &even, &AllocatorOptions::default()),
+            Decision::Keep
+        );
+    }
+
+    fn status() -> impl Strategy<Value = LivenessStatus> {
+        prop_oneof![Just(Live), Just(Suspect), Just(Dead)]
+    }
+
+    proptest! {
+        /// Whatever the cluster: a decision never targets a non-live node, never removes the
+        /// leaseholder, and leaves a live majority in the configuration after the change.
+        #[test]
+        fn fr_shd_003_decisions_keep_quorum_and_live_targets(
+            statuses in proptest::collection::vec(status(), 3..8),
+            counts in proptest::collection::vec(0usize..20, 8),
+            zones in proptest::collection::vec(0u8..3, 8),
+            voter_mask in 1u8..=255,
+            rf in 1usize..6,
+        ) {
+            let nodes: Vec<NodeInfo> = statuses.iter().enumerate().map(|(i, s)| {
+                node(i as u64 + 1, *s, counts[i], &zones[i].to_string())
+            }).collect();
+            let mut voters: Vec<u64> = (0..nodes.len()).filter(|i| voter_mask & (1 << i) != 0)
+                .map(|i| i as u64 + 1).collect();
+            if voters.is_empty() { voters.push(1); }
+            let leaseholder = voters[0];
+            let options = AllocatorOptions { num_replicas: rf, ..AllocatorOptions::default() };
+            let live = |id: u64| nodes[usize::try_from(id - 1).unwrap()].status == Some(Live);
+            let check_after = |after: &[u64]| {
+                let up = after.iter().filter(|v| live(**v)).count();
+                up >= majority(after.len())
+            };
+            match plan(&range(&voters, leaseholder), &nodes, &options) {
+                Decision::Keep => {}
+                Decision::Add(t) => {
+                    prop_assert!(live(t));
+                    prop_assert!(!voters.contains(&t));
+                    let mut after = voters.clone();
+                    after.push(t);
+                    prop_assert!(check_after(&after));
+                }
+                Decision::Remove(v) => {
+                    prop_assert!(v != leaseholder);
+                    let after: Vec<u64> = voters.iter().copied().filter(|x| *x != v).collect();
+                    prop_assert!(check_after(&after));
+                }
+                Decision::Move { from, to } => {
+                    prop_assert!(live(to) && from != leaseholder);
+                    let mut after = voters.clone();
+                    after.push(to);
+                    prop_assert!(check_after(&after));
+                    after.retain(|x| *x != from);
+                    prop_assert!(check_after(&after));
+                }
+            }
+        }
+    }
+}

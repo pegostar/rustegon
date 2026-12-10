@@ -108,6 +108,9 @@ export class TestServer {
       // default rate limits allow (PD-098). 0 = unlimited.
       '--set', 'rate_limit.auth_per_ip_per_min=0', '--set', 'rate_limit.auth_per_user_per_min=0',
       '--set', 'rate_limit.session_per_user_per_min=0', '--set', 'rate_limit.admin_per_user_per_min=0',
+      // Change events at once: the conformance cases read an event right after its write and
+      // expect nothing older than the stream (README §5, PD-356).
+      '--set', 'closed_ts.target_duration_ms=0',
     ];
     if (tls) {
       // X.509 logins (conf_x509) need the client certificate to be accepted, not required.

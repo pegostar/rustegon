@@ -1,0 +1,1 @@
+{"index_format":2,"type":"index","id":107,"database_id":100,"collection_id":102,"name":"ttl_last_seen","kind":"ttl","fields":[{"path":"lastSeen","order":"asc"}],"unique":false,"sparse":false,"hidden":false,"scope":"global","state":"public","origin":"manual","version":5,"include":[],"multikey":true,"created_at":{"$date":"2026-01-01T00:00:00.000Z"},"expire_after_secs":2592000}

@@ -23,6 +23,9 @@
     </div>
   </div>
   <div class="rg-actions">
+    <button class="btn btn-glass" type="button" (click)="revisionBin()">
+      <rg-icon name="history" /><span i18n="@@data.bin.open">Revision bin</span>
+    </button>
     @if (can('alter_collection')) {
       <button class="btn btn-glass" type="button" (click)="validator()">
         <rg-icon name="checkCircle" /><span i18n="@@data.validator.open">Validator</span>

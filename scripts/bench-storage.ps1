@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright The Rustegon Authors
 #
-# Runs storage microbenchmarks (BM-STO-*) in release mode, `-Repetitions` times each on a fresh
+# Runs storage microbenchmarks (BM-STO-*), or with `-Command import` the import fast path
+# (BM-BLK-02), in release mode, `-Repetitions` times each on a fresh
 # store, and writes one result per run to bench/results/ (performance-benchmarks.md §2, §5:
 # 3 repetitions, environment manifest with host facts). Run on an otherwise idle machine.
 # Usage:
@@ -14,7 +15,8 @@ param(
     [Parameter(Mandatory = $true)][string[]]$Workloads,
     [int]$Repetitions = 3,
     [string]$Label = '',
-    [string]$Notes = ''
+    [string]$Notes = '',
+    [ValidateSet('storage', 'import')][string]$Command = 'storage'
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -41,7 +43,7 @@ foreach ($workload in $Workloads) {
         $variant = if ($stem.StartsWith("$id-")) { $stem.Substring($id.Length + 1) } else { '' }
         $parts = @($variant, $Label, "r$r") | Where-Object { $_ }
         $runLabel = $parts -join '-'
-        & target/release/rustegon-bench storage --workload $workload --dir $store `
+        & target/release/rustegon-bench $Command --workload $workload --dir $store `
             --env $Env --commit $commit --host-file $hostFile --label $runLabel --notes $Notes
         $code = $LASTEXITCODE
         Remove-Item -Recurse -Force $store -ErrorAction SilentlyContinue

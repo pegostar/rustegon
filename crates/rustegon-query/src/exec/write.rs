@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Write operators: `Insert`, `Update`, `Delete`, `Upsert` (query-engine.md §5), running in the
+//! Write operators: `Insert`, `Update`, `Delete`, `Upsert` (query-engine.md §5) and the
+//! writing pipeline stages `OUT` / `MERGE` (query-language.md §7.1), running in the
 //! caller's transaction through [`QueryStore`](super::QueryStore)'s single write path.
 //!
 //! The rows of `UPDATE` / `DELETE` are read completely before the first write (they are
@@ -19,7 +20,7 @@ use rustegon_doc::{
     Document, Value,
     compare::values_equal,
     keyenc::Direction,
-    limits::validate_user_document,
+    limits::{SERVER_MAINTAINED_FIELDS, validate_user_document},
     path::{FieldPath, Segment},
     update::{
         ElementPredicate, PopEnd, Push, PushSort, UpdateContext, UpdateOp, UpdatePath,
@@ -30,12 +31,13 @@ use rustegon_doc::{
 use super::{
     ExecCtx, QueryResult,
     project::project,
-    read::{collect, collect_documents},
+    read::{collect, collect_bounded, collect_documents},
 };
 use crate::{
+    ast::{MergeMatched, MergeNotMatched},
     bind::{
         BoundConflict, BoundDelete, BoundInsert, BoundOps, BoundQuery, BoundReturning, BoundSelect,
-        BoundUpdate, BoundUpdateOp, BoundUpsert, InsertRows, StatementOptions, Target,
+        BoundSink, BoundUpdate, BoundUpdateOp, BoundUpsert, InsertRows, StatementOptions, Target,
     },
     error::{ExecError, ExecResult, invalid, type_error},
     expr::{BExpr, CmpOp, EvalCtx, Scope, Step, eval, eval_predicate, ops::as_int},
@@ -251,17 +253,17 @@ pub(super) fn upsert(cx: &mut ExecCtx<'_>, u: &BoundUpsert) -> ExecResult<QueryR
         "an upserted value",
     )?;
     validate_user_document(&doc)?;
-    let coll = cx.store.collection(&u.target.database, &u.target.name)?;
-    let old = match &coll {
-        None => None,
-        Some(c) if u.on.is_empty() => match doc.get("_id") {
-            Some(id) => cx.store.get(c, id)?,
-            None => None,
-        },
-        Some(c) => upsert_match(cx, u, c, &doc)?,
+    let found = if u.on.is_empty() {
+        let coll = cx.store.collection(&u.target.database, &u.target.name)?;
+        match (coll, doc.get("_id")) {
+            (Some(c), Some(id)) => cx.store.get(&c, id)?.map(|old| (c, old)),
+            _ => None,
+        }
+    } else {
+        find_match(cx, &u.target, &u.on, &doc)?
     };
     let mut out = QueryResult::default();
-    if let (Some(c), Some(old)) = (coll, old) {
+    if let Some((c, old)) = found {
         let stored = cx.store.replace(&c, &old, doc)?;
         out.updated += 1;
         out.rows
@@ -279,22 +281,27 @@ pub(super) fn upsert(cx: &mut ExecCtx<'_>, u: &BoundUpsert) -> ExecResult<QueryR
     Ok(out)
 }
 
-fn upsert_match(
+/// The document of `target` whose values at the paths `on` equal those of `doc`, with its
+/// collection (the match of `UPSERT … ON` and of `MERGE INTO … ON`, query-language.md §4.3).
+/// The keys are checked first, so a `missing` / `null` key is `RGN-1001` also while the
+/// collection does not exist yet. The lookup reads through the transaction: it sees the
+/// documents the statement wrote before.
+fn find_match(
     cx: &mut ExecCtx<'_>,
-    u: &BoundUpsert,
-    coll: &rustegon_catalog::CollectionDescriptor,
+    target: &Target,
+    on: &[Vec<Step>],
     doc: &Document,
-) -> ExecResult<Option<Document>> {
+) -> ExecResult<Option<(rustegon_catalog::CollectionDescriptor, Document)>> {
     let row = Value::Object(doc.clone());
-    let mut conj = Vec::with_capacity(u.on.len());
-    for path in &u.on {
+    let mut conj = Vec::with_capacity(on.len());
+    for path in on {
         let field = BExpr::Field(path.clone());
         // A `null` key would never match (`==` with `null` is unknown) and insert a duplicate
         // on every retry, so it is rejected like a `missing` one (query-language.md §4.3).
         let Some(v) =
             eval(&field, &Scope::new(Some(&row), cx.eval))?.filter(|v| !matches!(v, Value::Null))
         else {
-            return Err(invalid("an UPSERT ON field is missing or null in the document").into());
+            return Err(invalid("an ON field is missing or null in the document").into());
         };
         conj.push(BExpr::Cmp {
             op: CmpOp::EqWhole,
@@ -302,26 +309,118 @@ fn upsert_match(
             right: Box::new(BExpr::value(v)),
         });
     }
-    let target = Target {
-        database: u.target.database.clone(),
-        name: u.target.name.clone(),
-        indexes: cx.store.indexes(coll)?,
-        collection: Some(coll.clone()),
+    // Looked up now, not at bind time: an earlier row of the statement may have created it.
+    let Some(coll) = cx.store.collection(&target.database, &target.name)? else {
+        return Ok(None);
     };
-    let q = BoundQuery {
+    let q = documents_of(
+        cx,
         target,
-        filter: Some(normalize(BExpr::And(conj))),
-        select: BoundSelect::Document,
-        order: Vec::new(),
-        limit: Some(2),
-        offset: 0,
-        options: StatementOptions::default(),
-    };
+        &coll,
+        Some(normalize(BExpr::And(conj))),
+        Some(2),
+    )?;
     let mut found = plan_rows(cx, &q)?;
     if found.len() > 1 {
-        return Err(invalid("the UPSERT ON fields match several documents").into());
+        return Err(invalid("the ON fields match several documents").into());
     }
-    Ok(found.pop())
+    Ok(found.pop().map(|old| (coll, old)))
+}
+
+/// A read of the documents of the existing collection `coll` of `target`.
+fn documents_of(
+    cx: &mut ExecCtx<'_>,
+    target: &Target,
+    coll: &rustegon_catalog::CollectionDescriptor,
+    filter: Option<BExpr>,
+    limit: Option<u64>,
+) -> ExecResult<BoundQuery> {
+    Ok(BoundQuery {
+        target: Target {
+            database: target.database.clone(),
+            name: target.name.clone(),
+            indexes: cx.store.indexes(coll)?,
+            collection: Some(coll.clone()),
+        },
+        filter,
+        select: BoundSelect::Document,
+        order: Vec::new(),
+        limit,
+        offset: 0,
+        options: StatementOptions::default(),
+        pipeline: Vec::new(),
+    })
+}
+
+/// A query ending in `OUT INTO c` / `MERGE INTO c ON …` (query-language.md §7.1 "`OUT` and
+/// `MERGE`"; PD-256). Like every write it runs under the statement savepoint of the caller's
+/// transaction, so it is all-or-nothing, and its writes count against the transaction limits
+/// (`RGN-2004`, which aborts the transaction: nothing changes).
+pub(super) fn sink(cx: &mut ExecCtx<'_>, s: &BoundSink) -> ExecResult<QueryResult> {
+    // Every row is read before the first write: the source may be the target itself.
+    let plan = Arc::new(super::plan_read(&mut *cx.store, &s.source, cx.opts)?);
+    let rows = collect_bounded(cx, &plan, true)?;
+    // The reads below (old documents, matches) are not operators of the explained plan.
+    cx.profile = None;
+    let mut docs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut doc = as_document(Some(row), "a row written by OUT / MERGE")?;
+        // Rows usually come from stored documents: their server-maintained fields are
+        // recomputed for the written document instead of being rejected (PD-258).
+        for name in SERVER_MAINTAINED_FIELDS {
+            doc.remove(name);
+        }
+        docs.push(doc);
+    }
+    let (db, name) = (s.target.database.name.clone(), s.target.name.clone());
+    let mut out = QueryResult::default();
+    let Some(merge) = &s.merge else {
+        if let Some(coll) = &s.target.collection {
+            let all = documents_of(cx, &s.target, coll, None, None)?;
+            for (n, old) in plan_rows(cx, &all)?.iter().enumerate() {
+                check(cx, n)?;
+                cx.store.delete(coll, old)?;
+                out.deleted += 1;
+            }
+        }
+        for (n, doc) in docs.into_iter().enumerate() {
+            check(cx, n)?;
+            cx.store.insert(&db, &name, doc)?;
+            out.inserted += 1;
+        }
+        return Ok(out);
+    };
+    for (n, doc) in docs.into_iter().enumerate() {
+        check(cx, n)?;
+        let Some((coll, old)) = find_match(cx, &s.target, &merge.on, &doc)? else {
+            if merge.not_matched == MergeNotMatched::Insert {
+                cx.store.insert(&db, &name, doc)?;
+                out.inserted += 1;
+            }
+            continue;
+        };
+        let new = match merge.matched {
+            MergeMatched::Keep => continue,
+            MergeMatched::Fail => {
+                return Err(Error::new(
+                    ErrorCode::DuplicateKey,
+                    "MERGE … WHEN MATCHED FAIL: a row matches a document of the target",
+                )
+                .into());
+            }
+            MergeMatched::Replace => doc,
+            MergeMatched::Update => {
+                let mut new = old.clone();
+                for (field, value) in doc.into_fields() {
+                    new.insert(field, value);
+                }
+                new
+            }
+        };
+        cx.store.replace(&coll, &old, new)?;
+        out.updated += 1;
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -429,7 +528,11 @@ fn push_sort(keys: &[(Vec<Step>, bool)]) -> Result<Option<PushSort>, Error> {
 }
 
 /// Lowers bound operators against `old` and applies them atomically (data-model.md §2.3).
-fn apply_ops(cx: &ExecCtx<'_>, ops: &[BoundUpdateOp], old: &Document) -> Result<Document, Error> {
+pub(super) fn apply_ops(
+    cx: &ExecCtx<'_>,
+    ops: &[BoundUpdateOp],
+    old: &Document,
+) -> Result<Document, Error> {
     let row = Arc::new(Value::Object(old.clone()));
     let scope = Scope::new(Some(row.as_ref()), cx.eval);
     let mut lowered = Vec::with_capacity(ops.len());

@@ -122,10 +122,12 @@ fn txn_error(t: TxnError) -> Error {
     Error::from(t)
 }
 
-/// The statement of a cursor: a read query (DDL is rejected here, the binder rejects writes).
+/// The statement of a cursor: a read query. DDL and writes are rejected here, before a
+/// transaction exists — a query ending in `OUT` / `MERGE` is a write (PD-256): it has no rows
+/// to page through and must not start in the cursor's read-only transaction.
 pub(super) fn cursor_statement(input: QueryInput<'_>) -> Result<Statement, Error> {
     let stmt = parse(input)?;
-    if ddl::is_ddl(&stmt) {
+    if ddl::is_ddl(&stmt) || stmt.writes() {
         return Err(Error::new(
             ErrorCode::InvalidArgument,
             "a cursor serves read queries (FROM …) only",

@@ -37,6 +37,12 @@ public final class RequestInterceptor implements ClientInterceptor {
     /** The causality token of a session: sent when set, replaced by the server's token. */
     public static final CallOptions.Key<AtomicReference<String>> CAUSALITY_TOKEN =
             CallOptions.Key.create("rustegon-causality-token");
+    /**
+     * Set on a change stream or a subscription consumer: the call runs until it is closed, so
+     * it gets no default deadline.
+     */
+    public static final CallOptions.Key<Boolean> NO_DEADLINE =
+            CallOptions.Key.createWithDefault("rustegon-no-deadline", false);
     static final Metadata.Key<String> CAUSALITY_HEADER =
             Metadata.Key.of("rgn-causality-token", Metadata.ASCII_STRING_MARSHALLER);
     static final Metadata.Key<String> AUTHORIZATION_HEADER =
@@ -58,7 +64,7 @@ public final class RequestInterceptor implements ClientInterceptor {
     @Override
     public <Q, R> ClientCall<Q, R> interceptCall(MethodDescriptor<Q, R> method,
             CallOptions options, Channel next) {
-        CallOptions effective = options.getDeadline() == null
+        CallOptions effective = options.getDeadline() == null && !options.getOption(NO_DEADLINE)
                 ? options.withDeadlineAfter(defaultTimeoutNanos, TimeUnit.NANOSECONDS)
                 : options;
         String authorization = options.getOption(AUTHORIZATION);

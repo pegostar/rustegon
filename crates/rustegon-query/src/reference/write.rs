@@ -29,6 +29,14 @@
 //! - **`UPSERT … ON paths`** (default `_id`): replaces the document whose values at all paths
 //!   equal (§2.1) the new document's, else inserts. An explicit `ON` path that is `missing` or
 //!   `null` in the new document, or a match of several documents, is `RGN-1001`.
+//! - **`… |> OUT INTO c`** (query-language.md §7.1): the rows of the stages before it replace
+//!   the documents of `c`. **`… |> MERGE INTO c ON paths`**: per row, in order, the match of
+//!   `UPSERT … ON paths` against the documents as the rows before left them, then the
+//!   `WHEN MATCHED` (`REPLACE` by default, `UPDATE` = the row's top-level fields set on the
+//!   document, `KEEP`, `FAIL` = `RGN-1005`) or `WHEN NOT MATCHED` (`INSERT` by default,
+//!   `DISCARD`) action. Rows must be objects (`RGN-1011`); their server-maintained top-level
+//!   fields are dropped; no row is returned and `affected` counts the documents deleted,
+//!   inserted and updated.
 //! - **`RETURNING OLD|NEW [items]`**: the image before/after, projected as `SELECT` items. An
 //!   inserted document has no `OLD` image and a deleted one no `NEW` image (no row).
 
@@ -36,7 +44,7 @@ use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     Document, Value,
     compare::values_equal,
-    limits::{validate_field_name, validate_user_document},
+    limits::{SERVER_MAINTAINED_FIELDS, validate_field_name, validate_user_document},
     update::{UpdateContext, apply_updates},
 };
 
@@ -48,8 +56,8 @@ use super::{
     query,
 };
 use crate::ast::{
-    Delete, Expr, Image, Insert, InsertSource, OnConflict, OptionItem, Path, Returning, Update,
-    UpdateOp, Upsert,
+    Delete, Expr, Image, Insert, InsertSource, MergeMatched, MergeNotMatched, OnConflict,
+    OptionItem, Path, Query, Returning, Stage, Update, UpdateOp, Upsert,
 };
 
 /// Runs `INSERT`.
@@ -290,40 +298,7 @@ pub fn upsert(r: &mut Reference, s: &Upsert, ctx: &Ctx<'_>) -> Result<Output, Er
     } else {
         &s.on[..]
     };
-    let new_row = Value::Object(new.clone());
-    let mut keys = Vec::with_capacity(on.len());
-    for p in on {
-        keys.push(eval(
-            &Expr::Path { path: p.clone() },
-            &Env::new(ctx, &new_row, None),
-        )?);
-    }
-    if !s.on.is_empty() && keys.iter().any(|k| matches!(k, None | Some(Value::Null))) {
-        // An explicit key must identify the document: `missing` / `null` would match nothing
-        // (or everything) and silently duplicate on every retry.
-        return Err(invalid(
-            "an UPSERT ON field is missing or null in the document",
-        ));
-    }
-    let mut found = None;
-    if keys.iter().all(Option::is_some) {
-        for (i, d) in docs.iter().enumerate() {
-            let row = Value::Object(d.clone());
-            let env = Env::new(ctx, &row, None);
-            let mut all = true;
-            for (p, k) in on.iter().zip(&keys) {
-                let v = eval(&Expr::Path { path: p.clone() }, &env)?;
-                all &= v.is_some() && values_equal(v.as_ref(), k.as_ref());
-            }
-            if all {
-                if found.is_some() {
-                    // Several candidates: replacing an arbitrary one would hide a data error.
-                    return Err(invalid("the UPSERT ON fields match several documents"));
-                }
-                found = Some(i);
-            }
-        }
-    }
+    let found = find_match(&docs, on, &new, !s.on.is_empty(), ctx)?;
     let mut out = Output {
         rows: Vec::new(),
         affected: Some(1),
@@ -348,6 +323,144 @@ pub fn upsert(r: &mut Reference, s: &Upsert, ctx: &Ctx<'_>) -> Result<Output, Er
     }
     r.replace_collection(&s.target, docs);
     Ok(out)
+}
+
+/// The position in `docs` of the document whose values at every path of `on` equal (§2.1)
+/// those of `new`. With `explicit` paths (an `ON` clause) a `missing` / `null` key is
+/// `RGN-1001`; several matching documents always are.
+fn find_match(
+    docs: &[Document],
+    on: &[Path],
+    new: &Document,
+    explicit: bool,
+    ctx: &Ctx<'_>,
+) -> Result<Option<usize>, Error> {
+    let new_row = Value::Object(new.clone());
+    let mut keys = Vec::with_capacity(on.len());
+    for p in on {
+        keys.push(eval(
+            &Expr::Path { path: p.clone() },
+            &Env::new(ctx, &new_row, None),
+        )?);
+    }
+    if explicit && keys.iter().any(|k| matches!(k, None | Some(Value::Null))) {
+        // An explicit key must identify the document: `missing` / `null` would match nothing
+        // (or everything) and silently duplicate on every retry.
+        return Err(invalid("an ON field is missing or null in the document"));
+    }
+    let mut found = None;
+    if keys.iter().all(Option::is_some) {
+        for (i, d) in docs.iter().enumerate() {
+            let row = Value::Object(d.clone());
+            let env = Env::new(ctx, &row, None);
+            let mut all = true;
+            for (p, k) in on.iter().zip(&keys) {
+                let v = eval(&Expr::Path { path: p.clone() }, &env)?;
+                all &= v.is_some() && values_equal(v.as_ref(), k.as_ref());
+            }
+            if all {
+                if found.is_some() {
+                    // Several candidates: replacing an arbitrary one would hide a data error.
+                    return Err(invalid("the ON fields match several documents"));
+                }
+                found = Some(i);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Runs a query whose last stage is `OUT INTO` / `MERGE INTO` (module docs).
+///
+/// # Errors
+/// See the module docs; the errors of the query before the last stage.
+pub fn sink(r: &mut Reference, q: &Query, ctx: &Ctx<'_>) -> Result<Output, Error> {
+    let Some((last, stages)) = q.pipeline.split_last() else {
+        return Err(unsupported("a query without stages as a write"));
+    };
+    if let Stage::Merge { on, .. } = last
+        && !on.iter().flat_map(|p| &p.0).all(|s| {
+            matches!(
+                s,
+                crate::ast::Segment::Field(_) | crate::ast::Segment::Position(_)
+            )
+        })
+    {
+        return Err(type_error("a MERGE ON path must be a plain field path"));
+    }
+    // All rows are read before anything is written: the source may be the target.
+    let mut rows = Vec::new();
+    for row in query::run_stages(r, q, stages, ctx)? {
+        let Value::Object(mut doc) = row else {
+            return Err(type_error("a row written by OUT / MERGE must be an object"));
+        };
+        for name in SERVER_MAINTAINED_FIELDS {
+            doc.remove(name);
+        }
+        rows.push(user_document(Value::Object(doc))?);
+    }
+    let mut affected = 0_u64;
+    let (target, mut docs) = match last {
+        Stage::Out { collection } => {
+            affected += u64::try_from(r.collection(collection).len()).unwrap_or(u64::MAX);
+            (collection, Vec::new())
+        }
+        Stage::Merge { collection, .. } => (collection, r.collection(collection).to_vec()),
+        _ => return Err(unsupported("a write stage before the end of the pipeline")),
+    };
+    for mut row in rows {
+        let found = match last {
+            Stage::Merge { on, .. } => find_match(&docs, on, &row, true, ctx)?,
+            _ => None,
+        };
+        let (matched, not_matched) = match last {
+            Stage::Merge {
+                when_matched,
+                when_not_matched,
+                ..
+            } => (
+                when_matched.unwrap_or(MergeMatched::Replace),
+                when_not_matched.unwrap_or(MergeNotMatched::Insert),
+            ),
+            _ => (MergeMatched::Replace, MergeNotMatched::Insert),
+        };
+        match (found, matched) {
+            (None, _) if not_matched == MergeNotMatched::Discard => continue,
+            (None, _) => {
+                if row.get("_id").is_none() {
+                    row = with_id_first(row, r.fresh_object_id());
+                }
+                if docs
+                    .iter()
+                    .any(|d| values_equal(d.get("_id"), row.get("_id")))
+                {
+                    return Err(Error::new(ErrorCode::DuplicateKey, "duplicate _id"));
+                }
+                docs.push(row);
+            }
+            (Some(_), MergeMatched::Keep) => continue,
+            (Some(_), MergeMatched::Fail) => {
+                return Err(Error::new(
+                    ErrorCode::DuplicateKey,
+                    "MERGE … WHEN MATCHED FAIL: a row matches a document of the target",
+                ));
+            }
+            (Some(at), MergeMatched::Replace) => docs[at] = keep_id(row, &docs[at])?,
+            (Some(at), MergeMatched::Update) => {
+                let mut new = docs[at].clone();
+                for (field, value) in row.into_fields() {
+                    new.insert(field, value);
+                }
+                docs[at] = keep_id(new, &docs[at])?;
+            }
+        }
+        affected += 1;
+    }
+    r.replace_collection(target, docs);
+    Ok(Output {
+        rows: Vec::new(),
+        affected: Some(affected),
+    })
 }
 
 fn bump(out: &mut Output) {

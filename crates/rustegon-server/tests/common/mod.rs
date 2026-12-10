@@ -221,6 +221,237 @@ impl rustegon_server::services::admin::NodeControl for RecordingControl {
     }
 }
 
+/// The cluster membership API in tests (PD-380): node 7 leads alone, node 8 is in its peer
+/// list; changes apply at once.
+pub struct RecordingCluster {
+    /// `(node id, role)` of the configuration besides node 7, the voting leader.
+    pub members: Mutex<Vec<(u64, rustegon_server::services::admin::MemberRole)>>,
+    /// Holder of the lease of range 1 (voters 7 and 8); a transfer moves it at once.
+    pub leaseholder: Mutex<u64>,
+    /// Node 8's drain state once drained or decommissioned (PD-701): `(draining, membership)`.
+    pub node8: Mutex<Option<(bool, rustegon_engine::liveness::NodeMembership)>>,
+}
+
+impl Default for RecordingCluster {
+    fn default() -> Self {
+        Self {
+            members: Mutex::new(vec![(
+                8,
+                rustegon_server::services::admin::MemberRole::None,
+            )]),
+            leaseholder: Mutex::new(7),
+            node8: Mutex::new(None),
+        }
+    }
+}
+
+impl RecordingCluster {
+    /// Drain (`Active`) or decommission of node 8, the only node with a record besides 7.
+    fn mark(
+        &self,
+        node_id: u64,
+        draining: bool,
+        membership: rustegon_engine::liveness::NodeMembership,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        use rustegon_server::services::admin::ClusterControl;
+        if node_id != 8 {
+            return Err(rustegon_common::Error::new(
+                rustegon_common::ErrorCode::NotFound,
+                format!("node {node_id} has no liveness record"),
+            ));
+        }
+        *self.node8.lock().unwrap() = Some((draining, membership));
+        self.members()
+    }
+}
+
+impl rustegon_server::services::admin::ClusterControl for RecordingCluster {
+    fn members(
+        &self,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        use rustegon_server::services::admin::{ClusterMember, ClusterMembers, MemberRole};
+        let mut members = vec![ClusterMember {
+            node_id: 7,
+            name: None,
+            peer_address: Some("127.0.0.1:7710".into()),
+            role: MemberRole::Voter,
+            leader: true,
+            local: true,
+            // Node 7's own record, read at its last heartbeat (PD-633).
+            liveness: Some(rustegon_engine::liveness::NodeStatus {
+                record: rustegon_engine::liveness::LivenessRecord {
+                    node_id: 7,
+                    epoch: 2,
+                    expiration: rustegon_mvcc::Timestamp::new(1_767_225_609_000_000_000, 0),
+                    draining: false,
+                    membership: rustegon_engine::liveness::NodeMembership::Active,
+                },
+                status: rustegon_engine::liveness::LivenessStatus::Live,
+            }),
+        }];
+        members.extend(
+            self.members
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, role)| ClusterMember {
+                    node_id: *id,
+                    name: Some(format!("node{id}")),
+                    peer_address: Some("127.0.0.1:7711".into()),
+                    role: *role,
+                    leader: false,
+                    local: false,
+                    liveness: self.node8.lock().unwrap().filter(|_| *id == 8).map(
+                        |(draining, membership)| rustegon_engine::liveness::NodeStatus {
+                            record: rustegon_engine::liveness::LivenessRecord {
+                                node_id: 8,
+                                epoch: 1,
+                                expiration: rustegon_mvcc::Timestamp::new(
+                                    1_767_225_609_000_000_000,
+                                    0,
+                                ),
+                                draining,
+                                membership,
+                            },
+                            status: rustegon_engine::liveness::LivenessStatus::Live,
+                        },
+                    ),
+                }),
+        );
+        Ok(ClusterMembers {
+            node_id: 7,
+            leader_id: Some(7),
+            joint: false,
+            members,
+        })
+    }
+
+    fn set_member(
+        &self,
+        node_id: u64,
+        voter: bool,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        use rustegon_server::services::admin::MemberRole;
+        let role = if voter {
+            MemberRole::Voter
+        } else {
+            MemberRole::Learner
+        };
+        let mut members = self.members.lock().unwrap();
+        match members.iter_mut().find(|(id, _)| *id == node_id) {
+            Some(m) => m.1 = role,
+            None => {
+                return Err(rustegon_common::Error::new(
+                    rustegon_common::ErrorCode::InvalidArgument,
+                    format!("node {node_id} is not in cluster.peers"),
+                ));
+            }
+        }
+        drop(members);
+        self.members()
+    }
+
+    fn drain(
+        &self,
+        node_id: u64,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        self.mark(
+            node_id,
+            true,
+            rustegon_engine::liveness::NodeMembership::Active,
+        )
+    }
+
+    fn undrain(
+        &self,
+        node_id: u64,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        self.mark(
+            node_id,
+            false,
+            rustegon_engine::liveness::NodeMembership::Active,
+        )
+    }
+
+    fn decommission(
+        &self,
+        node_id: u64,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        self.mark(
+            node_id,
+            true,
+            rustegon_engine::liveness::NodeMembership::Decommissioning,
+        )
+    }
+
+    fn remove_member(
+        &self,
+        node_id: u64,
+    ) -> Result<rustegon_server::services::admin::ClusterMembers, rustegon_common::Error> {
+        use rustegon_server::services::admin::MemberRole;
+        if let Some(m) = self
+            .members
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(id, _)| *id == node_id)
+        {
+            m.1 = MemberRole::None;
+        }
+        self.members()
+    }
+
+    fn ranges(
+        &self,
+    ) -> Result<rustegon_server::services::admin::ClusterRanges, rustegon_common::Error> {
+        let holder = *self.leaseholder.lock().unwrap();
+        Ok(rustegon_server::services::admin::ClusterRanges {
+            node_id: 7,
+            ranges: vec![Self::range(holder)],
+            lease_counts: vec![(7, u64::from(holder == 7)), (8, u64::from(holder == 8))],
+        })
+    }
+
+    fn transfer_lease(
+        &self,
+        range_id: u64,
+        target: u64,
+    ) -> Result<rustegon_server::services::admin::ClusterRange, rustegon_common::Error> {
+        use rustegon_common::{Error, ErrorCode};
+        if range_id != 1 {
+            return Err(Error::new(ErrorCode::NotFound, "no such range"));
+        }
+        let mut holder = self.leaseholder.lock().unwrap();
+        if *holder != 7 {
+            return Err(Error::new(ErrorCode::NotLeaseholder, "moved")
+                .with_detail("leader", holder.to_string()));
+        }
+        if target != 8 {
+            return Err(Error::new(ErrorCode::InvalidArgument, "not another voter")
+                .with_detail("field", "target_node"));
+        }
+        *holder = target;
+        Ok(Self::range(target))
+    }
+}
+
+impl RecordingCluster {
+    fn range(holder: u64) -> rustegon_server::services::admin::ClusterRange {
+        rustegon_server::services::admin::ClusterRange {
+            range_id: 1,
+            generation: 1,
+            start_key: Vec::new(),
+            end_key: Vec::new(),
+            voters: vec![7, 8],
+            leader_id: Some(holder),
+            leaseholder_id: Some(holder),
+            lease_sequence: Some(if holder == 7 { 1 } else { 2 }),
+            lease_epoch: None,
+            local_serves: holder == 7,
+        }
+    }
+}
+
 /// The process side of the online restore in tests (ADR-037): records what `RestoreBackup`
 /// scheduled instead of stopping a process, and reports the last one as completed.
 #[derive(Default)]
@@ -385,6 +616,7 @@ impl Harness {
         let restores = Arc::new(RecordingScheduler::default());
         let services = services.with_restore_scheduler(Arc::clone(&restores) as _);
         let services = services.with_node_control(Arc::new(RecordingControl::default()));
+        let services = services.with_cluster_control(Arc::new(RecordingCluster::default()));
         let services = match data {
             Some(config) => services.with_engine(Arc::clone(&engine), config),
             None => services,
@@ -447,6 +679,26 @@ impl Harness {
             stop: Some(stop),
             task: Some(task),
         }
+    }
+
+    /// A plain-text REST listener over the same services (single-node policy, ADR-034), for
+    /// the tests that need a real connection (the WebSocket upgrade). It serves until the
+    /// test's runtime ends.
+    pub async fn rest_listener(&self) -> SocketAddr {
+        let policy =
+            rustegon_net::transport_security(false, rustegon_net::Deployment::SingleNode).unwrap();
+        let server = rustegon_server::rest::RestServer::bind(
+            &TokioNetwork,
+            "127.0.0.1:0".parse().unwrap(),
+            ListenerSecurity::plain_text(policy).unwrap(),
+            &self.services,
+            rustegon_server::rest::RestServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        tokio::spawn(server.serve(std::future::pending()));
+        addr
     }
 
     pub async fn stop(mut self) {

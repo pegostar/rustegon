@@ -22,7 +22,7 @@ use rustegon_raft::LogStoreOptions;
 use rustegon_sim::SimFileSystem;
 use rustegon_sim_api::{BoxFuture, Clock, Rng, SystemClock};
 use rustegon_storage::{EngineOptions, LsmEngine};
-use rustegon_txn::{TxnConfig, TxnCoordinator};
+use rustegon_txn::{RangeEvaluator, StaticRouter, TxnConfig, TxnCoordinator};
 
 /// Engine directory.
 pub const LSM_DIR: &str = "/store/lsm";
@@ -122,8 +122,79 @@ pub fn open_replica(
         engine,
         gc: None,
         range_id: RANGE,
+        sideload: None,
     })?;
     Ok(Arc::new(replica))
+}
+
+/// The second range of the multi-range fixture ([`open_split`]).
+pub const RANGE_B: u64 = 4;
+/// Log store directory of [`RANGE_B`].
+pub const LOG_DIR_B: &str = "/store/raft-log-b";
+
+/// The split key of the multi-range fixture: `key(n)` is in range [`RANGE`] for `n < 50` and
+/// in [`RANGE_B`] from `key(50)` on.
+pub fn split_key() -> Vec<u8> {
+    vec![0x03, b'k', 50]
+}
+
+/// Multi-range fixture (transaction-management.md §13 "M6: range-scoped evaluation"): two
+/// `LocalReplica`s of ranges [`RANGE`] and [`RANGE_B`] over **one** engine, each with its own
+/// log, as the ranges of one store share its engine. Routing is the coordinator's
+/// ([`split_coordinator`]): a replica itself holds no bounds.
+pub fn open_split(
+    fs: &Arc<SimFileSystem>,
+) -> Result<(Arc<LocalReplica>, Arc<LocalReplica>), Box<dyn std::error::Error>> {
+    let engine = Arc::new(LsmEngine::open(
+        fs.clone(),
+        Path::new(LSM_DIR),
+        engine_options(),
+    )?);
+    let open = |range_id, log_dir: &str| {
+        LocalReplica::open(LocalReplicaConfig {
+            fs: fs.clone(),
+            log_dir: PathBuf::from(log_dir),
+            log_options: LogStoreOptions::default(),
+            engine: Arc::clone(&engine),
+            gc: None,
+            range_id,
+            sideload: None,
+        })
+        .map(Arc::new)
+    };
+    Ok((open(RANGE, LOG_DIR)?, open(RANGE_B, LOG_DIR_B)?))
+}
+
+/// A coordinator over ranges `a` (`[∅, split_key)`) and `b` (`[split_key, ∞)`), routed by a
+/// [`StaticRouter`].
+pub fn split_coordinator(
+    a: Arc<dyn Replica>,
+    b: Arc<dyn Replica>,
+    clock: Arc<dyn Clock>,
+    config: TxnConfig,
+    seed: u64,
+) -> TxnCoordinator {
+    let hlc = Arc::new(Hlc::new(Arc::clone(&clock)));
+    let cap = config.ts_cache_capacity;
+    let range = |r| Arc::new(RangeEvaluator::new(r, Arc::clone(&hlc), cap));
+    let router = StaticRouter::new(vec![(Vec::new(), range(a)), (split_key(), range(b))]).unwrap();
+    TxnCoordinator::with_router(Arc::new(router), hlc, clock, TestRng::new(seed), config)
+}
+
+/// A fresh two-range store with a manual clock; returns the replicas too.
+pub fn manual_split(
+    config: TxnConfig,
+) -> (
+    TxnCoordinator,
+    Arc<ManualClock>,
+    Arc<LocalReplica>,
+    Arc<LocalReplica>,
+) {
+    let fs = Arc::new(SimFileSystem::new());
+    let clock = ManualClock::new(T0);
+    let (a, b) = open_split(&fs).unwrap();
+    let co = split_coordinator(a.clone(), b.clone(), clock.clone(), config, 1);
+    (co, clock, a, b)
 }
 
 /// A coordinator over `replica` driven by `clock`.

@@ -12,12 +12,14 @@
 use std::{future::Future, pin::Pin};
 
 pub mod clock;
+pub mod fault;
 pub mod fs;
 pub mod net;
 pub mod rng;
 pub mod spawn;
 
 pub use clock::{Clock, SystemClock};
+pub use fault::{FaultAction, FaultHook};
 pub use fs::{File, FileLock, FileSystem, OpenMode, StdFileSystem};
 pub use net::{Connection, Listener, Network, TokioNetwork};
 pub use rng::{OsRng, Rng};

@@ -35,7 +35,7 @@ use twox_hash::XxHash3_64;
 
 use super::{
     ExecCtx, ExecOptions, Interrupt, QueryStore,
-    project::project,
+    project::project_plan,
     read::{Position, RowStream, StreamConfig, order_keys},
     statement_max_time,
 };
@@ -148,8 +148,17 @@ pub fn open_cursor(
     };
     let mut plan = super::plan_read(store, &q, opts)?;
     let fingerprint = fingerprint(session_db, stmt, params)?;
+    // A grouped or pipeline query returns stage output, not base rows: the stream projects
+    // and runs the stages itself, and there is no keyset position to resume from (§7.1).
+    let piped = !plan.pipeline.is_empty();
+    if piped && token.is_some() {
+        return Err(invalid(
+            "continuation tokens are not available for grouped or pipeline queries",
+        )
+        .into());
+    }
     let keys = order_keys(&plan).to_vec();
-    let ordered = !keys.is_empty();
+    let ordered = !keys.is_empty() && !piped;
     let (resume, returned) = match token {
         None => (None, 0),
         Some(t) => {
@@ -169,7 +178,7 @@ pub fn open_cursor(
     let plan = Arc::new(plan);
     let stream = RowStream::new(
         &plan,
-        false,
+        piped,
         StreamConfig {
             resume,
             profile: None,
@@ -229,7 +238,12 @@ impl QueryCursor {
             let Some(raw) = self.pending.pop_front() else {
                 break;
             };
-            let out = project(&self.plan.select, &raw, cx.eval)?;
+            let out = if self.plan.pipeline.is_empty() {
+                project_plan(&self.plan, &raw, &mut cx)?
+            } else {
+                // Already projected and piped by the stream (`open_cursor`).
+                raw.clone()
+            };
             bytes = bytes.saturating_add(approx_size(&out));
             rows.push(out);
             last_raw = Some(raw);

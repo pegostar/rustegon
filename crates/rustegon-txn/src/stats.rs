@@ -32,11 +32,14 @@ pub enum RestartReason {
     Refresh,
     /// A SNAPSHOT write met a newer committed version of the key.
     WriteConflict,
+    /// A read met a committed version within its uncertainty interval (clock skew between
+    /// nodes, `crate::uncertainty`, PD-452).
+    Uncertainty,
 }
 
 impl RestartReason {
     /// Every reason, in the order of [`TxnStatsSnapshot::restarts`].
-    pub const ALL: [Self; 2] = [Self::Refresh, Self::WriteConflict];
+    pub const ALL: [Self; 3] = [Self::Refresh, Self::WriteConflict, Self::Uncertainty];
 
     /// The `reason` label value.
     #[must_use]
@@ -44,6 +47,7 @@ impl RestartReason {
         match self {
             Self::Refresh => "refresh",
             Self::WriteConflict => "write_conflict",
+            Self::Uncertainty => "uncertainty",
         }
     }
 }

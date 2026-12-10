@@ -11,6 +11,7 @@
 //! `Rustegon` (`service`, PD-206).
 
 mod allocator;
+mod cluster;
 mod config;
 mod from_env;
 mod gui;

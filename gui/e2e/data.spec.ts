@@ -4,7 +4,7 @@ import { ADMIN, adminPassword, expect, go, signIn, test } from './fixtures';
 
 // TC-GUI-003 (angular-gui.md §5): S05 databases → S06 collections → S07 documents → S08 editor
 // against a real rustegond, including the RGN-2009 conflict flow and Monaco under the CSP of
-// PD-131. Revisions are not exercised: R1 has no revision API (PD-133).
+// PD-131. The S08 Revisions and Counters tabs and the revision bin are in history.spec.ts.
 
 const unique = () => `gui_${Date.now().toString(36)}`;
 

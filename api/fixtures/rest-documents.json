@@ -826,6 +826,362 @@
       "method": "POST",
       "name": "bulk",
       "path": "/api/v1/databases/shop/collections/items/bulk"
+    },
+    {
+      "body": {
+        "rgql": "CREATE COLLECTION history WITH (revisions = true)"
+      },
+      "expect": {
+        "body": {
+          "rows": [],
+          "stats": {
+            "docsAffected": 0,
+            "docsReturned": 0,
+            "executionTimeUs": "<us>"
+          },
+          "warnings": []
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "revisions on",
+      "path": "/api/v1/databases/shop/query"
+    },
+    {
+      "body": {
+        "documents": [
+          {
+            "_id": 100,
+            "v": 1
+          }
+        ]
+      },
+      "capture": {
+        "rev1": "/body/results/0/rev"
+      },
+      "expect": {
+        "body": {
+          "results": [
+            {
+              "id": 100,
+              "rev": "${rev1}"
+            }
+          ],
+          "warnings": []
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "insert a versioned document",
+      "path": "/api/v1/databases/shop/collections/history/documents"
+    },
+    {
+      "body": {
+        "_id": 100,
+        "v": 2
+      },
+      "expect": {
+        "body": {
+          "inserted": false,
+          "matched": true,
+          "modified": false,
+          "result": {
+            "id": 100,
+            "rev": "<rev>"
+          },
+          "warnings": []
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "etag": "<etag>",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "PUT",
+      "name": "second version",
+      "path": "/api/v1/databases/shop/collections/history/documents/100"
+    },
+    {
+      "body": {
+        "increments": [
+          {
+            "delta": 3,
+            "name": "views"
+          }
+        ],
+        "names": [
+          "views"
+        ]
+      },
+      "expect": {
+        "body": {
+          "counters": [
+            {
+              "name": "views",
+              "value": 3
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "increment a counter",
+      "path": "/api/v1/databases/shop/collections/history/documents/100/counters"
+    },
+    {
+      "expect": {
+        "body": {
+          "counters": [
+            {
+              "name": "views",
+              "value": 3
+            },
+            {
+              "name": "never"
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "read counters",
+      "path": "/api/v1/databases/shop/collections/history/documents/100/counters?names=views,never"
+    },
+    {
+      "expect": {
+        "body": {
+          "revisions": [
+            {
+              "_createdAt": "<datetime>",
+              "_id": 100,
+              "_rev": "${rev1}",
+              "_updatedAt": "<datetime>",
+              "v": 1
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "list revisions",
+      "path": "/api/v1/databases/shop/collections/history/documents/100/revisions?limit=5"
+    },
+    {
+      "expect": {
+        "body": {
+          "document": {
+            "_createdAt": "<datetime>",
+            "_id": 100,
+            "_rev": "${rev1}",
+            "_updatedAt": "<datetime>",
+            "v": 1
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "get a revision",
+      "path": "/api/v1/databases/shop/collections/history/documents/100/revisions/${rev1}"
+    },
+    {
+      "expect": {
+        "body": {
+          "document": {
+            "_createdAt": "<datetime>",
+            "_id": 100,
+            "_rev": "<rev>",
+            "_updatedAt": "<datetime>",
+            "v": 1
+          },
+          "inserted": false
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "revert to the first version",
+      "path": "/api/v1/databases/shop/collections/history/documents/100/revisions/${rev1}/revert"
+    },
+    {
+      "expect": {
+        "body": {
+          "deleted": true
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "DELETE",
+      "name": "delete the versioned document",
+      "path": "/api/v1/databases/shop/collections/history/documents/100"
+    },
+    {
+      "expect": {
+        "body": {
+          "documents": [
+            {
+              "_createdAt": "<datetime>",
+              "_id": 100,
+              "_rev": "<rev>",
+              "_updatedAt": "<datetime>",
+              "v": 1
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "revision bin",
+      "path": "/api/v1/databases/shop/collections/history/deleted-revisions"
+    },
+    {
+      "expect": {
+        "body": {
+          "document": {
+            "_createdAt": "<datetime>",
+            "_id": 100,
+            "_rev": "${rev1}",
+            "_updatedAt": "<datetime>",
+            "v": 1
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "a revision outlives its document",
+      "path": "/api/v1/databases/shop/collections/history/documents/100/revisions/${rev1}"
+    },
+    {
+      "bodyText": "{\"options\": {\"ttl\": true}}\n{\"_id\": 1, \"sku\": \"a\"}\n{\"_id\": 2, \"sku\": \"b\", \"_expiresAt\": {\"$date\": \"2100-01-01T00:00:00Z\"}}\n",
+      "contentType": "application/x-ndjson",
+      "expect": {
+        "body": {
+          "bytes": 263,
+          "documents": 2,
+          "visibleAt": "<volatile>"
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "bulk import fast path (FR-BLK-002)",
+      "path": "/api/v1/databases/shop/collections/imported/import?target=create",
+      "volatile": [
+        "visibleAt"
+      ]
     }
   ]
 }

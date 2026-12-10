@@ -12,10 +12,12 @@ publish = false
 workspace = true
 
 [dependencies]
+raft.workspace = true
 rustegon-common.workspace = true
 rustegon-sim-api.workspace = true
 rustegon-storage.workspace = true
 serde.workspace = true
+slog.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 twox-hash.workspace = true

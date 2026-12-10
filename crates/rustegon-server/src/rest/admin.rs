@@ -28,7 +28,10 @@ use super::{
 use crate::{
     grpc::{grant_to_role_ref, role_ref_to_grant},
     security::SettingInfo,
-    services::admin::{ApiKeyInfo, NewApiKeySpec, NewUserSpec, RoleInfo, UserInfo, UserUpdate},
+    services::admin::{
+        ApiKeyInfo, ClusterMembers, ClusterRange, ClusterRanges, MemberRole, NewApiKeySpec,
+        NewUserSpec, RoleInfo, UserInfo, UserUpdate,
+    },
 };
 
 /// Routes of this module.
@@ -42,6 +45,13 @@ pub(super) fn routes() -> OpenApiRouter<RestState> {
         .routes(routes!(revoke_api_key))
         .routes(routes!(get_settings, update_settings))
         .routes(routes!(restart_node))
+        .routes(routes!(list_cluster_members))
+        .routes(routes!(set_cluster_member, remove_cluster_member))
+        .routes(routes!(list_cluster_ranges))
+        .routes(routes!(transfer_range_lease))
+        .routes(routes!(drain_node))
+        .routes(routes!(undrain_node))
+        .routes(routes!(decommission_node))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -421,6 +431,171 @@ pub struct SettingList {
 pub struct RestartResponse {
     /// Always `true`: the node stops serving after this answer and starts again.
     pub restarting: bool,
+}
+
+/// A node's role in the cluster's Raft configuration (PD-380).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRoleJson {
+    /// Votes.
+    Voter,
+    /// Receives the log without a vote.
+    Learner,
+    /// Votes only in the outgoing configuration of a joint change in progress.
+    Outgoing,
+    /// In the answering node's peer list but not in the configuration (waiting to join, or
+    /// removed).
+    None,
+}
+
+/// One node of `GET /cluster/members`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterMemberJson {
+    /// Node id.
+    pub node_id: u64,
+    /// CN of its node certificate (from the answering node's `cluster.peers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Its peer address (from the answering node's `cluster.peers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_address: Option<String>,
+    /// Its role in the configuration the answering node applied.
+    pub role: MemberRoleJson,
+    /// It leads the Raft group, as the answering node knows.
+    pub leader: bool,
+    /// It is the answering node.
+    pub local: bool,
+    /// Its liveness, as the answering node last read its record (PD-633); absent while that
+    /// node has seen no record of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<MemberLivenessJson>,
+}
+
+/// A node's liveness status by the answering node's clock (distributed-architecture.md §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LivenessStatusJson {
+    /// Its record has not expired.
+    Live,
+    /// Expired, for less than `cluster.time_until_store_dead_secs`.
+    Suspect,
+    /// Expired for `cluster.time_until_store_dead_secs` or longer.
+    Dead,
+}
+
+/// Where a node stands in the cluster (set by decommission).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeMembershipJson {
+    /// A member.
+    Active,
+    /// Its replicas are being moved away.
+    Decommissioning,
+    /// Out of the cluster.
+    Decommissioned,
+}
+
+/// A node's liveness record (PD-633; distributed-architecture.md §2 "Liveness").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberLivenessJson {
+    /// Its incarnation: grows at every start of the node and when another node ends an
+    /// expired incarnation.
+    pub epoch: u64,
+    /// When its record expires, by its own clock at its last heartbeat (Unix ms).
+    pub expires_at_unix_ms: i64,
+    /// Its status by the answering node's clock.
+    pub status: LivenessStatusJson,
+    /// It is draining.
+    pub draining: bool,
+    /// Where it stands in the cluster.
+    pub membership: NodeMembershipJson,
+}
+
+/// The cluster's Raft configuration as the answering node applied it (PD-380).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterMembersResponse {
+    /// The answering node.
+    pub node_id: u64,
+    /// The leader as the answering node knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_id: Option<u64>,
+    /// A joint configuration change is in progress.
+    pub joint: bool,
+    /// The configuration and the answering node's peer list, by node id.
+    pub members: Vec<ClusterMemberJson>,
+}
+
+/// `PUT /cluster/members/{node_id}` body.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetClusterMemberRequest {
+    /// `voter` (added as a learner first, promoted once caught up) or `learner`.
+    pub role: MemberRoleJson,
+}
+
+/// One range of `GET /cluster/ranges` (FR-MM-002, PD-523), as the answering node's replica
+/// applied it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterRangeJson {
+    /// Range id.
+    pub range_id: u64,
+    /// Descriptor generation (grows with splits and merges).
+    pub generation: u64,
+    /// First key, lowercase hex (empty: the start of the key space).
+    pub start_key: String,
+    /// Exclusive end key, lowercase hex (empty: the end of the key space).
+    pub end_key: String,
+    /// Voters of the range's Raft configuration.
+    pub voters: Vec<u64>,
+    /// Raft leader, as the answering node knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_id: Option<u64>,
+    /// Holder of the lease in force, if still valid by the answering node's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaseholder_id: Option<u64>,
+    /// Sequence of the lease in force (counts changes of holder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_sequence: Option<u64>,
+    /// Liveness epoch of the lease in force when it is an epoch lease (ADR-045); absent for an
+    /// expiration lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+    /// The answering node serves the range now (reads and writes).
+    pub local_serves: bool,
+}
+
+/// Valid leases one node holds (AC-MM-003).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseCountJson {
+    /// Node id.
+    pub node_id: u64,
+    /// Leases it holds.
+    pub leases: u64,
+}
+
+/// `GET /cluster/ranges` (FR-MM-002, PD-523).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterRangesResponse {
+    /// The answering node.
+    pub node_id: u64,
+    /// Its ranges, by range id.
+    pub ranges: Vec<ClusterRangeJson>,
+    /// Valid leases per voter of any range, by node id.
+    pub lease_counts: Vec<LeaseCountJson>,
+}
+
+/// `POST /cluster/ranges/{range_id}/lease` body.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TransferLeaseRequest {
+    /// The voter of the range that takes the lease (and the Raft leadership).
+    pub target_node_id: u64,
 }
 
 /// `PATCH /settings` body.
@@ -936,4 +1111,327 @@ async fn restart_node(
         RestartResponse { restarting: true },
         &ctx,
     ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cluster membership (PD-380)
+// ---------------------------------------------------------------------------------------------
+
+fn members_out(m: ClusterMembers) -> ClusterMembersResponse {
+    ClusterMembersResponse {
+        node_id: m.node_id,
+        leader_id: m.leader_id,
+        joint: m.joint,
+        members: m
+            .members
+            .into_iter()
+            .map(|n| ClusterMemberJson {
+                node_id: n.node_id,
+                name: n.name,
+                peer_address: n.peer_address,
+                role: match n.role {
+                    MemberRole::Voter => MemberRoleJson::Voter,
+                    MemberRole::Learner => MemberRoleJson::Learner,
+                    MemberRole::Outgoing => MemberRoleJson::Outgoing,
+                    MemberRole::None => MemberRoleJson::None,
+                },
+                leader: n.leader,
+                local: n.local,
+                liveness: n.liveness.map(liveness_out),
+            })
+            .collect(),
+    }
+}
+
+fn liveness_out(n: rustegon_engine::liveness::NodeStatus) -> MemberLivenessJson {
+    use rustegon_engine::liveness::{LivenessStatus, NodeMembership};
+    MemberLivenessJson {
+        epoch: n.record.epoch,
+        expires_at_unix_ms: i64::try_from(n.record.expiration.wall / 1_000_000).unwrap_or(i64::MAX),
+        status: match n.status {
+            LivenessStatus::Live => LivenessStatusJson::Live,
+            LivenessStatus::Suspect => LivenessStatusJson::Suspect,
+            LivenessStatus::Dead => LivenessStatusJson::Dead,
+        },
+        draining: n.record.draining,
+        membership: match n.record.membership {
+            NodeMembership::Active => NodeMembershipJson::Active,
+            NodeMembership::Decommissioning => NodeMembershipJson::Decommissioning,
+            NodeMembership::Decommissioned => NodeMembershipJson::Decommissioned,
+        },
+    }
+}
+
+/// The cluster's Raft configuration as the answering node applied it, with the nodes of its
+/// peer list (PD-380; rule of `GetSettings`, `cluster_view`). RGN-2009 `single_node` outside
+/// cluster mode.
+#[utoipa::path(
+    get,
+    path = "/api/v1/cluster/members",
+    tag = "admin",
+    operation_id = "listClusterMembers",
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The configuration.", body = ClusterMembersResponse))
+)]
+async fn list_cluster_members(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let members = state
+        .services
+        .admin()
+        .cluster_members(&ctx)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
+}
+
+/// Makes a node a voter or a learner of the cluster (PD-380; rule of `UpdateSettings`,
+/// `cluster_manage`). On the leader only (RGN-3001 elsewhere). A new voter is added as a
+/// learner and promoted once it caught up; the call waits for that up to 30 s and answers
+/// RGN-3002 (retryable: call again) if the change is not in force by then. The node must be in
+/// the peer list (`cluster.peers`) of every member.
+#[utoipa::path(
+    put,
+    path = "/api/v1/cluster/members/{node_id}",
+    tag = "admin",
+    operation_id = "setClusterMember",
+    params(("node_id" = u64, Path, description = "Node id.")),
+    request_body = SetClusterMemberRequest,
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The configuration with the change in force.", body = ClusterMembersResponse))
+)]
+async fn set_cluster_member(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(node_id): PathParams<String>,
+    JsonBody(body): JsonBody<SetClusterMemberRequest>,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let voter = match body.role {
+        MemberRoleJson::Voter => true,
+        MemberRoleJson::Learner => false,
+        MemberRoleJson::Outgoing | MemberRoleJson::None => {
+            let e = Error::new(
+                ErrorCode::InvalidArgument,
+                "role must be voter or learner (DELETE removes a member)",
+            )
+            .with_detail("field", "role");
+            return Err(ApiError::on(&ctx)(e));
+        }
+    };
+    let members = state
+        .services
+        .admin()
+        .set_cluster_member(&ctx, &node_id, voter)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
+}
+
+/// Removes a node from the cluster's configuration (PD-380; rule of `UpdateSettings`,
+/// `cluster_manage`). On the leader only (RGN-3001 elsewhere), which does not remove itself
+/// (RGN-2009 `reason = leader`). Removing a voter while another one is down can leave the
+/// group without a quorum. A removed node id must never be added again (replication.md §9).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/cluster/members/{node_id}",
+    tag = "admin",
+    operation_id = "removeClusterMember",
+    params(("node_id" = u64, Path, description = "Node id.")),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The configuration with the node removed.", body = ClusterMembersResponse))
+)]
+async fn remove_cluster_member(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(node_id): PathParams<String>,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let members = state
+        .services
+        .admin()
+        .remove_cluster_member(&ctx, &node_id)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
+}
+
+/// Starts draining a node (FR-OPS-005, AC-OPS-005, PD-701; rule of `UpdateSettings`,
+/// `cluster_manage`), on any node: its liveness record says draining, it hands every lease to
+/// a voter that is not draining and receives none; its replicas stay. The drain ends with
+/// `POST /cluster/nodes/{node_id}/undrain` or when the node restarts. Answers at once with the members as this node sees them (the record is
+/// committed; the leases move within seconds).
+#[utoipa::path(
+    post,
+    path = "/api/v1/cluster/nodes/{node_id}/drain",
+    tag = "admin",
+    operation_id = "drainNode",
+    params(("node_id" = u64, Path, description = "Node id.")),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The members, the node draining.", body = ClusterMembersResponse))
+)]
+async fn drain_node(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(node_id): PathParams<String>,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let members = state
+        .services
+        .admin()
+        .drain_node(&ctx, &node_id)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
+}
+
+/// Ends a node's drain (FR-OPS-005, PD-701; rule of `UpdateSettings`, `cluster_manage`), on
+/// any node: its liveness record no longer says draining; it receives leases again and its
+/// readiness turns back to ready once every node saw its next heartbeat (about a second).
+/// Refused for a decommissioning or decommissioned node (`RGN-2009`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/cluster/nodes/{node_id}/undrain",
+    tag = "admin",
+    operation_id = "undrainNode",
+    params(("node_id" = u64, Path, description = "Node id.")),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The members, the node no longer draining.", body = ClusterMembersResponse))
+)]
+async fn undrain_node(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(node_id): PathParams<String>,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let members = state
+        .services
+        .admin()
+        .undrain_node(&ctx, &node_id)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
+}
+
+/// Starts decommissioning a node (FR-OPS-005, AC-OPS-005, PD-701; rule of `UpdateSettings`,
+/// `cluster_manage`), on any node: it is drained, the allocator moves its replicas to other
+/// nodes (never below the replication factor: with no other target the decommission waits),
+/// then its liveness membership becomes `decommissioned`. Range 1 stays on every member of the
+/// Raft configuration: remove the node with `DELETE /cluster/members/{node_id}` afterwards.
+#[utoipa::path(
+    post,
+    path = "/api/v1/cluster/nodes/{node_id}/decommission",
+    tag = "admin",
+    operation_id = "decommissionNode",
+    params(("node_id" = u64, Path, description = "Node id.")),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The members, the node decommissioning.", body = ClusterMembersResponse))
+)]
+async fn decommission_node(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(node_id): PathParams<String>,
+) -> Result<Reply<ClusterMembersResponse>, ApiError> {
+    let members = state
+        .services
+        .admin()
+        .decommission_node(&ctx, &node_id)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(members_out(members), &ctx))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ranges and leases (FR-MM-002, PD-521, PD-523)
+// ---------------------------------------------------------------------------------------------
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+fn range_out(r: ClusterRange) -> ClusterRangeJson {
+    ClusterRangeJson {
+        range_id: r.range_id,
+        generation: r.generation,
+        start_key: hex(&r.start_key),
+        end_key: hex(&r.end_key),
+        voters: r.voters,
+        leader_id: r.leader_id,
+        leaseholder_id: r.leaseholder_id,
+        lease_sequence: r.lease_sequence,
+        lease_epoch: r.lease_epoch,
+        local_serves: r.local_serves,
+    }
+}
+
+fn ranges_out(r: ClusterRanges) -> ClusterRangesResponse {
+    ClusterRangesResponse {
+        node_id: r.node_id,
+        ranges: r.ranges.into_iter().map(range_out).collect(),
+        lease_counts: r
+            .lease_counts
+            .into_iter()
+            .map(|(node_id, leases)| LeaseCountJson { node_id, leases })
+            .collect(),
+    }
+}
+
+/// The ranges of the answering node with their leases, and the valid leases per node
+/// (FR-MM-002, AC-MM-003, PD-523; rule of `GetSettings`, `cluster_view`). The lease is
+/// replicated state: every node answers with the holders its replicas applied. RGN-2009
+/// `single_node` outside cluster mode.
+#[utoipa::path(
+    get,
+    path = "/api/v1/cluster/ranges",
+    tag = "admin",
+    operation_id = "listClusterRanges",
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The ranges and lease counts.", body = ClusterRangesResponse))
+)]
+async fn list_cluster_ranges(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+) -> Result<Reply<ClusterRangesResponse>, ApiError> {
+    let ranges = state
+        .services
+        .admin()
+        .cluster_ranges(&ctx)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(ranges_out(ranges), &ctx))
+}
+
+/// Moves a range's lease, and its Raft leadership, to another voter (FR-MM-002, PD-521; rule
+/// of `UpdateSettings`, `cluster_manage`). On the current leaseholder only (RGN-3001 elsewhere,
+/// `details.leader` naming it). The holder stops serving the range before the move is
+/// proposed, so two nodes never serve it at once; the call waits until the move is applied
+/// (up to 10 s, then RGN-3002 `reason = lease_transfer_pending`). RGN-3002 `reason =
+/// target_not_ready` when the target is down or behind, `lease_change_pending` while another
+/// lease change of the range is in flight (both retryable); RGN-1001 for a target that is not
+/// another voter of the range. Lease balancing (every node, every second) may move the lease
+/// again later.
+#[utoipa::path(
+    post,
+    path = "/api/v1/cluster/ranges/{range_id}/lease",
+    tag = "admin",
+    operation_id = "transferRangeLease",
+    params(("range_id" = u64, Path, description = "Range id.")),
+    request_body = TransferLeaseRequest,
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The range with its new leaseholder.", body = ClusterRangeJson))
+)]
+async fn transfer_range_lease(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(range_id): PathParams<String>,
+    JsonBody(body): JsonBody<TransferLeaseRequest>,
+) -> Result<Reply<ClusterRangeJson>, ApiError> {
+    let range = state
+        .services
+        .admin()
+        .transfer_lease(&ctx, &range_id, body.target_node_id)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(range_out(range), &ctx))
 }

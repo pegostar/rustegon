@@ -52,7 +52,49 @@ pub struct Query {
     pub pipeline: Vec<Stage>,
 }
 
+/// Whether the JSON form of an expression tree holds a call of a function `is_aggregate`
+/// accepts (lower-cased name).
+fn calls_aggregate(v: &serde_json::Value, is_aggregate: &dyn Fn(&str) -> bool) -> bool {
+    match v {
+        serde_json::Value::Object(node) => {
+            let call = node.get("kind").and_then(serde_json::Value::as_str) == Some("call");
+            let name = node.get("name").and_then(serde_json::Value::as_str);
+            (call && name.is_some_and(|n| is_aggregate(&n.to_ascii_lowercase())))
+                || node.values().any(|c| calls_aggregate(c, is_aggregate))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|c| calls_aggregate(c, is_aggregate)),
+        _ => false,
+    }
+}
+
 impl Query {
+    /// Whether this query writes: one of its `|>` stages is `OUT INTO` / `MERGE INTO`
+    /// (query-language.md §7.1 "`OUT` and `MERGE`"). Only the outermost pipeline counts: the
+    /// binder rejects these stages anywhere else.
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        self.pipeline
+            .iter()
+            .any(|s| matches!(s, Stage::Out { .. } | Stage::Merge { .. }))
+    }
+
+    /// Whether this query without `GROUP BY` is one implicit group over all its rows
+    /// (query-language.md §7.1 "Implicit group", PD-237): it has a `HAVING`, or its `SELECT`
+    /// or `ORDER BY` call a function for which `is_aggregate` (given the lower-cased name) is
+    /// true — the caller passes the aggregates that have no scalar meaning.
+    ///
+    /// The clauses are searched through their structured form (§13), so every expression
+    /// shape is covered without a visitor to keep in step with the AST.
+    #[must_use]
+    pub fn implicit_group(&self, is_aggregate: &dyn Fn(&str) -> bool) -> bool {
+        if !self.group_by.is_empty() {
+            return false;
+        }
+        self.having.is_some()
+            || serde_json::to_value((&self.select, &self.order_by))
+                .is_ok_and(|v| calls_aggregate(&v, is_aggregate))
+    }
+
     /// A bare `FROM <source>` query.
     #[must_use]
     pub fn from_source(source: Source) -> Self {

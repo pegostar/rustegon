@@ -306,12 +306,15 @@ fn tc_ql_011_error_codes() {
         ("FROM nowhere.t", ErrorCode::NotFound),
         ("FROM missing_coll", ErrorCode::NotFound),
         ("FROM t OPTIONS (index = 'none')", ErrorCode::IndexNotFound),
-        ("FROM t GROUP BY a", ErrorCode::InvalidArgument),
+        (
+            "FROM t |> OUT INTO u |> LIMIT 1",
+            ErrorCode::InvalidArgument,
+        ),
         (
             "FROM t LOOKUP u ON a = b INTO x",
             ErrorCode::InvalidArgument,
         ),
-        ("FROM t |> LIMIT 1", ErrorCode::InvalidArgument),
+        ("FROM t WHERE count(*) > 0", ErrorCode::QueryTypeError),
         ("FROM t WHERE search(a, 'x')", ErrorCode::InvalidArgument),
         (
             "FROM t AS OF SYSTEM TIME '-10s'",

@@ -22,7 +22,7 @@
 use rustegon_doc::keyspace::NS_SYSTEM;
 
 use super::{
-    IndexDescriptor, IndexKind, IndexScope, IndexSpec, IndexState, MAX_INDEXES_PER_COLLECTION,
+    IndexDescriptor, IndexScope, IndexSpec, IndexState, MAX_INDEXES_PER_COLLECTION,
     codec::{decode_index_descriptor, encode_index_descriptor},
     validate_spec,
 };
@@ -185,7 +185,7 @@ pub fn create_index(
         database_id: collection.database_id,
         collection_id: collection.id,
         name: spec.name,
-        kind: IndexKind::Secondary,
+        kind: spec.kind,
         fields: spec.fields,
         unique: spec.unique,
         sparse: spec.sparse,

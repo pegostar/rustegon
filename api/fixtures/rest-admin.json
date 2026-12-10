@@ -927,6 +927,394 @@
       "path": "/api/v1/node/restart"
     },
     {
+      "expect": {
+        "body": {
+          "joint": false,
+          "leaderId": 7,
+          "members": [
+            {
+              "leader": true,
+              "liveness": {
+                "draining": false,
+                "epoch": 2,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "active",
+                "status": "live"
+              },
+              "local": true,
+              "nodeId": 7,
+              "peerAddress": "127.0.0.1:7710",
+              "role": "voter"
+            },
+            {
+              "leader": false,
+              "local": false,
+              "name": "node8",
+              "nodeId": 8,
+              "peerAddress": "127.0.0.1:7711",
+              "role": "none"
+            }
+          ],
+          "nodeId": 7
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "list the cluster members",
+      "path": "/api/v1/cluster/members"
+    },
+    {
+      "body": {
+        "role": "voter"
+      },
+      "expect": {
+        "body": {
+          "joint": false,
+          "leaderId": 7,
+          "members": [
+            {
+              "leader": true,
+              "liveness": {
+                "draining": false,
+                "epoch": 2,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "active",
+                "status": "live"
+              },
+              "local": true,
+              "nodeId": 7,
+              "peerAddress": "127.0.0.1:7710",
+              "role": "voter"
+            },
+            {
+              "leader": false,
+              "local": false,
+              "name": "node8",
+              "nodeId": 8,
+              "peerAddress": "127.0.0.1:7711",
+              "role": "voter"
+            }
+          ],
+          "nodeId": 7
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "PUT",
+      "name": "make node 8 a voter",
+      "path": "/api/v1/cluster/members/8"
+    },
+    {
+      "expect": {
+        "body": {
+          "joint": false,
+          "leaderId": 7,
+          "members": [
+            {
+              "leader": true,
+              "liveness": {
+                "draining": false,
+                "epoch": 2,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "active",
+                "status": "live"
+              },
+              "local": true,
+              "nodeId": 7,
+              "peerAddress": "127.0.0.1:7710",
+              "role": "voter"
+            },
+            {
+              "leader": false,
+              "local": false,
+              "name": "node8",
+              "nodeId": 8,
+              "peerAddress": "127.0.0.1:7711",
+              "role": "none"
+            }
+          ],
+          "nodeId": 7
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "DELETE",
+      "name": "remove node 8 from the cluster",
+      "path": "/api/v1/cluster/members/8"
+    },
+    {
+      "expect": {
+        "body": {
+          "leaseCounts": [
+            {
+              "leases": 1,
+              "nodeId": 7
+            },
+            {
+              "leases": 0,
+              "nodeId": 8
+            }
+          ],
+          "nodeId": 7,
+          "ranges": [
+            {
+              "endKey": "",
+              "generation": 1,
+              "leaderId": 7,
+              "leaseSequence": 1,
+              "leaseholderId": 7,
+              "localServes": true,
+              "rangeId": 1,
+              "startKey": "",
+              "voters": [
+                7,
+                8
+              ]
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "list the cluster ranges and their leases",
+      "path": "/api/v1/cluster/ranges"
+    },
+    {
+      "body": {
+        "targetNodeId": 8
+      },
+      "expect": {
+        "body": {
+          "endKey": "",
+          "generation": 1,
+          "leaderId": 8,
+          "leaseSequence": 2,
+          "leaseholderId": 8,
+          "localServes": false,
+          "rangeId": 1,
+          "startKey": "",
+          "voters": [
+            7,
+            8
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "move the lease of range 1 to node 8",
+      "path": "/api/v1/cluster/ranges/1/lease"
+    },
+    {
+      "expect": {
+        "body": {
+          "joint": false,
+          "leaderId": 7,
+          "members": [
+            {
+              "leader": true,
+              "liveness": {
+                "draining": false,
+                "epoch": 2,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "active",
+                "status": "live"
+              },
+              "local": true,
+              "nodeId": 7,
+              "peerAddress": "127.0.0.1:7710",
+              "role": "voter"
+            },
+            {
+              "leader": false,
+              "liveness": {
+                "draining": true,
+                "epoch": 1,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "active",
+                "status": "live"
+              },
+              "local": false,
+              "name": "node8",
+              "nodeId": 8,
+              "peerAddress": "127.0.0.1:7711",
+              "role": "none"
+            }
+          ],
+          "nodeId": 7
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "drain node 8",
+      "path": "/api/v1/cluster/nodes/8/drain"
+    },
+    {
+      "expect": {
+        "body": {
+          "joint": false,
+          "leaderId": 7,
+          "members": [
+            {
+              "leader": true,
+              "liveness": {
+                "draining": false,
+                "epoch": 2,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "active",
+                "status": "live"
+              },
+              "local": true,
+              "nodeId": 7,
+              "peerAddress": "127.0.0.1:7710",
+              "role": "voter"
+            },
+            {
+              "leader": false,
+              "liveness": {
+                "draining": false,
+                "epoch": 1,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "active",
+                "status": "live"
+              },
+              "local": false,
+              "name": "node8",
+              "nodeId": 8,
+              "peerAddress": "127.0.0.1:7711",
+              "role": "none"
+            }
+          ],
+          "nodeId": 7
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "undrain node 8",
+      "path": "/api/v1/cluster/nodes/8/undrain"
+    },
+    {
+      "expect": {
+        "body": {
+          "joint": false,
+          "leaderId": 7,
+          "members": [
+            {
+              "leader": true,
+              "liveness": {
+                "draining": false,
+                "epoch": 2,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "active",
+                "status": "live"
+              },
+              "local": true,
+              "nodeId": 7,
+              "peerAddress": "127.0.0.1:7710",
+              "role": "voter"
+            },
+            {
+              "leader": false,
+              "liveness": {
+                "draining": true,
+                "epoch": 1,
+                "expiresAtUnixMs": "<unix-ms>",
+                "membership": "decommissioning",
+                "status": "live"
+              },
+              "local": false,
+              "name": "node8",
+              "nodeId": 8,
+              "peerAddress": "127.0.0.1:7711",
+              "role": "none"
+            }
+          ],
+          "nodeId": 7
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "decommission node 8",
+      "path": "/api/v1/cluster/nodes/8/decommission"
+    },
+    {
       "body": {
         "values": {
           "no.such_setting": "1"
@@ -1099,6 +1487,34 @@
           "# HELP rustegon_txn_restarts Transaction restarts per reason.",
           "# TYPE rustegon_storage_healthy gauge",
           "# HELP rustegon_storage_healthy 1 while the store accepts writes, 0 after a failed apply (reopen required).",
+          "# TYPE rustegon_cdc_open_streams gauge",
+          "# HELP rustegon_cdc_open_streams Open change streams (Watch).",
+          "# TYPE rustegon_cdc_events_delivered counter",
+          "# HELP rustegon_cdc_events_delivered Change events sent to Watch streams and subscription workers (redeliveries included).",
+          "# TYPE rustegon_cdc_resolved_lag_seconds gauge",
+          "# HELP rustegon_cdc_resolved_lag_seconds Seconds the last resolved timestamp handed to a change stream or subscription trails the clock (closed_ts.target_duration_ms plus the polling interval; more when an open transaction holds it back). No sample while nothing is streaming.",
+          "# TYPE rustegon_cdc_subscriptions gauge",
+          "# HELP rustegon_cdc_subscriptions Durable data subscriptions.",
+          "# TYPE rustegon_cdc_subscription_workers gauge",
+          "# HELP rustegon_cdc_subscription_workers Workers attached to data subscriptions (Consume).",
+          "# TYPE rustegon_cdc_subscription_queued_events gauge",
+          "# HELP rustegon_cdc_subscription_queued_events Events read for subscription partitions and not yet handed to a worker.",
+          "# TYPE rustegon_cdc_subscription_unacked_batches gauge",
+          "# HELP rustegon_cdc_subscription_unacked_batches Batches handed to workers and not yet acknowledged.",
+          "# TYPE rustegon_cdc_protected_timestamp_age_seconds gauge",
+          "# HELP rustegon_cdc_protected_timestamp_age_seconds Age of the oldest acknowledged frontier of any subscription partition: the history MVCC GC keeps for subscriptions, up to cdc.subscription_retention_secs (beyond it the subscription fails with RGN-1032). No sample without subscriptions.",
+          "# TYPE rustegon_range_splits counter",
+          "# HELP rustegon_range_splits Range splits this node performed, by trigger (size, load, manual).",
+          "# TYPE rustegon_range_merges counter",
+          "# HELP rustegon_range_merges Range merges this node performed.",
+          "# TYPE rustegon_range_replication_lag_seconds gauge",
+          "# HELP rustegon_range_replication_lag_seconds HLC time between the last command the range's leader applied and the last one the follower holds.",
+          "# TYPE rustegon_range_replication_match_lag_entries gauge",
+          "# HELP rustegon_range_replication_match_lag_entries Entries of the leader's log the follower does not hold.",
+          "# TYPE rustegon_range_replication_applied_lag_entries gauge",
+          "# HELP rustegon_range_replication_applied_lag_entries Entries the leader applied that the follower does not hold.",
+          "# TYPE rustegon_ranges gauge",
+          "# HELP rustegon_ranges Ranges this node holds a replica of (1 on a single node).",
           "# TYPE rustegon_storage_l0_files gauge",
           "# HELP rustegon_storage_l0_files Storage engine statistic.",
           "# TYPE rustegon_storage_compaction_bytes counter",
@@ -1137,6 +1553,10 @@
           "# HELP rustegon_storage_block_cache_hits Storage engine statistic.",
           "# TYPE rustegon_storage_block_cache_misses counter",
           "# HELP rustegon_storage_block_cache_misses Storage engine statistic.",
+          "# TYPE rustegon_clock_offset_seconds gauge",
+          "# HELP rustegon_clock_offset_seconds The peer's physical clock minus this node's, as the clock offset monitor measured it last (error bound: half the round trip). A node beyond 0.8 x cluster.max_clock_offset_ms from most of its peers shuts down.",
+          "# TYPE rustegon_clock_rtt_seconds gauge",
+          "# HELP rustegon_clock_rtt_seconds Round trip of the clock offset monitor's last measurement of the peer.",
           "# EOF"
         ],
         "headers": {

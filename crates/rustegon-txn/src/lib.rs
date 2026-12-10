@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Transaction coordinator: single-range ACID transactions (M2; transaction-management.md,
-//! specifications/transactions.md; FR-TXN-001/002/007/008). Parallel commit across ranges is M6;
-//! the coordinator is shaped so that it can grow into it (per-transaction record at the anchor
-//! key, epochs, timestamp pushes, the same conflict rules), but a [`TxnCoordinator`] serves one
-//! [`rustegon_mvcc::Replica`] and commits in one phase.
+//! Transaction coordinator: ACID transactions over a node's local ranges (M2, M6 wave 1;
+//! transaction-management.md, specifications/transactions.md; FR-TXN-001/002/007/008). Reads,
+//! scans and refreshes span ranges; a transaction whose writes are all in its anchor's range
+//! commits in one phase, one writing in several ranges with parallel commit (`txn/parallel.rs`,
+//! status recovery in `recovery.rs`; M6 wave 2, FR-TXN-004).
 //!
 //! # Design
-//! - **[`TxnCoordinator`]** owns the range's in-memory concurrency state: the range latch, the
-//!   [`ts_cache::TsCache`], the registry of live transactions and the per-key wait queues
-//!   ([`lock_table`]). It hands out [`Txn`] handles, offers the single-key fast path and a retry
-//!   helper ([`TxnCoordinator::run`]).
+//! - **[`TxnCoordinator`]** is the node-level half: HLC, clock, the registry of live
+//!   transactions shared by every local range (a push finds its holder whatever range it met
+//!   the intent on), statistics, and a [`RangeRouter`]. It hands out [`Txn`] handles, offers the
+//!   single-key fast path and a retry helper ([`TxnCoordinator::run`]).
+//! - **[`RangeEvaluator`]** is the per-range half (`range.rs`): the range latch, the
+//!   [`ts_cache::TsCache`] and the per-key wait queues ([`lock_table`]) of one
+//!   [`rustegon_mvcc::Replica`]. `TxnCoordinator::new` builds one over a single replica
+//!   ([`SingleRange`]).
 //! - **[`Txn`]** reads at its read timestamp (READ COMMITTED: per statement), writes intents
 //!   with increasing sequence numbers (the first one with the `PENDING` record at the anchor
 //!   key), supports savepoints via `ignored_seq_ranges`, restarts in a new epoch, and commits in
@@ -20,6 +24,9 @@
 //!   SNAPSHOT refuses writes to keys committed after its snapshot (first-committer-wins);
 //!   READ COMMITTED re-evaluates read-modify-write statements on the latest committed value
 //!   ([`Txn::update`]).
+//! - **Clock uncertainty** (§1.1, §13.3; `uncertainty.rs`): with `TxnConfig::max_clock_offset`
+//!   (cluster mode) a read that meets a committed version it cannot order against its own start
+//!   restarts above it (READ COMMITTED: the statement runs again).
 //! - **Conflicts** (§5): waiters queue per key, push expired or lower-priority holders, and run
 //!   a local wait-for cycle check every wait slice (victim: lowest priority, then youngest,
 //!   `RGN-2005`). Intents of transactions whose coordinator is gone are resolved through their
@@ -40,7 +47,8 @@
 //! [`settled`] makes that one wait per request).
 //!
 //! # Lock order
-//! 1. range latch (never held while waiting for another transaction);
+//! 1. a range latch — at most one at a time per thread, never held while waiting for another
+//!    transaction (node-wide operations visit ranges one after the other);
 //! 2. one transaction's state mutex (`registry::TxnShared`), never two at once;
 //! 3. leaves: the registry map, the timestamp cache, the wait queues.
 //!
@@ -55,19 +63,36 @@
 pub mod config;
 mod conflict;
 mod coordinator;
+pub mod deadlock;
 pub mod error;
+pub mod eval;
+mod fault;
+mod gc;
+pub mod load;
 pub mod lock_table;
+pub mod range;
 pub mod read_set;
+mod recovery;
 pub mod registry;
 mod settle;
 pub mod stats;
 pub mod ts_cache;
 mod txn;
+mod uncertainty;
+mod wire;
 
 pub use config::{AccessMode, Isolation, Priority, TxnConfig, TxnOptions};
 pub use conflict::OrphanStatus;
-pub use coordinator::{CommitInfo, TxnCoordinator};
+pub use coordinator::{CommitInfo, IMPLICIT_READ_ATTEMPTS, TxnCoordinator};
+pub use deadlock::PROBE_LOST_POINT;
 pub use error::{AbortReason, Result, TxnError};
-pub use settle::{in_settled_scope, settled};
+pub use fault::FAULT_POINTS;
+pub use gc::{MAX_DEFERRED_RESOLUTIONS, RecordGcStats};
+pub use range::{
+    DynamicRouter, LocalRange, ROUTED_ATTEMPTS, Range, RangeEvaluator, RangeHandle, RangeLayout,
+    RangeRouter, RangeSpan, RangeTransport, RoutedRange, SendError, SingleRange, StaticRouter,
+};
+pub use settle::{in_settled_scope, request_deadline, settled, with_deadline};
 pub use stats::{RestartReason, TxnStatsSnapshot};
 pub use txn::Txn;
+pub use wire::RANGE_RPC_VERSION;

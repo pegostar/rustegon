@@ -853,6 +853,116 @@ export declare type LogicalRestoreResponse = Message<"rustegon.v1.LogicalRestore
 export declare const LogicalRestoreResponseSchema: GenMessage<LogicalRestoreResponse>;
 
 /**
+ * Request of BackupService.RestoreBackup.
+ *
+ * @generated from message rustegon.v1.RestoreBackupRequest
+ */
+export declare type RestoreBackupRequest = Message<"rustegon.v1.RestoreBackupRequest"> & {
+  /**
+   * Destination holding the backup (as in CreateBackupRequest).
+   *
+   * @generated from field: string destination = 1;
+   */
+  destination: string;
+
+  /**
+   * Backup id: a single-file backup `<id>.bak` or a backup directory `backups/<id>/`.
+   *
+   * @generated from field: string backup_id = 2;
+   */
+  backupId: string;
+};
+
+/**
+ * Describes the message rustegon.v1.RestoreBackupRequest.
+ * Use `create(RestoreBackupRequestSchema)` to create a new message.
+ */
+export declare const RestoreBackupRequestSchema: GenMessage<RestoreBackupRequest>;
+
+/**
+ * Response of BackupService.RestoreBackup: the restore is scheduled; the node stops serving
+ * right after this response.
+ *
+ * @generated from message rustegon.v1.RestoreBackupResponse
+ */
+export declare type RestoreBackupResponse = Message<"rustegon.v1.RestoreBackupResponse"> & {
+  /**
+   * The verified backup that will be restored.
+   *
+   * @generated from field: rustegon.v1.BackupInfo backup = 1;
+   */
+  backup?: BackupInfo | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.RestoreBackupResponse.
+ * Use `create(RestoreBackupResponseSchema)` to create a new message.
+ */
+export declare const RestoreBackupResponseSchema: GenMessage<RestoreBackupResponse>;
+
+/**
+ * Request of BackupService.GetRestoreStatus.
+ *
+ * @generated from message rustegon.v1.GetRestoreStatusRequest
+ */
+export declare type GetRestoreStatusRequest = Message<"rustegon.v1.GetRestoreStatusRequest"> & {
+};
+
+/**
+ * Describes the message rustegon.v1.GetRestoreStatusRequest.
+ * Use `create(GetRestoreStatusRequestSchema)` to create a new message.
+ */
+export declare const GetRestoreStatusRequestSchema: GenMessage<GetRestoreStatusRequest>;
+
+/**
+ * Response of BackupService.GetRestoreStatus.
+ *
+ * @generated from message rustegon.v1.GetRestoreStatusResponse
+ */
+export declare type GetRestoreStatusResponse = Message<"rustegon.v1.GetRestoreStatusResponse"> & {
+  /**
+   * Outcome of the last online restore.
+   *
+   * @generated from field: rustegon.v1.RestoreState state = 1;
+   */
+  state: RestoreState;
+
+  /**
+   * The restored (or failed) backup; empty for RESTORE_STATE_NONE.
+   *
+   * @generated from field: string backup_id = 2;
+   */
+  backupId: string;
+
+  /**
+   * When the restore ended; 0 for RESTORE_STATE_NONE.
+   *
+   * @generated from field: int64 finished_at_unix_ms = 3;
+   */
+  finishedAtUnixMs: bigint;
+
+  /**
+   * Why it failed (RESTORE_STATE_FAILED only).
+   *
+   * @generated from field: rustegon.v1.ErrorDetail error = 4;
+   */
+  error?: ErrorDetail | undefined;
+
+  /**
+   * Directory name, in the data directory, of the store the restore replaced (completed only).
+   *
+   * @generated from field: string previous_store = 5;
+   */
+  previousStore: string;
+};
+
+/**
+ * Describes the message rustegon.v1.GetRestoreStatusResponse.
+ * Use `create(GetRestoreStatusResponseSchema)` to create a new message.
+ */
+export declare const GetRestoreStatusResponseSchema: GenMessage<GetRestoreStatusResponse>;
+
+/**
  * How the files of a backup are protected (PD-064).
  *
  * @generated from enum rustegon.v1.BackupEncryptionMode
@@ -886,14 +996,55 @@ export enum BackupEncryptionMode {
 export declare const BackupEncryptionModeSchema: GenEnum<BackupEncryptionMode>;
 
 /**
+ * How the last online restore ended.
+ *
+ * @generated from enum rustegon.v1.RestoreState
+ */
+export enum RestoreState {
+  /**
+   * Not set.
+   *
+   * @generated from enum value: RESTORE_STATE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * This node never ran an online restore.
+   *
+   * @generated from enum value: RESTORE_STATE_NONE = 1;
+   */
+  NONE = 1,
+
+  /**
+   * The backup was restored and the node serves it.
+   *
+   * @generated from enum value: RESTORE_STATE_COMPLETED = 2;
+   */
+  COMPLETED = 2,
+
+  /**
+   * The restore failed before its swap: the node serves its previous store, unchanged.
+   *
+   * @generated from enum value: RESTORE_STATE_FAILED = 3;
+   */
+  FAILED = 3,
+}
+
+/**
+ * Describes the enum rustegon.v1.RestoreState.
+ */
+export declare const RestoreStateSchema: GenEnum<RestoreState>;
+
+/**
  * Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
  * "Single-node scope"; FR-BKP-001/003/004/006/007; PD-062, PD-077). Online operations run inside
- * the server; physical and snapshot restores are offline CLI operations on a stopped node and
- * have no RPC. Cluster-wide backups, incremental chains, schedules and retention are added
- * additively in M13b.
+ * the server. A whole-node restore from a backup is online too (`RestoreBackup`, ADR-037);
+ * snapshot, point-in-time and new-data-directory restores are offline CLI operations on a
+ * stopped node and have no RPC. Cluster-wide backups, incremental chains, schedules and
+ * retention are added additively in M13b.
  *
- * Privileges: `backup` on `cluster` for every RPC except `LogicalRestore`, which needs
- * `restore` on `cluster` (security.md §3.2).
+ * Privileges: `backup` on `cluster` for every RPC except `LogicalRestore` and `RestoreBackup`,
+ * which need `restore` on `cluster` (security.md §3.2).
  *
  * @generated from service rustegon.v1.BackupService
  */
@@ -989,6 +1140,31 @@ export declare const BackupService: GenService<{
     methodKind: "client_streaming";
     input: typeof LogicalRestoreRequestSchema;
     output: typeof LogicalRestoreResponseSchema;
+  },
+  /**
+   * Replaces the whole node with a complete backup at a destination, online (FR-BKP-001,
+   * ADR-037): the backup is deep-verified while the node serves; then the node stops serving
+   * (connections close, open transactions roll back), replaces its store with the backup's
+   * image, keeping the replaced store as `store.pre-restore-<ts>` in the data directory, and
+   * serves again in the same process. Every database, user and role comes from the backup.
+   * Returns once the restore is scheduled; `GetRestoreStatus` reports how it ended.
+   *
+   * @generated from rpc rustegon.v1.BackupService.RestoreBackup
+   */
+  restoreBackup: {
+    methodKind: "unary";
+    input: typeof RestoreBackupRequestSchema;
+    output: typeof RestoreBackupResponseSchema;
+  },
+  /**
+   * The outcome of the last online restore of this node (ADR-037).
+   *
+   * @generated from rpc rustegon.v1.BackupService.GetRestoreStatus
+   */
+  getRestoreStatus: {
+    methodKind: "unary";
+    input: typeof GetRestoreStatusRequestSchema;
+    output: typeof GetRestoreStatusResponseSchema;
   },
 }>;
 

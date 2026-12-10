@@ -43,6 +43,10 @@ const M4_FAMILIES: &[&str] = &[
     "rustegon_storage_compaction_bytes",
     "rustegon_storage_block_cache_hit_ratio",
     "rustegon_storage_disk_used_bytes",
+    "rustegon_range_replication_lag_seconds",
+    "rustegon_range_splits",
+    "rustegon_range_merges",
+    "rustegon_ranges",
     "rustegon_cert_expiry_seconds",
 ];
 
@@ -194,6 +198,10 @@ async fn tc_ops_004_metrics_exposes_every_m4_family() {
         assert!(declared.contains(*family), "{family} missing:\n{text}");
     }
     for expected in [
+        // Split queue (lane ST, PD-576): a single node holds one range and splits nothing.
+        "rustegon_ranges 1",
+        "rustegon_range_splits_total{trigger=\"manual\"} 0",
+        "rustegon_range_merges_total 0",
         "rustegon_requests_total{service=\"rustegon.v1.SessionService\",method=\"Ping\",code=\"ok\"} 1",
         "rustegon_requests_total{service=\"rustegon.v1.AuthService\",method=\"Authenticate\",code=\"ok\"}",
         "rustegon_requests_total{service=\"rest\",method=\"GET /api/v1/ping\",code=\"ok\"} 1",

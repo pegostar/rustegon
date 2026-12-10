@@ -7,9 +7,12 @@
 //! Every call maps onto one engine catalog operation (its own transaction). Notes
 //! (*Provisional (PD-053)*):
 //! - **Options.** Database option `implicit_collection_creation` (bool, default true,
-//!   FR-SCH-001) is the only `WITH` option in M4; collections have no options besides their
-//!   validator (its own message), so any other option name is RGN-1001 and `AlterCollection`
-//!   accepts only an empty change.
+//!   FR-SCH-001) is the only `WITH` option in M4. `CreateCollection` takes one option besides
+//!   the validator (its own message): `shard_key`, a string `"hashed"` / `"range"` (or
+//!   `"hashed(_id)"` / `"range(_id)"`, the RGQL spelling; FR-SHD-002, PD-601 (b)), immutable
+//!   afterwards; a range-sharded collection is described with `shard_key = "range"` (the
+//!   default `hashed` is not listed, so collections described before keep their shape). Any
+//!   other option name is RGN-1001 and `AlterCollection` accepts only an empty change.
 //! - **Drops** free the names at once; the data is reclaimed by a later GC job
 //!   (`rustegon_engine` `schema.rs`).
 //! - **Indexes** are built by the online job in the background: `CreateIndex` runs the DDL
@@ -31,7 +34,7 @@ use std::{
 
 use rustegon_catalog::{
     CollectionDescriptor, CollectionOptions, CollectionSpec, DatabaseOptions, IndexDescriptor,
-    IndexOrder, IndexState, ValidationAction, ValidationLevel,
+    IndexKind, IndexOrder, IndexState, ShardKey, ShardStrategy, ValidationAction, ValidationLevel,
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::Value;
@@ -51,6 +54,8 @@ use crate::Completion;
 
 /// The database option of FR-SCH-001.
 pub const IMPLICIT_COLLECTION_CREATION: &str = "implicit_collection_creation";
+/// The collection option of FR-SHD-002 (PD-601 (b)).
+pub const SHARD_KEY: &str = "shard_key";
 /// Attempts of one failing build step before the build is reported failed.
 const STEP_ATTEMPTS: u32 = 16;
 
@@ -79,7 +84,7 @@ pub struct ValidatorDef {
 pub struct CollectionInfo {
     /// Name.
     pub name: String,
-    /// Options (none in M4).
+    /// Options: `shard_key` when range-sharded (module docs).
     pub options: Vec<(String, Value)>,
     /// Validator.
     pub validator: Option<ValidatorDef>,
@@ -229,12 +234,18 @@ fn definition_of(
             },
         });
     }
+    let (index_type, expire_after) = match d.kind {
+        IndexKind::Ttl { expire_after_secs } => (
+            IndexType::Ttl,
+            Some(lit(Literal::Int(
+                i64::try_from(expire_after_secs).unwrap_or(i64::MAX),
+            ))),
+        ),
+        IndexKind::Secondary if d.unique => (IndexType::Unique, None),
+        IndexKind::Secondary => (IndexType::Standard, None),
+    };
     let ci = CreateIndex {
-        index_type: if d.unique {
-            IndexType::Unique
-        } else {
-            IndexType::Standard
-        },
+        index_type,
         name: d.name.clone(),
         on: QualifiedName {
             database: Some(database.to_owned()),
@@ -250,7 +261,7 @@ fn definition_of(
                 boost: None,
             })
             .collect(),
-        expire_after: None,
+        expire_after,
         options,
     };
     // Canonical form: the AST the parser produces for its own printed text.
@@ -294,10 +305,46 @@ fn validator_of(c: &CollectionDescriptor) -> Option<ValidatorDef> {
     })
 }
 
+/// The `shard_key` option of `CreateCollection` (module docs; FR-SHD-002, PD-601 (b)): the
+/// strategy as a string, `_id` the only shard field (documents are keyed by it), as the RGQL
+/// `WITH (shard_key = hashed(_id) | range(_id))`.
+fn shard_key_option(v: &Value) -> Result<ShardKey, Error> {
+    let bad = || {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            "shard_key: expected \"hashed\" or \"range\" (or \"hashed(_id)\" / \"range(_id)\")",
+        )
+        .with_detail("option", SHARD_KEY)
+    };
+    let Value::String(text) = v else {
+        return Err(bad());
+    };
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let strategy = match text.as_str() {
+        "hashed" | "hashed(_id)" => ShardStrategy::Hashed,
+        "range" | "range(_id)" => ShardStrategy::Range,
+        _ => return Err(bad()),
+    };
+    Ok(ShardKey {
+        strategy,
+        ..ShardKey::default()
+    })
+}
+
 fn collection_info(c: &CollectionDescriptor) -> CollectionInfo {
+    // Only a non-default shard key is listed (module docs): hashed collections keep the shape
+    // they were described with before the option existed.
+    let options = match c.shard_key.strategy {
+        ShardStrategy::Range => vec![(SHARD_KEY.to_owned(), Value::String("range".to_owned()))],
+        ShardStrategy::Hashed => Vec::new(),
+    };
     CollectionInfo {
         name: c.name.clone(),
-        options: Vec::new(),
+        options,
         validator: validator_of(c),
     }
 }
@@ -442,15 +489,22 @@ impl SchemaService {
             Action::CreateCollection,
         )
         .await?;
-        if let Some((n, _)) = options.first() {
-            return Err(unknown_option(n));
-        }
         let mut spec = CollectionSpec::document(name);
+        for (n, v) in &options {
+            // Option names compare as RGQL's `WITH (…)` names do: without case.
+            if n.eq_ignore_ascii_case(SHARD_KEY) {
+                spec.shard_key = shard_key_option(v)?;
+            } else {
+                return Err(unknown_option(n));
+            }
+        }
         if let Some(v) = validator {
             spec.options = CollectionOptions {
                 validator: Some(v.definition_json),
                 validation_level: v.level,
                 validation_action: v.action,
+                ttl: None,
+                revisions: None,
             };
         }
         self.call(ctx, Completion::Await, move |db| {
@@ -867,12 +921,17 @@ impl SchemaService {
             Action::AlterCollection,
         )
         .await?;
-        let options = CollectionOptions {
-            validator: Some(validator.definition_json),
-            validation_level: validator.level,
-            validation_action: validator.action,
-        };
         self.call(ctx, Completion::Await, move |db| {
+            // TTL and revision options are kept: only the validator changes.
+            let current = db
+                .collection(&database, &collection)?
+                .ok_or_else(|| collection_not_found(&collection))?;
+            let options = CollectionOptions {
+                validator: Some(validator.definition_json),
+                validation_level: validator.level,
+                validation_action: validator.action,
+                ..current.options
+            };
             db.set_collection_options(&database, &collection, &options)
                 .map(|_| ())
         })
@@ -902,7 +961,12 @@ impl SchemaService {
             if current.options.validator.is_none() {
                 return Ok(false);
             }
-            db.set_collection_options(&database, &collection, &CollectionOptions::default())?;
+            let options = CollectionOptions {
+                ttl: current.options.ttl,
+                revisions: current.options.revisions,
+                ..CollectionOptions::default()
+            };
+            db.set_collection_options(&database, &collection, &options)?;
             Ok(true)
         })
         .await
@@ -926,6 +990,14 @@ fn same_index(a: &CreateIndex, b: &CreateIndex) -> bool {
             name: String::new(),
         };
         ci.options.sort_by(|x, y| x.name.cmp(&y.name));
+        // `EXPIRE AFTER '1 hour'` and the stored `EXPIRE AFTER 3600` are the same TTL.
+        if let Ok(spec) = EmbeddedDb::index_spec(&ci, &Params::new())
+            && let IndexKind::Ttl { expire_after_secs } = spec.kind
+        {
+            ci.expire_after = Some(Expr::Literal(Literal::Int(
+                i64::try_from(expire_after_secs).unwrap_or(i64::MAX),
+            )));
+        }
         print_statement(&Statement::CreateIndex(ci))
     };
     canonical(a) == canonical(b)
@@ -957,5 +1029,37 @@ mod tests {
             ])
         );
         assert_eq!(key_path("a.**"), Path(vec![Segment::Field("a.**".into())]));
+    }
+
+    /// PD-601 (b): the `shard_key` option of `CreateCollection` takes the strategy as a string
+    /// (the RGQL spelling too, without case or blanks), `_id` the only field; anything else is
+    /// RGN-1001 naming the option. Only a range-sharded collection lists it back.
+    #[test]
+    fn fr_shd_002_create_collection_option_shard_key() {
+        for (text, strategy) in [
+            ("hashed", ShardStrategy::Hashed),
+            ("range", ShardStrategy::Range),
+            ("RANGE", ShardStrategy::Range),
+            ("hashed(_id)", ShardStrategy::Hashed),
+            ("Range( _id )", ShardStrategy::Range),
+        ] {
+            let key = shard_key_option(&Value::String(text.to_owned())).unwrap();
+            assert_eq!(key.strategy, strategy, "{text}");
+            assert_eq!(key.fields, ["_id"], "{text}");
+        }
+        for bad in [
+            Value::String("ranged".to_owned()),
+            Value::String("range(sku)".to_owned()),
+            Value::String(String::new()),
+            Value::Bool(true),
+            Value::Int64(1),
+        ] {
+            let e = shard_key_option(&bad).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad:?}");
+            assert_eq!(
+                e.details().get("option").map(String::as_str),
+                Some(SHARD_KEY)
+            );
+        }
     }
 }

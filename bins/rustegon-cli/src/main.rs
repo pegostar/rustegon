@@ -7,10 +7,12 @@
 //! - `cert`: create a CA, issue node and client certificates, show expiry (FR-TLS-002),
 //!   print the local CA (`export-ca`, FR-INS-003);
 //! - `health`: liveness/readiness of the local node, the container healthcheck (FR-INS-003);
+//! - `node`: drain, undrain and decommission of a cluster node over REST (FR-OPS-005, PD-701);
 //! - `user` / `role`: administration over gRPC with SCRAM or API-key login (FR-SEC-001/002);
 //! - `shell`: RGQL REPL and script runner over gRPC (FR-QL-001, FR-TXN-001);
 //! - `backup`, `snapshot`, `dump`, `restore`: single-node backup and restore (M13a, FR-BKP-*,
-//!   PD-062, PD-077).
+//!   PD-062, PD-077);
+//! - `import`: bulk import fast path of an NDJSON, JSON or CSV file (M7a, FR-BLK-002).
 //!
 //! Exit codes: 0 success, 1 failed command, 2 usage error.
 //! Import/export and debug commands arrive with their milestones.
@@ -20,7 +22,9 @@ mod backup;
 mod cert;
 mod client;
 mod health;
+mod import;
 mod init;
+mod node;
 mod output;
 mod secrets;
 mod shell;
@@ -67,8 +71,12 @@ enum Command {
     Dump(backup::DumpArgs),
     /// Logical restore of a `rustegon dump` directory (online).
     Restore(backup::RestoreArgs),
+    /// Import a file into a collection all at once (bulk import fast path, online).
+    Import(import::ImportArgs),
     /// Check that the local node is live (or `--ready`) over HTTPS; exit 0 or 1.
     Health(health::HealthArgs),
+    /// Cluster nodes: drain, undrain, decommission.
+    Node(node::NodeArgs),
 }
 
 fn main() -> ExitCode {
@@ -84,7 +92,9 @@ fn main() -> ExitCode {
         Command::Snapshot(args) => backup::run_snapshot(args),
         Command::Dump(args) => backup::run_dump(&args),
         Command::Restore(args) => backup::run_restore(&args),
+        Command::Import(args) => import::run_import(&args),
         Command::Health(args) => health::run(&args),
+        Command::Node(args) => node::run(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -406,10 +406,12 @@ async fn fr_api_001_grpc_timeout_propagates_into_executor() {
     let clock = system_clock();
     let services = services(Arc::clone(&clock));
     let mut md = MetadataMap::new();
-    md.insert("grpc-timeout", MetadataValue::from_static("40m"));
+    // Long enough for the executor to start the closure on a loaded host: with 40 ms the
+    // deadline could pass first, the closure never ran and the channel was disconnected.
+    md.insert("grpc-timeout", MetadataValue::from_static("500m"));
     md.insert("traceparent", MetadataValue::from_static(TRACEPARENT));
     let ctx = context_from_metadata(&md, services.deps()).unwrap();
-    assert_eq!(ctx.deadline().unwrap().timeout, Duration::from_millis(40));
+    assert_eq!(ctx.deadline().unwrap().timeout, Duration::from_millis(500));
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
     let err = services
         .deps()

@@ -471,14 +471,103 @@ RGN-1012 UnknownFunction: unknown function frobnicate()
 FROM orders WHERE upper(qty, 2) = 'X'
 --- error
 RGN-1011 QueryTypeError: upper() takes 1 argument(s), got 2
-=== aggregate_deferred
+=== aggregate_without_group
 FROM orders SELECT sum(qty)
+--- logical
+Project `$agg0` AS _1
+  Group all agg $agg0 = sum(qty)
+    Scan shop.orders
+--- physical
+Project `$agg0` AS _1
+  Group all agg $agg0 = sum(qty)
+    CollectionScan shop.orders
+=== aggregate_in_where
+FROM orders WHERE sum(qty) > 1
 --- error
-RGN-1001 InvalidArgument: aggregate functions (sum) is not supported by this version (planned for M7)
-=== group_by_deferred
+RGN-1011 QueryTypeError: aggregate sum() is only valid with GROUP BY or in an AGG list
+=== aggregate_with_param
+FROM orders GROUP BY status SELECT percentile(qty, 0.5) AS p
+--- logical
+Project `$agg0` AS p
+  Group by status AS status agg $agg0 = percentile(qty, 0.5)
+    Scan shop.orders
+--- physical
+Project `$agg0` AS p
+  Group by status AS status agg $agg0 = percentile(qty, 0.5)
+    CollectionScan shop.orders
+=== group_by
 FROM orders GROUP BY status
+--- logical
+Project status AS status
+  Group by status AS status
+    Scan shop.orders
+--- physical
+Project status AS status
+  Group by status AS status
+    CollectionScan shop.orders
+=== group_by_having_order_limit
+FROM orders WHERE qty > 1 GROUP BY status AS s HAVING count(*) > 1 SELECT s, sum(qty) AS total ORDER BY total DESC LIMIT 5
+--- logical
+Project s AS s, `$agg1` AS total
+  Limit limit=5
+    Sort `$agg1` DESC
+      Filter (`$agg0` > 1)
+        Group by status AS s agg $agg0 = count(*), $agg1 = sum(qty)
+          Filter (qty > 1)
+            Scan shop.orders
+--- physical
+Project s AS s, `$agg1` AS total
+  Limit limit=5
+    Sort `$agg1` DESC
+      Filter (`$agg0` > 1)
+        Group by status AS s agg $agg0 = count(*), $agg1 = sum(qty)
+          Filter (qty > 1)
+            CollectionScan shop.orders
+=== pipeline_stages
+FROM orders WHERE status = 'paid' |> UNWIND items AS it |> GROUP BY it.sku AGG qty = sum(it.qty) |> SORT qty DESC |> LIMIT 10
+--- logical
+Limit limit=10
+  Sort qty DESC
+    Project sku AS sku, `$agg0` AS qty
+      Group by it.sku AS sku agg $agg0 = sum(it.qty)
+        Unwind items AS it
+          Filter (status = 'paid')
+            Scan shop.orders
+--- physical
+Limit limit=10
+  Sort qty DESC
+    Project sku AS sku, `$agg0` AS qty
+      Group by it.sku AS sku agg $agg0 = sum(it.qty)
+        Unwind items AS it
+          IndexScan shop.orders.by_status [('paid') .. ('paid')] fetch
+=== stage_sample
+FROM orders WHERE status = 'paid' |> SAMPLE 3
+--- logical
+Sample n=3
+  Filter (status = 'paid')
+    Scan shop.orders
+--- physical
+Sample n=3
+  IndexScan shop.orders.by_status [('paid') .. ('paid')] fetch
+=== stage_out
+FROM orders WHERE status = 'paid' |> OUT INTO archive
+--- logical
+Filter (status = 'paid')
+  Scan shop.orders
+--- physical
+IndexScan shop.orders.by_status [('paid') .. ('paid')] fetch
+=== stage_merge
+FROM orders |> SORT qty |> MERGE INTO archive ON sku WHEN MATCHED KEEP
+--- logical
+Sort qty ASC
+  Scan shop.orders
+--- physical
+Sort qty ASC
+  CollectionScan shop.orders
+=== stage_out_not_last
+FROM orders |> OUT INTO archive |> LIMIT 1
 --- error
-RGN-1001 InvalidArgument: GROUP BY / HAVING (aggregation) is not supported by this version (planned for M7)
+RGN-1001 InvalidArgument: OUT INTO / MERGE INTO must be the last stage of the statement's pipeline
 === missing_database
 FROM nowhere.orders
 --- error

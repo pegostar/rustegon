@@ -8,8 +8,12 @@
 //!   certificate is mounted there) sit *under* the optional `/etc/rustegon/rustegon.toml` (or
 //!   `--config`), which sits under `RUSTEGON__SECTION__KEY` and `--set` as usual. They are
 //!   merged into the file layer, so the precedence of `Registry::load` stays the only one.
-//! - `RUSTEGON_MODE`: `single-node` (default); `cluster` is refused until cluster deployments
-//!   exist (R3).
+//! - `RUSTEGON_MODE`: `single-node` (default) or `cluster`: cluster mode (`crate::cluster`), with
+//!   the image defaults `cluster.enabled = true`, `cluster.listen = 0.0.0.0:7710` and
+//!   `security.tls = true` (mandatory in cluster mode, ADR-034). The node id and the peer list
+//!   come from `RUSTEGON__CLUSTER__NODE_ID` and `RUSTEGON__CLUSTER__PEERS` (or the file). In
+//!   cluster mode `RUSTEGON_AUTO_TLS` generates nothing: a CA per node would not let the nodes
+//!   trust each other, so the operator mounts certificates issued by one cluster CA.
 //! - `RUSTEGON_AUTO_INIT` (default `true`): the first start initializes the data directory
 //!   (store, first administrator, as `rustegond` always does). `false` refuses a data directory
 //!   that has never been started, so a forgotten volume mount cannot silently create a new,
@@ -57,7 +61,7 @@ pub const DATA_DIR: &str = "/var/lib/rustegon";
 pub struct Plan {
     /// `RUSTEGON_AUTO_INIT`.
     pub auto_init: bool,
-    /// `RUSTEGON_AUTO_TLS`.
+    /// `RUSTEGON_AUTO_TLS` (always `false` in cluster mode, module docs).
     pub auto_tls: bool,
     /// Extra SAN entries of a generated node certificate (advertise address, host name).
     pub hosts: Vec<String>,
@@ -107,20 +111,15 @@ pub fn layer(
     file: Option<&str>,
     mounted_certs: bool,
 ) -> Result<(String, Plan)> {
-    match var(env, MODE_ENV) {
-        None | Some("single-node") => {}
-        Some("cluster") => {
-            return Err(invalid(format!(
-                "{MODE_ENV}=cluster is not supported yet (cluster deployments arrive with R3); \
-                 use single-node"
-            )));
-        }
+    let cluster = match var(env, MODE_ENV) {
+        None | Some("single-node") => false,
+        Some("cluster") => true,
         Some(other) => {
             return Err(invalid(format!(
-                "{MODE_ENV} = {other:?}: expected single-node"
+                "{MODE_ENV} = {other:?}: expected single-node or cluster"
             )));
         }
-    }
+    };
     let mut hosts = Vec::new();
     if let Some(addr) = var(env, ADVERTISE_ENV) {
         hosts.push(host_of(addr));
@@ -135,19 +134,25 @@ pub fn layer(
     }
     let plan = Plan {
         auto_init: flag(env, AUTO_INIT_ENV)?,
-        auto_tls: flag(env, AUTO_TLS_ENV)?,
+        auto_tls: flag(env, AUTO_TLS_ENV)? && !cluster,
         hosts,
     };
 
     let mut table: toml::Table = toml::from_str(file.unwrap_or_default())
         .map_err(|e| invalid(format!("config file: {e}")))?;
+    let text = |v: &str| toml::Value::String(v.into());
     let mut defaults = vec![
-        ("node", "data_dir", DATA_DIR),
-        ("listen", "grpc", "0.0.0.0:7700"),
-        ("listen", "http", "0.0.0.0:7780"),
+        ("node", "data_dir", text(DATA_DIR)),
+        ("listen", "grpc", text("0.0.0.0:7700")),
+        ("listen", "http", text("0.0.0.0:7780")),
     ];
     if mounted_certs {
-        defaults.push(("security", "certs_dir", MOUNTED_CERTS_DIR));
+        defaults.push(("security", "certs_dir", text(MOUNTED_CERTS_DIR)));
+    }
+    if cluster {
+        defaults.push(("cluster", "enabled", toml::Value::Boolean(true)));
+        defaults.push(("cluster", "listen", text("0.0.0.0:7710")));
+        defaults.push(("security", "tls", toml::Value::Boolean(true)));
     }
     for (section, key, value) in defaults {
         let entry = table
@@ -155,9 +160,7 @@ pub fn layer(
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         // A non-table section is left alone: `Registry::load` reports it with its reason.
         if let toml::Value::Table(entries) = entry {
-            entries
-                .entry(key)
-                .or_insert_with(|| toml::Value::String(value.into()));
+            entries.entry(key).or_insert(value);
         }
     }
     let text = toml::to_string(&table)
@@ -343,8 +346,6 @@ mod tests {
 
     #[test]
     fn fr_ins_003_mode_and_switches_are_validated() {
-        let err = layer(&env(&[(MODE_ENV, "cluster")]), None, false).unwrap_err();
-        assert!(err.message().contains("R3"), "{err}");
         let err = layer(&env(&[(MODE_ENV, "multi")]), None, false).unwrap_err();
         assert!(err.message().contains("expected single-node"), "{err}");
         let err = layer(&env(&[(AUTO_TLS_ENV, "maybe")]), None, false).unwrap_err();
@@ -365,6 +366,37 @@ mod tests {
         assert_eq!(plan.hosts, ["db.example.com", "3f2a9c1d0b7e"]);
         let (_, plan) = layer(&env(&[("HOSTNAME", "bad host/x")]), None, false).unwrap();
         assert_eq!(plan.hosts, Vec::<String>::new());
+    }
+
+    /// M5 lane WR: `RUSTEGON_MODE=cluster` turns cluster mode and TLS on under the file and the
+    /// environment, and never generates certificates.
+    #[test]
+    fn fr_rep_001_cluster_mode_defaults_tls_on_and_no_generated_certificates() {
+        let (text, plan) = layer(&env(&[(MODE_ENV, "cluster")]), None, false).unwrap();
+        assert!(!plan.auto_tls, "a CA per node cannot form a cluster");
+        let config = load(
+            &text,
+            &[
+                ("RUSTEGON__CLUSTER__NODE_ID", "2"),
+                ("RUSTEGON__CLUSTER__PEERS", "1=node1@10.0.0.1:7710"),
+            ],
+        );
+        let cluster: crate::config::ClusterSettings = config.section().unwrap();
+        assert!(cluster.enabled);
+        assert_eq!(cluster.node_id, 2);
+        assert_eq!(cluster.listen, "0.0.0.0:7710");
+        assert_eq!(cluster.peers, ["1=node1@10.0.0.1:7710"]);
+        let security: SecuritySettings = config.section().unwrap();
+        assert!(security.tls);
+        // The file still wins over the image default.
+        let (text, _) = layer(
+            &env(&[(MODE_ENV, "cluster")]),
+            Some("[cluster]\nlisten = \"10.0.0.2:7710\"\n"),
+            false,
+        )
+        .unwrap();
+        let cluster: crate::config::ClusterSettings = load(&text, &[]).section().unwrap();
+        assert_eq!(cluster.listen, "10.0.0.2:7710");
     }
 
     #[test]

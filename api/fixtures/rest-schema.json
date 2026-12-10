@@ -670,6 +670,93 @@
       "path": "/api/v1/databases/shop/collections/items/validator"
     },
     {
+      "body": {
+        "name": "logs",
+        "options": {
+          "shard_key": "range(_id)"
+        }
+      },
+      "expect": {
+        "body": {
+          "created": true
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "create a range-sharded collection (shard_key, PD-601 (b))",
+      "path": "/api/v1/databases/shop/collections"
+    },
+    {
+      "expect": {
+        "body": {
+          "name": "logs",
+          "options": {
+            "shard_key": "range"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "get the range-sharded collection (shard_key listed)",
+      "path": "/api/v1/databases/shop/collections/logs"
+    },
+    {
+      "body": {
+        "name": "bad",
+        "options": {
+          "shard_key": "ranged"
+        }
+      },
+      "expect": {
+        "body": {
+          "error": {
+            "code": 1001,
+            "details": {
+              "option": "shard_key"
+            },
+            "message": "shard_key: expected \"hashed\" or \"range\" (or \"hashed(_id)\" / \"range(_id)\")",
+            "name": "InvalidArgument",
+            "retryable": false,
+            "traceId": "<trace-id>"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 400
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "create a collection with an invalid shard_key",
+      "path": "/api/v1/databases/shop/collections"
+    },
+    {
       "expect": {
         "body": {
           "dropped": true

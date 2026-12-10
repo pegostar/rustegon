@@ -13,7 +13,10 @@
 //! traversal; it makes `items.sku = 'x'` match exactly the documents an index on `items.sku`
 //! finds.
 
-use std::{borrow::Cow, cell::Cell};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+};
 
 use rustegon_common::Error;
 use rustegon_doc::{Document, Value};
@@ -29,6 +32,8 @@ pub struct EvalCtx {
     /// `now()`: the statement's transaction timestamp in ms since the Unix epoch.
     pub now_ms: i64,
     warnings: Cell<u64>,
+    /// The counters of the row being projected (`counter(name)`, PD-321).
+    counters: RefCell<Vec<(String, Option<i64>)>>,
 }
 
 impl EvalCtx {
@@ -38,7 +43,25 @@ impl EvalCtx {
         Self {
             now_ms,
             warnings: Cell::new(0),
+            counters: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Sets the counters of the row about to be projected (`counter(name)`, PD-321).
+    pub fn set_counters(&self, counters: Vec<(String, Option<i64>)>) {
+        *self.counters.borrow_mut() = counters;
+    }
+
+    /// `counter(name)` of the row being projected: `Counter(v)`, `null` for a counter never
+    /// incremented.
+    #[must_use]
+    pub fn counter(&self, name: &str) -> Value {
+        self.counters
+            .borrow()
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, v)| *v)
+            .map_or(Value::Null, Value::Counter)
     }
 
     /// Records a warning (a total function returned `null` for invalid input, §4.2).

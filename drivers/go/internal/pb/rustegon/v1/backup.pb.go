@@ -77,6 +77,63 @@ func (BackupEncryptionMode) EnumDescriptor() ([]byte, []int) {
 	return file_rustegon_v1_backup_proto_rawDescGZIP(), []int{0}
 }
 
+// How the last online restore ended.
+type RestoreState int32
+
+const (
+	// Not set.
+	RestoreState_RESTORE_STATE_UNSPECIFIED RestoreState = 0
+	// This node never ran an online restore.
+	RestoreState_RESTORE_STATE_NONE RestoreState = 1
+	// The backup was restored and the node serves it.
+	RestoreState_RESTORE_STATE_COMPLETED RestoreState = 2
+	// The restore failed before its swap: the node serves its previous store, unchanged.
+	RestoreState_RESTORE_STATE_FAILED RestoreState = 3
+)
+
+// Enum value maps for RestoreState.
+var (
+	RestoreState_name = map[int32]string{
+		0: "RESTORE_STATE_UNSPECIFIED",
+		1: "RESTORE_STATE_NONE",
+		2: "RESTORE_STATE_COMPLETED",
+		3: "RESTORE_STATE_FAILED",
+	}
+	RestoreState_value = map[string]int32{
+		"RESTORE_STATE_UNSPECIFIED": 0,
+		"RESTORE_STATE_NONE":        1,
+		"RESTORE_STATE_COMPLETED":   2,
+		"RESTORE_STATE_FAILED":      3,
+	}
+)
+
+func (x RestoreState) Enum() *RestoreState {
+	p := new(RestoreState)
+	*p = x
+	return p
+}
+
+func (x RestoreState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RestoreState) Descriptor() protoreflect.EnumDescriptor {
+	return file_rustegon_v1_backup_proto_enumTypes[1].Descriptor()
+}
+
+func (RestoreState) Type() protoreflect.EnumType {
+	return &file_rustegon_v1_backup_proto_enumTypes[1]
+}
+
+func (x RestoreState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RestoreState.Descriptor instead.
+func (RestoreState) EnumDescriptor() ([]byte, []int) {
+	return file_rustegon_v1_backup_proto_rawDescGZIP(), []int{1}
+}
+
 // An HLC timestamp.
 type HlcTimestamp struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1739,6 +1796,227 @@ func (x *LogicalRestoreResponse) GetCollections() []*RestoredCollection {
 	return nil
 }
 
+// Request of BackupService.RestoreBackup.
+type RestoreBackupRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Destination holding the backup (as in CreateBackupRequest).
+	Destination string `protobuf:"bytes,1,opt,name=destination,proto3" json:"destination,omitempty"`
+	// Backup id: a single-file backup `<id>.bak` or a backup directory `backups/<id>/`.
+	BackupId      string `protobuf:"bytes,2,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RestoreBackupRequest) Reset() {
+	*x = RestoreBackupRequest{}
+	mi := &file_rustegon_v1_backup_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestoreBackupRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestoreBackupRequest) ProtoMessage() {}
+
+func (x *RestoreBackupRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_backup_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestoreBackupRequest.ProtoReflect.Descriptor instead.
+func (*RestoreBackupRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_backup_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *RestoreBackupRequest) GetDestination() string {
+	if x != nil {
+		return x.Destination
+	}
+	return ""
+}
+
+func (x *RestoreBackupRequest) GetBackupId() string {
+	if x != nil {
+		return x.BackupId
+	}
+	return ""
+}
+
+// Response of BackupService.RestoreBackup: the restore is scheduled; the node stops serving
+// right after this response.
+type RestoreBackupResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The verified backup that will be restored.
+	Backup        *BackupInfo `protobuf:"bytes,1,opt,name=backup,proto3" json:"backup,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RestoreBackupResponse) Reset() {
+	*x = RestoreBackupResponse{}
+	mi := &file_rustegon_v1_backup_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestoreBackupResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestoreBackupResponse) ProtoMessage() {}
+
+func (x *RestoreBackupResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_backup_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestoreBackupResponse.ProtoReflect.Descriptor instead.
+func (*RestoreBackupResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_backup_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *RestoreBackupResponse) GetBackup() *BackupInfo {
+	if x != nil {
+		return x.Backup
+	}
+	return nil
+}
+
+// Request of BackupService.GetRestoreStatus.
+type GetRestoreStatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRestoreStatusRequest) Reset() {
+	*x = GetRestoreStatusRequest{}
+	mi := &file_rustegon_v1_backup_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRestoreStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRestoreStatusRequest) ProtoMessage() {}
+
+func (x *GetRestoreStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_backup_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRestoreStatusRequest.ProtoReflect.Descriptor instead.
+func (*GetRestoreStatusRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_backup_proto_rawDescGZIP(), []int{29}
+}
+
+// Response of BackupService.GetRestoreStatus.
+type GetRestoreStatusResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Outcome of the last online restore.
+	State RestoreState `protobuf:"varint,1,opt,name=state,proto3,enum=rustegon.v1.RestoreState" json:"state,omitempty"`
+	// The restored (or failed) backup; empty for RESTORE_STATE_NONE.
+	BackupId string `protobuf:"bytes,2,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
+	// When the restore ended; 0 for RESTORE_STATE_NONE.
+	FinishedAtUnixMs int64 `protobuf:"varint,3,opt,name=finished_at_unix_ms,json=finishedAtUnixMs,proto3" json:"finished_at_unix_ms,omitempty"`
+	// Why it failed (RESTORE_STATE_FAILED only).
+	Error *ErrorDetail `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	// Directory name, in the data directory, of the store the restore replaced (completed only).
+	PreviousStore string `protobuf:"bytes,5,opt,name=previous_store,json=previousStore,proto3" json:"previous_store,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRestoreStatusResponse) Reset() {
+	*x = GetRestoreStatusResponse{}
+	mi := &file_rustegon_v1_backup_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRestoreStatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRestoreStatusResponse) ProtoMessage() {}
+
+func (x *GetRestoreStatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_backup_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRestoreStatusResponse.ProtoReflect.Descriptor instead.
+func (*GetRestoreStatusResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_backup_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *GetRestoreStatusResponse) GetState() RestoreState {
+	if x != nil {
+		return x.State
+	}
+	return RestoreState_RESTORE_STATE_UNSPECIFIED
+}
+
+func (x *GetRestoreStatusResponse) GetBackupId() string {
+	if x != nil {
+		return x.BackupId
+	}
+	return ""
+}
+
+func (x *GetRestoreStatusResponse) GetFinishedAtUnixMs() int64 {
+	if x != nil {
+		return x.FinishedAtUnixMs
+	}
+	return 0
+}
+
+func (x *GetRestoreStatusResponse) GetError() *ErrorDetail {
+	if x != nil {
+		return x.Error
+	}
+	return nil
+}
+
+func (x *GetRestoreStatusResponse) GetPreviousStore() string {
+	if x != nil {
+		return x.PreviousStore
+	}
+	return ""
+}
+
 var File_rustegon_v1_backup_proto protoreflect.FileDescriptor
 
 const file_rustegon_v1_backup_proto_rawDesc = "" +
@@ -1852,11 +2130,28 @@ const file_rustegon_v1_backup_proto_rawDesc = "" +
 	"\aindexes\x18\x04 \x01(\rR\aindexes\"\xa1\x01\n" +
 	"\x16LogicalRestoreResponse\x12D\n" +
 	"\x10source_timestamp\x18\x01 \x01(\v2\x19.rustegon.v1.HlcTimestampR\x0fsourceTimestamp\x12A\n" +
-	"\vcollections\x18\x02 \x03(\v2\x1f.rustegon.v1.RestoredCollectionR\vcollections*\x84\x01\n" +
+	"\vcollections\x18\x02 \x03(\v2\x1f.rustegon.v1.RestoredCollectionR\vcollections\"U\n" +
+	"\x14RestoreBackupRequest\x12 \n" +
+	"\vdestination\x18\x01 \x01(\tR\vdestination\x12\x1b\n" +
+	"\tbackup_id\x18\x02 \x01(\tR\bbackupId\"H\n" +
+	"\x15RestoreBackupResponse\x12/\n" +
+	"\x06backup\x18\x01 \x01(\v2\x17.rustegon.v1.BackupInfoR\x06backup\"\x19\n" +
+	"\x17GetRestoreStatusRequest\"\xee\x01\n" +
+	"\x18GetRestoreStatusResponse\x12/\n" +
+	"\x05state\x18\x01 \x01(\x0e2\x19.rustegon.v1.RestoreStateR\x05state\x12\x1b\n" +
+	"\tbackup_id\x18\x02 \x01(\tR\bbackupId\x12-\n" +
+	"\x13finished_at_unix_ms\x18\x03 \x01(\x03R\x10finishedAtUnixMs\x12.\n" +
+	"\x05error\x18\x04 \x01(\v2\x18.rustegon.v1.ErrorDetailR\x05error\x12%\n" +
+	"\x0eprevious_store\x18\x05 \x01(\tR\rpreviousStore*\x84\x01\n" +
 	"\x14BackupEncryptionMode\x12&\n" +
 	"\"BACKUP_ENCRYPTION_MODE_UNSPECIFIED\x10\x00\x12$\n" +
 	" BACKUP_ENCRYPTION_MODE_PLAINTEXT\x10\x01\x12\x1e\n" +
-	"\x1aBACKUP_ENCRYPTION_MODE_KEK\x10\x022\x81\x06\n" +
+	"\x1aBACKUP_ENCRYPTION_MODE_KEK\x10\x02*|\n" +
+	"\fRestoreState\x12\x1d\n" +
+	"\x19RESTORE_STATE_UNSPECIFIED\x10\x00\x12\x16\n" +
+	"\x12RESTORE_STATE_NONE\x10\x01\x12\x1b\n" +
+	"\x17RESTORE_STATE_COMPLETED\x10\x02\x12\x18\n" +
+	"\x14RESTORE_STATE_FAILED\x10\x032\xba\a\n" +
 	"\rBackupService\x12S\n" +
 	"\fCreateBackup\x12 .rustegon.v1.CreateBackupRequest\x1a!.rustegon.v1.CreateBackupResponse\x12P\n" +
 	"\vListBackups\x12\x1f.rustegon.v1.ListBackupsRequest\x1a .rustegon.v1.ListBackupsResponse\x12J\n" +
@@ -1866,7 +2161,9 @@ const file_rustegon_v1_backup_proto_rawDesc = "" +
 	"\rListSnapshots\x12!.rustegon.v1.ListSnapshotsRequest\x1a\".rustegon.v1.ListSnapshotsResponse\x12Y\n" +
 	"\x0eDeleteSnapshot\x12\".rustegon.v1.DeleteSnapshotRequest\x1a#.rustegon.v1.DeleteSnapshotResponse\x12=\n" +
 	"\x04Dump\x12\x18.rustegon.v1.DumpRequest\x1a\x19.rustegon.v1.DumpResponse0\x01\x12[\n" +
-	"\x0eLogicalRestore\x12\".rustegon.v1.LogicalRestoreRequest\x1a#.rustegon.v1.LogicalRestoreResponse(\x01B\xb7\x01\n" +
+	"\x0eLogicalRestore\x12\".rustegon.v1.LogicalRestoreRequest\x1a#.rustegon.v1.LogicalRestoreResponse(\x01\x12V\n" +
+	"\rRestoreBackup\x12!.rustegon.v1.RestoreBackupRequest\x1a\".rustegon.v1.RestoreBackupResponse\x12_\n" +
+	"\x10GetRestoreStatus\x12$.rustegon.v1.GetRestoreStatusRequest\x1a%.rustegon.v1.GetRestoreStatusResponseB\xb7\x01\n" +
 	"\x0fcom.rustegon.v1B\vBackupProtoP\x01ZJgithub.com/pegostar/rustegon/drivers/go/internal/pb/rustegon/v1;rustegonv1\xa2\x02\x03RXX\xaa\x02\vRustegon.V1\xca\x02\vRustegon\\V1\xe2\x02\x17Rustegon\\V1\\GPBMetadata\xea\x02\fRustegon::V1b\x06proto3"
 
 var (
@@ -1881,84 +2178,96 @@ func file_rustegon_v1_backup_proto_rawDescGZIP() []byte {
 	return file_rustegon_v1_backup_proto_rawDescData
 }
 
-var file_rustegon_v1_backup_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_rustegon_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_rustegon_v1_backup_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_rustegon_v1_backup_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
 var file_rustegon_v1_backup_proto_goTypes = []any{
-	(BackupEncryptionMode)(0),      // 0: rustegon.v1.BackupEncryptionMode
-	(*HlcTimestamp)(nil),           // 1: rustegon.v1.HlcTimestamp
-	(*BackupConsistency)(nil),      // 2: rustegon.v1.BackupConsistency
-	(*BackupInfo)(nil),             // 3: rustegon.v1.BackupInfo
-	(*BackupFile)(nil),             // 4: rustegon.v1.BackupFile
-	(*UnreadableBackup)(nil),       // 5: rustegon.v1.UnreadableBackup
-	(*CreateBackupRequest)(nil),    // 6: rustegon.v1.CreateBackupRequest
-	(*CreateBackupResponse)(nil),   // 7: rustegon.v1.CreateBackupResponse
-	(*ListBackupsRequest)(nil),     // 8: rustegon.v1.ListBackupsRequest
-	(*ListBackupsResponse)(nil),    // 9: rustegon.v1.ListBackupsResponse
-	(*GetBackupRequest)(nil),       // 10: rustegon.v1.GetBackupRequest
-	(*GetBackupResponse)(nil),      // 11: rustegon.v1.GetBackupResponse
-	(*VerifyBackupRequest)(nil),    // 12: rustegon.v1.VerifyBackupRequest
-	(*VerifyBackupResponse)(nil),   // 13: rustegon.v1.VerifyBackupResponse
-	(*SnapshotInfo)(nil),           // 14: rustegon.v1.SnapshotInfo
-	(*CreateSnapshotRequest)(nil),  // 15: rustegon.v1.CreateSnapshotRequest
-	(*CreateSnapshotResponse)(nil), // 16: rustegon.v1.CreateSnapshotResponse
-	(*ListSnapshotsRequest)(nil),   // 17: rustegon.v1.ListSnapshotsRequest
-	(*ListSnapshotsResponse)(nil),  // 18: rustegon.v1.ListSnapshotsResponse
-	(*DeleteSnapshotRequest)(nil),  // 19: rustegon.v1.DeleteSnapshotRequest
-	(*DeleteSnapshotResponse)(nil), // 20: rustegon.v1.DeleteSnapshotResponse
-	(*DumpChunk)(nil),              // 21: rustegon.v1.DumpChunk
-	(*DumpRequest)(nil),            // 22: rustegon.v1.DumpRequest
-	(*DumpResponse)(nil),           // 23: rustegon.v1.DumpResponse
-	(*LogicalRestoreOptions)(nil),  // 24: rustegon.v1.LogicalRestoreOptions
-	(*LogicalRestoreRequest)(nil),  // 25: rustegon.v1.LogicalRestoreRequest
-	(*RestoredCollection)(nil),     // 26: rustegon.v1.RestoredCollection
-	(*LogicalRestoreResponse)(nil), // 27: rustegon.v1.LogicalRestoreResponse
-	(*ErrorDetail)(nil),            // 28: rustegon.v1.ErrorDetail
-	(*Warning)(nil),                // 29: rustegon.v1.Warning
+	(BackupEncryptionMode)(0),        // 0: rustegon.v1.BackupEncryptionMode
+	(RestoreState)(0),                // 1: rustegon.v1.RestoreState
+	(*HlcTimestamp)(nil),             // 2: rustegon.v1.HlcTimestamp
+	(*BackupConsistency)(nil),        // 3: rustegon.v1.BackupConsistency
+	(*BackupInfo)(nil),               // 4: rustegon.v1.BackupInfo
+	(*BackupFile)(nil),               // 5: rustegon.v1.BackupFile
+	(*UnreadableBackup)(nil),         // 6: rustegon.v1.UnreadableBackup
+	(*CreateBackupRequest)(nil),      // 7: rustegon.v1.CreateBackupRequest
+	(*CreateBackupResponse)(nil),     // 8: rustegon.v1.CreateBackupResponse
+	(*ListBackupsRequest)(nil),       // 9: rustegon.v1.ListBackupsRequest
+	(*ListBackupsResponse)(nil),      // 10: rustegon.v1.ListBackupsResponse
+	(*GetBackupRequest)(nil),         // 11: rustegon.v1.GetBackupRequest
+	(*GetBackupResponse)(nil),        // 12: rustegon.v1.GetBackupResponse
+	(*VerifyBackupRequest)(nil),      // 13: rustegon.v1.VerifyBackupRequest
+	(*VerifyBackupResponse)(nil),     // 14: rustegon.v1.VerifyBackupResponse
+	(*SnapshotInfo)(nil),             // 15: rustegon.v1.SnapshotInfo
+	(*CreateSnapshotRequest)(nil),    // 16: rustegon.v1.CreateSnapshotRequest
+	(*CreateSnapshotResponse)(nil),   // 17: rustegon.v1.CreateSnapshotResponse
+	(*ListSnapshotsRequest)(nil),     // 18: rustegon.v1.ListSnapshotsRequest
+	(*ListSnapshotsResponse)(nil),    // 19: rustegon.v1.ListSnapshotsResponse
+	(*DeleteSnapshotRequest)(nil),    // 20: rustegon.v1.DeleteSnapshotRequest
+	(*DeleteSnapshotResponse)(nil),   // 21: rustegon.v1.DeleteSnapshotResponse
+	(*DumpChunk)(nil),                // 22: rustegon.v1.DumpChunk
+	(*DumpRequest)(nil),              // 23: rustegon.v1.DumpRequest
+	(*DumpResponse)(nil),             // 24: rustegon.v1.DumpResponse
+	(*LogicalRestoreOptions)(nil),    // 25: rustegon.v1.LogicalRestoreOptions
+	(*LogicalRestoreRequest)(nil),    // 26: rustegon.v1.LogicalRestoreRequest
+	(*RestoredCollection)(nil),       // 27: rustegon.v1.RestoredCollection
+	(*LogicalRestoreResponse)(nil),   // 28: rustegon.v1.LogicalRestoreResponse
+	(*RestoreBackupRequest)(nil),     // 29: rustegon.v1.RestoreBackupRequest
+	(*RestoreBackupResponse)(nil),    // 30: rustegon.v1.RestoreBackupResponse
+	(*GetRestoreStatusRequest)(nil),  // 31: rustegon.v1.GetRestoreStatusRequest
+	(*GetRestoreStatusResponse)(nil), // 32: rustegon.v1.GetRestoreStatusResponse
+	(*ErrorDetail)(nil),              // 33: rustegon.v1.ErrorDetail
+	(*Warning)(nil),                  // 34: rustegon.v1.Warning
 }
 var file_rustegon_v1_backup_proto_depIdxs = []int32{
-	1,  // 0: rustegon.v1.BackupConsistency.timestamp:type_name -> rustegon.v1.HlcTimestamp
-	2,  // 1: rustegon.v1.BackupInfo.consistency:type_name -> rustegon.v1.BackupConsistency
+	2,  // 0: rustegon.v1.BackupConsistency.timestamp:type_name -> rustegon.v1.HlcTimestamp
+	3,  // 1: rustegon.v1.BackupInfo.consistency:type_name -> rustegon.v1.BackupConsistency
 	0,  // 2: rustegon.v1.BackupInfo.encryption:type_name -> rustegon.v1.BackupEncryptionMode
-	28, // 3: rustegon.v1.UnreadableBackup.error:type_name -> rustegon.v1.ErrorDetail
-	3,  // 4: rustegon.v1.CreateBackupResponse.backup:type_name -> rustegon.v1.BackupInfo
-	29, // 5: rustegon.v1.CreateBackupResponse.warnings:type_name -> rustegon.v1.Warning
-	3,  // 6: rustegon.v1.ListBackupsResponse.backups:type_name -> rustegon.v1.BackupInfo
-	5,  // 7: rustegon.v1.ListBackupsResponse.unreadable:type_name -> rustegon.v1.UnreadableBackup
-	3,  // 8: rustegon.v1.GetBackupResponse.backup:type_name -> rustegon.v1.BackupInfo
-	4,  // 9: rustegon.v1.GetBackupResponse.files:type_name -> rustegon.v1.BackupFile
-	3,  // 10: rustegon.v1.VerifyBackupResponse.backup:type_name -> rustegon.v1.BackupInfo
-	2,  // 11: rustegon.v1.SnapshotInfo.consistency:type_name -> rustegon.v1.BackupConsistency
-	14, // 12: rustegon.v1.CreateSnapshotResponse.snapshot:type_name -> rustegon.v1.SnapshotInfo
-	14, // 13: rustegon.v1.ListSnapshotsResponse.snapshots:type_name -> rustegon.v1.SnapshotInfo
-	1,  // 14: rustegon.v1.DumpResponse.started:type_name -> rustegon.v1.HlcTimestamp
-	21, // 15: rustegon.v1.DumpResponse.chunk:type_name -> rustegon.v1.DumpChunk
-	24, // 16: rustegon.v1.LogicalRestoreRequest.options:type_name -> rustegon.v1.LogicalRestoreOptions
-	21, // 17: rustegon.v1.LogicalRestoreRequest.chunk:type_name -> rustegon.v1.DumpChunk
-	1,  // 18: rustegon.v1.LogicalRestoreResponse.source_timestamp:type_name -> rustegon.v1.HlcTimestamp
-	26, // 19: rustegon.v1.LogicalRestoreResponse.collections:type_name -> rustegon.v1.RestoredCollection
-	6,  // 20: rustegon.v1.BackupService.CreateBackup:input_type -> rustegon.v1.CreateBackupRequest
-	8,  // 21: rustegon.v1.BackupService.ListBackups:input_type -> rustegon.v1.ListBackupsRequest
-	10, // 22: rustegon.v1.BackupService.GetBackup:input_type -> rustegon.v1.GetBackupRequest
-	12, // 23: rustegon.v1.BackupService.VerifyBackup:input_type -> rustegon.v1.VerifyBackupRequest
-	15, // 24: rustegon.v1.BackupService.CreateSnapshot:input_type -> rustegon.v1.CreateSnapshotRequest
-	17, // 25: rustegon.v1.BackupService.ListSnapshots:input_type -> rustegon.v1.ListSnapshotsRequest
-	19, // 26: rustegon.v1.BackupService.DeleteSnapshot:input_type -> rustegon.v1.DeleteSnapshotRequest
-	22, // 27: rustegon.v1.BackupService.Dump:input_type -> rustegon.v1.DumpRequest
-	25, // 28: rustegon.v1.BackupService.LogicalRestore:input_type -> rustegon.v1.LogicalRestoreRequest
-	7,  // 29: rustegon.v1.BackupService.CreateBackup:output_type -> rustegon.v1.CreateBackupResponse
-	9,  // 30: rustegon.v1.BackupService.ListBackups:output_type -> rustegon.v1.ListBackupsResponse
-	11, // 31: rustegon.v1.BackupService.GetBackup:output_type -> rustegon.v1.GetBackupResponse
-	13, // 32: rustegon.v1.BackupService.VerifyBackup:output_type -> rustegon.v1.VerifyBackupResponse
-	16, // 33: rustegon.v1.BackupService.CreateSnapshot:output_type -> rustegon.v1.CreateSnapshotResponse
-	18, // 34: rustegon.v1.BackupService.ListSnapshots:output_type -> rustegon.v1.ListSnapshotsResponse
-	20, // 35: rustegon.v1.BackupService.DeleteSnapshot:output_type -> rustegon.v1.DeleteSnapshotResponse
-	23, // 36: rustegon.v1.BackupService.Dump:output_type -> rustegon.v1.DumpResponse
-	27, // 37: rustegon.v1.BackupService.LogicalRestore:output_type -> rustegon.v1.LogicalRestoreResponse
-	29, // [29:38] is the sub-list for method output_type
-	20, // [20:29] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	33, // 3: rustegon.v1.UnreadableBackup.error:type_name -> rustegon.v1.ErrorDetail
+	4,  // 4: rustegon.v1.CreateBackupResponse.backup:type_name -> rustegon.v1.BackupInfo
+	34, // 5: rustegon.v1.CreateBackupResponse.warnings:type_name -> rustegon.v1.Warning
+	4,  // 6: rustegon.v1.ListBackupsResponse.backups:type_name -> rustegon.v1.BackupInfo
+	6,  // 7: rustegon.v1.ListBackupsResponse.unreadable:type_name -> rustegon.v1.UnreadableBackup
+	4,  // 8: rustegon.v1.GetBackupResponse.backup:type_name -> rustegon.v1.BackupInfo
+	5,  // 9: rustegon.v1.GetBackupResponse.files:type_name -> rustegon.v1.BackupFile
+	4,  // 10: rustegon.v1.VerifyBackupResponse.backup:type_name -> rustegon.v1.BackupInfo
+	3,  // 11: rustegon.v1.SnapshotInfo.consistency:type_name -> rustegon.v1.BackupConsistency
+	15, // 12: rustegon.v1.CreateSnapshotResponse.snapshot:type_name -> rustegon.v1.SnapshotInfo
+	15, // 13: rustegon.v1.ListSnapshotsResponse.snapshots:type_name -> rustegon.v1.SnapshotInfo
+	2,  // 14: rustegon.v1.DumpResponse.started:type_name -> rustegon.v1.HlcTimestamp
+	22, // 15: rustegon.v1.DumpResponse.chunk:type_name -> rustegon.v1.DumpChunk
+	25, // 16: rustegon.v1.LogicalRestoreRequest.options:type_name -> rustegon.v1.LogicalRestoreOptions
+	22, // 17: rustegon.v1.LogicalRestoreRequest.chunk:type_name -> rustegon.v1.DumpChunk
+	2,  // 18: rustegon.v1.LogicalRestoreResponse.source_timestamp:type_name -> rustegon.v1.HlcTimestamp
+	27, // 19: rustegon.v1.LogicalRestoreResponse.collections:type_name -> rustegon.v1.RestoredCollection
+	4,  // 20: rustegon.v1.RestoreBackupResponse.backup:type_name -> rustegon.v1.BackupInfo
+	1,  // 21: rustegon.v1.GetRestoreStatusResponse.state:type_name -> rustegon.v1.RestoreState
+	33, // 22: rustegon.v1.GetRestoreStatusResponse.error:type_name -> rustegon.v1.ErrorDetail
+	7,  // 23: rustegon.v1.BackupService.CreateBackup:input_type -> rustegon.v1.CreateBackupRequest
+	9,  // 24: rustegon.v1.BackupService.ListBackups:input_type -> rustegon.v1.ListBackupsRequest
+	11, // 25: rustegon.v1.BackupService.GetBackup:input_type -> rustegon.v1.GetBackupRequest
+	13, // 26: rustegon.v1.BackupService.VerifyBackup:input_type -> rustegon.v1.VerifyBackupRequest
+	16, // 27: rustegon.v1.BackupService.CreateSnapshot:input_type -> rustegon.v1.CreateSnapshotRequest
+	18, // 28: rustegon.v1.BackupService.ListSnapshots:input_type -> rustegon.v1.ListSnapshotsRequest
+	20, // 29: rustegon.v1.BackupService.DeleteSnapshot:input_type -> rustegon.v1.DeleteSnapshotRequest
+	23, // 30: rustegon.v1.BackupService.Dump:input_type -> rustegon.v1.DumpRequest
+	26, // 31: rustegon.v1.BackupService.LogicalRestore:input_type -> rustegon.v1.LogicalRestoreRequest
+	29, // 32: rustegon.v1.BackupService.RestoreBackup:input_type -> rustegon.v1.RestoreBackupRequest
+	31, // 33: rustegon.v1.BackupService.GetRestoreStatus:input_type -> rustegon.v1.GetRestoreStatusRequest
+	8,  // 34: rustegon.v1.BackupService.CreateBackup:output_type -> rustegon.v1.CreateBackupResponse
+	10, // 35: rustegon.v1.BackupService.ListBackups:output_type -> rustegon.v1.ListBackupsResponse
+	12, // 36: rustegon.v1.BackupService.GetBackup:output_type -> rustegon.v1.GetBackupResponse
+	14, // 37: rustegon.v1.BackupService.VerifyBackup:output_type -> rustegon.v1.VerifyBackupResponse
+	17, // 38: rustegon.v1.BackupService.CreateSnapshot:output_type -> rustegon.v1.CreateSnapshotResponse
+	19, // 39: rustegon.v1.BackupService.ListSnapshots:output_type -> rustegon.v1.ListSnapshotsResponse
+	21, // 40: rustegon.v1.BackupService.DeleteSnapshot:output_type -> rustegon.v1.DeleteSnapshotResponse
+	24, // 41: rustegon.v1.BackupService.Dump:output_type -> rustegon.v1.DumpResponse
+	28, // 42: rustegon.v1.BackupService.LogicalRestore:output_type -> rustegon.v1.LogicalRestoreResponse
+	30, // 43: rustegon.v1.BackupService.RestoreBackup:output_type -> rustegon.v1.RestoreBackupResponse
+	32, // 44: rustegon.v1.BackupService.GetRestoreStatus:output_type -> rustegon.v1.GetRestoreStatusResponse
+	34, // [34:45] is the sub-list for method output_type
+	23, // [23:34] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_rustegon_v1_backup_proto_init() }
@@ -1982,8 +2291,8 @@ func file_rustegon_v1_backup_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rustegon_v1_backup_proto_rawDesc), len(file_rustegon_v1_backup_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   27,
+			NumEnums:      2,
+			NumMessages:   31,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

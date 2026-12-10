@@ -1,0 +1,227 @@
+{
+  "description": "TC-API-003 ChangeStreamService over gRPC (FR-CDC-001…005): a watch from the start of the history read up to its first checkpoint, a subscription created, listed, consumed (no change after it: no batch) and deleted.",
+  "steps": [
+    {
+      "capture": {
+        "token": "/ok/success/sessionToken"
+      },
+      "expect": {
+        "ok": {
+          "success": {
+            "expiresAtUnixMs": "<unix-ms>",
+            "serverFinal": "<scram-server-final>",
+            "sessionToken": "${token}",
+            "user": "admin"
+          }
+        }
+      },
+      "name": "login",
+      "rpc": "rustegon.v1.AuthService/Authenticate",
+      "scram": {
+        "password": "q7Vz!m2Lp#9Rx4Tk",
+        "user": "admin"
+      }
+    },
+    {
+      "expect": {
+        "ok": {
+          "created": true
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "create database",
+      "request": {
+        "name": "shop"
+      },
+      "rpc": "rustegon.v1.SchemaService/CreateDatabase"
+    },
+    {
+      "expect": {
+        "ok": {
+          "results": [
+            {
+              "id": {
+                "rdocValue": {
+                  "$rdocValue": 1
+                }
+              },
+              "rev": "<rev>"
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "insert one document",
+      "request": {
+        "collection": "items",
+        "database": "shop",
+        "documents": [
+          {
+            "rdoc": {
+              "$rdoc": {
+                "_id": 1,
+                "sku": "a"
+              }
+            }
+          }
+        ]
+      },
+      "rpc": "rustegon.v1.DocumentService/Insert"
+    },
+    {
+      "expect": {
+        "messages": [
+          {
+            "event": {
+              "collection": "items",
+              "commitTs": "<volatile>",
+              "database": "shop",
+              "key": {
+                "rdocValue": {
+                  "$rdocValue": 1
+                }
+              },
+              "op": "insert",
+              "reason": "user",
+              "resumeToken": "<volatile>"
+            }
+          },
+          {
+            "resolved": {
+              "resolvedTs": "<volatile>",
+              "resumeToken": "<volatile>"
+            }
+          }
+        ]
+      },
+      "maxMessages": 2,
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "watch the collection from the start of the history",
+      "request": {
+        "resumeToken": "AQEAAAAAAAAAAAAAAAA=",
+        "scope": {
+          "collection": "items",
+          "database": "shop"
+        }
+      },
+      "rpc": "rustegon.v1.ChangeStreamService/Watch",
+      "volatile": [
+        "commitTs",
+        "resolvedTs",
+        "resumeToken"
+      ]
+    },
+    {
+      "expect": {
+        "ok": {
+          "subscription": {
+            "createdAtMs": "<volatile>",
+            "frontiers": "<volatile>",
+            "spec": {
+              "ackTimeoutMs": 60000,
+              "batchMax": 4096,
+              "mode": "SUBSCRIPTION_MODE_CONCURRENT",
+              "name": "items_feed",
+              "partitions": 2,
+              "scope": {
+                "collection": "items",
+                "database": "shop"
+              }
+            }
+          }
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "create a subscription",
+      "request": {
+        "spec": {
+          "mode": "SUBSCRIPTION_MODE_CONCURRENT",
+          "name": "items_feed",
+          "partitions": 2,
+          "scope": {
+            "collection": "items",
+            "database": "shop"
+          }
+        }
+      },
+      "rpc": "rustegon.v1.ChangeStreamService/CreateSubscription",
+      "volatile": [
+        "frontiers",
+        "createdAtMs"
+      ]
+    },
+    {
+      "expect": {
+        "ok": {
+          "subscriptions": [
+            {
+              "createdAtMs": "<volatile>",
+              "frontiers": "<volatile>",
+              "spec": {
+                "ackTimeoutMs": 60000,
+                "batchMax": 4096,
+                "mode": "SUBSCRIPTION_MODE_CONCURRENT",
+                "name": "items_feed",
+                "partitions": 2,
+                "scope": {
+                  "collection": "items",
+                  "database": "shop"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "list subscriptions",
+      "request": {},
+      "rpc": "rustegon.v1.ChangeStreamService/ListSubscriptions",
+      "volatile": [
+        "frontiers",
+        "createdAtMs"
+      ]
+    },
+    {
+      "expect": {
+        "messages": []
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "consume the subscription (nothing changed since it was created)",
+      "requests": [
+        {
+          "start": {
+            "name": "items_feed"
+          }
+        }
+      ],
+      "rpc": "rustegon.v1.ChangeStreamService/Consume"
+    },
+    {
+      "expect": {
+        "ok": {
+          "deleted": true
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "delete the subscription",
+      "request": {
+        "name": "items_feed"
+      },
+      "rpc": "rustegon.v1.ChangeStreamService/DeleteSubscription"
+    }
+  ]
+}

@@ -475,3 +475,111 @@
     }
   }
 }
+
+// ---------- S08 Revisions and Counters tabs ----------
+.rg-doc-tabs {
+  margin-top: calc(var(--rg-space) * 1.25);
+
+  .rg-subnav {
+    margin-bottom: var(--rg-space);
+  }
+}
+
+.rg-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.rg-counter-form {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(7rem, 0.6fr) auto;
+  gap: 0 1rem;
+  align-items: start;
+  margin-bottom: var(--rg-space);
+
+  .rg-field {
+    margin-bottom: 0;
+  }
+
+  .rg-filter-actions {
+    padding-top: 1.66rem;
+  }
+
+  @media (width < 640px) {
+    grid-template-columns: minmax(0, 1fr);
+
+    .rg-filter-actions {
+      padding-top: 0;
+    }
+  }
+}
+
+.rg-counter-step {
+  max-width: 10rem;
+}
+
+.rg-diff-section {
+  margin-top: var(--rg-space);
+}
+
+// Side-by-side diff: monospace, preserved indentation; <del>/<ins> carry the change and the
+// tints only reinforce it (not colour alone, §2).
+.rg-diff {
+  overflow: auto;
+  border: 1px solid var(--rg-hairline);
+  border-radius: var(--rg-radius);
+
+  &:focus-visible {
+    outline: 2px solid var(--rg-accent);
+    outline-offset: 2px;
+  }
+}
+
+.rg-diff-table {
+  width: 100%;
+  font-family: var(--bs-font-monospace);
+  font-size: 0.8rem;
+  border-collapse: collapse;
+
+  th {
+    position: sticky;
+    top: 0;
+    padding: 0.4rem 0.6rem;
+    text-align: start;
+    background: var(--rg-glass-fill-strong);
+    border-bottom: 1px solid var(--rg-hairline);
+  }
+
+  td {
+    padding: 0 0.6rem;
+    vertical-align: top;
+  }
+
+  .rg-diff-t {
+    white-space: pre;
+  }
+
+  .rg-diff-n {
+    width: 1%;
+    white-space: nowrap;
+    color: var(--rg-text-muted);
+    text-align: end;
+    user-select: none;
+  }
+
+  del,
+  ins {
+    text-decoration: none;
+  }
+
+  .rg-diff-change .rg-diff-l,
+  .rg-diff-del .rg-diff-l {
+    background: var(--rg-danger-soft);
+  }
+
+  .rg-diff-change .rg-diff-r,
+  .rg-diff-add .rg-diff-r {
+    background: var(--rg-success-soft);
+  }
+}

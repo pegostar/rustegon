@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The Rustegon Authors
+
+syntax = "proto3";
+
+package rustegon.v1;
+
+import "rustegon/v1/backup.proto";
+import "rustegon/v1/common.proto";
+
+// Change data capture (M8a; FR-CDC-001…005, data-model.md §9, PD-311, PD-313).
+//
+// Events are the committed changes of documents, delivered in commit-timestamp order per key
+// and in (commit timestamp, key) order inside each resolved window. A `Resolved` item promises
+// that no event at or below its timestamp follows on the stream. Resume tokens are opaque
+// bytes (resume token format 1); a token older than the retained history fails with RGN-1032.
+// In cluster mode the range's leader serves streams; other nodes answer RGN-3001.
+//
+// Privileges: `change_stream` on the watched scope (collection, database or `cluster`);
+// subscriptions also need `subscription_manage` there to be created or deleted, `change_stream`
+// to be consumed, and listing shows those the caller may see.
+service ChangeStreamService {
+  // Server streaming: change events and resolved checkpoints until the client cancels.
+  rpc Watch(WatchRequest) returns (stream WatchResponse);
+  // Creates a durable data subscription.
+  rpc CreateSubscription(CreateSubscriptionRequest) returns (CreateSubscriptionResponse);
+  // Deletes a subscription; its workers' streams end with RGN-1030.
+  rpc DeleteSubscription(DeleteSubscriptionRequest) returns (DeleteSubscriptionResponse);
+  // Lists the subscriptions with their acknowledged progress.
+  rpc ListSubscriptions(ListSubscriptionsRequest) returns (ListSubscriptionsResponse);
+  // Bidirectional: the client sends `ConsumeStart` first, then `ConsumeAck`s; the server sends
+  // batches, each to be acknowledged by id.
+  rpc Consume(stream ConsumeRequest) returns (stream ConsumeResponse);
+}
+
+// What a stream watches: a collection, a database (`collection` empty) or the whole cluster
+// (both empty).
+message ChangeScope {
+  // Database name.
+  string database = 1;
+  // Collection name (needs `database`).
+  string collection = 2;
+}
+
+// Request of ChangeStreamService.Watch.
+message WatchRequest {
+  // What to watch.
+  ChangeScope scope = 1;
+  // RGQL predicate over the event document (data-model.md §9), e.g.
+  // `op = 'update' AND fullDocument.status = 'paid'`; empty: every event.
+  string filter = 2;
+  // Include the document after the change.
+  bool full_document = 3;
+  // Include the document before the change.
+  bool full_document_before_change = 4;
+  // Resume after this token; empty: start now.
+  bytes resume_token = 5;
+  // Interval between resolved checkpoints in milliseconds (0: 1000; at most 60000).
+  uint32 resolved_interval_ms = 6;
+  // Events read per poll (0: 1000; at most 4096).
+  uint32 max_events_per_poll = 7;
+}
+
+// What an update changed at the top level of the document.
+message UpdateDescription {
+  // Fields added or changed, with their new values.
+  Document updated = 1;
+  // Fields removed.
+  repeated string removed = 2;
+  // Arrays truncated (always empty for now).
+  repeated string truncated_arrays = 3;
+}
+
+// One change event (data-model.md §9).
+message ChangeEvent {
+  // `insert`, `update` or `delete`.
+  string op = 1;
+  // Database name.
+  string database = 2;
+  // Collection name.
+  string collection = 3;
+  // The document's `_id`.
+  Value key = 4;
+  // Commit timestamp of the change.
+  HlcTimestamp commit_ts = 5;
+  // Set for `update`.
+  UpdateDescription update_description = 6;
+  // The document after the change, when requested.
+  optional Document full_document = 7;
+  // The document before the change, when requested.
+  optional Document full_document_before_change = 8;
+  // Why the change happened (`user`).
+  string reason = 9;
+  // Resume after this event.
+  bytes resume_token = 10;
+}
+
+// A resolved checkpoint: no event at or below `resolved_ts` follows on the stream.
+message ResolvedCheckpoint {
+  // The resolved timestamp.
+  HlcTimestamp resolved_ts = 1;
+  // Resume from here.
+  bytes resume_token = 2;
+}
+
+// One item of ChangeStreamService.Watch.
+message WatchResponse {
+  // The item.
+  oneof item {
+    // A change.
+    ChangeEvent event = 1;
+    // A resolved checkpoint (also sent while idle, as a heartbeat).
+    ResolvedCheckpoint resolved = 2;
+  }
+}
+
+// How workers share a subscription.
+enum SubscriptionMode {
+  // Not set (`SINGLE`).
+  SUBSCRIPTION_MODE_UNSPECIFIED = 0;
+  // One active worker; the others take over when it goes.
+  SUBSCRIPTION_MODE_SINGLE = 1;
+  // Key-partitioned across workers.
+  SUBSCRIPTION_MODE_CONCURRENT = 2;
+}
+
+// The definition of a subscription.
+message SubscriptionSpec {
+  // Unique name (1–128 bytes).
+  string name = 1;
+  // What it watches.
+  ChangeScope scope = 2;
+  // RGQL predicate over the event document; empty: every event.
+  string filter = 3;
+  // Include the document after the change.
+  bool full_document = 4;
+  // Include the document before the change.
+  bool full_document_before_change = 5;
+  // Worker mode.
+  SubscriptionMode mode = 6;
+  // Partitions of a `CONCURRENT` subscription (0: 8; at most 256).
+  uint32 partitions = 7;
+  // Redelivery timeout of an unacknowledged batch in milliseconds (0: 60000).
+  uint32 ack_timeout_ms = 8;
+  // Events per batch (0 or above 4096: 4096).
+  uint32 batch_max = 9;
+}
+
+// A subscription and its acknowledged progress.
+message SubscriptionInfo {
+  // Definition.
+  SubscriptionSpec spec = 1;
+  // Acknowledged frontier of each partition, as resume tokens.
+  repeated bytes frontiers = 2;
+  // Creation time, Unix milliseconds.
+  int64 created_at_ms = 3;
+}
+
+// Request of ChangeStreamService.CreateSubscription.
+message CreateSubscriptionRequest {
+  // Definition.
+  SubscriptionSpec spec = 1;
+  // Start after this resume token; empty: now.
+  bytes start_from = 2;
+}
+
+// Response of ChangeStreamService.CreateSubscription.
+message CreateSubscriptionResponse {
+  // The created subscription.
+  SubscriptionInfo subscription = 1;
+}
+
+// Request of ChangeStreamService.DeleteSubscription.
+message DeleteSubscriptionRequest {
+  // Name.
+  string name = 1;
+}
+
+// Response of ChangeStreamService.DeleteSubscription.
+message DeleteSubscriptionResponse {
+  // Whether it existed.
+  bool deleted = 1;
+}
+
+// Request of ChangeStreamService.ListSubscriptions.
+message ListSubscriptionsRequest {}
+
+// Response of ChangeStreamService.ListSubscriptions.
+message ListSubscriptionsResponse {
+  // Subscriptions in name order.
+  repeated SubscriptionInfo subscriptions = 1;
+}
+
+// First message of ChangeStreamService.Consume.
+message ConsumeStart {
+  // Subscription name.
+  string name = 1;
+}
+
+// Acknowledges a batch.
+message ConsumeAck {
+  // The batch's id.
+  uint64 batch_id = 1;
+}
+
+// One client message of ChangeStreamService.Consume.
+message ConsumeRequest {
+  // The message.
+  oneof msg {
+    // First message, exactly once.
+    ConsumeStart start = 1;
+    // Every later message.
+    ConsumeAck ack = 2;
+  }
+}
+
+// A batch of a subscription, to acknowledge by id.
+message ConsumeResponse {
+  // Id to acknowledge (the same when the batch is delivered again).
+  uint64 batch_id = 1;
+  // Events in stream order.
+  repeated ChangeEvent events = 2;
+}

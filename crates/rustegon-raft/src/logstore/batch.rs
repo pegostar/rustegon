@@ -136,6 +136,12 @@ impl LogBatch {
         self.ops.len()
     }
 
+    /// Keeps the first `len` operations and drops the rest: a group whose half of a ready cycle
+    /// must not be written (the driver, after a snapshot failed to install).
+    pub fn truncate(&mut self, len: usize) {
+        self.ops.truncate(len);
+    }
+
     /// Removes all operations, keeping the allocation.
     pub fn clear(&mut self) {
         self.ops.clear();

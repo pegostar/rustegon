@@ -381,7 +381,7 @@ mod tests {
         engine
             .query("shop", "INSERT INTO orders VALUE {_id: 100}", &none)
             .unwrap();
-        let last = engine.replica().log_bounds().1;
+        let last = engine.replica().unwrap().log_bounds().1;
         task.stop(clock.as_ref()).await;
 
         let dest = LocalDestination::open(fs(), &archive_dir).unwrap();

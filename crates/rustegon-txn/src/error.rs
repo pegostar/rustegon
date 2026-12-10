@@ -120,6 +120,13 @@ pub enum TxnError {
         /// Transactions still blocking it.
         blockers: usize,
     },
+    /// The transaction wrote in more than one range: refused at commit until parallel commit
+    /// (M6 wave 2) and rolled back, so none of its writes is visible (`RGN-2009`,
+    /// `reason = multi_range`, not retryable; transaction-management.md §13).
+    #[error(
+        "the transaction writes keys of more than one range; commits across ranges arrive with          parallel commit (M6)"
+    )]
+    MultiRange,
     /// The caller cancelled the operation (`RGN-5005`).
     #[error("cancelled")]
     Cancelled,
@@ -147,6 +154,7 @@ impl TxnError {
             Self::InvalidArgument(_) => ErrorCode::InvalidArgument,
             Self::Internal(_) => ErrorCode::Internal,
             Self::CloseTimedOut { .. } => ErrorCode::DeadlineExceeded,
+            Self::MultiRange => ErrorCode::PreconditionFailed,
             Self::Cancelled => ErrorCode::Cancelled,
             Self::Mvcc(e) => e.code(),
             Self::Replica(e) => e.code(),
@@ -159,7 +167,7 @@ impl TxnError {
         match self {
             Self::Aborted { reason } => reason.retryable(),
             // Special: resolve through TxnStatus, never re-run blindly (transactions.md §5).
-            Self::CommitOutcomeUnknown(_) => false,
+            Self::CommitOutcomeUnknown(_) | Self::MultiRange => false,
             other => matches!(other.code().retryable(), Retryable::Yes),
         }
     }
@@ -171,6 +179,7 @@ impl From<TxnError> for Error {
         let code = err.code();
         let reason = match &err {
             TxnError::Aborted { reason } => Some(reason.as_str()),
+            TxnError::MultiRange => Some("multi_range"),
             _ => None,
         };
         let mut out = Error::new(code, err.to_string()).with_retryable(retryable);
@@ -228,6 +237,17 @@ mod tests {
             assert_eq!(common.code().code(), code);
             assert_eq!(common.retryable(), retryable);
         }
+    }
+
+    #[test]
+    fn fr_txn_001_multi_range_maps_to_precondition_failed() {
+        let e: Error = TxnError::MultiRange.into();
+        assert_eq!(e.code().code(), 2009);
+        assert!(!e.retryable());
+        assert_eq!(
+            e.details().get("reason").map(String::as_str),
+            Some("multi_range")
+        );
     }
 
     #[test]

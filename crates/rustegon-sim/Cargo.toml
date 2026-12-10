@@ -26,6 +26,7 @@ rustegon-txn.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rustegon-cdc.workspace = true
 # Pretty-printing of the EXPLAIN golden fixtures (TC-QL-006).
 serde_json.workspace = true
 # The engine differential test (TC-QL-010) uses the generators and oracles of `testkit`.

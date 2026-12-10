@@ -79,15 +79,67 @@ public sealed class DeleteOptions : WriteOperationOptions
     public string? IfRev { get; set; }
 }
 
-/// <summary>
-/// Options of <c>BulkWriteAsync</c>. R1 has <see cref="Ordered"/> only (PD-071): the server runs a
-/// bulk write in one transaction where, outside an interactive transaction, failed operations
-/// roll back alone and the others commit together (protocol.md §3).
-/// </summary>
+/// <summary>Options of <c>BulkWriteAsync</c> (transactions.md §6, FR-BLK-001, PD-071).</summary>
 public sealed class BulkWriteOptions : WriteOperationOptions
 {
     /// <summary>Stop at the first failed operation (default true) or attempt all.</summary>
     public bool Ordered { get; set; } = true;
+
+    /// <summary>Atomicity of the bulk (default <see cref="AtomicMode.Auto"/>); ignored inside a transaction, which is atomic.</summary>
+    public AtomicMode Atomic { get; set; } = AtomicMode.Auto;
+
+    /// <summary>Operations per committed chunk with <see cref="AtomicMode.NonAtomic"/> (null: the server default, 1000).</summary>
+    public int? ChunkSize { get; set; }
+}
+
+/// <summary>Atomicity of a bulk write (transactions.md §6).</summary>
+public enum AtomicMode
+{
+    /// <summary>One transaction: a failed operation is rolled back alone and reported in <c>Errors</c>, the others commit together; over the transaction limits the call fails with RGN-2004 and a hint.</summary>
+    Auto,
+
+    /// <summary>All or nothing: any failed operation fails the call (detail <c>index</c>) and nothing is written.</summary>
+    Atomic,
+
+    /// <summary>Chunks of <see cref="BulkWriteOptions.ChunkSize"/> operations, each committed in its own transaction; failures reported in <c>Errors</c>.</summary>
+    NonAtomic,
+}
+
+/// <summary>
+/// Options of <c>ImportDocumentsAsync</c>, the bulk import fast path (FR-BLK-002, PD-328).
+/// <see cref="OperationOptions.Timeout"/> bounds the whole import: a long import needs a longer
+/// per-call timeout than <see cref="RustegonClientSettings.DefaultOperationTimeout"/>.
+/// </summary>
+public sealed class ImportOptions : OperationOptions
+{
+    /// <summary>Largest allowed <see cref="BatchBytes"/>: 4 MiB, the server's message limit.</summary>
+    public const int MaxBatchBytes = 4 * 1024 * 1024;
+
+    /// <summary>What the import does with the target collection (default <see cref="ImportTarget.Create"/>).</summary>
+    public ImportTarget Target { get; set; } = ImportTarget.Create;
+
+    /// <summary>Documents without <c>_id</c> get a server-generated objectId (default true); when false they fail the import with RGN-1001.</summary>
+    public bool GenerateIds { get; set; } = true;
+
+    /// <summary>Skip the collection's validator (default false; needs <c>restore</c> on <c>cluster</c>).</summary>
+    public bool SkipValidation { get; set; }
+
+    /// <summary>
+    /// RDoc bytes per streamed batch message (default 1 MiB, valid 1…<see cref="MaxBatchBytes"/>).
+    /// A batch is closed before a document that would push it over this size; a larger document
+    /// travels alone.
+    /// </summary>
+    public int BatchBytes { get; set; } = 1024 * 1024;
+}
+
+/// <summary>Target of a bulk import (FR-BLK-002).</summary>
+public enum ImportTarget
+{
+    /// <summary>The collection must not exist; the import creates it as a plain collection.</summary>
+    Create,
+
+    /// <summary>The collection exists and is empty; it is replaced by one with the same options, indexes and validator (a non-empty target fails with RGN-1031 <c>reason=not_empty</c>).</summary>
+    ReplaceEmpty,
 }
 
 /// <summary>Options of <c>CreateIndexAsync</c>.</summary>

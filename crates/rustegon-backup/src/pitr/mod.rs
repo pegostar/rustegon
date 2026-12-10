@@ -37,12 +37,13 @@
 mod archiver;
 mod restore;
 
-pub use archiver::{ArchiverConfig, PassOutcome, PitrArchiver, PitrMetrics, PreparedArchiver};
-pub use restore::{PitrReport, StopRule, select_base};
-pub(crate) use restore::{ReplayPlan, download, plan, replay};
 use rustegon_common::{Error, ErrorCode};
 use rustegon_mvcc::Timestamp;
 use serde::{Deserialize, Serialize};
+
+pub use archiver::{ArchiverConfig, PassOutcome, PitrArchiver, PitrMetrics, PreparedArchiver};
+pub use restore::{PitrReport, StopRule, select_base};
+pub(crate) use restore::{ReplayPlan, download, plan, replay};
 
 use crate::{
     dest::{Destination, join_key},

@@ -1,0 +1,43 @@
+{
+  "format_version": 2,
+  "database": "m8",
+  "collection": "sessions",
+  "kind": "document",
+  "shard_key": {
+    "strategy": "hashed",
+    "fields": [
+      "_id"
+    ]
+  },
+  "options": {
+    "validator": null,
+    "validation_level": "strict",
+    "validation_action": "error",
+    "ttl": {
+      "expire_after_secs": null,
+      "reset_on_update": false
+    },
+    "revisions": null
+  },
+  "indexes": [
+    {
+      "name": "by_seen",
+      "fields": [
+        {
+          "path": "seen",
+          "order": "asc"
+        }
+      ],
+      "unique": false,
+      "sparse": false,
+      "partial": null,
+      "hidden": false,
+      "scope": "global",
+      "origin": "manual",
+      "include": [],
+      "created_at_ms": 1700000000010,
+      "kind": "ttl",
+      "expire_after_secs": 60
+    }
+  ]
+}

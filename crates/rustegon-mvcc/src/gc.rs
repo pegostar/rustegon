@@ -313,7 +313,8 @@ pub fn gc_batch_limited(
 ) -> Result<(WriteBatch, Option<Vec<u8>>)> {
     let cutoff = threshold.get();
     let mut batch = WriteBatch::new();
-    let mut iter = engine.iterator(None)?;
+    // Bounded to the span: the walk ends at `end` instead of stepping over the keys after it.
+    let mut iter = crate::read::span_iterator(engine, start, end)?;
     iter.seek(start)?;
     // Per logical key (versions come newest first): `collecting` turns on at the newest base
     // <= cutoff; every older version is then garbage.

@@ -197,7 +197,10 @@ func (s *Server) launch(extra []string) (string, error) {
 		// One node serves every test of a run: the suite logs in (and fails logins on purpose)
 		// far more often than the default rate limits allow. 0 = unlimited (PD-098).
 		"--set", "rate_limit.auth_per_ip_per_min=0", "--set", "rate_limit.auth_per_user_per_min=0",
-		"--set", "rate_limit.session_per_user_per_min=0", "--set", "rate_limit.admin_per_user_per_min=0"}
+		"--set", "rate_limit.session_per_user_per_min=0", "--set", "rate_limit.admin_per_user_per_min=0",
+		// Change events at once: the conformance cases read an event right after its write and
+		// expect nothing older than the stream (conformance README §5, PD-356).
+		"--set", "closed_ts.target_duration_ms=0"}
 	if s.plainText {
 		args = append(args, PlainTextArgs...)
 	} else {

@@ -656,6 +656,30 @@ impl LogStore {
         Ok(out)
     }
 
+    /// End of the longest prefix of `lo..hi` of `group` whose stored payloads total at most
+    /// `max_bytes`, never shorter than one entry (raft-rs `limit_size`). Lengths come from the
+    /// in-memory index, so nothing is read. A stored length is at least the payload's (an
+    /// encrypted one carries its tag), so the prefix may be shorter than `limit_size` would keep,
+    /// never empty. An index this store cannot place ends the scan at `hi`: [`Self::entries`]
+    /// reports it.
+    #[must_use]
+    pub fn prefix_end(&self, group: u64, lo: u64, hi: u64, max_bytes: u64) -> u64 {
+        let Some(g) = self.groups.get(&group) else {
+            return hi;
+        };
+        let mut total = 0u64;
+        for index in lo..hi {
+            let Some(loc) = g.loc(index) else {
+                return hi;
+            };
+            total = total.saturating_add(u64::from(loc.len));
+            if total > max_bytes && index > lo {
+                return index;
+            }
+        }
+        hi
+    }
+
     /// Ids of the groups with state, ascending.
     pub fn groups(&self) -> impl Iterator<Item = u64> + '_ {
         self.groups.keys().copied()

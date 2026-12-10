@@ -1,4 +1,4 @@
-description: "bulkWrite (DocumentService.BulkWrite): by-id operations, ordered/unordered, per-operation errors (protocol.md §3 PD-053 data plane; no AtomicMode in R1, PD-071)."
+description: "bulkWrite (DocumentService.BulkWrite): by-id operations, ordered/unordered, per-operation errors (protocol.md §3 PD-053 data plane), atomic modes auto/atomic/non_atomic and chunkSize (transactions.md §6, PD-272, PD-071)."
 tests:
   - id: TC-DRV-CONF-BULK-001
     description: "An ordered batch of every operation kind; counts per kind."
@@ -121,3 +121,117 @@ tests:
       - {object: txn, name: commit}
     outcome:
       items: [{"_id": 2}, {"_id": 10}]
+
+  - id: TC-DRV-CONF-BULK-007
+    description: "atomic: atomic is all or nothing: a failed operation fails the call with its request index (detail `index`) and nothing is written, so the same bulk with atomic: auto then inserts the other three and reports the failure (FR-BLK-001, PD-071)."
+    covers: [Collection.BulkWrite, BulkOperation.Insert]
+    setup:
+      collections: [{name: items}]
+      data: {items: [{"_id": 0}]}
+    operations:
+      - object: collection
+        name: bulkWrite
+        args:
+          ordered: false
+          atomic: atomic
+          operations:
+            - {insert: {document: {"_id": 10}}}
+            - {insert: {document: {"_id": 11}}}
+            - {insert: {document: {"_id": 0}}}
+            - {insert: {document: {"_id": 12}}}
+        expect: {error: {code: 1005, exception: DuplicateKey, details: {index: "2"}}}
+      - object: collection
+        name: bulkWrite
+        args:
+          ordered: false
+          atomic: auto
+          operations:
+            - {insert: {document: {"_id": 10}}}
+            - {insert: {document: {"_id": 11}}}
+            - {insert: {document: {"_id": 0}}}
+            - {insert: {document: {"_id": 12}}}
+        expect: {result: {insertedCount: 3, matchedCount: 0, modifiedCount: 0, deletedCount: 0, errors: [{index: 2, code: 1005}]}}
+    outcome:
+      items: [{"_id": 0}, {"_id": 10}, {"_id": 11}, {"_id": 12}]
+
+  - id: TC-DRV-CONF-BULK-008
+    description: "atomic: non_atomic, ordered, chunkSize 2: the bulk stops at the first failure; earlier chunks and the operations before it in its chunk stay committed; the error index is the request index (FR-BLK-001, PD-071)."
+    covers: [Collection.BulkWrite, BulkOperation.Insert]
+    setup:
+      collections: [{name: items}]
+      data: {items: [{"_id": 0}]}
+    operations:
+      - object: collection
+        name: bulkWrite
+        args:
+          ordered: true
+          atomic: non_atomic
+          chunkSize: 2
+          operations:
+            - {insert: {document: {"_id": 1}}}
+            - {insert: {document: {"_id": 2}}}
+            - {insert: {document: {"_id": 3}}}
+            - {insert: {document: {"_id": 0}}}
+            - {insert: {document: {"_id": 4}}}
+            - {insert: {document: {"_id": 5}}}
+        expect: {result: {insertedCount: 3, matchedCount: 0, modifiedCount: 0, deletedCount: 0, errors: [{index: 3, code: 1005}]}}
+    outcome:
+      items: [{"_id": 0}, {"_id": 1}, {"_id": 2}, {"_id": 3}]
+
+  - id: TC-DRV-CONF-BULK-009
+    description: "atomic: non_atomic, unordered, chunkSize 3: every operation is attempted and each failure is reported at its request index (FR-BLK-001, PD-071)."
+    covers: [Collection.BulkWrite, BulkOperation.Insert, BulkOperation.Delete]
+    setup:
+      collections: [{name: items}]
+      data: {items: [{"_id": 0}, {"_id": 1}]}
+    operations:
+      - object: collection
+        name: bulkWrite
+        args:
+          ordered: false
+          atomic: non_atomic
+          chunkSize: 3
+          operations:
+            - {insert: {document: {"_id": 0}}}
+            - {insert: {document: {"_id": 20}}}
+            - {delete: {id: 1}}
+            - {insert: {document: {"_id": 1, "v": 1}}}
+            - {insert: {document: {"_id": 20}}}
+            - {insert: {document: {"_id": 21}}}
+            - {insert: {document: {"_id": 22}}}
+        expect: {result: {insertedCount: 4, matchedCount: 0, modifiedCount: 0, deletedCount: 1, errors: [{index: 0, code: 1005}, {index: 4, code: 1005}]}}
+    outcome:
+      items: [{"_id": 0}, {"_id": 1, "v": 1}, {"_id": 20}, {"_id": 21}, {"_id": 22}]
+
+  - id: TC-DRV-CONF-BULK-010
+    description: "Inside a transaction the bulk is atomic whatever the mode (non_atomic included): a failure fails the call with its index, nothing of the bulk is written and the transaction stays active (FR-BLK-001, PD-071)."
+    covers: [Collection.BulkWrite, Client.BeginTransaction, Transaction.GetCollection, Transaction.Commit]
+    setup:
+      collections: [{name: items}]
+      data: {items: [{"_id": 0}]}
+    operations:
+      - {object: client, name: beginTransaction, saveAs: txn}
+      - object: txn
+        name: bulkWrite
+        collection: items
+        args:
+          ordered: false
+          atomic: non_atomic
+          chunkSize: 1
+          operations:
+            - {insert: {document: {"_id": 30}}}
+            - {insert: {document: {"_id": 31}}}
+            - {insert: {document: {"_id": 0}}}
+        expect: {error: {code: 1005, exception: DuplicateKey, details: {index: "2"}}}
+      - object: txn
+        name: bulkWrite
+        collection: items
+        args:
+          atomic: non_atomic
+          chunkSize: 1
+          operations:
+            - {insert: {document: {"_id": 32}}}
+        expect: {result: {insertedCount: 1, matchedCount: 0, modifiedCount: 0, deletedCount: 0, errors: []}}
+      - {object: txn, name: commit}
+    outcome:
+      items: [{"_id": 0}, {"_id": 32}]

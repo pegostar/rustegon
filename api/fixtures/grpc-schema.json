@@ -421,6 +421,86 @@
     {
       "expect": {
         "ok": {
+          "created": true
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "create a range-sharded collection (shard_key, PD-601 (b))",
+      "request": {
+        "database": "shop",
+        "name": "logs",
+        "options": {
+          "shard_key": {
+            "rdocValue": {
+              "$rdocValue": "range"
+            }
+          }
+        }
+      },
+      "rpc": "rustegon.v1.SchemaService/CreateCollection"
+    },
+    {
+      "expect": {
+        "ok": {
+          "collection": {
+            "name": "logs",
+            "options": {
+              "shard_key": {
+                "rdocValue": {
+                  "$rdocValue": "range"
+                }
+              }
+            }
+          }
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "get the range-sharded collection (shard_key listed)",
+      "request": {
+        "database": "shop",
+        "name": "logs"
+      },
+      "rpc": "rustegon.v1.SchemaService/GetCollection"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 1001,
+            "details": {
+              "option": "shard_key"
+            },
+            "name": "InvalidArgument",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "InvalidArgument",
+          "message": "shard_key: expected \"hashed\" or \"range\" (or \"hashed(_id)\" / \"range(_id)\")"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "create a collection with an invalid shard_key",
+      "request": {
+        "database": "shop",
+        "name": "bad",
+        "options": {
+          "shard_key": {
+            "rdocValue": {
+              "$rdocValue": "range(sku)"
+            }
+          }
+        }
+      },
+      "rpc": "rustegon.v1.SchemaService/CreateCollection"
+    },
+    {
+      "expect": {
+        "ok": {
           "dropped": true
         }
       },

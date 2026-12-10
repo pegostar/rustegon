@@ -19,11 +19,15 @@ heap-stats = []
 [dependencies]
 clap.workspace = true
 rustegon-backup.workspace = true
+# Cluster mode: the peer transport and the Raft ticker (M5 lane WR).
+rustegon-cluster.workspace = true
 rustegon-common.workspace = true
 rustegon-engine.workspace = true
 rustegon-index.workspace = true
 rustegon-mvcc.workspace = true
 rustegon-net.workspace = true
+# `[raft]` settings and the log store options of cluster mode.
+rustegon-raft.workspace = true
 rustegon-security.workspace = true
 rustegon-server.workspace = true
 rustegon-sim-api.workspace = true
@@ -56,8 +60,10 @@ hyper-util = { workspace = true, features = ["tokio"] }
 rustegon-doc.workspace = true
 rustegon-proto.workspace = true
 rustegon-query.workspace = true
+# Simulated clock and file system of the TTL max-lag test (TC-TTL-013).
+rustegon-sim.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "io-util", "net", "sync"] }
 tonic.workspace = true
 tower = { workspace = true, features = ["util"] }

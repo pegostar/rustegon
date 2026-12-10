@@ -1,0 +1,7 @@
+{
+  "format_version": 2,
+  "database": "m8",
+  "options": {
+    "implicit_collection_creation": true
+  }
+}

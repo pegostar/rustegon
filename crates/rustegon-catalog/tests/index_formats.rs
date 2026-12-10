@@ -32,7 +32,11 @@ use rustegon_doc::{
 };
 
 fn dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats/index/1")
+    dir_of(1)
+}
+
+fn dir_of(format: u32) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/formats/index/{format}"))
 }
 
 fn write_mode() -> bool {
@@ -112,13 +116,60 @@ fn cases() -> Vec<(&'static str, IndexDescriptor)> {
     ]
 }
 
+/// Index descriptor format 2: TTL indexes (indexing.md §5.4).
+fn cases_v2() -> Vec<(&'static str, IndexDescriptor)> {
+    let base = cases().remove(0).1;
+    vec![
+        (
+            "index_ttl_public",
+            IndexDescriptor {
+                id: 107,
+                name: "ttl_last_seen".into(),
+                kind: IndexKind::Ttl {
+                    expire_after_secs: 2_592_000,
+                },
+                fields: vec![IndexField::asc("lastSeen")],
+                state: IndexState::Public,
+                version: 5,
+                multikey: true,
+                ..base.clone()
+            },
+        ),
+        (
+            "index_ttl_zero_write_only",
+            IndexDescriptor {
+                id: 108,
+                name: "ttl_expire_at".into(),
+                kind: IndexKind::Ttl {
+                    expire_after_secs: 0,
+                },
+                fields: vec![IndexField::asc("session.expireAt")],
+                sparse: true,
+                include: vec!["user".into()],
+                state: IndexState::WriteOnly,
+                version: 2,
+                ..base
+            },
+        ),
+    ]
+}
+
 #[test]
 fn index_v1_descriptor_fixtures_stable_and_readable() {
-    let dir = dir();
+    check_fixtures(1, cases());
+}
+
+#[test]
+fn index_v2_descriptor_fixtures_stable_and_readable() {
+    check_fixtures(2, cases_v2());
+}
+
+fn check_fixtures(format: u32, cases: Vec<(&'static str, IndexDescriptor)>) {
+    let dir = dir_of(format);
     if write_mode() {
         std::fs::create_dir_all(&dir).unwrap();
     }
-    for (name, desc) in cases() {
+    for (name, desc) in cases {
         let bytes = encode_index_descriptor(&desc).unwrap();
         let json = to_json(&rdoc::decode(&bytes).unwrap(), JsonMode::Canonical);
         let (rdoc_path, json_path) = (
@@ -140,7 +191,10 @@ fn index_v1_descriptor_fixtures_stable_and_readable() {
             desc,
             "{name}: decode"
         );
-        assert_eq!(bytes, committed, "{name}: index v1 encoder output changed");
+        assert_eq!(
+            bytes, committed,
+            "{name}: index v{format} encoder output changed"
+        );
         assert_eq!(
             std::fs::read_to_string(&json_path).unwrap(),
             json,

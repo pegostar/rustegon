@@ -8,9 +8,10 @@
 //! so every node corresponds to exactly one operator and, under `ANALYZE`, to one profile slot
 //! (rows, batches, inclusive time on the executor's clock).
 //!
-//! `EXPLAIN ANALYZE` executes the statement. For `UPDATE` / `DELETE` the writes are rolled back
-//! to the statement savepoint afterwards (*Provisional (PD-041)*), so analyzing a write never
-//! changes data; the `Update` / `Delete` node reports the documents it would have written.
+//! `EXPLAIN ANALYZE` executes the statement. For `UPDATE` / `DELETE` and for a query ending in
+//! `OUT` / `MERGE` the writes are rolled back to the statement savepoint afterwards
+//! (*Provisional (PD-041)*, PD-256), so analyzing a write never changes data; the `Update` /
+//! `Delete` / `Out` / `Merge` node reports the documents it would have written.
 //!
 //! Estimates come from the cost-based optimizer ([`PhysicalPlan::estimate`], query-engine.md §3):
 //! [`estimated_rows`] maps them onto the operators and the root reports the plan's `est_cost`.
@@ -32,7 +33,7 @@ use crate::{
     expr::print_bexpr,
     plan::{
         AccessPath, LogicalPlan, OrderStrategy, PhysicalPlan,
-        logical::{render_keys, render_limit, render_select},
+        logical::{render_keys, render_limit, render_select, render_stage},
     },
 };
 
@@ -49,6 +50,8 @@ pub(super) fn explain(
         BoundStatement::Query(q) => ("query", q, true),
         BoundStatement::Update(u) => ("update", &u.source, false),
         BoundStatement::Delete(d) => ("delete", &d.source, false),
+        BoundStatement::Sink(s) if s.merge.is_some() => ("merge", &s.source, true),
+        BoundStatement::Sink(s) => ("out", &s.source, true),
         _ => return Err(unsupported("EXPLAIN of INSERT / UPSERT", "a later milestone").into()),
     };
     // The same planning path as execution (index override, cost-based chooser with the
@@ -104,17 +107,21 @@ pub(super) fn explain(
     }
     if kind != "query" {
         let mut n = Document::new();
-        n.insert(
-            "op",
-            Value::String(if kind == "update" { "Update" } else { "Delete" }.into()),
-        );
-        n.insert("detail", Value::String(plan.name.clone()));
+        let (op, detail) = match stmt {
+            BoundStatement::Sink(s) => (
+                if s.merge.is_some() { "Merge" } else { "Out" },
+                format!("{}.{}", s.target.database.name, s.target.name),
+            ),
+            _ if kind == "update" => ("Update", plan.name.clone()),
+            _ => ("Delete", plan.name.clone()),
+        };
+        n.insert("op", Value::String(op.into()));
+        n.insert("detail", Value::String(detail));
         n.insert("index", Value::Null);
-        // Every row the source returns is written.
-        n.insert(
-            "est_rows",
-            opt_float(plan.estimate.as_ref().map(|e| e.est_rows)),
-        );
+        // Every row the source returns is written; the stages of a pipeline have no
+        // cardinality model yet (`estimated_rows`).
+        let estimate = plan.estimate.as_ref().filter(|_| plan.pipeline.is_empty());
+        n.insert("est_rows", opt_float(estimate.map(|e| e.est_rows)));
         if let Some(s) = &write_node {
             put_actual(&mut n, s);
         }
@@ -169,6 +176,11 @@ fn run_analyzed(
             cx.store.rollback_to_savepoint(STATEMENT_SAVEPOINT)?;
             Ok((count(r.rows.len()), r.affected()))
         }
+        BoundStatement::Sink(s) => {
+            let r = write::sink(cx, s)?;
+            cx.store.rollback_to_savepoint(STATEMENT_SAVEPOINT)?;
+            Ok((0, r.affected()))
+        }
         _ => Err(unsupported("EXPLAIN ANALYZE of INSERT / UPSERT", "a later milestone").into()),
     }
 }
@@ -180,6 +192,8 @@ fn run_analyzed(
 fn estimated_rows(plan: &PhysicalPlan, stage: Stage) -> Option<f64> {
     let e = plan.estimate.as_ref()?;
     Some(match stage {
+        // The optimizer has no cardinality model for pipeline stages yet.
+        Stage::Pipe(_) => return None,
         Stage::Source => e.access_rows,
         Stage::Filter | Stage::Resume | Stage::Sort => e.filter_rows,
         Stage::TopK => match &plan.order {
@@ -248,6 +262,13 @@ fn stage_node(plan: &PhysicalPlan, stage: Stage) -> Document {
         }
         Stage::Limit => ("Limit", render_limit(plan.limit, plan.offset), None),
         Stage::Project => ("Project", render_select(&plan.select), None),
+        Stage::Pipe(at) => match plan.pipeline.get(at) {
+            Some(s) => {
+                let (op, detail) = render_stage(s);
+                (op, detail, None)
+            }
+            None => ("Stage", String::new(), None),
+        },
     };
     let mut d = Document::new();
     d.insert("op", Value::String(op.to_owned()));

@@ -16,7 +16,8 @@ namespace Rustegon.Driver.Tests;
 /// runner, TC-DRV-NET-020, drives the same API from the shared YAML files):
 /// TC-DRV-NET-012 CRUD, finds, cursors and RGQL; TC-DRV-NET-013 bulk writes, collections and
 /// indexes; TC-DRV-NET-014 sessions and credentials; TC-DRV-NET-015 transactions and
-/// <c>WithTransactionAsync</c> (FR-DRV-001, FR-TXN-005, FR-TXN-006).
+/// <c>WithTransactionAsync</c> (FR-DRV-001, FR-TXN-005, FR-TXN-006); TC-DRV-NET-031 the bulk
+/// import fast path (FR-BLK-002, PD-328).
 /// </summary>
 [Collection(ServerGroup.Name)]
 public sealed class ClientApiIntegrationTests
@@ -224,5 +225,77 @@ public sealed class ClientApiIntegrationTests
         }
 
         Assert.Equal(61, (await accounts.FindByIdAsync("a2", cancellationToken: ct))!["balance"].AsInt64());
+    }
+
+    [Fact]
+    public async Task tc_drv_net_031_import_create_streams_several_batches_and_generates_ids()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        (RustegonClient client, _) = await ClientAsync();
+        IRustegonCollection<RDocument> c = client.GetDatabase().GetCollection<RDocument>("imported");
+
+        // Every fifth document has no _id; 2 KiB batches force several ImportBatch messages.
+        IEnumerable<RDocument> docs = Enumerable.Range(0, 250).Select(i => i % 5 == 0
+            ? new RDocument { { "n", i }, { "pad", new string('x', 64) } }
+            : new RDocument { { "_id", i }, { "n", i }, { "pad", new string('x', 64) } });
+        ImportResult r = await c.ImportDocumentsAsync(docs, new ImportOptions { BatchBytes = 2048 }, ct);
+        Assert.Equal(250, r.Documents);
+        Assert.True(r.Bytes > 0);
+        Assert.NotEqual(0UL, r.VisibleAt.WallNanos);
+
+        List<RDocument> all = await c.Find(Filter.Empty).ToListAsync(ct);
+        Assert.Equal(250, all.Count);
+        Assert.Equal(50, all.Count(d => d["_id"].Type == RDocType.ObjectId));
+    }
+
+    [Fact]
+    public async Task tc_drv_net_031_import_replace_empty_keeps_indexes_and_refuses_a_non_empty_target()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        (RustegonClient client, _) = await ClientAsync();
+        IRustegonDatabase db = client.GetDatabase();
+        Assert.True(await db.CreateCollectionAsync("people", cancellationToken: ct));
+        IRustegonCollection<RDocument> people = db.GetCollection<RDocument>("people");
+        await people.CreateIndexAsync("by_email", IndexKeys.Ascending("email"), new CreateIndexOptions { Unique = true }, ct);
+
+        RDocument[] docs = [.. Enumerable.Range(1, 20).Select(i => new RDocument { { "_id", i }, { "email", $"u{i}@example.com" } })];
+        ImportResult r = await people.ImportDocumentsAsync(docs, new ImportOptions { Target = ImportTarget.ReplaceEmpty }, ct);
+        Assert.Equal(20, r.Documents);
+        Assert.Equal("u7@example.com", (await people.FindByIdAsync(7, cancellationToken: ct))!["email"].AsString());
+
+        // The unique index survived the replacement.
+        RustegonException dup = await Assert.ThrowsAnyAsync<RustegonException>(() => people.InsertOneAsync(new RDocument { { "_id", 99 }, { "email", "u1@example.com" } }, cancellationToken: ct));
+        Assert.Equal(1005, dup.Code);
+
+        // A non-empty target is refused and left unchanged.
+        RustegonException full = await Assert.ThrowsAnyAsync<RustegonException>(() => people.ImportDocumentsAsync(
+            [new RDocument { { "_id", 100 }, { "email", "new@example.com" } }], new ImportOptions { Target = ImportTarget.ReplaceEmpty }, ct));
+        Assert.Equal(1031, full.Code);
+        Assert.Equal("not_empty", full.Details["reason"]);
+        Assert.Equal(20, (await people.Find(Filter.Empty).ToListAsync(ct)).Count);
+        Assert.Null(await people.FindByIdAsync(100, cancellationToken: ct));
+    }
+
+    [Fact]
+    public async Task tc_drv_net_031_import_duplicate_id_leaves_no_collection()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        (RustegonClient client, _) = await ClientAsync();
+        IRustegonDatabase db = client.GetDatabase();
+        IRustegonCollection<RDocument> c = db.GetCollection<RDocument>("dups");
+
+        RustegonException e = await Assert.ThrowsAnyAsync<RustegonException>(() => c.ImportDocumentsAsync(
+            ToAsync([new RDocument { { "_id", 1 } }, new RDocument { { "_id", 2 } }, new RDocument { { "_id", 1 } }]), cancellationToken: ct));
+        Assert.Equal(1005, e.Code);
+        Assert.DoesNotContain("dups", await db.ListCollectionNamesAsync(ct));
+    }
+
+    private static async IAsyncEnumerable<RDocument> ToAsync(IEnumerable<RDocument> docs)
+    {
+        foreach (RDocument d in docs)
+        {
+            await Task.Yield();
+            yield return d;
+        }
     }
 }

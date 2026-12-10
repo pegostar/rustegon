@@ -12,7 +12,6 @@ mod log;
 mod set;
 
 pub use edit::{FileMeta, NUM_LEVELS, VersionEdit};
-pub(crate) use files::create_dir_durable;
-pub use files::{FileKind, manifest_file_name, parse_file_name, sst_file_name};
+pub use files::{FileKind, create_dir_durable, manifest_file_name, parse_file_name, sst_file_name};
 pub(crate) use set::write_manifest_snapshot;
 pub use set::{Version, VersionSet};

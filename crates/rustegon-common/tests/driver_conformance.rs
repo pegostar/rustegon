@@ -31,7 +31,18 @@ use serde_json::Value as Json;
 
 /// Test directories (= categories) of the suite.
 const CATEGORIES: &[&str] = &[
-    "crud", "query", "cursor", "bulk", "txn", "errors", "schema", "auth", "client",
+    "crud",
+    "query",
+    "cursor",
+    "bulk",
+    "txn",
+    "errors",
+    "schema",
+    "auth",
+    "client",
+    "counters",
+    "revisions",
+    "changes",
 ];
 
 /// Operations a runner implements itself (README.md, "Runner operations").
@@ -62,12 +73,18 @@ const CLIENT_OPS: &[&str] = &[
     "manualTransaction",
     "changePassword",
     "close",
+    "watch",
+    "createSubscription",
+    "deleteSubscription",
+    "listSubscriptions",
+    "consume",
 ];
 const DATABASE_OPS: &[&str] = &[
     "query",
     "createCollection",
     "dropCollection",
     "listCollectionNames",
+    "watch",
 ];
 const COLLECTION_OPS: &[&str] = &[
     "insertOne",
@@ -83,10 +100,20 @@ const COLLECTION_OPS: &[&str] = &[
     "createIndex",
     "dropIndex",
     "listIndexes",
+    "incrementCounter",
+    "getCounters",
+    "deleteCounter",
+    "listRevisions",
+    "getRevision",
+    "revert",
+    "listDeletedRevisions",
+    "watch",
 ];
 const TRANSACTION_OPS: &[&str] = &["query", "commit", "rollback", "close", "resolve"];
 const CURSOR_OPS: &[&str] = &["next", "close"];
 const SESSION_OPS: &[&str] = &["close", "causalityToken"];
+const STREAM_OPS: &[&str] = &["next", "resumeToken", "close"];
+const CONSUMER_OPS: &[&str] = &["nextEvents", "close"];
 
 // ---------------------------------------------------------------------------------------------
 // A small JSON Schema (2020-12 subset) validator
@@ -328,6 +355,8 @@ enum Entity {
     Session,
     Transaction,
     Cursor,
+    Stream,
+    Consumer,
     Unknown,
 }
 
@@ -340,6 +369,8 @@ fn ops_of(e: Entity) -> Vec<&'static str> {
         Entity::Session => SESSION_OPS.to_vec(),
         Entity::Transaction => [TRANSACTION_OPS, COLLECTION_OPS].concat(),
         Entity::Cursor => CURSOR_OPS.to_vec(),
+        Entity::Stream => STREAM_OPS.to_vec(),
+        Entity::Consumer => CONSUMER_OPS.to_vec(),
         Entity::Unknown => Vec::new(),
     }
 }
@@ -350,6 +381,8 @@ fn saved_entity(on: Entity, op: &Json) -> Entity {
         (Entity::Client, "open" | "openFromConnectionString") => Entity::Client,
         (Entity::Client, "startSession") => Entity::Session,
         (Entity::Client, "beginTransaction") => Entity::Transaction,
+        (Entity::Client | Entity::Database | Entity::Collection, "watch") => Entity::Stream,
+        (Entity::Client, "consume") => Entity::Consumer,
         (Entity::Collection | Entity::Transaction | Entity::Client, "find")
             if op["then"] == "cursor" =>
         {

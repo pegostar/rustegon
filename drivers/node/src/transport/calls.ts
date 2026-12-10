@@ -106,6 +106,65 @@ export function serverStreamCall<I extends DescMessage, O extends DescMessage>(
   });
 }
 
+/**
+ * A client-streaming call: writes `requests` (pulled lazily, honouring backpressure) and resolves
+ * with the single response. A failure of `requests` itself (the caller's iterable, an encoding
+ * error) cancels the call and rejects with that error; a failed call stops pulling `requests`.
+ */
+export function clientStreamCall<I extends DescMessage, O extends DescMessage>(
+  client: grpc.Client,
+  method: DescMethod & { input: I; output: O },
+  requests: AsyncIterable<MessageShape<I>>,
+  metadata: grpc.Metadata,
+  options: grpc.CallOptions,
+  signal?: AbortSignal,
+): Promise<CallResult<MessageShape<O>>> {
+  return new Promise((resolve, reject) => {
+    let value: MessageShape<O> | undefined;
+    let finished = false;
+    // Wakes the writer waiting for 'drain' (also when the call ends, or it would wait forever).
+    let wake: (() => void) | undefined;
+    const call = client.makeClientStreamRequest(pathOf(method), serializer(method.input), deserializer(method.output), metadata, options, (err, response) => {
+      finished = true;
+      signal?.removeEventListener('abort', onAbort);
+      wake?.();
+      if (err !== null) {
+        reject(err);
+      } else {
+        value = response;
+      }
+    });
+    call.on('status', (status: grpc.StatusObject) => {
+      if (status.code === grpc.status.OK && value !== undefined) {
+        resolve({ value, trailers: status.metadata });
+      }
+    });
+    call.on('drain', () => wake?.());
+    const onAbort = (): void => call.cancel();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    void (async () => {
+      try {
+        for await (const request of requests) {
+          if (finished) {
+            return;
+          }
+          if (!call.write(request) && !finished) {
+            await new Promise<void>((r) => (wake = r));
+            wake = undefined;
+          }
+        }
+        if (!finished) {
+          call.end();
+        }
+      } catch (e) {
+        // Reject first: the cancellation's own CANCELLED status must not hide the real cause.
+        reject(e as Error);
+        call.cancel();
+      }
+    })();
+  });
+}
+
 /** True for an error object raised by grpc-js for a call. */
 export function isServiceError(e: unknown): e is grpc.ServiceError {
   return e instanceof Error && typeof (e as Partial<grpc.ServiceError>).code === 'number' && 'metadata' in e;
@@ -203,4 +262,132 @@ export function newRequestId(): string {
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
   const hex = Buffer.from(bytes).toString('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * The response side of a long-lived streaming call (change streams, subscription consumers) as
+ * a pull queue: one message per `next()`, the transport paused while a message waits, so a slow
+ * reader does not buffer the stream. One reader at a time.
+ */
+export class StreamCall<I, O> {
+  /** Settles when the server accepted the call (response headers) or refused it. */
+  readonly accepted: Promise<void>;
+  private readonly ended: Promise<void>;
+  private readonly call: grpc.ClientReadableStream<O> | grpc.ClientDuplexStream<I, O>;
+  private readonly queue: O[] = [];
+  private end: { error?: Error } | undefined;
+  private wake: (() => void) | undefined;
+  private released = false;
+
+  constructor(call: grpc.ClientReadableStream<O> | grpc.ClientDuplexStream<I, O>) {
+    this.call = call;
+    let ended: () => void = () => undefined;
+    this.ended = new Promise((resolve) => (ended = resolve));
+    this.accepted = new Promise((resolve, reject) => {
+      call.on('metadata', () => resolve());
+      // grpc-js emits 'error' before 'status': a refused call rejects, an accepted one ignores it.
+      call.on('error', (e: Error) => {
+        this.end ??= { error: e };
+        reject(e);
+        this.wake?.();
+      });
+      call.on('status', () => {
+        resolve();
+        ended();
+      });
+    });
+    call.on('data', (m: O) => {
+      if (!this.released) {
+        this.queue.push(m);
+        call.pause();
+        this.wake?.();
+      }
+    });
+    call.on('end', () => {
+      this.end ??= {};
+      this.wake?.();
+    });
+  }
+
+  /** True once the call ended (cleanly or not) or was released. */
+  get isOver(): boolean {
+    return this.released || this.end !== undefined;
+  }
+
+  /**
+   * The next message, or null at the clean end of the stream; throws the driver error of a failed
+   * call, and `closed()` once the stream was released (also while waiting).
+   */
+  async next(closed: () => Error): Promise<O | null> {
+    for (;;) {
+      if (this.released) {
+        throw closed();
+      }
+      const m = this.queue.shift();
+      if (m !== undefined) {
+        return m;
+      }
+      if (this.end !== undefined) {
+        if (this.end.error === undefined) {
+          return null;
+        }
+        throw isServiceError(this.end.error) ? errorFromServiceError(this.end.error) : this.end.error;
+      }
+      this.call.resume();
+      await new Promise<void>((r) => (this.wake = r));
+      this.wake = undefined;
+    }
+  }
+
+  /** Sends a request message (bidirectional calls). */
+  write(message: I): void {
+    (this.call as grpc.ClientDuplexStream<I, O>).write(message);
+  }
+
+  /** Cancels the call and drops what it buffered; idempotent. */
+  cancel(): void {
+    this.released = true;
+    this.queue.length = 0;
+    this.call.cancel();
+    this.wake?.();
+  }
+
+  /**
+   * Ends the request stream and waits at most `timeoutMs` for the server to end the call (so
+   * what was written before is processed), dropping the messages that arrive; then cancels.
+   */
+  async finish(timeoutMs: number): Promise<void> {
+    this.released = true;
+    this.queue.length = 0;
+    this.wake?.();
+    (this.call as grpc.ClientDuplexStream<I, O>).end();
+    this.call.resume();
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([this.ended, new Promise<void>((r) => (timer = setTimeout(r, timeoutMs)))]);
+    clearTimeout(timer);
+    this.call.cancel();
+  }
+}
+
+/** Starts a server-streaming call without a deadline: it runs until it is cancelled. */
+export function openServerStream<I extends DescMessage, O extends DescMessage>(
+  client: grpc.Client,
+  method: DescMethod & { input: I; output: O },
+  request: MessageShape<I>,
+  metadata: grpc.Metadata,
+): StreamCall<MessageShape<I>, MessageShape<O>> {
+  return new StreamCall(client.makeServerStreamRequest(pathOf(method), serializer(method.input), deserializer(method.output), request, metadata, {}));
+}
+
+/** Starts a bidirectional call without a deadline and writes its first request message. */
+export function openBidiStream<I extends DescMessage, O extends DescMessage>(
+  client: grpc.Client,
+  method: DescMethod & { input: I; output: O },
+  first: MessageShape<I>,
+  metadata: grpc.Metadata,
+): StreamCall<MessageShape<I>, MessageShape<O>> {
+  const call = client.makeBidiStreamRequest(pathOf(method), serializer(method.input), deserializer(method.output), metadata, {});
+  const stream = new StreamCall<MessageShape<I>, MessageShape<O>>(call);
+  call.write(first);
+  return stream;
 }

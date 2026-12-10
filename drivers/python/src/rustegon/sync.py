@@ -17,26 +17,50 @@ from typing import Any, Generic, TypeVar, overload
 
 from rustegon.builders import BulkOperation, Filter, IndexKey, Projection, Sort, Update
 from rustegon.client import (
+    IMPORT_BATCH_BYTES_DEFAULT,
+    AsyncChangeStream,
     AsyncCollection,
     AsyncCursor,
     AsyncDatabase,
+    AsyncDocumentCounters,
     AsyncFind,
     AsyncRustegonClient,
+    AsyncSubscriptionConsumer,
     AsyncTransaction,
+    AtomicMode,
     BulkWriteResult,
+    ChangeBatch,
+    ChangeEvent,
+    CounterValue,
     DeleteResult,
+    ImportResult,
+    ImportTarget,
     IndexInfo,
     InsertManyResult,
     InsertOneResult,
+    RevertResult,
     ServerInfo,
+    SubscriptionInfo,
+    SubscriptionOptions,
     TransactionOptions,
     UpdateResult,
     Validator,
+    WatchOptions,
 )
 from rustegon.session import ClientSession
 from rustegon.settings import ClientSettings, ReadConsistency, WriteConcern
 
-__all__ = ["Collection", "Cursor", "Database", "Find", "RustegonClient", "Transaction"]
+__all__ = [
+    "ChangeStream",
+    "Collection",
+    "Cursor",
+    "Database",
+    "DocumentCounters",
+    "Find",
+    "RustegonClient",
+    "SubscriptionConsumer",
+    "Transaction",
+]
 
 T = TypeVar("T")
 D = TypeVar("D")
@@ -120,6 +144,26 @@ class RustegonClient:
     def change_password(self, current_password: str, new_password: str) -> None:
         self._run(self._async.change_password(current_password, new_password))
 
+    def watch(self, options: WatchOptions | None = None) -> ChangeStream:
+        """See ``AsyncRustegonClient.watch``: the whole cluster."""
+        return ChangeStream(self, self._run(self._async.watch(options)))
+
+    def create_subscription(self, name: str, options: SubscriptionOptions | None = None) -> SubscriptionInfo:
+        """See ``AsyncRustegonClient.create_subscription``."""
+        return self._run(self._async.create_subscription(name, options))
+
+    def delete_subscription(self, name: str) -> bool:
+        """See ``AsyncRustegonClient.delete_subscription``."""
+        return self._run(self._async.delete_subscription(name))
+
+    def list_subscriptions(self) -> list[SubscriptionInfo]:
+        """See ``AsyncRustegonClient.list_subscriptions``."""
+        return self._run(self._async.list_subscriptions())
+
+    def consume(self, name: str) -> SubscriptionConsumer:
+        """See ``AsyncRustegonClient.consume``."""
+        return SubscriptionConsumer(self, self._run(self._async.consume(name)))
+
     def close(self) -> None:
         """Logs out, closes the connections and stops the client's thread; idempotent."""
         if self._loop.loop.is_closed():
@@ -170,6 +214,10 @@ class Database:
 
     def list_collection_names(self) -> list[str]:
         return self.client._run(self._inner.list_collection_names())
+
+    def watch(self, options: WatchOptions | None = None) -> ChangeStream:
+        """See ``AsyncDatabase.watch``: every collection of the database."""
+        return ChangeStream(self.client, self.client._run(self._inner.watch(options)))
 
 
 class Collection(Generic[T]):
@@ -230,8 +278,42 @@ class Collection(Generic[T]):
     def delete_many(self, filter: Filter) -> DeleteResult:  # noqa: A002
         return self.client._run(self._inner.delete_many(filter))
 
-    def bulk_write(self, operations: Sequence[BulkOperation], *, ordered: bool = True) -> BulkWriteResult:
-        return self.client._run(self._inner.bulk_write(operations, ordered=ordered))
+    def bulk_write(
+        self,
+        operations: Sequence[BulkOperation],
+        *,
+        ordered: bool = True,
+        atomic: AtomicMode = AtomicMode.AUTO,
+        chunk_size: int | None = None,
+    ) -> BulkWriteResult:
+        return self.client._run(
+            self._inner.bulk_write(operations, ordered=ordered, atomic=atomic, chunk_size=chunk_size)
+        )
+
+    def import_documents(
+        self,
+        documents: Iterable[T],
+        *,
+        target: ImportTarget = ImportTarget.CREATE,
+        generate_ids: bool = True,
+        skip_validation: bool = False,
+        batch_bytes: int = IMPORT_BATCH_BYTES_DEFAULT,
+    ) -> ImportResult:
+        """See ``AsyncCollection.import_documents`` (FR-BLK-002): the iterable is consumed lazily
+        on the client's thread, never retried."""
+        return self.client._run(
+            self._inner.import_documents(
+                documents,
+                target=target,
+                generate_ids=generate_ids,
+                skip_validation=skip_validation,
+                batch_bytes=batch_bytes,
+            )
+        )
+
+    def watch(self, options: WatchOptions | None = None) -> ChangeStream:
+        """See ``AsyncCollection.watch``."""
+        return ChangeStream(self.client, self.client._run(self._inner.watch(options)))
 
     def create_index(self, name: str, keys: Sequence[IndexKey | str], *, unique: bool = False) -> IndexInfo:
         return self.client._run(self._inner.create_index(name, keys, unique=unique))
@@ -241,6 +323,38 @@ class Collection(Generic[T]):
 
     def list_indexes(self) -> list[IndexInfo]:
         return self.client._run(self._inner.list_indexes())
+
+    def counters(self, id: Any) -> DocumentCounters:  # noqa: A002
+        return DocumentCounters(self.client, self._inner.counters(id))
+
+    def list_revisions(self, id: Any, limit: int | None = None) -> list[T]:  # noqa: A002
+        return self.client._run(self._inner.list_revisions(id, limit))
+
+    def get_revision(self, id: Any, rev: str) -> T | None:  # noqa: A002
+        return self.client._run(self._inner.get_revision(id, rev))
+
+    def revert(self, id: Any, rev: str) -> RevertResult[T]:  # noqa: A002
+        return self.client._run(self._inner.revert(id, rev))
+
+    def list_deleted_revisions(self) -> list[T]:
+        return self.client._run(self._inner.list_deleted_revisions())
+
+
+class DocumentCounters:
+    """The blocking counters handle of one document (``AsyncDocumentCounters``)."""
+
+    def __init__(self, client: RustegonClient, inner: AsyncDocumentCounters) -> None:
+        self.client = client
+        self._inner = inner
+
+    def increment(self, name: str, delta: int = 1) -> None:
+        self.client._run(self._inner.increment(name, delta))
+
+    def get(self, names: Iterable[str] | None = None) -> list[CounterValue]:
+        return self.client._run(self._inner.get(names))
+
+    def delete(self, name: str) -> None:
+        self.client._run(self._inner.delete(name))
 
 
 class Find(Generic[T]):
@@ -317,6 +431,60 @@ class Cursor(Generic[T]):
         self.client._run(self._inner.close())
 
     def __enter__(self) -> Cursor[T]:
+        return self
+
+    def __exit__(self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None) -> None:
+        self.close()
+
+
+class ChangeStream:
+    """A blocking change stream (``AsyncChangeStream``). ``next()`` blocks until a change arrives;
+    ``close()`` from another thread makes it raise ``RuntimeError``."""
+
+    def __init__(self, client: RustegonClient, inner: AsyncChangeStream) -> None:
+        self.client = client
+        self._inner = inner
+
+    def next(self) -> ChangeEvent | None:
+        """The next change, or ``None`` when the server ended the stream."""
+        return self.client._run(self._inner.next())
+
+    @property
+    def resume_token(self) -> bytes:
+        """See ``AsyncChangeStream.resume_token``."""
+        return self._inner.resume_token
+
+    def close(self) -> None:
+        """Ends the stream; idempotent."""
+        self.client._run(self._inner.close())
+
+    def __enter__(self) -> ChangeStream:
+        return self
+
+    def __exit__(self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None) -> None:
+        self.close()
+
+
+class SubscriptionConsumer:
+    """A blocking worker of a subscription (``AsyncSubscriptionConsumer``)."""
+
+    def __init__(self, client: RustegonClient, inner: AsyncSubscriptionConsumer) -> None:
+        self.client = client
+        self._inner = inner
+
+    def next(self) -> ChangeBatch | None:
+        """The next batch, or ``None`` when the server ended the stream."""
+        return self.client._run(self._inner.next())
+
+    def ack(self, batch: ChangeBatch) -> None:
+        """Acknowledges ``batch``: it is never delivered again."""
+        self.client._run(self._inner.ack(batch))
+
+    def close(self) -> None:
+        """Detaches the worker after the acknowledgements sent were applied; idempotent."""
+        self.client._run(self._inner.close())
+
+    def __enter__(self) -> SubscriptionConsumer:
         return self
 
     def __exit__(self, t: type[BaseException] | None, e: BaseException | None, tb: TracebackType | None) -> None:
