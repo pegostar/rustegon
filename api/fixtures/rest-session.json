@@ -23,7 +23,7 @@
           "features": [],
           "nodeAddresses": [],
           "protocolVersion": "1.0",
-          "serverVersion": "0.1.0"
+          "serverVersion": "0.3.0"
         },
         "headers": {
           "cache-control": "no-store",

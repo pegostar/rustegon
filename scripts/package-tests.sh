@@ -206,7 +206,9 @@ if [[ "${1:-}" == --msi ]]; then
     || { cat "$work/decompile.log" >&2; fail "decompile failed"; }
   wxs="$work/decompiled.wxs"
   grep -q 'UpgradeCode="{\?A09780E7-FBB6-4E78-8A29-BA350ACF46C1}\?"' "$wxs" || fail "upgrade code"
-  commits="${version#*-dev.}"; commits="${commits%%+*}"
+  # A release (`0.3.0`) has no dev part: ProductVersion `0.3.0.0` (PD-202).
+  commits=0
+  if [[ "$version" == *-dev.* ]]; then commits="${version#*-dev.}"; commits="${commits%%+*}"; fi
   grep -q "Version=\"${version%%-*}.$commits\"" "$wxs" || fail "ProductVersion is not ${version%%-*}.$commits"
   env_line="$(grep '<Environment' "$wxs" || true)"
   for attr in 'Name="PATH"' 'System="yes"' 'Action="set"' 'Part="last"' 'Value="[BINFOLDER]"'; do

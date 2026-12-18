@@ -104,6 +104,8 @@ pub struct ListQuery {
     pub consistency: Option<super::wire::ConsistencyLevel>,
     /// Staleness bound in milliseconds.
     pub max_staleness_ms: Option<u32>,
+    /// The snapshot of `snapshot`, as a causality token.
+    pub at: Option<String>,
 }
 
 /// One page of documents.
@@ -436,8 +438,9 @@ async fn list_documents(
         let consistency = ConsistencyQuery {
             consistency: q.consistency,
             max_staleness_ms: q.max_staleness_ms,
+            at: q.at.clone(),
         }
-        .read_consistency();
+        .read_consistency()?;
         let input = ExecuteInput {
             database: db,
             query: QueryText::Rgql(list_statement(&coll, &q)?),
@@ -549,7 +552,7 @@ async fn get_document(
                 &target(db, coll),
                 id_from_path(&id),
                 ReadOptions {
-                    consistency: q.read_consistency(),
+                    consistency: q.read_consistency()?,
                 },
             )
             .await?
@@ -796,7 +799,7 @@ async fn get_many(
                 &target(db, coll),
                 ids,
                 ReadOptions {
-                    consistency: consistency_in(body.consistency),
+                    consistency: consistency_in(body.consistency)?,
                 },
             )
             .await?;

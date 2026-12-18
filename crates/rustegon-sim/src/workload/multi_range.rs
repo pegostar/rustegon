@@ -101,6 +101,8 @@
 //!   failed append, nothing that was never appended, no element twice.
 //! - With `cross_range`: no transaction record and no intent left once record GC ran past the
 //!   liveness timeout (records and intents do not accumulate, PD-641).
+//! - With `schema_changes`: the two-version invariant of the schema leases (ADR-046, ADR-047,
+//!   [`super::schema`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -129,11 +131,15 @@ use super::{
     cluster::{Cluster, ClusterConfig, ClusterStats, range_key},
     isolation_name, models,
     rng::{SimRng, mix},
+    schema::{SchemaSim, decode_version, schema_key},
 };
 use crate::{
     CrashMode,
     checker::{self, CheckOptions, History, Op, Outcome, Txn, Value},
 };
+
+/// Steps that are schema changes, per mille (`schema_changes`).
+const DDL_PER_MILLE: u64 = 100;
 
 /// Virtual start time: 2026-01-01T00:00:00Z.
 const START: Duration = Duration::from_hours(490_896);
@@ -199,6 +205,11 @@ pub struct MultiRangeConfig {
     /// The nodes run epoch leases over a liveness table (module docs, "Epoch leases";
     /// ADR-045, PD-740).
     pub epoch_leases: bool,
+    /// Two gateways with schema lease caches and schema changes during the run
+    /// ([`super::schema`]; implies `cross_range`).
+    pub schema_changes: bool,
+    /// A lost schema drain is waited out (`false` only in the checker's negative control).
+    pub schema_drain_waits: bool,
 }
 
 impl MultiRangeConfig {
@@ -218,6 +229,20 @@ impl MultiRangeConfig {
             split_merge: false,
             rebalance: false,
             epoch_leases: false,
+            schema_changes: false,
+            schema_drain_waits: true,
+        }
+    }
+
+    /// The defaults of the schema-change workload ([`super::schema`]): the multi-range
+    /// workload across ranges with two gateways and schema changes, 150 transactions.
+    #[must_use]
+    pub fn schema_changes(seed: u64, isolation: Isolation, faults: bool) -> Self {
+        Self {
+            txns: 150,
+            cross_range: true,
+            schema_changes: true,
+            ..Self::new(seed, isolation, faults)
         }
     }
 
@@ -249,6 +274,13 @@ impl MultiRangeConfig {
     /// The CLI workload name.
     #[must_use]
     pub fn workload_name(&self) -> &'static str {
+        if self.schema_changes {
+            return if self.faults {
+                "schema-changes-faults"
+            } else {
+                "schema-changes"
+            };
+        }
         if self.rebalance {
             return if self.faults {
                 "rebalance-faults"
@@ -284,7 +316,7 @@ impl MultiRangeConfig {
             self.keys,
             self.txns
         );
-        if self.cross_range && !self.split_merge {
+        if self.cross_range && !self.split_merge && !self.schema_changes {
             cmd.push_str(" --cross-range");
         }
         if let Some((point, k)) = &self.crash_point {
@@ -324,6 +356,10 @@ pub struct MultiRangeStats {
     pub meta1_reasserted: u64,
     /// Replica changes applied (`rebalance`): adds, removals, moves.
     pub replica_changes: u64,
+    /// Schema changes acknowledged (`schema_changes`).
+    pub schema_changes: u64,
+    /// Transactions checked against the schema versions (`schema_changes`).
+    pub schema_checked: u64,
     /// The harness counters.
     pub cluster: ClusterStats,
 }
@@ -343,6 +379,8 @@ impl MultiRangeStats {
         self.replica_changes += other.replica_changes;
         self.merges += other.merges;
         self.admin_failed += other.admin_failed;
+        self.schema_changes += other.schema_changes;
+        self.schema_checked += other.schema_checked;
         let (a, b) = (&mut self.cluster, &other.cluster);
         a.pumps += b.pumps;
         a.delivered += b.delivered;
@@ -408,6 +446,8 @@ struct Coord {
 struct Global {
     leaders: Vec<(u64, u64)>,
     co: TxnCoordinator,
+    /// The second gateway (`schema_changes`): the same router, its own HLC and cache.
+    co_b: Option<TxnCoordinator>,
 }
 
 /// One planned operation: append to (or read) key `n` of `range`.
@@ -438,6 +478,8 @@ struct Driver {
     global: Option<Global>,
     /// The HLC of every global coordinator of the run.
     hlc: Arc<Hlc>,
+    /// The schema side of a `schema_changes` run.
+    schema: Option<SchemaSim>,
     coordinators_opened: u64,
     history: Vec<Txn>,
     /// Logical clock of the history intervals.
@@ -523,7 +565,7 @@ impl Driver {
                 cluster.arm(point, 1 + faults.below(MAX_ARMED_HIT));
             }
         }
-        Ok(Self {
+        let mut driver = Self {
             rng: SimRng::new(mix(config.seed)),
             faults,
             admin: SimRng::new(mix(config.seed ^ 0x7370_6c69)),
@@ -531,6 +573,7 @@ impl Driver {
             next_range_id: FIRST_SPLIT_RANGE_ID,
             cluster,
             hlc: Arc::new(Hlc::new(clock.clone())),
+            schema: None,
             clock,
             txn_config: TxnConfig {
                 liveness_timeout: LIVENESS,
@@ -550,7 +593,16 @@ impl Driver {
             now: 0,
             next_value: 0,
             stats: MultiRangeStats::default(),
-        })
+        };
+        if driver.config.schema_changes {
+            driver.schema = Some(SchemaSim::new(
+                driver.config.seed,
+                Arc::clone(&driver.hlc),
+                &driver.clock,
+                driver.config.schema_drain_waits,
+            ));
+        }
+        Ok(driver)
     }
 
     fn tick(&mut self) -> u64 {
@@ -669,26 +721,8 @@ impl Driver {
             leaders.push((d.range_id, node));
             ranges.push((d.start, Arc::new(range)));
         }
-        let router = StaticRouter::new(ranges).map_err(|e| format!("router: {e}"))?;
-        self.coordinators_opened += 1;
-        let config = TxnConfig {
-            fault_node: leaders.first().map_or(0, |(_, node)| *node),
-            ..self.txn_config.clone()
-        };
-        let co = TxnCoordinator::with_router(
-            Arc::new(router),
-            Arc::clone(&self.hlc),
-            self.clock.clone(),
-            Arc::new(SimRng::new(
-                mix(self.config.seed ^ self.coordinators_opened),
-            )),
-            config,
-        );
-        self.global = Some(Global {
-            leaders,
-            co: co.clone(),
-        });
-        Ok(co)
+        let router = Arc::new(StaticRouter::new(ranges).map_err(|e| format!("router: {e}"))?);
+        Ok(self.open_global(leaders, &router))
     }
 
     /// The coordinator over every range of a run that splits and merges (module docs): a
@@ -707,25 +741,50 @@ impl Driver {
             self.txn_config.ts_cache_capacity,
         )
         .map_err(|e| format!("router: {e}"))?;
-        self.coordinators_opened += 1;
+        Ok(self.open_global(leaders, &Arc::new(router)))
+    }
+
+    /// The global coordinator over `router` (and, with `schema_changes`, the second gateway
+    /// over the same router, its own HLC and cache).
+    fn open_global<R: rustegon_txn::RangeRouter + 'static>(
+        &mut self,
+        leaders: Vec<(u64, u64)>,
+        router: &Arc<R>,
+    ) -> TxnCoordinator {
         let config = TxnConfig {
             fault_node: leaders.first().map_or(0, |(_, node)| *node),
             ..self.txn_config.clone()
         };
-        let co = TxnCoordinator::with_router(
-            Arc::new(router),
-            Arc::clone(&self.hlc),
-            self.clock.clone(),
-            Arc::new(SimRng::new(
-                mix(self.config.seed ^ self.coordinators_opened),
-            )),
-            config,
-        );
+        let mut open = |hlc: Arc<Hlc>| {
+            self.coordinators_opened += 1;
+            TxnCoordinator::with_router(
+                Arc::clone(router) as Arc<dyn rustegon_txn::RangeRouter>,
+                hlc,
+                self.clock.clone(),
+                Arc::new(SimRng::new(
+                    mix(self.config.seed ^ self.coordinators_opened),
+                )),
+                config.clone(),
+            )
+        };
+        let co = open(Arc::clone(&self.hlc));
+        let co_b = self
+            .schema
+            .as_ref()
+            .map(|s| Arc::clone(&s.hlcs[1]))
+            .map(&mut open);
+        if let Some(schema) = &self.schema {
+            co.set_schema_leases(Arc::clone(&schema.caches[0]));
+            if let Some(b) = &co_b {
+                b.set_schema_leases(Arc::clone(&schema.caches[1]));
+            }
+        }
         self.global = Some(Global {
             leaders,
             co: co.clone(),
+            co_b,
         });
-        Ok(co)
+        co
     }
 
     /// The current ranges with the node serving each (`cluster.leader`).
@@ -997,6 +1056,47 @@ impl Driver {
         }
     }
 
+    /// The coordinator and gateway (0, or 1 with `schema_changes`, chosen at random) a
+    /// transaction of `range` runs on.
+    fn gateway(&mut self, range: u64) -> Result<(TxnCoordinator, usize), String> {
+        let co = self.txn_coordinator(range)?;
+        let second = self.schema.as_mut().is_some_and(|s| s.rng.below(2) == 1);
+        if second && let Some(b) = self.global.as_ref().and_then(|g| g.co_b.clone()) {
+            return Ok((b, 1));
+        }
+        Ok((co, 0))
+    }
+
+    /// One schema change ([`super::schema`]): the next version written at the schema key,
+    /// through a random gateway; its commit drains.
+    fn run_ddl(&mut self) -> Result<(), String> {
+        let (co, gateway) = self.gateway(1)?;
+        let key = schema_key();
+        let mut txn = co.begin(TxnOptions::with_isolation(Isolation::Serializable));
+        let Ok(current) = txn.get(&key) else {
+            let _ = txn.rollback();
+            return Ok(());
+        };
+        let next = decode_version(current.as_deref()) + 1;
+        if txn.put(&key, next.to_be_bytes().to_vec()).is_err() {
+            let _ = txn.rollback();
+            return Ok(());
+        }
+        let outcome = txn.commit();
+        let Some(schema) = &mut self.schema else {
+            return Ok(());
+        };
+        match outcome {
+            Ok(info) => {
+                schema.ddl_committed(gateway, next, info.commit_ts);
+                self.stats.schema_changes += 1;
+            }
+            Err(e) if definite_abort(&e) => {}
+            Err(_) => schema.ddl_unknown(next),
+        }
+        Ok(())
+    }
+
     /// Runs one attempt of `plan` on `range` and records it.
     fn run_txn(&mut self, range: u64, plan: &[Step]) -> Result<(), String> {
         let keys = self.config.keys;
@@ -1010,7 +1110,7 @@ impl Driver {
                 values.push(self.next_value);
             }
         }
-        let co = self.txn_coordinator(range)?;
+        let (co, gateway) = self.gateway(range)?;
         let keys_of: BTreeMap<(u64, u64), Vec<u8>> = plan
             .iter()
             .map(|s| ((s.range, s.n), self.data_key(s.range, s.n)))
@@ -1021,7 +1121,19 @@ impl Driver {
         // its first and second operation): it then meets `RGN-3003` and is routed again.
         let mid = self.config.split_merge && plan.len() > 1 && self.admin.chance(MID_PER_MILLE);
         let mut body_ok = true;
+        // With schema changes, the version this transaction acts under, read through its
+        // gateway's schema lease cache.
+        let version = if self.schema.is_some() {
+            let read = txn.leased_get(&schema_key());
+            body_ok = read.is_ok();
+            read.ok().map(|v| decode_version(v.as_deref()))
+        } else {
+            None
+        };
         for (i, step) in plan.iter().enumerate() {
+            if !body_ok {
+                break;
+            }
             if mid && i == 1 {
                 self.admin_step(true);
             }
@@ -1050,7 +1162,11 @@ impl Driver {
         }
         let outcome = if body_ok {
             match txn.commit() {
-                Ok(_) => {
+                Ok(info) => {
+                    if let (Some(schema), Some(v)) = (&mut self.schema, version) {
+                        schema.committed(gateway, v, info.commit_ts);
+                        self.stats.schema_checked += 1;
+                    }
                     if self.config.cross_range && self.drain.chance(DRAIN_PER_MILLE) {
                         // A crash at a resolution fault point dooms the gateway (next step).
                         if let Ok(n) = co.resolve_deferred() {
@@ -1107,6 +1223,13 @@ impl Driver {
             for _ in 0..STEP_PUMPS {
                 self.cluster.pump();
             }
+        }
+        if self
+            .schema
+            .as_mut()
+            .is_some_and(|s| s.rng.chance(DDL_PER_MILLE))
+        {
+            return self.run_ddl();
         }
         let range = 1 + self.rng.below(self.config.ranges);
         let plan = self.plan(range);
@@ -1375,7 +1498,9 @@ pub fn run_multi_range(config: &MultiRangeConfig) -> Result<MultiRangeReport, Mu
         }
     }
     // A divergence is the first thing to report: it explains what fails after it.
-    let result = result.and_then(|()| driver.finish());
+    let result = result
+        .and_then(|()| driver.finish())
+        .and_then(|()| driver.schema.as_ref().map_or(Ok(()), SchemaSim::check));
     let result = driver
         .cluster
         .check_divergence()

@@ -929,6 +929,37 @@
     {
       "expect": {
         "body": {
+          "error": {
+            "code": 5007,
+            "details": {
+              "operation": "RotateKek",
+              "reason": "not_implemented"
+            },
+            "message": "RotateKek is not available in this server build yet",
+            "name": "VersionIncompatible",
+            "retryable": false,
+            "traceId": "<trace-id>"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 400
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "rotate the KEK (no key-rotation backend in this harness)",
+      "path": "/api/v1/node/kek/rotate"
+    },
+    {
+      "expect": {
+        "body": {
           "joint": false,
           "leaderId": 7,
           "members": [
@@ -942,6 +973,7 @@
                 "status": "live"
               },
               "local": true,
+              "locality": "region=eu,zone=a",
               "nodeId": 7,
               "peerAddress": "127.0.0.1:7710",
               "role": "voter"
@@ -992,6 +1024,7 @@
                 "status": "live"
               },
               "local": true,
+              "locality": "region=eu,zone=a",
               "nodeId": 7,
               "peerAddress": "127.0.0.1:7710",
               "role": "voter"
@@ -1039,6 +1072,7 @@
                 "status": "live"
               },
               "local": true,
+              "locality": "region=eu,zone=a",
               "nodeId": 7,
               "peerAddress": "127.0.0.1:7710",
               "role": "voter"
@@ -1168,6 +1202,7 @@
                 "status": "live"
               },
               "local": true,
+              "locality": "region=eu,zone=a",
               "nodeId": 7,
               "peerAddress": "127.0.0.1:7710",
               "role": "voter"
@@ -1222,6 +1257,7 @@
                 "status": "live"
               },
               "local": true,
+              "locality": "region=eu,zone=a",
               "nodeId": 7,
               "peerAddress": "127.0.0.1:7710",
               "role": "voter"
@@ -1276,6 +1312,7 @@
                 "status": "live"
               },
               "local": true,
+              "locality": "region=eu,zone=a",
               "nodeId": 7,
               "peerAddress": "127.0.0.1:7710",
               "role": "voter"
@@ -1503,6 +1540,8 @@
           "# HELP rustegon_cdc_subscription_unacked_batches Batches handed to workers and not yet acknowledged.",
           "# TYPE rustegon_cdc_protected_timestamp_age_seconds gauge",
           "# HELP rustegon_cdc_protected_timestamp_age_seconds Age of the oldest acknowledged frontier of any subscription partition: the history MVCC GC keeps for subscriptions, up to cdc.subscription_retention_secs (beyond it the subscription fails with RGN-1032). No sample without subscriptions.",
+          "# TYPE rustegon_gc_protected_timestamp_age_seconds gauge",
+          "# HELP rustegon_gc_protected_timestamp_age_seconds Age of the oldest unexpired protected timestamp (ADR-048): the history MVCC GC keeps for a backup until its job releases it or its lease expires. No sample without one.",
           "# TYPE rustegon_range_splits counter",
           "# HELP rustegon_range_splits Range splits this node performed, by trigger (size, load, manual).",
           "# TYPE rustegon_range_merges counter",
@@ -1557,6 +1596,8 @@
           "# HELP rustegon_clock_offset_seconds The peer's physical clock minus this node's, as the clock offset monitor measured it last (error bound: half the round trip). A node beyond 0.8 x cluster.max_clock_offset_ms from most of its peers shuts down.",
           "# TYPE rustegon_clock_rtt_seconds gauge",
           "# HELP rustegon_clock_rtt_seconds Round trip of the clock offset monitor's last measurement of the peer.",
+          "# TYPE rustegon_xdc_lag_seconds gauge",
+          "# HELP rustegon_xdc_lag_seconds Recovery point of an XDC stream run on this node: its target's wall clock minus the source timestamp the target database is at.",
           "# EOF"
         ],
         "headers": {

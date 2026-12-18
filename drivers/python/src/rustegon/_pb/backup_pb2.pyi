@@ -156,6 +156,10 @@ class BackupInfo(_message.Message):
     KEK_ID_FIELD_NUMBER: _builtins.int
     FILE_COUNT_FIELD_NUMBER: _builtins.int
     TOTAL_BYTES_FIELD_NUMBER: _builtins.int
+    KIND_FIELD_NUMBER: _builtins.int
+    CHAIN_FIELD_NUMBER: _builtins.int
+    PREVIOUS_BACKUP_ID_FIELD_NUMBER: _builtins.int
+    DATABASES_FIELD_NUMBER: _builtins.int
     backup_id: _builtins.str
     """Backup id (`<UTC yyyymmddThhmmssZ>-<8 hex digits>`)."""
     format_version: _builtins.int
@@ -176,9 +180,22 @@ class BackupInfo(_message.Message):
     """Number of files."""
     total_bytes: _builtins.int
     """Total size of the files in bytes."""
+    kind: _builtins.str
+    """`node` (format 1, a whole node) or `cluster` (format 2, databases and collections of a
+    cluster, M13b; PD-761). For a cluster backup `consistency` carries only the timestamp and
+    `source_node_id` is the node that ran the job.
+    """
+    chain: _builtins.str
+    """Cluster backups: `full` or `incremental`."""
+    previous_backup_id: _builtins.str
+    """Cluster incremental backups: the backup it continues."""
     @_builtins.property
     def consistency(self) -> Global___BackupConsistency:
         """Consistency point."""
+
+    @_builtins.property
+    def databases(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Cluster backups: the databases it holds, by name."""
 
     def __init__(
         self,
@@ -194,14 +211,23 @@ class BackupInfo(_message.Message):
         kek_id: _builtins.str | None = ...,
         file_count: _builtins.int = ...,
         total_bytes: _builtins.int = ...,
+        kind: _builtins.str = ...,
+        chain: _builtins.str = ...,
+        previous_backup_id: _builtins.str | None = ...,
+        databases: _abc.Iterable[_builtins.str] | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_kek_id", b"_kek_id", "consistency", b"consistency", "kek_id", b"kek_id"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_kek_id", b"_kek_id", "_previous_backup_id", b"_previous_backup_id", "consistency", b"consistency", "kek_id", b"kek_id", "previous_backup_id", b"previous_backup_id"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_kek_id", b"_kek_id", "backup_id", b"backup_id", "consistency", b"consistency", "created_at_unix_ms", b"created_at_unix_ms", "encryption", b"encryption", "file_count", b"file_count", "format_version", b"format_version", "kek_id", b"kek_id", "source_cluster_id", b"source_cluster_id", "source_node_id", b"source_node_id", "source_server_version", b"source_server_version", "total_bytes", b"total_bytes"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_kek_id", b"_kek_id", "_previous_backup_id", b"_previous_backup_id", "backup_id", b"backup_id", "chain", b"chain", "consistency", b"consistency", "created_at_unix_ms", b"created_at_unix_ms", "databases", b"databases", "encryption", b"encryption", "file_count", b"file_count", "format_version", b"format_version", "kek_id", b"kek_id", "kind", b"kind", "previous_backup_id", b"previous_backup_id", "source_cluster_id", b"source_cluster_id", "source_node_id", b"source_node_id", "source_server_version", b"source_server_version", "total_bytes", b"total_bytes"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__kek_id: _TypeAlias = _typing.Literal["kek_id"]  # noqa: Y015
     _WhichOneofArgType__kek_id: _TypeAlias = _typing.Literal["_kek_id", b"_kek_id"]  # noqa: Y015
+    _WhichOneofReturnType__previous_backup_id: _TypeAlias = _typing.Literal["previous_backup_id"]  # noqa: Y015
+    _WhichOneofArgType__previous_backup_id: _TypeAlias = _typing.Literal["_previous_backup_id", b"_previous_backup_id"]  # noqa: Y015
+    @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__kek_id) -> _WhichOneofReturnType__kek_id | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__previous_backup_id) -> _WhichOneofReturnType__previous_backup_id | None: ...
 
 Global___BackupInfo: _TypeAlias = BackupInfo  # noqa: Y015
 
@@ -993,3 +1019,424 @@ class GetRestoreStatusResponse(_message.Message):
     def WhichOneof(self, oneof_group: _Never) -> None: ...
 
 Global___GetRestoreStatusResponse: _TypeAlias = GetRestoreStatusResponse  # noqa: Y015
+
+@_typing.final
+class StartClusterBackupRequest(_message.Message):
+    """Request of BackupService.StartClusterBackup."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DESTINATION_FIELD_NUMBER: _builtins.int
+    DATABASES_FIELD_NUMBER: _builtins.int
+    COLLECTIONS_FIELD_NUMBER: _builtins.int
+    INCREMENTAL_FROM_FIELD_NUMBER: _builtins.int
+    DIRECTORY_FIELD_NUMBER: _builtins.int
+    destination: _builtins.str
+    """Destination (as in CreateBackupRequest)."""
+    incremental_from: _builtins.str
+    """The backup an incremental continues (empty: a full backup). Same destination, same scope."""
+    directory: _builtins.bool
+    """Write the directory form instead of one `<id>.cbck` file."""
+    @_builtins.property
+    def databases(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Whole databases to back up; with `collections` empty too, every user database."""
+
+    @_builtins.property
+    def collections(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Single collections, `db.collection`."""
+
+    def __init__(
+        self,
+        *,
+        destination: _builtins.str = ...,
+        databases: _abc.Iterable[_builtins.str] | None = ...,
+        collections: _abc.Iterable[_builtins.str] | None = ...,
+        incremental_from: _builtins.str = ...,
+        directory: _builtins.bool = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collections", b"collections", "databases", b"databases", "destination", b"destination", "directory", b"directory", "incremental_from", b"incremental_from"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___StartClusterBackupRequest: _TypeAlias = StartClusterBackupRequest  # noqa: Y015
+
+@_typing.final
+class StartClusterBackupResponse(_message.Message):
+    """Response of BackupService.StartClusterBackup."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    JOB_ID_FIELD_NUMBER: _builtins.int
+    BACKUP_ID_FIELD_NUMBER: _builtins.int
+    job_id: _builtins.str
+    """The job (32 hex digits)."""
+    backup_id: _builtins.str
+    """The id the backup has at the destination once the job succeeded."""
+    def __init__(
+        self,
+        *,
+        job_id: _builtins.str = ...,
+        backup_id: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["backup_id", b"backup_id", "job_id", b"job_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___StartClusterBackupResponse: _TypeAlias = StartClusterBackupResponse  # noqa: Y015
+
+@_typing.final
+class GetBackupJobRequest(_message.Message):
+    """Request of BackupService.GetBackupJob."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    JOB_ID_FIELD_NUMBER: _builtins.int
+    job_id: _builtins.str
+    """The job (32 hex digits)."""
+    def __init__(
+        self,
+        *,
+        job_id: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["job_id", b"job_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___GetBackupJobRequest: _TypeAlias = GetBackupJobRequest  # noqa: Y015
+
+@_typing.final
+class GetBackupJobResponse(_message.Message):
+    """Response of BackupService.GetBackupJob."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    JOB_ID_FIELD_NUMBER: _builtins.int
+    KIND_FIELD_NUMBER: _builtins.int
+    STATE_FIELD_NUMBER: _builtins.int
+    PROGRESS_FIELD_NUMBER: _builtins.int
+    ERROR_FIELD_NUMBER: _builtins.int
+    BACKUP_ID_FIELD_NUMBER: _builtins.int
+    job_id: _builtins.str
+    """The job (32 hex digits)."""
+    kind: _builtins.str
+    """Its kind, e.g. `cluster_backup`."""
+    state: _builtins.str
+    """`pending`, `running`, `succeeded`, `failed` or `cancelled`."""
+    progress: _builtins.int
+    """Progress in basis points (0-10000)."""
+    error: _builtins.str
+    """Why it failed (state `failed` only)."""
+    backup_id: _builtins.str
+    """The backup it writes."""
+    def __init__(
+        self,
+        *,
+        job_id: _builtins.str = ...,
+        kind: _builtins.str = ...,
+        state: _builtins.str = ...,
+        progress: _builtins.int = ...,
+        error: _builtins.str = ...,
+        backup_id: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["backup_id", b"backup_id", "error", b"error", "job_id", b"job_id", "kind", b"kind", "progress", b"progress", "state", b"state"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___GetBackupJobResponse: _TypeAlias = GetBackupJobResponse  # noqa: Y015
+
+@_typing.final
+class StartClusterRestoreRequest(_message.Message):
+    """Request of BackupService.StartClusterRestore."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    @_typing.final
+    class RenameEntry(_message.Message):
+        DESCRIPTOR: _descriptor.Descriptor
+
+        KEY_FIELD_NUMBER: _builtins.int
+        VALUE_FIELD_NUMBER: _builtins.int
+        key: _builtins.str
+        value: _builtins.str
+        def __init__(
+            self,
+            *,
+            key: _builtins.str = ...,
+            value: _builtins.str = ...,
+        ) -> None: ...
+        _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+        def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+        _ClearFieldArgType: _TypeAlias = _typing.Literal["key", b"key", "value", b"value"]  # noqa: Y015
+        def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+        def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+    DESTINATION_FIELD_NUMBER: _builtins.int
+    BACKUP_ID_FIELD_NUMBER: _builtins.int
+    DATABASES_FIELD_NUMBER: _builtins.int
+    COLLECTIONS_FIELD_NUMBER: _builtins.int
+    RENAME_FIELD_NUMBER: _builtins.int
+    destination: _builtins.str
+    """Destination holding the backups (as in CreateBackupRequest)."""
+    backup_id: _builtins.str
+    """The newest backup of the chain to restore (its full backup and the incrementals between
+    are found through their manifests).
+    """
+    @_builtins.property
+    def databases(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Databases to restore; with `collections` empty too, every database of the backup."""
+
+    @_builtins.property
+    def collections(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Single collections, `db.collection`."""
+
+    @_builtins.property
+    def rename(self) -> _containers.ScalarMap[_builtins.str, _builtins.str]:
+        """Databases restored under another name: name in the backup -> name in this cluster."""
+
+    def __init__(
+        self,
+        *,
+        destination: _builtins.str = ...,
+        backup_id: _builtins.str = ...,
+        databases: _abc.Iterable[_builtins.str] | None = ...,
+        collections: _abc.Iterable[_builtins.str] | None = ...,
+        rename: _abc.Mapping[_builtins.str, _builtins.str] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["backup_id", b"backup_id", "collections", b"collections", "databases", b"databases", "destination", b"destination", "rename", b"rename"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___StartClusterRestoreRequest: _TypeAlias = StartClusterRestoreRequest  # noqa: Y015
+
+@_typing.final
+class StartClusterRestoreResponse(_message.Message):
+    """Response of BackupService.StartClusterRestore."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    JOB_ID_FIELD_NUMBER: _builtins.int
+    job_id: _builtins.str
+    """The job (32 hex digits)."""
+    def __init__(
+        self,
+        *,
+        job_id: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["job_id", b"job_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___StartClusterRestoreResponse: _TypeAlias = StartClusterRestoreResponse  # noqa: Y015
+
+@_typing.final
+class BackupSchedule(_message.Message):
+    """A backup schedule (PD-765, backup-restore.md §6)."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: _builtins.int
+    DESTINATION_FIELD_NUMBER: _builtins.int
+    FULL_CRON_FIELD_NUMBER: _builtins.int
+    INCREMENTAL_CRON_FIELD_NUMBER: _builtins.int
+    DATABASES_FIELD_NUMBER: _builtins.int
+    RETENTION_DAYS_FIELD_NUMBER: _builtins.int
+    CREATED_BY_FIELD_NUMBER: _builtins.int
+    CREATED_AT_UNIX_MS_FIELD_NUMBER: _builtins.int
+    LAST_FIRE_UNIX_MS_FIELD_NUMBER: _builtins.int
+    LAST_OUTCOME_FIELD_NUMBER: _builtins.int
+    NEXT_FULL_UNIX_MS_FIELD_NUMBER: _builtins.int
+    NEXT_INCREMENTAL_UNIX_MS_FIELD_NUMBER: _builtins.int
+    name: _builtins.str
+    """1-64 characters of [A-Za-z0-9._-]."""
+    destination: _builtins.str
+    """Destination (as in CreateBackupRequest); one schedule per destination."""
+    full_cron: _builtins.str
+    """Five-field cron (UTC) of full backups."""
+    incremental_cron: _builtins.str
+    """Five-field cron (UTC) of incremental backups; cluster mode only; empty = none."""
+    retention_days: _builtins.int
+    """Backup chains older than this many days are deleted at each run (at least 1)."""
+    created_by: _builtins.str
+    """Output only: the principal that created it."""
+    created_at_unix_ms: _builtins.int
+    """Output only: creation time."""
+    last_fire_unix_ms: _builtins.int
+    """Output only: the cron time that ran last (the creation time before the first run)."""
+    last_outcome: _builtins.str
+    """Output only: what the last run did (backup or job id, `missed`, or an error)."""
+    next_full_unix_ms: _builtins.int
+    """Output only: next full backup time (0: none)."""
+    next_incremental_unix_ms: _builtins.int
+    """Output only: next incremental backup time (0: none)."""
+    @_builtins.property
+    def databases(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Databases of a cluster backup; empty = the whole cluster (cluster mode only)."""
+
+    def __init__(
+        self,
+        *,
+        name: _builtins.str = ...,
+        destination: _builtins.str = ...,
+        full_cron: _builtins.str = ...,
+        incremental_cron: _builtins.str = ...,
+        databases: _abc.Iterable[_builtins.str] | None = ...,
+        retention_days: _builtins.int = ...,
+        created_by: _builtins.str = ...,
+        created_at_unix_ms: _builtins.int = ...,
+        last_fire_unix_ms: _builtins.int = ...,
+        last_outcome: _builtins.str = ...,
+        next_full_unix_ms: _builtins.int = ...,
+        next_incremental_unix_ms: _builtins.int = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["created_at_unix_ms", b"created_at_unix_ms", "created_by", b"created_by", "databases", b"databases", "destination", b"destination", "full_cron", b"full_cron", "incremental_cron", b"incremental_cron", "last_fire_unix_ms", b"last_fire_unix_ms", "last_outcome", b"last_outcome", "name", b"name", "next_full_unix_ms", b"next_full_unix_ms", "next_incremental_unix_ms", b"next_incremental_unix_ms", "retention_days", b"retention_days"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___BackupSchedule: _TypeAlias = BackupSchedule  # noqa: Y015
+
+@_typing.final
+class CreateBackupScheduleRequest(_message.Message):
+    """Request of BackupService.CreateBackupSchedule."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    SCHEDULE_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def schedule(self) -> Global___BackupSchedule:
+        """The schedule; output-only fields are ignored."""
+
+    def __init__(
+        self,
+        *,
+        schedule: Global___BackupSchedule | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["schedule", b"schedule"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["schedule", b"schedule"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___CreateBackupScheduleRequest: _TypeAlias = CreateBackupScheduleRequest  # noqa: Y015
+
+@_typing.final
+class CreateBackupScheduleResponse(_message.Message):
+    """Response of BackupService.CreateBackupSchedule."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    SCHEDULE_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def schedule(self) -> Global___BackupSchedule:
+        """The stored schedule."""
+
+    def __init__(
+        self,
+        *,
+        schedule: Global___BackupSchedule | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["schedule", b"schedule"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["schedule", b"schedule"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___CreateBackupScheduleResponse: _TypeAlias = CreateBackupScheduleResponse  # noqa: Y015
+
+@_typing.final
+class ListBackupSchedulesRequest(_message.Message):
+    """Request of BackupService.ListBackupSchedules."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    def __init__(
+        self,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___ListBackupSchedulesRequest: _TypeAlias = ListBackupSchedulesRequest  # noqa: Y015
+
+@_typing.final
+class ListBackupSchedulesResponse(_message.Message):
+    """Response of BackupService.ListBackupSchedules."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    SCHEDULES_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def schedules(self) -> _containers.RepeatedCompositeFieldContainer[Global___BackupSchedule]:
+        """Every schedule, by name."""
+
+    def __init__(
+        self,
+        *,
+        schedules: _abc.Iterable[Global___BackupSchedule] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["schedules", b"schedules"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___ListBackupSchedulesResponse: _TypeAlias = ListBackupSchedulesResponse  # noqa: Y015
+
+@_typing.final
+class DeleteBackupScheduleRequest(_message.Message):
+    """Request of BackupService.DeleteBackupSchedule."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: _builtins.int
+    name: _builtins.str
+    """The schedule."""
+    def __init__(
+        self,
+        *,
+        name: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["name", b"name"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___DeleteBackupScheduleRequest: _TypeAlias = DeleteBackupScheduleRequest  # noqa: Y015
+
+@_typing.final
+class DeleteBackupScheduleResponse(_message.Message):
+    """Response of BackupService.DeleteBackupSchedule."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DELETED_FIELD_NUMBER: _builtins.int
+    deleted: _builtins.bool
+    """Always true (an unknown name is RGN-1030)."""
+    def __init__(
+        self,
+        *,
+        deleted: _builtins.bool = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["deleted", b"deleted"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___DeleteBackupScheduleResponse: _TypeAlias = DeleteBackupScheduleResponse  # noqa: Y015

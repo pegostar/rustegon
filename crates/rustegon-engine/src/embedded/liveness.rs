@@ -62,9 +62,19 @@ impl EmbeddedDb {
         match result {
             Ok(record) => {
                 liveness.heartbeat_committed(record);
+                // ADR-047 point 2: the first committed heartbeat arms the schema lease cache.
+                if let Some(schema) = self.coord.schema_leases() {
+                    schema.arm();
+                }
                 Ok(record)
             }
             Err(e) => {
+                // ADR-047 point 1: a decommissioned node never uses the cache again.
+                if e.details().get("reason").map(String::as_str) == Some("decommissioned")
+                    && let Some(schema) = self.coord.schema_leases()
+                {
+                    schema.fence();
+                }
                 if e.details().get("reason").map(String::as_str) == Some("liveness_epoch_changed") {
                     // Nothing may be done under the old epoch any more (module docs of the
                     // rules): drop it before anyone looks again.

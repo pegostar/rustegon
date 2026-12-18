@@ -112,9 +112,25 @@
       "GET /api/v1/subscriptions",
       "POST /api/v1/subscriptions",
       "DELETE /api/v1/subscriptions/{name}"
+    ],
+    "/backup/cluster": [
+      "GET /api/v1/settings",
+      "GET /api/v1/databases",
+      "GET /api/v1/backups",
+      "POST /api/v1/cluster-backups",
+      "GET /api/v1/backup-jobs/{job_id}",
+      "POST /api/v1/cluster-restores",
+      "POST /api/v1/backups/{backup_id}/verify"
+    ],
+    "/backup/schedules": [
+      "GET /api/v1/settings",
+      "GET /api/v1/backup-schedules",
+      "POST /api/v1/backup-schedules",
+      "DELETE /api/v1/backup-schedules/{name}"
     ]
   },
   "excluded": {
+    "POST /api/v1/node/kek/rotate": "Operator procedure that needs a new key staged on the node's disk and its rustegon.toml edited first; run with `rustegon key rotate` (security.md §6.2, PD-763).",
     "GET /api/v1/health/live": "Probe/monitoring endpoint for load balancers and Prometheus, not an admin operation.",
     "GET /api/v1/ping": "Probe/monitoring endpoint for load balancers and Prometheus, not an admin operation.",
     "GET /metrics": "Probe/monitoring endpoint for load balancers and Prometheus, not an admin operation.",

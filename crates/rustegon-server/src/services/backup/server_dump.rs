@@ -144,11 +144,11 @@ impl BackupService {
             .destination(sec, ctx, "ListBackups", destination)
             .await?;
         let fs = Self::fs(sec);
-        let s3 = Arc::clone(&self.s3);
+        let stores = Arc::clone(&self.stores);
         self.deps
             .executor
             .run(ctx, Completion::Abandon, move |_| {
-                let dest = open_existing(&url, fs, &s3)?;
+                let dest = open_existing(&url, fs, &stores)?;
                 let mut out = DumpListing {
                     dumps: Vec::new(),
                     unreadable: Vec::new(),
@@ -202,7 +202,7 @@ impl BackupService {
         )
         .await?;
         let fs = Self::fs(sec);
-        let s3 = Arc::clone(&self.s3);
+        let stores = Arc::clone(&self.stores);
         let backend = Arc::clone(&self.backend);
         let spool = self.spool_dir().join(id.as_str());
         let mtime = now
@@ -213,7 +213,7 @@ impl BackupService {
             .executor
             .run(ctx, Completion::Await, move |cancel| {
                 // Opening creates a missing local destination, as for a backup.
-                let dest = rustegon_backup::open_destination(&url, Arc::clone(&fs), &s3)
+                let dest = rustegon_backup::open_destination(&url, Arc::clone(&fs), &stores)
                     .map_err(Error::from)?;
                 let builder =
                     ArchiveBuilder::new(fs.as_ref(), &spool, ArchiveKind::Database, id.clone())?;
@@ -277,13 +277,13 @@ impl BackupService {
         )
         .await?;
         let fs = Self::fs(sec);
-        let s3 = Arc::clone(&self.s3);
+        let stores = Arc::clone(&self.stores);
         let backend = Arc::clone(&self.backend);
         let result = self
             .deps
             .executor
             .run(ctx, Completion::Await, move |cancel| {
-                let dest = open_existing(&url, fs, &s3)?;
+                let dest = open_existing(&url, fs, &stores)?;
                 if !dest.exists(&ArchiveKind::Database.key(&id))? {
                     return Err(Error::new(
                         ErrorCode::NotFound,

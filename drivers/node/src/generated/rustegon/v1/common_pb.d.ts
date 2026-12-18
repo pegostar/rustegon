@@ -72,6 +72,13 @@ export declare type ReadConsistency = Message<"rustegon.v1.ReadConsistency"> & {
    * @generated from field: optional uint32 max_staleness_ms = 2;
    */
   maxStalenessMs?: number | undefined;
+
+  /**
+   * The snapshot of SNAPSHOT, as a causality token (`rgn-causality-token` form).
+   *
+   * @generated from field: optional string at = 3;
+   */
+  at?: string | undefined;
 };
 
 /**
@@ -175,6 +182,21 @@ export enum ReadConsistencyLevel {
    * @generated from enum value: READ_CONSISTENCY_LEVEL_FOLLOWER = 3;
    */
   FOLLOWER = 3,
+
+  /**
+   * At least the request's causality token (read-your-writes, monotonic reads), from the
+   * nearest replica that caught up, else the leaseholder (consistency.md §2, PD-767).
+   *
+   * @generated from enum value: READ_CONSISTENCY_LEVEL_SESSION = 4;
+   */
+  SESSION = 4,
+
+  /**
+   * A consistent snapshot at `at` (a causality token), or now when absent.
+   *
+   * @generated from enum value: READ_CONSISTENCY_LEVEL_SNAPSHOT = 5;
+   */
+  SNAPSHOT = 5,
 }
 
 /**

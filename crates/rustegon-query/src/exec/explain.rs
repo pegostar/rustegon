@@ -59,6 +59,7 @@ pub(super) fn explain(
     let plan = Arc::new(super::plan_read(&mut *cx.store, source, cx.opts)?);
     let q: &BoundQuery = source;
     let stage_list = stages(&plan, with_projection, false);
+    let pushed = cx.store.pushed_stages(&plan.collection)?;
 
     let mut execution = Value::Null;
     let mut stats: Vec<OpStats> = Vec::new();
@@ -94,7 +95,11 @@ pub(super) fn explain(
     // Nodes, innermost first, then nested so that the root is the outermost operator.
     let mut node: Option<Document> = None;
     for (slot, stage) in stage_list.iter().enumerate() {
-        let mut n = stage_node(&plan, *stage);
+        let mut n = stage_node(
+            &plan,
+            *stage,
+            fragment_of(&plan, &pushed, &stage_list, *stage),
+        );
         n.insert("est_rows", opt_float(estimated_rows(&plan, *stage)));
         if analyze {
             put_actual(&mut n, &stats.get(slot).cloned().unwrap_or_default());
@@ -136,15 +141,7 @@ pub(super) fn explain(
     d.insert("explain_format", Value::Int64(EXPLAIN_FORMAT));
     d.insert("statement", Value::String(kind.into()));
     d.insert("analyze", Value::Bool(analyze));
-    d.insert(
-        "indexes_used",
-        Value::Array(
-            index_name(&plan)
-                .map(|n| Value::String(n.to_owned()))
-                .into_iter()
-                .collect(),
-        ),
-    );
+    d.insert("indexes_used", indexes_used(&plan));
     d.insert(
         "est_cost",
         opt_float(plan.estimate.as_ref().map(|e| e.est_cost)),
@@ -154,6 +151,50 @@ pub(super) fn explain(
     d.insert("logical", Value::String(LogicalPlan::of(q).render()));
     d.insert("physical", Value::String(plan.render()));
     Ok(Value::Object(d))
+}
+
+/// What of `stage` runs in the range fragments (PD-750; query-language.md §5.1 `fragment`), by
+/// the rules the executor applies: `filter`, `project`, `unwind`, `partial group`, `top-k`.
+fn fragment_of(
+    plan: &PhysicalPlan,
+    pushed: &super::PushedStages,
+    stage_list: &[Stage],
+    stage: Stage,
+) -> Option<&'static str> {
+    use super::partials::{group_applies, top_applies};
+    use crate::bind::BoundStage;
+    let scan = matches!(
+        plan.access,
+        AccessPath::CollectionScan | AccessPath::PrimaryScan { .. }
+    );
+    let top = pushed.top.as_deref().is_some_and(|s| top_applies(plan, s));
+    // The group a fragment may compute: the first one, after row stages only (increment 5).
+    let group = plan
+        .pipeline
+        .iter()
+        .position(|s| matches!(s, BoundStage::Group { .. }))
+        .filter(|&g| {
+            stage_list.contains(&Stage::Pipe(g))
+                && pushed
+                    .group
+                    .as_deref()
+                    .is_some_and(|s| group_applies(plan, g, s))
+        });
+    let rows = scan && pushed.rows.is_some();
+    match stage {
+        Stage::Filter if top || group.is_some() || rows || (scan && pushed.filter.is_some()) => {
+            Some("filter")
+        }
+        Stage::Project if rows => Some("project"),
+        Stage::TopK if top => Some("top-k"),
+        Stage::Pipe(i) if group == Some(i) => Some("partial group"),
+        Stage::Pipe(i) if group.is_some_and(|g| i < g) => match plan.pipeline.get(i) {
+            Some(BoundStage::Unwind { .. }) => Some("unwind"),
+            Some(BoundStage::Match(_)) => Some("filter"),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Runs the analyzed statement: `(rows returned, documents written)`. Writes are rolled back to
@@ -215,7 +256,17 @@ fn index_name(plan: &PhysicalPlan) -> Option<&str> {
 
 /// `{op, detail, index}` of one operator (`est_rows`, actuals and children are added by the
 /// caller).
-fn stage_node(plan: &PhysicalPlan, stage: Stage) -> Document {
+fn indexes_used(plan: &PhysicalPlan) -> Value {
+    Value::Array(
+        index_name(plan)
+            .map(|n| Value::String(n.to_owned()))
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// The node of `stage`; `fragment`: what of it runs in the range fragments ([`fragment_of`]).
+fn stage_node(plan: &PhysicalPlan, stage: Stage, fragment: Option<&str>) -> Document {
     let (op, detail, index) = match stage {
         Stage::Source => {
             let op = match &plan.access {
@@ -274,6 +325,9 @@ fn stage_node(plan: &PhysicalPlan, stage: Stage) -> Document {
     d.insert("op", Value::String(op.to_owned()));
     d.insert("detail", Value::String(detail));
     d.insert("index", index.map_or(Value::Null, Value::String));
+    if let Some(what) = fragment {
+        d.insert("fragment", Value::String(what.to_owned()));
+    }
     d
 }
 

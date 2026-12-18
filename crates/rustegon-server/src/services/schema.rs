@@ -6,8 +6,9 @@
 //!
 //! Every call maps onto one engine catalog operation (its own transaction). Notes
 //! (*Provisional (PD-053)*):
-//! - **Options.** Database option `implicit_collection_creation` (bool, default true,
-//!   FR-SCH-001) is the only `WITH` option in M4. `CreateCollection` takes one option besides
+//! - **Options.** Database options `implicit_collection_creation` (bool, default true,
+//!   FR-SCH-001) and `survival_goal` (string, `zone`; `region` refused until M10b; FR-MDC-002,
+//!   PD-770). `CreateCollection` takes one option besides
 //!   the validator (its own message): `shard_key`, a string `"hashed"` / `"range"` (or
 //!   `"hashed(_id)"` / `"range(_id)"`, the RGQL spelling; FR-SHD-002, PD-601 (b)), immutable
 //!   afterwards; a range-sharded collection is described with `shard_key = "range"` (the
@@ -34,7 +35,8 @@ use std::{
 
 use rustegon_catalog::{
     CollectionDescriptor, CollectionOptions, CollectionSpec, DatabaseOptions, IndexDescriptor,
-    IndexKind, IndexOrder, IndexState, ShardKey, ShardStrategy, ValidationAction, ValidationLevel,
+    IndexKind, IndexOrder, IndexState, ShardKey, ShardStrategy, SurvivalGoal, ValidationAction,
+    ValidationLevel,
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::Value;
@@ -54,6 +56,8 @@ use crate::Completion;
 
 /// The database option of FR-SCH-001.
 pub const IMPLICIT_COLLECTION_CREATION: &str = "implicit_collection_creation";
+/// The database option of FR-MDC-002 (PD-770): `zone`; `region` refused until M10b.
+pub const SURVIVAL_GOAL: &str = "survival_goal";
 /// The collection option of FR-SHD-002 (PD-601 (b)).
 pub const SHARD_KEY: &str = "shard_key";
 /// Attempts of one failing build step before the build is reported failed.
@@ -64,7 +68,7 @@ const STEP_ATTEMPTS: u32 = 16;
 pub struct DatabaseInfo {
     /// Name.
     pub name: String,
-    /// Options (`implicit_collection_creation`).
+    /// Options (`implicit_collection_creation`, `survival_goal`).
     pub options: Vec<(String, Value)>,
 }
 
@@ -286,6 +290,18 @@ fn database_options(options: Vec<(String, Value)>) -> Result<DatabaseOptions, Er
                     format!("{IMPLICIT_COLLECTION_CREATION} must be a boolean"),
                 ));
             }
+            (SURVIVAL_GOAL, Value::String(text)) => {
+                out.survival_goal = SurvivalGoal::from_option(&text).map_err(|e| {
+                    Error::new(ErrorCode::InvalidArgument, e).with_detail("option", SURVIVAL_GOAL)
+                })?;
+            }
+            (SURVIVAL_GOAL, _) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{SURVIVAL_GOAL} must be a string"),
+                )
+                .with_detail("option", SURVIVAL_GOAL));
+            }
             (other, _) => return Err(unknown_option(other)),
         }
     }
@@ -459,10 +475,16 @@ impl SchemaService {
                 .filter(|d| plane.visible(&ctx_owned, &Resource::Database(d.name.clone())))
                 .map(|d| DatabaseInfo {
                     name: d.name,
-                    options: vec![(
-                        IMPLICIT_COLLECTION_CREATION.to_owned(),
-                        Value::Bool(d.options.implicit_collection_creation),
-                    )],
+                    options: vec![
+                        (
+                            IMPLICIT_COLLECTION_CREATION.to_owned(),
+                            Value::Bool(d.options.implicit_collection_creation),
+                        ),
+                        (
+                            SURVIVAL_GOAL.to_owned(),
+                            Value::String(d.options.survival_goal.as_str().to_owned()),
+                        ),
+                    ],
                 })
                 .collect())
         })

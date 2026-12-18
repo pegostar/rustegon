@@ -125,6 +125,9 @@ public sealed class RobustnessTests
         var acknowledged = new ConcurrentBag<long>();
         var failures = new ConcurrentBag<Exception>();
         long next = 1000;
+        // Counted apart from the bag: two writers adding at once may both see a Count past 50,
+        // and the signal would never come; Interlocked.Increment yields 50 exactly once.
+        int acks = 0;
         using var enoughAcks = new SemaphoreSlim(0);
         Task[] writers = [.. Enumerable.Range(0, 8).Select(_ => Task.Run(
             async () =>
@@ -143,7 +146,7 @@ public sealed class RobustnessTests
                     }
 
                     acknowledged.Add(id);
-                    if (acknowledged.Count == 50)
+                    if (Interlocked.Increment(ref acks) == 50)
                     {
                         enoughAcks.Release();
                     }

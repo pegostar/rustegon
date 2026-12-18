@@ -14,6 +14,10 @@
 //!   `rustegon-backup/tests/physical.rs` (TC-BKP-001, a pinned T on the engine).
 //! - TC-BKP-005 / FR-BKP-005: a node with encryption at rest records its KEK id in the backup;
 //!   the offline restore refuses without the key and succeeds with it.
+//! - TC-BKP-011 / AC-BKP-005 (PD-765): a schedule `* * * * *` on a node ticking every second
+//!   takes a node backup at the next minute, records `backup <id>` as its outcome, and applies
+//!   retention first: a pre-seeded backup older than the retention and an old incomplete one are
+//!   deleted, a recent one stays.
 
 #![allow(
     clippy::unwrap_used,
@@ -39,7 +43,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustegon_backup::{BackupId, LocalDestination, RestoreKind, RestoreRequest, restore_data_dir};
+use rustegon_backup::{
+    BACKUPS_DIR, BackupId, BackupMetadata, Consistency, Destination as _, Encryption, HlcTimestamp,
+    LocalDestination, NewBackup, RestoreKind, RestoreRequest, SourceInfo, VerifyMode, list_any,
+    restore_data_dir, verify_any, write_backup,
+};
 use rustegon_common::ErrorCode;
 use rustegon_doc::Value as DocValue;
 use rustegon_engine::EmbeddedDb;
@@ -587,4 +595,123 @@ fn tc_bkp_005_backup_of_an_encrypted_rustegond_restores_only_with_its_kek() {
                 .is_some()
         );
     }
+}
+
+/// Writes a complete node backup taken `age` ago into `dest` (directory form) and returns its id.
+fn seed_backup(dest: &LocalDestination, stage: &Path, age: Duration) -> String {
+    let created_at = std::time::SystemTime::now() - age;
+    let backup = NewBackup {
+        id: BackupId::generate(created_at, &OsRng).unwrap(),
+        created_at,
+        metadata: BackupMetadata {
+            consistency: Consistency {
+                timestamp: HlcTimestamp {
+                    wall: 1,
+                    logical: 0,
+                },
+                applied_index: 1,
+                applied_term: 1,
+                storage_seqno: 1,
+            },
+            source: SourceInfo {
+                cluster_id: "seed".into(),
+                node_id: "1".into(),
+                server_version: "0.1.0".into(),
+            },
+            encryption: Encryption::Plaintext,
+            pitr: None,
+        },
+    };
+    write_backup(dest, &StdFileSystem, stage, &backup).unwrap();
+    backup.id.to_string()
+}
+
+#[test]
+fn tc_bkp_011_schedule_takes_a_backup_and_applies_retention_on_a_live_rustegond() {
+    const DAY: Duration = Duration::from_hours(24);
+    let env = Env::new();
+    let rt = runtime();
+    let daemon =
+        Daemon::spawn(env.command(&["--set".into(), "backup.schedule_tick_secs=1".into()]));
+    // Seeded once the node has made its data directory.
+    let dir = env.data_dir().join("backups").join("scheduled");
+    std::fs::create_dir_all(&dir).unwrap();
+    let stage = env.root.path().join("stage");
+    std::fs::create_dir_all(stage.join("lsm")).unwrap();
+    std::fs::write(stage.join("lsm").join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    let dest = LocalDestination::open(Arc::new(StdFileSystem), &dir).unwrap();
+    let old = seed_backup(&dest, &stage, 40 * DAY);
+    let recent = seed_backup(&dest, &stage, DAY);
+    let incomplete = BackupId::generate(std::time::SystemTime::now() - 40 * DAY, &OsRng)
+        .unwrap()
+        .to_string();
+    dest.put_bytes(&format!("{BACKUPS_DIR}/{incomplete}/manifest.json"), b"{}")
+        .unwrap();
+
+    let outcome = rt.block_on(async {
+        let api = Api::login(&env, &daemon).await;
+        populate(&api).await;
+        let created = api
+            .ok(
+                "POST",
+                "/api/v1/backup-schedules",
+                Some(&json!({
+                    "name": "every-minute",
+                    "destination": dir.display().to_string(),
+                    "fullCron": "* * * * *",
+                    "retentionDays": 7,
+                })),
+            )
+            .await;
+        assert!(
+            created["schedule"]["nextFullUnixMs"].as_i64().unwrap() % 60_000 == 0,
+            "{created}"
+        );
+        // The next minute boundary plus a tick and the backup itself.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let listed = api.ok("GET", "/api/v1/backup-schedules", None).await;
+            let s = &listed["schedules"][0];
+            let outcome = s["lastOutcome"].as_str().unwrap_or_default().to_owned();
+            if outcome.starts_with("backup ") {
+                assert_eq!(s["lastFireUnixMs"].as_i64().unwrap() % 60_000, 0, "{s}");
+                return outcome;
+            }
+            assert!(
+                !outcome.starts_with("failed") && Instant::now() < deadline,
+                "schedule did not fire: {s}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    daemon.stop();
+
+    let id = outcome.strip_prefix("backup ").unwrap();
+    let listed: Vec<String> = list_any(&dest)
+        .unwrap()
+        .backups
+        .iter()
+        .map(|m| m.backup_id().to_owned())
+        .collect();
+    assert!(listed.iter().any(|b| b == id), "{listed:?}");
+    assert!(
+        listed.contains(&recent),
+        "a recent backup stays: {listed:?}"
+    );
+    assert!(
+        !listed.contains(&old),
+        "an old backup is deleted: {listed:?}"
+    );
+    assert!(
+        dest.list(&format!("{BACKUPS_DIR}/{old}"))
+            .unwrap()
+            .is_empty()
+            && dest
+                .list(&format!("{BACKUPS_DIR}/{incomplete}"))
+                .unwrap()
+                .is_empty(),
+        "every object of the deleted backups is gone"
+    );
+    // The scheduled backup is a complete node backup whose every file matches its hash.
+    verify_any(&dest, &BackupId::parse(id).unwrap(), VerifyMode::Deep).unwrap();
 }

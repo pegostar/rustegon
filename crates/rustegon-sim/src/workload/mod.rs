@@ -46,6 +46,7 @@ pub mod index_build;
 pub mod multi_range;
 pub mod register;
 pub mod rng;
+pub mod schema;
 mod store;
 
 pub use clock_skew::{ClockSkewConfig, ClockSkewFailure, ClockSkewStats, run_clock_skew};

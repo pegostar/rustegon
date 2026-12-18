@@ -101,17 +101,58 @@ func (t TLSSettings) effective(cred *Credential) bool {
 		(cred != nil && cred.mechanism == MechanismX509)
 }
 
-// ReadConsistency is the read consistency level (consistency.md); the zero value leaves the
-// choice to the server (linearizable).
+// ReadConsistency is the read consistency level (consistency.md §2 and §4); the zero value leaves
+// the choice to the server (linearizable). The Cassandra aliases map as §4: One and LocalOne read
+// like Follower, the others like Linearizable; as the client-wide ReadConsistency, EachQuorum and
+// AllReplicas also make All the default write concern (PD-769). SnapshotConsistency reads at the session's
+// causality token, or now without a session.
 type ReadConsistency int
 
-// Read consistency levels.
+// Read consistency levels and Cassandra aliases.
 const (
 	ServerDefaultConsistency ReadConsistency = iota
 	Linearizable
 	BoundedStaleness
 	Follower
+	SessionConsistency
+	SnapshotConsistency
+	One
+	LocalOne
+	Quorum
+	LocalQuorum
+	EachQuorum
+	// AllReplicas is the Cassandra alias ALL (named apart from the write concern All).
+	AllReplicas
+	Serial
+	LocalSerial
 )
+
+// readConsistencyNames are the connection-string values, lowercase.
+var readConsistencyNames = map[string]ReadConsistency{
+	"linearizable": Linearizable, "bounded_staleness": BoundedStaleness, "follower": Follower,
+	"session": SessionConsistency, "snapshot": SnapshotConsistency, "one": One, "local_one": LocalOne,
+	"quorum": Quorum, "local_quorum": LocalQuorum, "each_quorum": EachQuorum, "all": AllReplicas,
+	"serial": Serial, "local_serial": LocalSerial,
+}
+
+// level is the level of consistency.md §2 this level or alias reads at.
+func (c ReadConsistency) level() ReadConsistency {
+	switch c {
+	case One, LocalOne:
+		return Follower
+	case Quorum, LocalQuorum, EachQuorum, AllReplicas, Serial, LocalSerial:
+		return Linearizable
+	}
+	return c
+}
+
+// aliasConcern is the write concern this alias selects when none is given.
+func (c ReadConsistency) aliasConcern() WriteConcern {
+	if c == EachQuorum || c == AllReplicas {
+		return All
+	}
+	return ServerDefaultConcern
+}
 
 // WriteConcern is the write concern; the zero value is the server default (majority).
 type WriteConcern int

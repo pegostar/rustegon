@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use rustegon_common::{Error, ErrorCode, Retryable};
-use rustegon_mvcc::{MvccError, ReplicaError};
+use rustegon_mvcc::{MvccError, ReplicaError, Timestamp};
 
 /// Result alias for transaction operations.
 pub type Result<T, E = TxnError> = std::result::Result<T, E>;
@@ -130,6 +130,10 @@ pub enum TxnError {
     /// The caller cancelled the operation (`RGN-5005`).
     #[error("cancelled")]
     Cancelled,
+    /// A write refused by the node's write fence (`crate::txn::WriteFence`), with the error the
+    /// fence chose; the transaction is left as it was.
+    #[error("{0}")]
+    Refused(Box<rustegon_common::Error>),
     /// An MVCC error (e.g. `RGN-2007` below the GC threshold, corruption, storage).
     #[error(transparent)]
     Mvcc(#[from] MvccError),
@@ -137,6 +141,16 @@ pub enum TxnError {
     /// with the transaction).
     #[error(transparent)]
     Replica(#[from] ReplicaError),
+    /// A read at `ts` of a cluster snapshot (`RangeRequest::ExportAt`) before the range's
+    /// applied closed timestamp reached it: its state at `ts` may still change (`RGN-3007`,
+    /// retryable once the closed timestamp moved on).
+    #[error("range not closed at {ts} yet (applied closed timestamp {closed:?})")]
+    NotClosedYet {
+        /// The read timestamp.
+        ts: Timestamp,
+        /// The range's applied closed timestamp, if any.
+        closed: Option<Timestamp>,
+    },
 }
 
 impl TxnError {
@@ -156,8 +170,10 @@ impl TxnError {
             Self::CloseTimedOut { .. } => ErrorCode::DeadlineExceeded,
             Self::MultiRange => ErrorCode::PreconditionFailed,
             Self::Cancelled => ErrorCode::Cancelled,
+            Self::Refused(e) => e.code(),
             Self::Mvcc(e) => e.code(),
             Self::Replica(e) => e.code(),
+            Self::NotClosedYet { .. } => ErrorCode::StaleReadUnavailable,
         }
     }
 
@@ -175,6 +191,9 @@ impl TxnError {
 
 impl From<TxnError> for Error {
     fn from(err: TxnError) -> Self {
+        if let TxnError::Refused(e) = err {
+            return *e;
+        }
         let retryable = err.is_retryable();
         let code = err.code();
         let reason = match &err {

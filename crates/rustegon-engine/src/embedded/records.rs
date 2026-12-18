@@ -10,8 +10,8 @@
 //! transaction records of the ranges this node leads and sweeps the intents of dead
 //! transactions ([`EmbeddedDb::collect_txn_records`]).
 
-use rustegon_common::Error;
-use rustegon_txn::{RecordGcStats, config::DEFAULT_RECORD_RETENTION};
+use rustegon_common::{Error, ErrorCode};
+use rustegon_txn::{AccessMode, RecordGcStats, TxnOptions, config::DEFAULT_RECORD_RETENTION};
 
 use super::EmbeddedDb;
 
@@ -23,6 +23,38 @@ impl EmbeddedDb {
     /// A crash at a fault point (simulations only); failed resolutions stay queued.
     pub fn resolve_deferred_intents(&self) -> Result<usize, Error> {
         Ok(self.coord.resolve_deferred()?)
+    }
+
+    /// Re-reads the schema lease cache's entries that are due (ADR-046 point 3) in one read-only
+    /// transaction, which keeps them valid while range 1 is reachable; returns how many were
+    /// read. Blocking. A failure (range 1 without a leaseholder) leaves them to expire.
+    ///
+    /// # Errors
+    /// The read's transaction error.
+    pub fn refresh_schema_leases(&self) -> Result<usize, Error> {
+        let Some(cache) = self.coord.schema_leases() else {
+            return Ok(0);
+        };
+        let due = cache.due();
+        if due.gets.is_empty() && due.scans.is_empty() {
+            return Ok(0);
+        }
+        let mut txn = self.coord.begin(TxnOptions {
+            access: AccessMode::ReadOnly,
+            ..TxnOptions::default()
+        });
+        for key in &due.gets {
+            let value = txn.get(key)?;
+            cache.fill_get(key, value, txn.read_ts());
+        }
+        for prefix in &due.scans {
+            let end = super::prefix_end(prefix)
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "unbounded schema scan"))?;
+            let rows = txn.scan(prefix, &end, usize::MAX)?;
+            cache.fill_scan(prefix, rows, txn.read_ts());
+        }
+        txn.commit()?;
+        Ok(due.gets.len() + due.scans.len())
     }
 
     /// Resolutions deferred and not yet run.

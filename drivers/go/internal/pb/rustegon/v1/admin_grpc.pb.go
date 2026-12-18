@@ -38,6 +38,7 @@ const (
 	AdminService_RevokeApiKey_FullMethodName   = "/rustegon.v1.AdminService/RevokeApiKey"
 	AdminService_GetSettings_FullMethodName    = "/rustegon.v1.AdminService/GetSettings"
 	AdminService_UpdateSettings_FullMethodName = "/rustegon.v1.AdminService/UpdateSettings"
+	AdminService_RotateKek_FullMethodName      = "/rustegon.v1.AdminService/RotateKek"
 )
 
 // AdminServiceClient is the client API for AdminService service.
@@ -80,6 +81,9 @@ type AdminServiceClient interface {
 	GetSettings(ctx context.Context, in *GetSettingsRequest, opts ...grpc.CallOption) (*GetSettingsResponse, error)
 	// Changes runtime-mutable settings.
 	UpdateSettings(ctx context.Context, in *UpdateSettingsRequest, opts ...grpc.CallOption) (*UpdateSettingsResponse, error)
+	// Rotates the answering node's key-encryption key online to the one its pending [storage]
+	// names (security.md §6.2, PD-763).
+	RotateKek(ctx context.Context, in *RotateKekRequest, opts ...grpc.CallOption) (*RotateKekResponse, error)
 }
 
 type adminServiceClient struct {
@@ -250,6 +254,16 @@ func (c *adminServiceClient) UpdateSettings(ctx context.Context, in *UpdateSetti
 	return out, nil
 }
 
+func (c *adminServiceClient) RotateKek(ctx context.Context, in *RotateKekRequest, opts ...grpc.CallOption) (*RotateKekResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RotateKekResponse)
+	err := c.cc.Invoke(ctx, AdminService_RotateKek_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AdminServiceServer is the server API for AdminService service.
 // All implementations should embed UnimplementedAdminServiceServer
 // for forward compatibility.
@@ -290,6 +304,9 @@ type AdminServiceServer interface {
 	GetSettings(context.Context, *GetSettingsRequest) (*GetSettingsResponse, error)
 	// Changes runtime-mutable settings.
 	UpdateSettings(context.Context, *UpdateSettingsRequest) (*UpdateSettingsResponse, error)
+	// Rotates the answering node's key-encryption key online to the one its pending [storage]
+	// names (security.md §6.2, PD-763).
+	RotateKek(context.Context, *RotateKekRequest) (*RotateKekResponse, error)
 }
 
 // UnimplementedAdminServiceServer should be embedded to have
@@ -346,6 +363,9 @@ func (UnimplementedAdminServiceServer) GetSettings(context.Context, *GetSettings
 }
 func (UnimplementedAdminServiceServer) UpdateSettings(context.Context, *UpdateSettingsRequest) (*UpdateSettingsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpdateSettings not implemented")
+}
+func (UnimplementedAdminServiceServer) RotateKek(context.Context, *RotateKekRequest) (*RotateKekResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RotateKek not implemented")
 }
 func (UnimplementedAdminServiceServer) testEmbeddedByValue() {}
 
@@ -655,6 +675,24 @@ func _AdminService_UpdateSettings_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AdminService_RotateKek_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RotateKekRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).RotateKek(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_RotateKek_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).RotateKek(ctx, req.(*RotateKekRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AdminService_ServiceDesc is the grpc.ServiceDesc for AdminService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -725,6 +763,10 @@ var AdminService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UpdateSettings",
 			Handler:    _AdminService_UpdateSettings_Handler,
+		},
+		{
+			MethodName: "RotateKek",
+			Handler:    _AdminService_RotateKek_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

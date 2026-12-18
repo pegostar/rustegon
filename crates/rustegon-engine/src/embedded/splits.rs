@@ -30,7 +30,9 @@
 //!   for a merge is always rolled forward, whatever the settings: its holder moves its lease to
 //!   the left range's holder, or merges if it holds both. The ranges of a merge in preparation
 //!   are kept here (`RaftStore::hold_for_merge`), so lease balancing does not undo the
-//!   co-location.
+//!   co-location: from the left range's readiness on, and once both leases are here while
+//!   neither range is busy (PD-756: otherwise balancing could move the left range on before
+//!   this node's record of it reached `merge_duration`, and the right one chased it).
 //!
 //! **Persisted formats** (implementation-rules.md §6; fixtures
 //! `crates/rustegon-engine/tests/fixtures/formats/split_records/{1,2}/`):
@@ -465,7 +467,7 @@ impl EmbeddedDb {
         }
         let seen: BTreeMap<u64, Observed> = seen.into_iter().map(|(id, (o, _))| (id, o)).collect();
         if let Some(MergeStep::Merge { left, .. }) =
-            self.run_merge_step(store, &descriptors, &seen, &points, options)?
+            self.run_merge_step(store, &descriptors, &seen, &points, options, tracker)?
         {
             // The left range now carries both loads: a new record.
             tracker.retain(&served, &[left]);
@@ -491,7 +493,9 @@ impl EmbeddedDb {
         seen: &BTreeMap<u64, Observed>,
         points: &[Vec<u8>],
         options: &QueueOptions,
+        tracker: &mut Tracker,
     ) -> Result<Option<MergeStep>, Error> {
+        let now = self.clock.monotonic();
         let mut ranges: Vec<&RangeDescriptor> = descriptors.iter().collect();
         ranges.sort_by(|a, b| a.start.cmp(&b.start));
         let size =
@@ -531,13 +535,19 @@ impl EmbeddedDb {
                 (true, _) => {
                     let (left_size, right_size) = (size(l), size(r));
                     let (lo, ro) = (observed(left), observed(right));
+                    let not_busy = |o: &Observed| o.qps.is_none() || o.cold_for > Duration::ZERO;
+                    let ready = lo.qps.is_some() && lo.cold_for >= options.merge_duration;
                     // The left range is ready: keep both here, the right one when it comes
-                    // (not a right range seen busy here: balancing may spread that one).
-                    if lo.qps.is_some()
-                        && lo.cold_for >= options.merge_duration
-                        && small(left_size)
+                    // (not a right range seen busy here: balancing may spread that one). Once
+                    // the right range came, keep both while neither is busy even before the
+                    // left one is ready (PD-756): this node's record of the left range starts
+                    // when its lease arrives, and lease balancing moving it on before
+                    // `merge_duration` passed sent the right range chasing it from node to
+                    // node, so the merge never started.
+                    if small(left_size)
                         && small(right_size)
-                        && (ro.qps.is_none() || ro.cold_for > Duration::ZERO)
+                        && not_busy(&ro)
+                        && (ready || (right_here && not_busy(&lo)))
                     {
                         held.extend([left, right]);
                     }
@@ -549,7 +559,10 @@ impl EmbeddedDb {
                     }
                 }
                 (false, true) => {
+                    // PD-773: not twice within the pause; a left range too busy to merge
+                    // moves on with lease balancing, and this range would follow it for ever.
                     if step.is_none()
+                        && tracker.may_colocate(right, now, options)
                         && split_queue::colocation_due(
                             size(l),
                             (size(r), &observed(right)),
@@ -567,6 +580,8 @@ impl EmbeddedDb {
         match step {
             Some(MergeStep::Colocate { right, to }) => {
                 store.transfer_lease(right, to)?;
+                // A frozen range's roll-forward is recorded too and ignores the pause.
+                tracker.note_colocated(right, now, options);
                 tracing::info!(range_id = right, to, "lease moved for a merge");
             }
             Some(MergeStep::Merge { left, right }) => {

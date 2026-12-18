@@ -8,12 +8,15 @@
 //! between nodes ([`peer`]); the cluster services arrive in M6.
 
 pub mod allocator;
+pub mod capacity;
 pub mod clock_offset;
 pub mod closed_ts;
+pub mod gc_floor;
 pub mod lease;
 pub mod lease_balance;
 pub mod liveness;
 pub mod local_replica;
+pub mod locality;
 pub mod meta1;
 pub mod peer;
 pub mod raft_apply;

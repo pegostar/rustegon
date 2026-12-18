@@ -51,7 +51,7 @@ func (d dataContext) consistency(o opOptions) (*pb.ReadConsistency, error) {
 	if d.txn != nil {
 		return nil, nil
 	}
-	return d.exec.consistency(o.consistency, o.maxStaleness)
+	return d.exec.consistency(o.consistency, o.maxStaleness, o.session)
 }
 
 func (d dataContext) writeOptions(o opOptions) *pb.WriteOptions {

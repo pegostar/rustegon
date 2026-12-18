@@ -181,6 +181,12 @@ impl EmbeddedDb {
         {
             return Ok(None);
         }
+        // ADR-047 point 1: fence the schema lease cache before the record exists, so that every
+        // transaction of this node acting under a cached value commits below it and the other
+        // nodes' drains may skip this node once they see the record.
+        if let Some(schema) = self.coord.schema_leases() {
+            schema.fence();
+        }
         let record = self.change_liveness(liveness, me, |s| {
             membership_record(s, me, NodeMembership::Decommissioned)
         })?;

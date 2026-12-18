@@ -54,6 +54,10 @@ pub(crate) struct Core {
     /// Resolutions of committed transactions left to [`TxnCoordinator::resolve_deferred`]
     /// (`crate::gc`, PD-640).
     pub(crate) deferred: crate::gc::DeferredQueue,
+    /// The schema lease cache (ADR-046; installed once by the engine).
+    pub(crate) schema: std::sync::OnceLock<Arc<crate::schema_lease::SchemaLeaseCache>>,
+    /// The write fence (ADR-049 point 7; installed once by the engine).
+    pub(crate) fence: std::sync::OnceLock<Arc<dyn crate::txn::WriteFence>>,
 }
 
 impl Core {
@@ -182,8 +186,29 @@ impl TxnCoordinator {
                 stats: TxnStats::default(),
                 remote_capable,
                 deferred: crate::gc::DeferredQueue::default(),
+                schema: std::sync::OnceLock::new(),
+                fence: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Installs the schema lease cache (ADR-046): transactions may then read its keys through
+    /// it ([`crate::Txn::leased_get`]), and every commit that wrote under its prefixes drains
+    /// it. A second call is ignored.
+    pub fn set_schema_leases(&self, cache: Arc<crate::schema_lease::SchemaLeaseCache>) {
+        let _ = self.core.schema.set(cache);
+    }
+
+    /// Installs the write fence every transaction consults before a write, unless it bypasses
+    /// it ([`crate::Txn::bypass_write_fence`]). A second call is ignored.
+    pub fn set_write_fence(&self, fence: Arc<dyn crate::txn::WriteFence>) {
+        let _ = self.core.fence.set(fence);
+    }
+
+    /// The schema lease cache, if installed.
+    #[must_use]
+    pub fn schema_leases(&self) -> Option<&Arc<crate::schema_lease::SchemaLeaseCache>> {
+        self.core.schema.get()
     }
 
     /// The node-level state (crate-internal modules).
@@ -606,6 +631,14 @@ impl TxnCoordinator {
         let frame = wire::decode_request(frame)?;
         // Received-timestamp rule (§2): what this node evaluates is ordered after the sender.
         self.core.hlc.update(frame.clock);
+        // A node-level request (ADR-046 point 4): no range, no lease, no fence.
+        if let RangeRequest::SchemaDrain { commit_ts, keys } = &frame.request {
+            let h = match self.core.schema.get() {
+                Some(cache) => cache.retire(keys, *commit_ts),
+                None => self.core.hlc.now(),
+            };
+            return Ok(RangeResponse::Drained(h));
+        }
         let mismatch = |why: &str| {
             Error::new(
                 ErrorCode::RangeKeyMismatch,
@@ -653,7 +686,8 @@ impl TxnCoordinator {
         // served from the applied state and needs no lease.
         let local_read = matches!(
             &frame.request,
-            RangeRequest::Get(r) | RangeRequest::Scan(r) if r.local
+            RangeRequest::Get(r) | RangeRequest::Scan(r) | RangeRequest::Fragment { read: r, .. }
+                if r.local
         );
         if !local_read {
             local

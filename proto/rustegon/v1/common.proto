@@ -31,6 +31,11 @@ enum ReadConsistencyLevel {
   READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS = 2;
   // Nearest replica at its closed timestamp (optionally bounded by `max_staleness_ms`).
   READ_CONSISTENCY_LEVEL_FOLLOWER = 3;
+  // At least the request's causality token (read-your-writes, monotonic reads), from the
+  // nearest replica that caught up, else the leaseholder (consistency.md §2, PD-767).
+  READ_CONSISTENCY_LEVEL_SESSION = 4;
+  // A consistent snapshot at `at` (a causality token), or now when absent.
+  READ_CONSISTENCY_LEVEL_SNAPSHOT = 5;
 }
 
 // Requested read consistency.
@@ -39,6 +44,8 @@ message ReadConsistency {
   ReadConsistencyLevel level = 1;
   // Staleness bound for BOUNDED_STALENESS (required) and FOLLOWER (optional).
   optional uint32 max_staleness_ms = 2;
+  // The snapshot of SNAPSHOT, as a causality token (`rgn-causality-token` form).
+  optional string at = 3;
 }
 
 // Write concern (consistency.md §3). There is deliberately no leader-only concern (ADR-011).

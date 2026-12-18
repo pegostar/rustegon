@@ -736,12 +736,21 @@ impl<'a> Run<'a> {
             },
             _ => None,
         };
+        // DEC-050 (1): the operation's read consistency, a level or an alias as the connection
+        // string spells it (the driver's parser is crate-private).
+        let consistency = match op_consistency(args) {
+            Ok(c) => c,
+            Err(e) => return fail(e),
+        };
         // Applies the shared options to any Action.
         macro_rules! with_opts {
             ($a:expr) => {{
                 let mut a = $a;
                 if let Some(s) = &session {
                     a = a.session(s);
+                }
+                if let Some((level, bound)) = consistency {
+                    a = a.read_consistency(level, bound);
                 }
                 if let Some(r) = &if_rev {
                     a = a.if_rev(r.clone());
@@ -1518,4 +1527,35 @@ pub fn outcome_json(parts: &[(String, String)]) -> String {
         .map(|(k, v)| format!("{}:{v}", json_string(k)))
         .collect();
     format!("{{{}}}", body.join(","))
+}
+
+/// The `readConsistency`/`maxStalenessMs` arguments of an operation (README "Operations").
+fn op_consistency(
+    args: &Yaml,
+) -> Result<Option<(rustegon::ReadConsistency, Option<std::time::Duration>)>, String> {
+    use rustegon::ReadConsistency as R;
+    let text = args.str_("readConsistency");
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let level = match text.to_ascii_lowercase().as_str() {
+        "linearizable" => R::Linearizable,
+        "bounded_staleness" => R::BoundedStaleness,
+        "follower" => R::Follower,
+        "session" => R::Session,
+        "snapshot" => R::Snapshot,
+        "one" => R::One,
+        "local_one" => R::LocalOne,
+        "quorum" => R::Quorum,
+        "local_quorum" => R::LocalQuorum,
+        "each_quorum" => R::EachQuorum,
+        "all" => R::All,
+        "serial" => R::Serial,
+        "local_serial" => R::LocalSerial,
+        other => return Err(format!("unknown readConsistency {other}")),
+    };
+    let bound = args
+        .int("maxStalenessMs")
+        .map(|ms| std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0)));
+    Ok(Some((level, bound)))
 }

@@ -29,7 +29,10 @@
 //!   small ([`colocation_due`]), moves its lease to the left range's holder; there the right
 //!   range counts as cold for the duration if it was cold at every observation since its lease
 //!   arrived (its previous holder checked the duration before handing it over), and that node
-//!   merges.
+//!   merges. A node that moved a right range's lease for a merge waits
+//!   [`COLOCATION_BACKOFF`] `× merge_duration` before it moves that range's lease for a merge
+//!   again ([`Tracker::may_colocate`], PD-773): a left range too busy to merge is not chased
+//!   from node to node.
 //!
 //! QPS is the difference of a range's request counter between two passes over the time between
 //! them ([`Tracker::observe`]); a range observed for the first time has no rate yet and is
@@ -54,6 +57,9 @@ pub const DEFAULT_SPLIT_QPS_DURATION: Duration = Duration::from_secs(10);
 pub const DEFAULT_MERGE_MAX_BYTES: u64 = 32 << 20;
 /// Default `range.merge_qps`: combined QPS of the pair (§4).
 pub const DEFAULT_MERGE_QPS: u64 = 1_250;
+/// How many `merge_duration`s a node waits before it moves the same right range's lease for a
+/// merge again (module docs, PD-773).
+pub const COLOCATION_BACKOFF: u32 = 10;
 /// Default `range.merge_after_secs`: 10 min (§4).
 pub const DEFAULT_MERGE_DURATION: Duration = Duration::from_secs(600);
 /// Default `range.split_cpu_percent`: 0, the CPU rule off until its accounting is validated
@@ -136,6 +142,9 @@ pub struct Tracker {
     /// The store's layout version, the ranges served and the time of the last meta1
     /// re-assertion that wrote or found everything (`crate::meta1`, PD-621).
     meta1_checked: Option<(u64, Vec<u64>, Duration)>,
+    /// When this node last moved each right range's lease away for a merge (PD-773). Kept
+    /// apart from `ranges`: that record ends when the lease leaves, this one must outlive it.
+    colocated: BTreeMap<u64, Duration>,
 }
 
 /// Longest time between two meta1 re-assertions of a node whose layout did not change
@@ -265,6 +274,25 @@ impl Tracker {
                 .map_or(Duration::ZERO, |s| now.saturating_sub(s)),
             cold_throughout: r.cold_since == Some(r.since),
         }
+    }
+
+    /// Whether this node may move the lease of the right range `right` to its left neighbour's
+    /// holder for a merge at `now`: not within [`COLOCATION_BACKOFF`] `× merge_duration` of the
+    /// last time it did (module docs, PD-773).
+    #[must_use]
+    pub fn may_colocate(&self, right: u64, now: Duration, options: &QueueOptions) -> bool {
+        self.colocated
+            .get(&right)
+            .is_none_or(|&at| now.saturating_sub(at) >= options.merge_duration * COLOCATION_BACKOFF)
+    }
+
+    /// Records that this node moved the lease of `right` for a merge at `now`; pauses that
+    /// ended are forgotten (the map stays as small as the moves of one pause).
+    pub fn note_colocated(&mut self, right: u64, now: Duration, options: &QueueOptions) {
+        let pause = options.merge_duration * COLOCATION_BACKOFF;
+        self.colocated
+            .retain(|_, at| now.saturating_sub(*at) < pause);
+        self.colocated.insert(right, now);
     }
 
     /// Forgets every range not in `live` (merged away, or no longer served here) and the
@@ -619,6 +647,34 @@ mod tests {
             Some(SplitTrigger::Size)
         );
         assert_eq!(split_due(1000, &Observed::default(), &o), None);
+    }
+
+    /// PD-773: after a colocation the same node waits ten merge durations before the next one
+    /// of that range; other ranges are not affected, and with a zero duration there is no wait.
+    #[test]
+    fn pd_773_colocation_of_a_range_pauses_for_ten_merge_durations() {
+        let options = QueueOptions {
+            merge_duration: secs(2),
+            ..QueueOptions::default()
+        };
+        let mut tracker = Tracker::default();
+        assert!(tracker.may_colocate(7, secs(100), &options));
+        tracker.note_colocated(7, secs(100), &options);
+        assert!(!tracker.may_colocate(7, secs(100), &options));
+        assert!(!tracker.may_colocate(7, secs(119), &options));
+        assert!(tracker.may_colocate(7, secs(120), &options));
+        assert!(
+            tracker.may_colocate(8, secs(101), &options),
+            "another range"
+        );
+        // A later move forgets the pauses that ended.
+        tracker.note_colocated(8, secs(121), &options);
+        assert_eq!(tracker.colocated.len(), 1);
+        let none = QueueOptions {
+            merge_duration: Duration::ZERO,
+            ..options
+        };
+        assert!(tracker.may_colocate(8, secs(121), &none));
     }
 
     #[test]

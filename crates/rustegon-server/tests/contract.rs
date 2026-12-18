@@ -204,7 +204,7 @@ async fn tc_api_004_grpc_refuses_enum_values_of_a_newer_minor() {
         },
     ] {
         let err = txn
-            .begin(authed(request, &bearer(&token)))
+            .begin(authed(request.clone(), &bearer(&token)))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument, "{request:?}");

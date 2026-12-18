@@ -12,9 +12,11 @@ publish = false
 workspace = true
 
 [dependencies]
+# Catalog descriptors inside cluster manifests (PD-757).
+base64.workspace = true
+hmac.workspace = true
 blake3.workspace = true
 bytes.workspace = true
-hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 # S3 client (PD-065 option b): HTTP/1.1 over the sim-api `Network`, TLS from rustegon-net.
@@ -24,11 +26,13 @@ rustegon-common.workspace = true
 # Physical backups, snapshots and offline restores drive the engine's backup primitives
 # (PD-062 edge `backup -> engine`; M13a lane BE).
 rustegon-engine.workspace = true
+# Durable leased jobs over the engine's system transactions (PD-755).
+rustegon-catalog.workspace = true
+rustegon-jobs.workspace = true
 rustegon-mvcc.workspace = true
 rustegon-net.workspace = true
 rustegon-sim-api.workspace = true
 rustegon-storage.workspace = true
-rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -40,8 +44,10 @@ zeroize.workspace = true
 zstd = { workspace = true, features = ["zstdmt"] }
 
 [dev-dependencies]
+# A cluster store of one voter for the cluster backup job tests (PD-757).
+rustegon-cluster.workspace = true
+rustegon-raft.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "server"] }
-rustegon-catalog.workspace = true
 rustegon-doc.workspace = true
 rustegon-sim.workspace = true
 tempfile.workspace = true

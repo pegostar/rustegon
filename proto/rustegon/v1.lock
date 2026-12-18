@@ -84,6 +84,8 @@ enum rustegon.v1.IndexState.INDEX_STATE_UNSPECIFIED = 0
 enum rustegon.v1.ReadConsistencyLevel.READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS = 2
 enum rustegon.v1.ReadConsistencyLevel.READ_CONSISTENCY_LEVEL_FOLLOWER = 3
 enum rustegon.v1.ReadConsistencyLevel.READ_CONSISTENCY_LEVEL_LINEARIZABLE = 1
+enum rustegon.v1.ReadConsistencyLevel.READ_CONSISTENCY_LEVEL_SESSION = 4
+enum rustegon.v1.ReadConsistencyLevel.READ_CONSISTENCY_LEVEL_SNAPSHOT = 5
 enum rustegon.v1.ReadConsistencyLevel.READ_CONSISTENCY_LEVEL_UNSPECIFIED = 0
 enum rustegon.v1.RestoreState.RESTORE_STATE_COMPLETED = 2
 enum rustegon.v1.RestoreState.RESTORE_STATE_FAILED = 3
@@ -92,6 +94,11 @@ enum rustegon.v1.RestoreState.RESTORE_STATE_UNSPECIFIED = 0
 enum rustegon.v1.ReturnDocument.RETURN_DOCUMENT_AFTER = 2
 enum rustegon.v1.ReturnDocument.RETURN_DOCUMENT_BEFORE = 1
 enum rustegon.v1.ReturnDocument.RETURN_DOCUMENT_UNSPECIFIED = 0
+enum rustegon.v1.StreamState.STREAM_STATE_BOOTSTRAPPING = 1
+enum rustegon.v1.StreamState.STREAM_STATE_FAILED = 3
+enum rustegon.v1.StreamState.STREAM_STATE_FAILED_OVER = 4
+enum rustegon.v1.StreamState.STREAM_STATE_RUNNING = 2
+enum rustegon.v1.StreamState.STREAM_STATE_UNSPECIFIED = 0
 enum rustegon.v1.SubscriptionMode.SUBSCRIPTION_MODE_CONCURRENT = 2
 enum rustegon.v1.SubscriptionMode.SUBSCRIPTION_MODE_SINGLE = 1
 enum rustegon.v1.SubscriptionMode.SUBSCRIPTION_MODE_UNSPECIFIED = 0
@@ -527,16 +534,32 @@ field rustegon.v1.BackupFile.blake3 = 3 singular string json=blake3
 field rustegon.v1.BackupFile.path = 1 singular string json=path
 field rustegon.v1.BackupFile.size = 2 singular uint64 json=size
 field rustegon.v1.BackupInfo.backup_id = 1 singular string json=backupId
+field rustegon.v1.BackupInfo.chain = 13 singular string json=chain
 field rustegon.v1.BackupInfo.consistency = 4 singular rustegon.v1.BackupConsistency json=consistency
 field rustegon.v1.BackupInfo.created_at_unix_ms = 3 singular int64 json=createdAtUnixMs
+field rustegon.v1.BackupInfo.databases = 15 repeated string json=databases
 field rustegon.v1.BackupInfo.encryption = 8 singular rustegon.v1.BackupEncryptionMode json=encryption
 field rustegon.v1.BackupInfo.file_count = 10 singular uint64 json=fileCount
 field rustegon.v1.BackupInfo.format_version = 2 singular uint32 json=formatVersion
 field rustegon.v1.BackupInfo.kek_id = 9 optional string json=kekId
+field rustegon.v1.BackupInfo.kind = 12 singular string json=kind
+field rustegon.v1.BackupInfo.previous_backup_id = 14 optional string json=previousBackupId
 field rustegon.v1.BackupInfo.source_cluster_id = 5 singular string json=sourceClusterId
 field rustegon.v1.BackupInfo.source_node_id = 6 singular string json=sourceNodeId
 field rustegon.v1.BackupInfo.source_server_version = 7 singular string json=sourceServerVersion
 field rustegon.v1.BackupInfo.total_bytes = 11 singular uint64 json=totalBytes
+field rustegon.v1.BackupSchedule.created_at_unix_ms = 8 singular int64 json=createdAtUnixMs
+field rustegon.v1.BackupSchedule.created_by = 7 singular string json=createdBy
+field rustegon.v1.BackupSchedule.databases = 5 repeated string json=databases
+field rustegon.v1.BackupSchedule.destination = 2 singular string json=destination
+field rustegon.v1.BackupSchedule.full_cron = 3 singular string json=fullCron
+field rustegon.v1.BackupSchedule.incremental_cron = 4 singular string json=incrementalCron
+field rustegon.v1.BackupSchedule.last_fire_unix_ms = 9 singular int64 json=lastFireUnixMs
+field rustegon.v1.BackupSchedule.last_outcome = 10 singular string json=lastOutcome
+field rustegon.v1.BackupSchedule.name = 1 singular string json=name
+field rustegon.v1.BackupSchedule.next_full_unix_ms = 11 singular int64 json=nextFullUnixMs
+field rustegon.v1.BackupSchedule.next_incremental_unix_ms = 12 singular int64 json=nextIncrementalUnixMs
+field rustegon.v1.BackupSchedule.retention_days = 6 singular uint32 json=retentionDays
 field rustegon.v1.BeginRequest.consistency = 4 singular rustegon.v1.ReadConsistency json=consistency
 field rustegon.v1.BeginRequest.idle_timeout_ms = 5 optional uint32 json=idleTimeoutMs
 field rustegon.v1.BeginRequest.isolation = 1 singular rustegon.v1.AstIsolation json=isolation
@@ -592,6 +615,8 @@ field rustegon.v1.ChangePasswordRequest.current_password = 1 singular string jso
 field rustegon.v1.ChangePasswordRequest.new_password = 2 singular string json=newPassword
 field rustegon.v1.ChangeScope.collection = 2 singular string json=collection
 field rustegon.v1.ChangeScope.database = 1 singular string json=database
+field rustegon.v1.ChangedKey.key = 1 singular bytes json=key
+field rustegon.v1.ChangedKey.value = 2 optional bytes json=value
 field rustegon.v1.ClientInfo.application = 3 singular string json=application
 field rustegon.v1.ClientInfo.driver_name = 1 singular string json=driverName
 field rustegon.v1.ClientInfo.driver_version = 2 singular string json=driverVersion
@@ -630,6 +655,8 @@ field rustegon.v1.CreateApiKeyResponse.secret = 2 singular string json=secret
 field rustegon.v1.CreateBackupRequest.destination = 1 singular string json=destination
 field rustegon.v1.CreateBackupResponse.backup = 1 singular rustegon.v1.BackupInfo json=backup
 field rustegon.v1.CreateBackupResponse.warnings = 2 repeated rustegon.v1.Warning json=warnings
+field rustegon.v1.CreateBackupScheduleRequest.schedule = 1 singular rustegon.v1.BackupSchedule json=schedule
+field rustegon.v1.CreateBackupScheduleResponse.schedule = 1 singular rustegon.v1.BackupSchedule json=schedule
 field rustegon.v1.CreateCollectionRequest.database = 1 singular string json=database
 field rustegon.v1.CreateCollectionRequest.if_not_exists = 5 singular bool json=ifNotExists
 field rustegon.v1.CreateCollectionRequest.name = 2 singular string json=name
@@ -648,6 +675,8 @@ field rustegon.v1.CreateRoleRequest.role = 1 singular rustegon.v1.Role json=role
 field rustegon.v1.CreateRoleResponse.role = 1 singular rustegon.v1.Role json=role
 field rustegon.v1.CreateSnapshotRequest.name = 1 singular string json=name
 field rustegon.v1.CreateSnapshotResponse.snapshot = 1 singular rustegon.v1.SnapshotInfo json=snapshot
+field rustegon.v1.CreateStreamRequest.spec = 1 singular rustegon.v1.StreamSpec json=spec
+field rustegon.v1.CreateStreamResponse.stream = 1 singular rustegon.v1.StreamStatus json=stream
 field rustegon.v1.CreateSubscriptionRequest.spec = 1 singular rustegon.v1.SubscriptionSpec json=spec
 field rustegon.v1.CreateSubscriptionRequest.start_from = 2 singular bytes json=startFrom
 field rustegon.v1.CreateSubscriptionResponse.subscription = 1 singular rustegon.v1.SubscriptionInfo json=subscription
@@ -659,6 +688,8 @@ field rustegon.v1.CreateUserRequest.x509_subject = 5 optional string json=x509Su
 field rustegon.v1.CreateUserResponse.user = 1 singular rustegon.v1.User json=user
 field rustegon.v1.DatabaseInfo.name = 1 singular string json=name
 field rustegon.v1.DatabaseInfo.options = 2 repeated rustegon.v1.DatabaseInfo.OptionsEntry json=options
+field rustegon.v1.DeleteBackupScheduleRequest.name = 1 singular string json=name
+field rustegon.v1.DeleteBackupScheduleResponse.deleted = 1 singular bool json=deleted
 field rustegon.v1.DeleteRequest.collection = 2 singular string json=collection
 field rustegon.v1.DeleteRequest.database = 1 singular string json=database
 field rustegon.v1.DeleteRequest.id = 3 singular rustegon.v1.Value json=id
@@ -686,6 +717,8 @@ field rustegon.v1.DropIndexRequest.if_exists = 4 singular bool json=ifExists
 field rustegon.v1.DropIndexRequest.name = 3 singular string json=name
 field rustegon.v1.DropIndexResponse.dropped = 1 singular bool json=dropped
 field rustegon.v1.DropRoleRequest.name = 1 singular string json=name
+field rustegon.v1.DropStreamRequest.name = 1 singular string json=name
+field rustegon.v1.DropStreamResponse.dropped = 1 singular bool json=dropped
 field rustegon.v1.DropUserRequest.name = 1 singular string json=name
 field rustegon.v1.DumpChunk.data = 2 singular bytes json=data
 field rustegon.v1.DumpChunk.end_of_file = 3 singular bool json=endOfFile
@@ -723,6 +756,16 @@ field rustegon.v1.ExplainRequest.params = 4 repeated rustegon.v1.ExplainRequest.
 field rustegon.v1.ExplainRequest.rgql = 2 singular string json=rgql oneof=query
 field rustegon.v1.ExplainRequest.txn_id = 7 optional string json=txnId
 field rustegon.v1.ExplainResponse.plan_json = 1 singular string json=planJson
+field rustegon.v1.FailoverRequest.name = 1 singular string json=name
+field rustegon.v1.FailoverResponse.causality_token = 2 singular string json=causalityToken
+field rustegon.v1.FailoverResponse.cut = 1 singular rustegon.v1.HlcTimestamp json=cut
+field rustegon.v1.GetBackupJobRequest.job_id = 1 singular string json=jobId
+field rustegon.v1.GetBackupJobResponse.backup_id = 6 singular string json=backupId
+field rustegon.v1.GetBackupJobResponse.error = 5 singular string json=error
+field rustegon.v1.GetBackupJobResponse.job_id = 1 singular string json=jobId
+field rustegon.v1.GetBackupJobResponse.kind = 2 singular string json=kind
+field rustegon.v1.GetBackupJobResponse.progress = 4 singular uint32 json=progress
+field rustegon.v1.GetBackupJobResponse.state = 3 singular string json=state
 field rustegon.v1.GetBackupRequest.backup_id = 2 singular string json=backupId
 field rustegon.v1.GetBackupRequest.destination = 1 singular string json=destination
 field rustegon.v1.GetBackupResponse.backup = 1 singular rustegon.v1.BackupInfo json=backup
@@ -764,6 +807,8 @@ field rustegon.v1.GetServerInfoResponse.protocol_version = 2 singular string jso
 field rustegon.v1.GetServerInfoResponse.server_version = 1 singular string json=serverVersion
 field rustegon.v1.GetSettingsRequest.names = 1 repeated string json=names
 field rustegon.v1.GetSettingsResponse.settings = 1 repeated rustegon.v1.Setting json=settings
+field rustegon.v1.GetStreamRequest.name = 1 singular string json=name
+field rustegon.v1.GetStreamResponse.stream = 1 singular rustegon.v1.StreamStatus json=stream
 field rustegon.v1.GetUserRequest.name = 1 singular string json=name
 field rustegon.v1.GetUserResponse.user = 1 singular rustegon.v1.User json=user
 field rustegon.v1.GetValidatorRequest.collection = 2 singular string json=collection
@@ -808,6 +853,7 @@ field rustegon.v1.KillCursorRequest.cursor_id = 1 singular string json=cursorId
 field rustegon.v1.KillCursorResponse.killed = 1 singular bool json=killed
 field rustegon.v1.ListApiKeysRequest.user = 1 optional string json=user
 field rustegon.v1.ListApiKeysResponse.keys = 1 repeated rustegon.v1.ApiKey json=keys
+field rustegon.v1.ListBackupSchedulesResponse.schedules = 1 repeated rustegon.v1.BackupSchedule json=schedules
 field rustegon.v1.ListBackupsRequest.destination = 1 singular string json=destination
 field rustegon.v1.ListBackupsResponse.backups = 1 repeated rustegon.v1.BackupInfo json=backups
 field rustegon.v1.ListBackupsResponse.unreadable = 2 repeated rustegon.v1.UnreadableBackup json=unreadable
@@ -829,6 +875,7 @@ field rustegon.v1.ListRevisionsRequest.txn_id = 5 optional string json=txnId
 field rustegon.v1.ListRevisionsResponse.revisions = 1 repeated rustegon.v1.Document json=revisions
 field rustegon.v1.ListRolesResponse.roles = 1 repeated rustegon.v1.Role json=roles
 field rustegon.v1.ListSnapshotsResponse.snapshots = 1 repeated rustegon.v1.SnapshotInfo json=snapshots
+field rustegon.v1.ListStreamsResponse.streams = 1 repeated rustegon.v1.StreamStatus json=streams
 field rustegon.v1.ListSubscriptionsResponse.subscriptions = 1 repeated rustegon.v1.SubscriptionInfo json=subscriptions
 field rustegon.v1.ListUsersResponse.users = 1 repeated rustegon.v1.User json=users
 field rustegon.v1.LogicalRestoreOptions.collections = 3 repeated string json=collections
@@ -840,14 +887,28 @@ field rustegon.v1.LogicalRestoreResponse.collections = 2 repeated rustegon.v1.Re
 field rustegon.v1.LogicalRestoreResponse.source_timestamp = 1 singular rustegon.v1.HlcTimestamp json=sourceTimestamp
 field rustegon.v1.Privilege.actions = 2 repeated string json=actions
 field rustegon.v1.Privilege.resource = 1 singular string json=resource
+field rustegon.v1.PullChangesRequest.database = 2 singular string json=database
+field rustegon.v1.PullChangesRequest.from = 3 optional rustegon.v1.HlcTimestamp json=from
+field rustegon.v1.PullChangesRequest.max_keys = 6 singular uint32 json=maxKeys
+field rustegon.v1.PullChangesRequest.resume_key = 5 singular bytes json=resumeKey
+field rustegon.v1.PullChangesRequest.stream_id = 1 singular string json=streamId
+field rustegon.v1.PullChangesRequest.to = 4 optional rustegon.v1.HlcTimestamp json=to
+field rustegon.v1.PullChangesResponse.changes = 3 repeated rustegon.v1.ChangedKey json=changes
+field rustegon.v1.PullChangesResponse.collections = 2 repeated rustegon.v1.SourceCollection json=collections
+field rustegon.v1.PullChangesResponse.resume_key = 4 singular bytes json=resumeKey
+field rustegon.v1.PullChangesResponse.to = 1 singular rustegon.v1.HlcTimestamp json=to
 field rustegon.v1.QueryStats.docs_affected = 4 singular uint64 json=docsAffected
 field rustegon.v1.QueryStats.docs_examined = 1 singular uint64 json=docsExamined
 field rustegon.v1.QueryStats.docs_returned = 3 singular uint64 json=docsReturned
 field rustegon.v1.QueryStats.execution_time_us = 5 singular uint64 json=executionTimeUs
 field rustegon.v1.QueryStats.indexes_used = 6 repeated string json=indexesUsed
 field rustegon.v1.QueryStats.keys_examined = 2 singular uint64 json=keysExamined
+field rustegon.v1.ReadConsistency.at = 3 optional string json=at
 field rustegon.v1.ReadConsistency.level = 1 singular rustegon.v1.ReadConsistencyLevel json=level
 field rustegon.v1.ReadConsistency.max_staleness_ms = 2 optional uint32 json=maxStalenessMs
+field rustegon.v1.ReleaseSourceRequest.database = 2 singular string json=database
+field rustegon.v1.ReleaseSourceRequest.stream_id = 1 singular string json=streamId
+field rustegon.v1.ReleaseSourceResponse.released = 1 singular bool json=released
 field rustegon.v1.RemoveValidatorRequest.collection = 2 singular string json=collection
 field rustegon.v1.RemoveValidatorRequest.database = 1 singular string json=database
 field rustegon.v1.RemoveValidatorResponse.removed = 1 singular bool json=removed
@@ -896,6 +957,9 @@ field rustegon.v1.RoleGrant.resource = 2 singular string json=resource
 field rustegon.v1.RoleGrant.role = 1 singular string json=role
 field rustegon.v1.RoleGrantList.grants = 1 repeated rustegon.v1.RoleGrant json=grants
 field rustegon.v1.RollbackRequest.txn_id = 1 singular string json=txnId
+field rustegon.v1.RotateKekResponse.kek_id = 2 singular string json=kekId
+field rustegon.v1.RotateKekResponse.previous_kek_id = 1 singular string json=previousKekId
+field rustegon.v1.RotateKekResponse.rotated = 3 singular bool json=rotated
 field rustegon.v1.SetValidatorRequest.collection = 2 singular string json=collection
 field rustegon.v1.SetValidatorRequest.database = 1 singular string json=database
 field rustegon.v1.SetValidatorRequest.validator = 3 singular rustegon.v1.Validator json=validator
@@ -909,9 +973,41 @@ field rustegon.v1.SnapshotInfo.created_at_unix_ms = 2 singular int64 json=create
 field rustegon.v1.SnapshotInfo.file_count = 4 singular uint64 json=fileCount
 field rustegon.v1.SnapshotInfo.name = 1 singular string json=name
 field rustegon.v1.SnapshotInfo.total_bytes = 5 singular uint64 json=totalBytes
+field rustegon.v1.SourceCollection.hashed = 3 singular bool json=hashed
+field rustegon.v1.SourceCollection.id = 1 singular uint32 json=id
+field rustegon.v1.SourceCollection.name = 2 singular string json=name
+field rustegon.v1.StartClusterBackupRequest.collections = 3 repeated string json=collections
+field rustegon.v1.StartClusterBackupRequest.databases = 2 repeated string json=databases
+field rustegon.v1.StartClusterBackupRequest.destination = 1 singular string json=destination
+field rustegon.v1.StartClusterBackupRequest.directory = 5 singular bool json=directory
+field rustegon.v1.StartClusterBackupRequest.incremental_from = 4 singular string json=incrementalFrom
+field rustegon.v1.StartClusterBackupResponse.backup_id = 2 singular string json=backupId
+field rustegon.v1.StartClusterBackupResponse.job_id = 1 singular string json=jobId
+field rustegon.v1.StartClusterRestoreRequest.backup_id = 2 singular string json=backupId
+field rustegon.v1.StartClusterRestoreRequest.collections = 4 repeated string json=collections
+field rustegon.v1.StartClusterRestoreRequest.databases = 3 repeated string json=databases
+field rustegon.v1.StartClusterRestoreRequest.destination = 1 singular string json=destination
+field rustegon.v1.StartClusterRestoreRequest.rename = 5 repeated rustegon.v1.StartClusterRestoreRequest.RenameEntry json=rename
+field rustegon.v1.StartClusterRestoreResponse.job_id = 1 singular string json=jobId
 field rustegon.v1.StatusRequest.txn_id = 1 singular string json=txnId
 field rustegon.v1.StatusResponse.abort_reason = 2 optional string json=abortReason
 field rustegon.v1.StatusResponse.state = 1 singular rustegon.v1.TransactionState json=state
+field rustegon.v1.StreamSpec.name = 1 singular string json=name
+field rustegon.v1.StreamSpec.source_addresses = 2 repeated string json=sourceAddresses
+field rustegon.v1.StreamSpec.source_api_key = 5 singular string json=sourceApiKey
+field rustegon.v1.StreamSpec.source_ca_pem = 4 singular string json=sourceCaPem
+field rustegon.v1.StreamSpec.source_database = 6 singular string json=sourceDatabase
+field rustegon.v1.StreamSpec.source_server_name = 3 singular string json=sourceServerName
+field rustegon.v1.StreamSpec.target_database = 7 singular string json=targetDatabase
+field rustegon.v1.StreamStatus.error = 9 singular string json=error
+field rustegon.v1.StreamStatus.frontier = 7 optional rustegon.v1.HlcTimestamp json=frontier
+field rustegon.v1.StreamStatus.id = 2 singular string json=id
+field rustegon.v1.StreamStatus.lag_seconds = 8 singular double json=lagSeconds
+field rustegon.v1.StreamStatus.name = 1 singular string json=name
+field rustegon.v1.StreamStatus.source_addresses = 3 repeated string json=sourceAddresses
+field rustegon.v1.StreamStatus.source_database = 4 singular string json=sourceDatabase
+field rustegon.v1.StreamStatus.state = 6 singular rustegon.v1.StreamState json=state
+field rustegon.v1.StreamStatus.target_database = 5 singular string json=targetDatabase
 field rustegon.v1.SubscriptionInfo.created_at_ms = 3 singular int64 json=createdAtMs
 field rustegon.v1.SubscriptionInfo.frontiers = 2 repeated bytes json=frontiers
 field rustegon.v1.SubscriptionInfo.spec = 1 singular rustegon.v1.SubscriptionSpec json=spec
@@ -1014,6 +1110,7 @@ rpc rustegon.v1.AdminService/ListApiKeys (rustegon.v1.ListApiKeysRequest) -> (ru
 rpc rustegon.v1.AdminService/ListRoles (rustegon.v1.ListRolesRequest) -> (rustegon.v1.ListRolesResponse)
 rpc rustegon.v1.AdminService/ListUsers (rustegon.v1.ListUsersRequest) -> (rustegon.v1.ListUsersResponse)
 rpc rustegon.v1.AdminService/RevokeApiKey (rustegon.v1.RevokeApiKeyRequest) -> (rustegon.v1.RevokeApiKeyResponse)
+rpc rustegon.v1.AdminService/RotateKek (rustegon.v1.RotateKekRequest) -> (rustegon.v1.RotateKekResponse)
 rpc rustegon.v1.AdminService/UpdateRole (rustegon.v1.UpdateRoleRequest) -> (rustegon.v1.UpdateRoleResponse)
 rpc rustegon.v1.AdminService/UpdateSettings (rustegon.v1.UpdateSettingsRequest) -> (rustegon.v1.UpdateSettingsResponse)
 rpc rustegon.v1.AdminService/UpdateUser (rustegon.v1.UpdateUserRequest) -> (rustegon.v1.UpdateUserResponse)
@@ -1021,15 +1118,21 @@ rpc rustegon.v1.AuthService/Authenticate (stream rustegon.v1.AuthenticateRequest
 rpc rustegon.v1.AuthService/Logout (rustegon.v1.LogoutRequest) -> (rustegon.v1.LogoutResponse)
 rpc rustegon.v1.AuthService/WhoAmI (rustegon.v1.WhoAmIRequest) -> (rustegon.v1.WhoAmIResponse)
 rpc rustegon.v1.BackupService/CreateBackup (rustegon.v1.CreateBackupRequest) -> (rustegon.v1.CreateBackupResponse)
+rpc rustegon.v1.BackupService/CreateBackupSchedule (rustegon.v1.CreateBackupScheduleRequest) -> (rustegon.v1.CreateBackupScheduleResponse)
 rpc rustegon.v1.BackupService/CreateSnapshot (rustegon.v1.CreateSnapshotRequest) -> (rustegon.v1.CreateSnapshotResponse)
+rpc rustegon.v1.BackupService/DeleteBackupSchedule (rustegon.v1.DeleteBackupScheduleRequest) -> (rustegon.v1.DeleteBackupScheduleResponse)
 rpc rustegon.v1.BackupService/DeleteSnapshot (rustegon.v1.DeleteSnapshotRequest) -> (rustegon.v1.DeleteSnapshotResponse)
 rpc rustegon.v1.BackupService/Dump (rustegon.v1.DumpRequest) -> (stream rustegon.v1.DumpResponse)
 rpc rustegon.v1.BackupService/GetBackup (rustegon.v1.GetBackupRequest) -> (rustegon.v1.GetBackupResponse)
+rpc rustegon.v1.BackupService/GetBackupJob (rustegon.v1.GetBackupJobRequest) -> (rustegon.v1.GetBackupJobResponse)
 rpc rustegon.v1.BackupService/GetRestoreStatus (rustegon.v1.GetRestoreStatusRequest) -> (rustegon.v1.GetRestoreStatusResponse)
+rpc rustegon.v1.BackupService/ListBackupSchedules (rustegon.v1.ListBackupSchedulesRequest) -> (rustegon.v1.ListBackupSchedulesResponse)
 rpc rustegon.v1.BackupService/ListBackups (rustegon.v1.ListBackupsRequest) -> (rustegon.v1.ListBackupsResponse)
 rpc rustegon.v1.BackupService/ListSnapshots (rustegon.v1.ListSnapshotsRequest) -> (rustegon.v1.ListSnapshotsResponse)
 rpc rustegon.v1.BackupService/LogicalRestore (stream rustegon.v1.LogicalRestoreRequest) -> (rustegon.v1.LogicalRestoreResponse)
 rpc rustegon.v1.BackupService/RestoreBackup (rustegon.v1.RestoreBackupRequest) -> (rustegon.v1.RestoreBackupResponse)
+rpc rustegon.v1.BackupService/StartClusterBackup (rustegon.v1.StartClusterBackupRequest) -> (rustegon.v1.StartClusterBackupResponse)
+rpc rustegon.v1.BackupService/StartClusterRestore (rustegon.v1.StartClusterRestoreRequest) -> (rustegon.v1.StartClusterRestoreResponse)
 rpc rustegon.v1.BackupService/VerifyBackup (rustegon.v1.VerifyBackupRequest) -> (rustegon.v1.VerifyBackupResponse)
 rpc rustegon.v1.ChangeStreamService/Consume (stream rustegon.v1.ConsumeRequest) -> (stream rustegon.v1.ConsumeResponse)
 rpc rustegon.v1.ChangeStreamService/CreateSubscription (rustegon.v1.CreateSubscriptionRequest) -> (rustegon.v1.CreateSubscriptionResponse)
@@ -1076,3 +1179,10 @@ rpc rustegon.v1.TransactionService/Commit (rustegon.v1.CommitRequest) -> (rusteg
 rpc rustegon.v1.TransactionService/Heartbeat (rustegon.v1.HeartbeatRequest) -> (rustegon.v1.HeartbeatResponse)
 rpc rustegon.v1.TransactionService/Rollback (rustegon.v1.RollbackRequest) -> (rustegon.v1.RollbackResponse)
 rpc rustegon.v1.TransactionService/Status (rustegon.v1.StatusRequest) -> (rustegon.v1.StatusResponse)
+rpc rustegon.v1.XdcService/CreateStream (rustegon.v1.CreateStreamRequest) -> (rustegon.v1.CreateStreamResponse)
+rpc rustegon.v1.XdcService/DropStream (rustegon.v1.DropStreamRequest) -> (rustegon.v1.DropStreamResponse)
+rpc rustegon.v1.XdcService/Failover (rustegon.v1.FailoverRequest) -> (rustegon.v1.FailoverResponse)
+rpc rustegon.v1.XdcService/GetStream (rustegon.v1.GetStreamRequest) -> (rustegon.v1.GetStreamResponse)
+rpc rustegon.v1.XdcService/ListStreams (rustegon.v1.ListStreamsRequest) -> (rustegon.v1.ListStreamsResponse)
+rpc rustegon.v1.XdcService/PullChanges (rustegon.v1.PullChangesRequest) -> (rustegon.v1.PullChangesResponse)
+rpc rustegon.v1.XdcService/ReleaseSource (rustegon.v1.ReleaseSourceRequest) -> (rustegon.v1.ReleaseSourceResponse)

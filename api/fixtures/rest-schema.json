@@ -120,7 +120,8 @@
             {
               "name": "shop",
               "options": {
-                "implicit_collection_creation": true
+                "implicit_collection_creation": true,
+                "survival_goal": "zone"
               }
             }
           ]
@@ -146,7 +147,8 @@
         "body": {
           "name": "shop",
           "options": {
-            "implicit_collection_creation": true
+            "implicit_collection_creation": true,
+            "survival_goal": "zone"
           }
         },
         "headers": {

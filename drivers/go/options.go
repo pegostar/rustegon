@@ -4,6 +4,8 @@
 package rustegon
 
 import (
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -246,7 +248,7 @@ type Session struct {
 	closed atomic.Bool
 }
 
-// CausalityToken returns the last token observed, or "".
+// CausalityToken returns the largest token observed, or "" (PD-768).
 func (s *Session) CausalityToken() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -269,7 +271,35 @@ func (s *Session) tokenToSend() (string, error) {
 func (s *Session) observe(trailer metadata.MD) {
 	if v := trailer.Get(causalityTokenHeader); len(v) > 0 && v[0] != "" {
 		s.mu.Lock()
-		s.token = v[0]
+		if newerToken(v[0], s.token) {
+			s.token = v[0]
+		}
 		s.mu.Unlock()
 	}
+}
+
+// parseToken reads a causality token "1.<wall_ns>.<logical>" as (wall, logical).
+func parseToken(token string) (wall, logical uint64, ok bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] != "1" {
+		return 0, 0, false
+	}
+	w, err1 := strconv.ParseUint(parts[1], 10, 64)
+	l, err2 := strconv.ParseUint(parts[2], 10, 64)
+	return w, l, err1 == nil && err2 == nil
+}
+
+// newerToken reports whether token is above current (PD-768): a session keeps the largest token it
+// saw, so an older answer arriving last does not move it back. A token that does not parse replaces
+// only another that does not.
+func newerToken(token, current string) bool {
+	if current == "" {
+		return true
+	}
+	cw, cl, cok := parseToken(current)
+	if !cok {
+		return true
+	}
+	w, l, ok := parseToken(token)
+	return ok && (w > cw || (w == cw && l > cl))
 }

@@ -53,9 +53,17 @@
 //! frame; a queued probe waits behind the Raft traffic before it, which shows as a longer round
 //! trip (a sample past the monitor's limit is discarded, never wrong).
 //!
-//! **Version.** Both ends of a connection name the peer wire version in the TLS handshake (ALPN
-//! [`PEER_ALPN`], `rgn-peer/2`): a node of another version fails the handshake or, offering
-//! none, is refused before its first frame, with an error naming both versions (PD-445).
+//! **Version.** Both ends of a connection name the peer wire version in the TLS handshake: a
+//! dialler offers `rgn-peer/3` and `rgn-peer/2` ([`PEER_ALPN_OFFERED`]), the listener selects the
+//! first of the same list the dialler offers, so this build speaks version 3 with its peers and
+//! version 2 with a 0.3 node (PD-445, PD-769). A node of neither version fails the handshake or,
+//! offering none, is refused before its first frame, with an error naming the versions.
+//!
+//! **Applied reports** (PD-769, write concern `all`): every [`APPLIED_REPORT_INTERVAL`] the
+//! transport takes the store's due reports ([`RaftStore::take_applied_reports`]) and queues one
+//! frame (kind 8) per peer whose current connection selected version 3; a report for a peer
+//! without one is dropped (a write with concern `all` then waits its bound and answers
+//! `RGN-3006`). A receiver hands them to the store.
 //!
 //! **Forwarding tunnels.** A node forwards client requests to the leaseholder through byte
 //! streams carried by tunnel frames on the same connections ([`tunnel`]; PD-480): their chunks
@@ -73,7 +81,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -86,7 +94,10 @@ use rustegon_net::{
 use rustegon_raft::{
     SnapshotStatus,
     group::PeerMessage,
-    wire::{ClockProbe, Envelope, FrameKind, PEER_ALPN, SNAPSHOT_CHUNK_LEN, SnapshotHead},
+    wire::{
+        APPLIED_REPORT_MAX_ENTRIES, AppliedReport, ClockProbe, Envelope, FrameKind,
+        PEER_ALPN_OFFERED, SNAPSHOT_CHUNK_LEN, SnapshotHead, wire_version,
+    },
 };
 use rustegon_sim_api::{Clock, Connection, FileSystem, Listener, Network, Rng};
 use tokio::{
@@ -102,6 +113,8 @@ use crate::{
     raft_replica::{RaftStore, SnapshotStaging, Transport},
 };
 
+/// How often the store's due applied reports are sent (replication.md §2, kind 8; PD-769).
+pub const APPLIED_REPORT_INTERVAL: Duration = Duration::from_millis(20);
 /// Default length of a peer's send queue, in messages: a few heartbeat rounds of a busy node.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 /// Default size above which a snapshot being received goes to an encrypted staging file
@@ -221,6 +234,8 @@ enum Outgoing {
         to: u64,
         body: Vec<u8>,
     },
+    /// An encoded applied report ([`FrameKind::AppliedReport`]).
+    Applied { to: u64, body: Vec<u8> },
 }
 
 /// What became of a snapshot: `(range_id, to, status)`.
@@ -243,6 +258,8 @@ pub struct PeerTransport {
     stats: Arc<PeerStats>,
     monitor: Arc<OffsetMonitor>,
     forwarding: Arc<Forwarding>,
+    /// The peer wire version each peer's current connection selected; 0 while unconnected.
+    versions: Arc<BTreeMap<u64, AtomicU8>>,
 }
 
 impl std::fmt::Debug for PeerTransport {
@@ -283,7 +300,17 @@ impl PeerTransport {
             })),
             stats: Arc::new(PeerStats::default()),
             forwarding,
+            versions: Arc::new(ids.iter().map(|&id| (id, AtomicU8::new(0))).collect()),
         })
+    }
+
+    /// The peer wire version of this node's current connection to `peer`; 0 while it holds
+    /// none.
+    #[must_use]
+    pub fn wire_version_to(&self, peer: u64) -> u8 {
+        self.versions
+            .get(&peer)
+            .map_or(0, |v| v.load(Ordering::Relaxed))
     }
 
     /// Opens a forwarding tunnel to node `to` (module docs, "Forwarding tunnels").
@@ -348,13 +375,13 @@ impl PeerTransport {
             .tls
             .peer_listener_config(Arc::clone(&env.cert), &env.cluster_ca)
             .map_err(io::Error::other)?;
-        server.alpn_protocols = vec![PEER_ALPN.to_vec()];
+        server.alpn_protocols = PEER_ALPN_OFFERED.iter().map(|p| p.to_vec()).collect();
         let acceptor = TlsAcceptor::from(Arc::new(server));
         let mut client = env
             .tls
             .peer_client_config(&env.cluster_ca, Arc::clone(&env.cert))
             .map_err(io::Error::other)?;
-        client.alpn_protocols = vec![PEER_ALPN.to_vec()];
+        client.alpn_protocols = PEER_ALPN_OFFERED.iter().map(|p| p.to_vec()).collect();
         let connector = TlsConnector::from(Arc::new(client));
         receive::clear_staging(&env.fs, &self.config.staging_dir).await?;
         // The leader side stages what it generates in the same directory, past the same
@@ -383,12 +410,13 @@ impl PeerTransport {
             connector,
             network: env.network,
             clock: Arc::clone(&env.clock),
-            limiter: RateLimit::new(self.config.snapshot_rate, env.clock),
+            limiter: RateLimit::new(self.config.snapshot_rate, Arc::clone(&env.clock)),
             rng: env.rng,
             reports: self.reports.clone(),
             stats: Arc::clone(&self.stats),
             store: Arc::clone(&env.store),
             forwarding: Arc::clone(&self.forwarding),
+            versions: Arc::clone(&self.versions),
         });
         let mut tunnel_queues: BTreeMap<u64, _> = pending.tunnel_queues.into_iter().collect();
         for (peer, rx) in pending.queues {
@@ -402,7 +430,20 @@ impl PeerTransport {
                 Arc::clone(&sender),
             )));
         }
-        tasks.push(tokio::spawn(report_loop(pending.reports, env.store)));
+        tasks.push(tokio::spawn(report_loop(
+            pending.reports,
+            Arc::clone(&env.store),
+        )));
+        tasks.push(tokio::spawn(applied_loop(
+            Reporting {
+                rounds: AtomicU64::new(1),
+                queues: self.queues.clone(),
+                versions: Arc::clone(&self.versions),
+                stats: Arc::clone(&self.stats),
+            },
+            env.store,
+            Arc::clone(&env.clock),
+        )));
         Ok(PeerTasks {
             tasks,
             forwarding: Arc::clone(&self.forwarding),
@@ -524,13 +565,16 @@ struct Sender {
     store: Arc<RaftStore>,
     /// The tunnels, failed with a connection.
     forwarding: Arc<Forwarding>,
+    /// See [`PeerTransport::versions`].
+    versions: Arc<BTreeMap<u64, AtomicU8>>,
 }
 
 type PeerStream = BufWriter<TlsStream<Box<dyn Connection>>>;
 
 impl Sender {
-    /// Dials `peer` and checks that the server proved to be that node.
-    async fn connect(&self, peer: &Peer) -> io::Result<PeerStream> {
+    /// Dials `peer` and checks that the server proved to be that node; returns the stream and
+    /// the peer wire version selected.
+    async fn connect(&self, peer: &Peer) -> io::Result<(PeerStream, u8)> {
         let name = ServerName::try_from(peer.server_name.clone()).map_err(io::Error::other)?;
         let clock = &*self.clock;
         let tcp = timed(clock, CONNECT_TIMEOUT, self.network.connect(peer.address)).await?;
@@ -548,17 +592,17 @@ impl Sender {
                 format!("node {} answered as {proven:?}", peer.node_id),
             ));
         }
-        if tls.get_ref().1.alpn_protocol() != Some(PEER_ALPN) {
+        let Some(version) = wire_version(tls.get_ref().1.alpn_protocol()) else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "node {} does not speak peer wire version 2 (rgn-peer/2): a node of another \
-                     version",
+                    "node {} does not speak peer wire version 3 or 2 (rgn-peer/3, rgn-peer/2): a \
+                     node of another version",
                     peer.node_id
                 ),
             ));
-        }
-        Ok(BufWriter::new(tls))
+        };
+        Ok((BufWriter::new(tls), version))
     }
 
     async fn write_frame(
@@ -583,6 +627,11 @@ impl Sender {
             }
             Outgoing::Tunnel { kind, to, body } => {
                 return self.write_frame(stream, kind, 0, to, &body).await;
+            }
+            Outgoing::Applied { to, body } => {
+                return self
+                    .write_frame(stream, FrameKind::AppliedReport, 0, to, &body)
+                    .await;
             }
         };
         let to = message.to();
@@ -694,15 +743,18 @@ async fn send_loop(
 ) {
     let mut backoff = MIN_BACKOFF;
     loop {
+        let version = sender.versions.get(&peer.node_id);
         let mut stream = match sender.connect(&peer).await {
-            Ok(stream) => {
+            Ok((stream, v)) => {
                 backoff = MIN_BACKOFF;
                 sender.forwarding.set_connected(peer.node_id, true);
+                version.inspect(|slot| slot.store(v, Ordering::Relaxed));
                 stream
             }
             Err(e) => {
                 debug!(peer = peer.node_id, error = %e, "peer unreachable");
                 sender.forwarding.set_connected(peer.node_id, false);
+                version.inspect(|slot| slot.store(0, Ordering::Relaxed));
                 // Stale by the time the peer is back: Raft sends what is still needed. Tunnel
                 // bytes are not resent: the tunnels with this peer end.
                 while let Ok(out) = queue.try_recv() {
@@ -739,9 +791,66 @@ async fn send_loop(
             if let Err(e) = written {
                 warn!(peer = peer.node_id, error = %e, "peer connection lost");
                 sender.forwarding.set_connected(peer.node_id, false);
+                version.inspect(|slot| slot.store(0, Ordering::Relaxed));
                 sender.forwarding.fail_peer(peer.node_id);
                 break;
             }
+        }
+    }
+}
+
+/// Rounds of the applied reports (one every 20 ms) between two full resends: about a second,
+/// the longest a report lost to a full queue stays lost (consistency.md §3).
+const APPLIED_REFRESH_ROUNDS: u64 = 50;
+
+/// What the applied reports go through.
+struct Reporting {
+    /// Rounds so far: every [`APPLIED_REFRESH_ROUNDS`]th resends every report.
+    rounds: AtomicU64,
+    queues: BTreeMap<u64, mpsc::Sender<Outgoing>>,
+    versions: Arc<BTreeMap<u64, AtomicU8>>,
+    stats: Arc<PeerStats>,
+}
+
+impl Reporting {
+    /// Queues the store's due applied reports (module docs, "Applied reports"); blocking (the
+    /// store lock).
+    fn send(&self, store: &RaftStore) {
+        let round = self.rounds.fetch_add(1, Ordering::Relaxed);
+        let all = round.is_multiple_of(APPLIED_REFRESH_ROUNDS);
+        for (to, entries) in store.take_applied_reports(all) {
+            let version = self
+                .versions
+                .get(&to)
+                .map_or(0, |v| v.load(Ordering::Relaxed));
+            if version < FrameKind::AppliedReport.needs_version() {
+                continue;
+            }
+            let Some(queue) = self.queues.get(&to) else {
+                continue;
+            };
+            for part in entries.chunks(APPLIED_REPORT_MAX_ENTRIES) {
+                let body = AppliedReport {
+                    entries: part.to_vec(),
+                }
+                .encode();
+                if queue.try_send(Outgoing::Applied { to, body }).is_err() {
+                    self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+/// Sends the store's due applied reports every [`APPLIED_REPORT_INTERVAL`] (module docs).
+async fn applied_loop(reporting: Reporting, store: Arc<RaftStore>, clock: Arc<dyn Clock>) {
+    let reporting = Arc::new(reporting);
+    loop {
+        clock.sleep(APPLIED_REPORT_INTERVAL).await;
+        let (reporting, store) = (Arc::clone(&reporting), Arc::clone(&store));
+        let sent = tokio::task::spawn_blocking(move || reporting.send(&store));
+        if let Err(e) = sent.await {
+            warn!(error = %e, "sending applied reports failed");
         }
     }
 }

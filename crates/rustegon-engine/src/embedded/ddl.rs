@@ -24,13 +24,14 @@
 //! collection, `hash_bucket(n)` bucket starts (PD-573, PD-575 (a), PD-600); `UNSPLIT AT` takes
 //! the same points and forgets them, so they are no longer sticky boundaries (PD-592).
 //!
-//! `ALTER COLLECTION … SET` changes only the options it names. Database options, full-text /
+//! `ALTER COLLECTION … SET` changes only the options it names. `CREATE DATABASE` takes
+//! `survival_goal` only (FR-MDC-002). Other database options, full-text /
 //! vector / geo / local indexes and the other DDL statements belong to later milestones and are
 //! rejected as unsupported.
 
 use rustegon_catalog::{
     CollectionOptions, CollectionSpec, DatabaseOptions, IndexField, IndexKind, IndexSpec,
-    RevisionOptions, ShardKey, ShardStrategy, TtlOptions,
+    RevisionOptions, ShardKey, ShardStrategy, SurvivalGoal, TtlOptions,
 };
 use rustegon_cdc::{
     Scope,
@@ -53,8 +54,12 @@ use rustegon_query::{
 
 use super::EmbeddedDb;
 
-/// Whether `stmt` is DDL handled here.
-pub(super) fn is_ddl(stmt: &Statement) -> bool {
+/// The database option of FR-MDC-002.
+const SURVIVAL_GOAL: &str = "survival_goal";
+
+/// Whether `stmt` is DDL handled here (each statement in transactions of its own).
+#[must_use]
+pub fn is_ddl(stmt: &Statement) -> bool {
     matches!(
         stmt,
         Statement::CreateDatabase { .. }
@@ -76,8 +81,26 @@ pub(super) fn run(
 ) -> Result<QueryResult, Error> {
     match stmt {
         Statement::CreateDatabase { name, options } => {
-            no_options(options, "database options")?;
-            db.create_database(name, &DatabaseOptions::default())?;
+            // `survival_goal` (FR-MDC-002, PD-770); the other database options are later.
+            let (goal, rest): (Vec<OptionItem>, Vec<OptionItem>) = options
+                .iter()
+                .cloned()
+                .partition(|o| o.name.eq_ignore_ascii_case(SURVIVAL_GOAL));
+            no_options(&rest, "database options")?;
+            let mut database = DatabaseOptions::default();
+            match goal.as_slice() {
+                [] => {}
+                [item] => {
+                    let Value::String(text) = constant(SURVIVAL_GOAL, &item.value, params)? else {
+                        return Err(invalid("survival_goal must be a string")
+                            .with_detail("option", SURVIVAL_GOAL));
+                    };
+                    database.survival_goal = SurvivalGoal::from_option(&text)
+                        .map_err(|e| invalid(e).with_detail("option", SURVIVAL_GOAL))?;
+                }
+                _ => return Err(invalid("survival_goal given more than once")),
+            }
+            db.create_database(name, &database)?;
         }
         Statement::CreateCollection { name, options } => {
             let database = name.database.as_deref().unwrap_or(session_db);

@@ -19,6 +19,16 @@ export const BACKUP_ROUTES: Routes = [
     loadComponent: () => import('./database-restore.page').then((m) => m.DatabaseRestorePage),
   },
   {
+    path: 'cluster',
+    title: () => $localize`:@@title.clusterBackups:Cluster backups · Rustegon`,
+    loadComponent: () => import('./cluster-backups.page').then((m) => m.ClusterBackupsPage),
+  },
+  {
+    path: 'schedules',
+    title: () => $localize`:@@title.schedules:Backup schedules · Rustegon`,
+    loadComponent: () => import('./schedules.page').then((m) => m.SchedulesPage),
+  },
+  {
     path: 'restore',
     title: () => $localize`:@@title.restore:Restore · Rustegon`,
     loadComponent: () => import('./restore.page').then((m) => m.RestorePage),

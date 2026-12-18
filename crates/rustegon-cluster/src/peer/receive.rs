@@ -33,8 +33,8 @@ use rustegon_net::{node_name, tokio_rustls::TlsAcceptor};
 use rustegon_raft::{
     group::PeerMessage,
     wire::{
-        ClockProbe, ENVELOPE_HEADER_LEN, Envelope, FrameKind, PEER_ALPN, SNAPSHOT_CHUNK_LEN,
-        SnapshotHead, TunnelChunk, check_ids,
+        AppliedReport, ClockProbe, ENVELOPE_HEADER_LEN, Envelope, FrameKind, SNAPSHOT_CHUNK_LEN,
+        SnapshotHead, TunnelChunk, check_ids, wire_version,
     },
 };
 use rustegon_sim_api::{Clock, Connection, File, FileSystem, Listener, Rng};
@@ -116,6 +116,17 @@ impl Receiver {
         let store = Arc::clone(&self.store);
         if let Err(e) = tokio::task::spawn_blocking(move || store.step(range_id, message)).await {
             warn!(range_id, error = %e, "delivering a raft message failed");
+        }
+    }
+
+    /// An applied report from `peer`, kept by the store on the blocking pool (its lock).
+    async fn applied(&self, peer: u64, report: AppliedReport) {
+        let store = Arc::clone(&self.store);
+        let kept = tokio::task::spawn_blocking(move || {
+            store.note_applied_report(peer, &report.entries);
+        });
+        if let Err(e) = kept.await {
+            warn!(peer, error = %e, "keeping an applied report failed");
         }
     }
 
@@ -225,16 +236,20 @@ async fn serve(
                 .and_then(|inner| inner.downcast_ref::<rustegon_net::rustls::Error>())
                 .is_some_and(|r| *r == rustegon_net::rustls::Error::NoApplicationProtocol);
             if alpn {
-                refused("the peer offers no peer wire version this node speaks (rgn-peer/2)")
+                refused(
+                    "the peer offers no peer wire version this node speaks (rgn-peer/3, \
+                     rgn-peer/2)",
+                )
             } else {
                 e
             }
         })?;
-    if tls.get_ref().1.alpn_protocol() != Some(PEER_ALPN) {
+    let Some(version) = wire_version(tls.get_ref().1.alpn_protocol()) else {
         return Err(refused(
-            "the peer does not speak peer wire version 2 (rgn-peer/2): a node of another version",
+            "the peer does not speak peer wire version 3 or 2 (rgn-peer/3, rgn-peer/2): a node \
+             of another version",
         ));
-    }
+    };
     // rustls verified the chain against the cluster CA (mTLS is mandatory on this listener).
     let leaf = tls
         .get_ref()
@@ -249,7 +264,7 @@ async fn serve(
         .ok_or_else(|| refused(format!("unknown node {name:?}")))?;
     let conn = receiver.next_conn.fetch_add(1, Ordering::Relaxed);
     let mut assembly = None;
-    let result = frames(&mut tls, receiver, peer, conn, &mut assembly).await;
+    let result = frames(&mut tls, receiver, peer, conn, version, &mut assembly).await;
     discard(assembly).await;
     // Whatever the peer sent after the last frame read is lost: so are the tunnels it fed.
     receiver.forwarding.fail_connection(peer, conn);
@@ -269,6 +284,7 @@ async fn frames(
     receiver: &Receiver,
     peer: u64,
     conn: u64,
+    version: u8,
     assembly: &mut Option<Assembly>,
 ) -> io::Result<()> {
     loop {
@@ -286,9 +302,23 @@ async fn frames(
                 envelope.from_node, envelope.to_node
             )));
         }
+        // A kind newer than the connection's version is as unknown as any (PD-769).
+        if envelope.kind.needs_version() > version {
+            return Err(refused(format!(
+                "frame kind {:?} on a peer wire version {version} connection",
+                envelope.kind
+            )));
+        }
         let mut body = vec![0u8; envelope.body_len as usize];
         stream.read_exact(&mut body).await?;
         match envelope.kind {
+            FrameKind::AppliedReport => {
+                if envelope.range_id != 0 {
+                    return Err(refused("applied report for a range"));
+                }
+                let report = AppliedReport::decode(&body).map_err(refused)?;
+                receiver.applied(peer, report).await;
+            }
             FrameKind::ClockPing | FrameKind::ClockPong => {
                 if envelope.range_id != 0 {
                     return Err(refused("clock probe for a range"));

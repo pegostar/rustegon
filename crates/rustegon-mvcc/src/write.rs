@@ -112,6 +112,8 @@ pub enum ResolveOutcome {
 pub struct MvccWriter<'a> {
     engine: &'a LsmEngine,
     gc: Option<&'a GcThreshold>,
+    /// The replicated GC floor of the range written (ADR-048), checked like `gc`.
+    floor: Option<&'a GcThreshold>,
     batch: WriteBatch,
     /// Engine keys written by this batch (`None`: deleted), consulted before the engine.
     pending: BTreeMap<Vec<u8>, Option<Bytes>>,
@@ -132,9 +134,17 @@ impl<'a> MvccWriter<'a> {
         Self {
             engine,
             gc,
+            floor: None,
             batch: WriteBatch::new(),
             pending: BTreeMap::new(),
         }
+    }
+
+    /// Also refuses writes at or below `floor`, the range's replicated GC floor (ADR-048).
+    #[must_use]
+    pub fn with_floor(mut self, floor: Option<&'a GcThreshold>) -> Self {
+        self.floor = floor;
+        self
     }
 
     /// Number of storage operations in the batch.
@@ -184,13 +194,13 @@ impl<'a> MvccWriter<'a> {
     /// Writes at `ts <= threshold` are refused: a strictly-above check, because a version at
     /// exactly the threshold may already be shadowed by GC decisions at that threshold.
     fn check_write_ts(&self, ts: Timestamp) -> Result<()> {
-        match self.gc {
-            Some(gc) if ts <= gc.get() => Err(MvccError::BelowGcThreshold {
-                ts,
-                threshold: gc.get(),
-            }),
-            _ => Ok(()),
+        for gc in [self.gc, self.floor].into_iter().flatten() {
+            let threshold = gc.get();
+            if ts <= threshold {
+                return Err(MvccError::BelowGcThreshold { ts, threshold });
+            }
         }
+        Ok(())
     }
 
     fn intent(&self, key: &[u8]) -> Result<Option<IntentValue>> {

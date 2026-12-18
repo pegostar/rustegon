@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # DEB and RPM packages (FR-INS-002, linux.md §1, PD-201), built by `cargo xtask dist --packages`
 # with the nfpm image of `nfpm-image.txt`. nfpm expands the variables from the environment:
-#   VERSION  package version (`<semver>~dev.<commits>+g<sha>[.dirty]`, PD-202)
+#   VERSION  package version (`<semver>~dev.<commits>+g<sha>[.dirty]`, or `<semver>` for a release; PD-202)
 #   ARCH     Go architecture name (amd64, arm64; nfpm maps it to x86_64/aarch64 for RPM)
 # and the build mounts the directory holding the built rustegond, rustegon and generated text
 # files at /stage.

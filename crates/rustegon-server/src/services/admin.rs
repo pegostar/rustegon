@@ -155,6 +155,30 @@ pub trait NodeControl: Send + Sync + 'static {
     fn last_restart_error(&self) -> Option<String>;
 }
 
+/// The result of a KEK rotation (`RotateKek`, PD-763).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KekRotation {
+    /// The KEK id active before the call.
+    pub previous_kek_id: String,
+    /// The KEK id active after the call.
+    pub kek_id: String,
+    /// Whether the active KEK changed.
+    pub rotated: bool,
+}
+
+/// The process side of the online KEK rotation (security.md §6.2, PD-763), installed by
+/// `rustegond` ([`crate::services::Services::with_kek_control`]): the new key comes from the
+/// node's configuration file, which only the process knows. Blocking (a KMS call, fsyncs): the
+/// service runs it on the blocking pool.
+pub trait KekControl: Send + Sync + 'static {
+    /// Loads the KEK of the pending `[storage]` and makes it the store's active KEK.
+    ///
+    /// # Errors
+    /// RGN-1001 (plaintext store, pending `[storage]` without encryption, no configuration
+    /// file), RGN-4006 (key cannot be loaded), I/O errors.
+    fn rotate_kek(&self) -> Result<KekRotation, Error>;
+}
+
 /// The role a node has in the cluster's Raft configuration (`GET /cluster/members`, PD-380).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberRole {
@@ -188,6 +212,10 @@ pub struct ClusterMember {
     /// answering node's clock (distributed-architecture.md §2 "Liveness", PD-633); `None`
     /// while that node has seen no record of it.
     pub liveness: Option<rustegon_engine::liveness::NodeStatus>,
+    /// Its locality tiers as the allocator sees them (PD-770, DEC-050 (5)): the answering
+    /// node's `cluster.localities` entry, else the node's own declared record; empty when
+    /// neither is known.
+    pub locality: Vec<(String, String)>,
 }
 
 /// The cluster's Raft configuration as the answering node applied it.
@@ -335,6 +363,7 @@ pub struct AdminService {
     security: Option<Arc<Security>>,
     control: Option<Arc<dyn NodeControl>>,
     cluster: Option<Arc<dyn ClusterControl>>,
+    kek: Option<Arc<dyn KekControl>>,
 }
 
 impl std::fmt::Debug for AdminService {
@@ -343,6 +372,7 @@ impl std::fmt::Debug for AdminService {
             .field("security", &self.security)
             .field("restartable", &self.control.is_some())
             .field("cluster", &self.cluster.is_some())
+            .field("kek_rotation", &self.kek.is_some())
             .finish()
     }
 }
@@ -478,11 +508,17 @@ impl AdminService {
             security,
             control: None,
             cluster: None,
+            kek: None,
         }
     }
 
     pub(crate) fn with_control(mut self, control: Arc<dyn NodeControl>) -> Self {
         self.control = Some(control);
+        self
+    }
+
+    pub(crate) fn with_kek(mut self, kek: Arc<dyn KekControl>) -> Self {
+        self.kek = Some(kek);
         self
     }
 
@@ -699,6 +735,41 @@ impl AdminService {
         let event = sec
             .event(ctx, AuditEventKind::SettingsChange, outcome)
             .detail("op", "restart");
+        sec.audit_or_log(event).await;
+        result
+    }
+
+    /// `RotateKek` (security.md §6.2, PD-763): the KEK of the node's pending `[storage]`
+    /// becomes its active KEK, online. Audited as `settings_change` with `details.op =
+    /// kek_rotate` and, on success, the KEK ids (key check values, never key material).
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003; RGN-5007 `not_implemented` without a [`KekControl`]; as
+    /// [`KekControl::rotate_kek`].
+    pub async fn rotate_kek(&self, ctx: &RequestContext) -> Result<KekRotation, Error> {
+        let sec = self.guard(ctx, "RotateKek").await?;
+        Self::admin_op(sec, ctx)?;
+        let kek = self
+            .kek
+            .clone()
+            .ok_or_else(|| super::backup::not_implemented("RotateKek"))?;
+        let result = blocking(move || kek.rotate_kek()).await;
+        let mut event = sec
+            .event(
+                ctx,
+                AuditEventKind::SettingsChange,
+                if result.is_ok() {
+                    AuditOutcome::Success
+                } else {
+                    AuditOutcome::Failure
+                },
+            )
+            .detail("op", "kek_rotate");
+        if let Ok(r) = &result {
+            event = event
+                .detail("previous_kek_id", &r.previous_kek_id)
+                .detail("kek_id", &r.kek_id);
+        }
         sec.audit_or_log(event).await;
         result
     }

@@ -622,16 +622,21 @@ class Operations:
         if level is None or ctx.txn_id is not None:
             return None
         staleness = ctx.max_staleness if ctx.read_consistency is not None else self.settings.max_staleness
+        proto = level.level
         rc = common_pb2.ReadConsistency(
-            level=common_pb2.ReadConsistencyLevel.Value(f"READ_CONSISTENCY_LEVEL_{level.name}")
+            level=common_pb2.ReadConsistencyLevel.Value(f"READ_CONSISTENCY_LEVEL_{proto.name}")
         )
-        if staleness is not None:
+        if staleness is not None and proto in (ReadConsistency.FOLLOWER, ReadConsistency.BOUNDED_STALENESS):
             rc.max_staleness_ms = min(2**32 - 1, round(staleness * 1000))
+        if proto is ReadConsistency.SNAPSHOT and ctx.session is not None and ctx.session.causality_token:
+            rc.at = ctx.session.causality_token
         return rc
 
     def write_concern(self, ctx: OpContext) -> common_pb2.WriteConcern.ValueType:
         """The write concern of a write outside a transaction (UNSPECIFIED = server default)."""
         wc = ctx.write_concern or self.settings.write_concern
+        if wc is None and self.settings.read_consistency is not None:
+            wc = self.settings.read_consistency.alias_concern
         if wc is None or ctx.txn_id is not None:
             return common_pb2.WRITE_CONCERN_UNSPECIFIED
         return common_pb2.WriteConcern.Value(f"WRITE_CONCERN_{wc.name}")

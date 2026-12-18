@@ -111,6 +111,9 @@ impl Txn {
             if commit_ts > target {
                 continue;
             }
+            if let Some(reason) = self.past_deadline(commit_ts) {
+                return Err(CommitFailure::Refresh(reason));
+            }
             self.shared.set_status(&mut st, Status::Committing);
             return Ok(commit_ts);
         }

@@ -32,7 +32,9 @@ use rustegon_mvcc::VersionValue;
 use rustegon_storage::merge::MergeOperand;
 use rustegon_txn::Txn;
 
-use super::{Body, EmbeddedDb, doc_key, existing_collection, not_found_doc, prefix_end, read_doc};
+use super::{
+    Body, EmbeddedDb, doc_key, existing_collection_leased, not_found_doc, prefix_end, read_doc,
+};
 
 /// Longest counter name in bytes (the field-name limit of data-model.md §2.2).
 const MAX_NAME_BYTES: usize = 1024;
@@ -114,7 +116,7 @@ fn target(
     collection: &str,
     id: &Value,
 ) -> Body<(CollectionDescriptor, Vec<u8>)> {
-    let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
+    let Some(coll) = req!(existing_collection_leased(txn, database, collection)?) else {
         return Ok(Err(not_found_doc(collection)));
     };
     if req!(read_doc(txn, &coll, id)?).is_none() {

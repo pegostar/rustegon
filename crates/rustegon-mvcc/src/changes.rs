@@ -63,9 +63,7 @@ impl MvccReader<'_> {
         visit: &mut dyn FnMut(KeyChange) -> Result<()>,
     ) -> Result<()> {
         let mut iter = span_iterator(self.engine, start, end)?;
-        if let Some(gc) = self.gc {
-            gc.check(after)?;
-        }
+        self.check_gc(after)?;
         if after >= upto {
             return Ok(());
         }
@@ -117,6 +115,75 @@ impl MvccReader<'_> {
         Ok(())
     }
 }
+
+impl MvccReader<'_> {
+    /// The logical keys of `[start, end)` whose newest version at or below `upto` is newer than
+    /// `after` (any version: value, tombstone or merge operand), each with its committed value
+    /// at `upto` (`None`: absent, a delete), ascending; at most `max_keys` of them, then the key
+    /// to resume from (PD-757, `RangeRequest::ExportChanges`: an incremental cluster backup).
+    ///
+    /// A merge operand counts as a change, unlike in [`MvccReader::scan_changes`]: a counter
+    /// incremented since `after` must reach the backup with its folded value at `upto`. As for
+    /// [`MvccReader::scan_committed`], only correct at a closed `upto`; the GC threshold and
+    /// floor are checked against `after`, because a tombstone collected since `after` would
+    /// leave a deleted key out of the export and the restore would bring it back.
+    ///
+    /// # Errors
+    /// [`MvccError::BelowGcThreshold`] (`RGN-2007`) when `after` is below the GC threshold or
+    /// floor; corruption and storage errors.
+    pub fn scan_changed_keys(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        after: Timestamp,
+        upto: Timestamp,
+        max_keys: usize,
+    ) -> Result<ChangedKeys> {
+        let mut iter = span_iterator(self.engine, start, end)?;
+        self.check_gc(after)?;
+        if after >= upto {
+            return Ok((Vec::new(), None));
+        }
+        let mut changed: Vec<Vec<u8>> = Vec::new();
+        let mut resume = None;
+        iter.seek(start)?;
+        while iter.valid() {
+            let key = MvccKey::decode(iter.key())?.logical().to_vec();
+            if key.as_slice() >= end {
+                break;
+            }
+            if changed.len() >= max_keys.max(1) {
+                resume = Some(key);
+                break;
+            }
+            let meta = meta_key(&key);
+            // Versions come newest first: the first one at or below `upto` decides.
+            let mut newest = None;
+            while iter.valid() && iter.key().starts_with(&meta) {
+                if let MvccKey::Version(_, ts) = MvccKey::decode(iter.key())?
+                    && ts <= upto
+                    && newest.is_none()
+                {
+                    newest = Some(ts);
+                }
+                iter.next()?;
+            }
+            if newest.is_some_and(|ts| ts > after) {
+                changed.push(key);
+            }
+        }
+        let mut out = Vec::with_capacity(changed.len());
+        for key in changed {
+            let value = self.get_committed(&key, upto)?;
+            out.push((key, value));
+        }
+        Ok((out, resume))
+    }
+}
+
+/// What [`MvccReader::scan_changed_keys`] returns: `(key, value at upto)` pairs and the key to
+/// resume from when the budget ran out.
+pub type ChangedKeys = (Vec<(Vec<u8>, Option<bytes::Bytes>)>, Option<Vec<u8>>);
 
 /// The timestamp just below `ts` (`ts` itself for [`Timestamp::MIN`]): the exclusive lower
 /// bound of a window that must include `ts`.
@@ -239,6 +306,89 @@ mod tests {
         let err = changes(&engine, &gc, 9, 20).unwrap_err();
         assert!(is_below_gc(&err), "{err:?}");
         assert!(changes(&engine, &gc, 10, 20).unwrap().is_empty());
+    }
+
+    fn changed(
+        engine: &LsmEngine,
+        gc: &GcThreshold,
+        after: u64,
+        upto: u64,
+        max: usize,
+    ) -> Result<(Vec<(Vec<u8>, Option<Bytes>)>, Option<Vec<u8>>)> {
+        MvccReader::new(engine, Some(gc)).scan_changed_keys(b"a", b"z", ts(after), ts(upto), max)
+    }
+
+    fn counter(delta: i64) -> VersionValue {
+        VersionValue::MergeOperand(Bytes::from(
+            rustegon_storage::merge::MergeOperand::CounterDelta(delta).encode(),
+        ))
+    }
+
+    #[test]
+    fn pd_757_changed_keys_count_merges_and_deletes_with_their_value_at_upto() {
+        let gc = Arc::new(GcThreshold::default());
+        let engine = engine(&gc);
+        let mut w = MvccWriter::new(&engine, None);
+        w.put_version(b"same", ts(1), &val("old")).unwrap();
+        w.put_version(b"upd", ts(1), &val("a")).unwrap();
+        w.put_version(b"upd", ts(3), &val("b")).unwrap();
+        w.put_version(b"upd", ts(9), &val("after upto")).unwrap();
+        w.put_version(b"del", ts(1), &val("x")).unwrap();
+        w.put_version(b"del", ts(4), &VersionValue::Tombstone)
+            .unwrap();
+        w.put_version(b"ctr", ts(1), &counter(5)).unwrap();
+        w.put_version(b"ctr", ts(4), &counter(2)).unwrap();
+        w.put_version(b"late", ts(9), &val("only after upto"))
+            .unwrap();
+        w.commit().unwrap();
+        // An intent is never a change.
+        let mut w = MvccWriter::new(&engine, None);
+        let meta = TxnMeta {
+            txn_id: [7; 16],
+            epoch: 0,
+            write_ts: ts(4),
+            seq: 1,
+            anchor_key: b"same".to_vec(),
+            ignored_seq_ranges: Vec::new(),
+        };
+        w.put_intent(b"same", &meta, val("provisional")).unwrap();
+        w.commit().unwrap();
+
+        let (rows, resume) = changed(&engine, &gc, 2, 5, 100).unwrap();
+        let folded = rustegon_storage::merge::full_merge(
+            None,
+            [counter(5), counter(2)].iter().map(|v| match v {
+                VersionValue::MergeOperand(op) => op.as_ref(),
+                _ => unreachable!(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (b"ctr".to_vec(), Some(Bytes::from(folded))),
+                (b"del".to_vec(), None),
+                (b"upd".to_vec(), Some(Bytes::from_static(b"b"))),
+            ]
+        );
+        assert_eq!(resume, None);
+        // The budget: two keys, then resume at the third changed-or-not key.
+        let (rows, resume) = changed(&engine, &gc, 2, 5, 2).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(resume.as_deref(), Some(&b"late"[..]));
+        // The window is half open: `after` excluded, `upto` included.
+        assert_eq!(changed(&engine, &gc, 3, 4, 100).unwrap().0.len(), 2);
+        assert!(changed(&engine, &gc, 5, 8, 100).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn pd_757_changed_keys_below_the_gc_threshold_are_refused() {
+        let gc = Arc::new(GcThreshold::default());
+        let engine = engine(&gc);
+        gc.advance(ts(10));
+        let err = changed(&engine, &gc, 9, 20, 10).unwrap_err();
+        assert!(is_below_gc(&err), "{err:?}");
+        assert!(changed(&engine, &gc, 10, 20, 10).unwrap().0.is_empty());
     }
 
     #[test]

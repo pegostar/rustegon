@@ -42,7 +42,7 @@ use std::{
     time::Duration,
 };
 
-use rustegon_cluster::LocalReplica;
+use rustegon_cluster::{LocalReplica, gc_floor};
 use rustegon_common::{Error, ErrorCode};
 use rustegon_mvcc::{
     GcPin, MvccKey, ReplicaCommand, Timestamp, gc_batch_limited, key::LOCAL_PREFIX,
@@ -104,8 +104,11 @@ impl Default for FenceOptions {
 /// when this is dropped. Belongs to the store that created it.
 #[derive(Debug)]
 pub struct PinnedSnapshot {
-    ts: Timestamp,
-    _pin: GcPin,
+    pub(super) ts: Timestamp,
+    pub(super) _pin: GcPin,
+    /// A cluster snapshot's protected timestamp (ADR-048 point 7), released on drop; `None`
+    /// on a single node.
+    pub(super) protection: Option<super::protect::SnapshotProtection>,
 }
 
 impl PinnedSnapshot {
@@ -118,7 +121,7 @@ impl PinnedSnapshot {
 
 /// What [`EmbeddedDb::consistent_checkpoint`] produced: the `consistency` block of the backup
 /// manifest (`rustegon_backup::Consistency`) and the checkpoint's shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsistentCheckpoint {
     /// Consistency timestamp T: restoring yields the store as read at T.
     pub ts: Timestamp,
@@ -200,7 +203,11 @@ impl EmbeddedDb {
     pub fn pin_snapshot(&self, options: &FenceOptions) -> Result<PinnedSnapshot, Error> {
         let ts = self.close_timestamp(options)?;
         let pin = self.gc.pin(ts)?;
-        Ok(PinnedSnapshot { ts, _pin: pin })
+        Ok(PinnedSnapshot {
+            ts,
+            _pin: pin,
+            protection: None,
+        })
     }
 
     /// An online, consistent checkpoint of the store in the empty directory `target` (module
@@ -519,7 +526,11 @@ impl EmbeddedDb {
             ));
         }
         let pin = self.gc.pin(ts)?;
-        Ok(PinnedSnapshot { ts, _pin: pin })
+        Ok(PinnedSnapshot {
+            ts,
+            _pin: pin,
+            protection: None,
+        })
     }
 
     /// The current MVCC GC threshold (reads below it fail with `RGN-2007`).
@@ -586,11 +597,19 @@ impl EmbeddedDb {
         }
         let mut removed = 0u64;
         for (replica, mut start, end) in ranges {
+            let range_id = replica.range_id();
+            // ADR-048: every GC command ends with the range's floor, applied atomically with
+            // the deletions it allows; a pass that deletes nothing still records it once, so
+            // the floor follows the threshold this node's compaction filter uses.
+            let mut floored = false;
             loop {
-                let (batch, resume) =
+                let (mut batch, resume) =
                     gc_batch_limited(replica.engine(), &self.gc, &start, &end, MAX_BATCH_OPS)?;
-                if !batch.is_empty() {
+                let last = resume.is_none();
+                if !batch.is_empty() || (last && !floored) {
                     removed += batch.len() as u64;
+                    gc_floor::append(&mut batch, range_id, used);
+                    floored = true;
                     let cmd = ReplicaCommand::new(self.coord.hlc().now(), batch);
                     replica.propose(cmd, None)?;
                 }
@@ -611,6 +630,20 @@ impl EmbeddedDb {
             versions_removed: removed,
         })
     }
+}
+
+/// Starts the single-node GC threshold at the persisted floor (ADR-048, PD-754 (1)), so a
+/// reopened store keeps refusing reads below what its GC already deleted.
+pub(super) fn load_gc_floor(
+    local: &LocalReplica,
+    gc: &rustegon_mvcc::GcThreshold,
+) -> Result<(), Error> {
+    if let Some(floor) =
+        gc_floor::read_floor(rustegon_mvcc::Replica::engine(local), super::RANGE_ID)?
+    {
+        gc.advance(floor);
+    }
+    Ok(())
 }
 
 /// A replica and the keys `[start, end)` it deletes garbage in.

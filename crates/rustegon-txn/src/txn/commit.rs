@@ -89,6 +89,19 @@ impl Txn {
         // A split or merge met before anything was decided leaves the transaction pending:
         // the commit plan is routed again (PD-460, PD-545).
         let result = super::ops::rerouted(|| self.commit_unsettled());
+        // A schema change (or one whose outcome is unknown, which may still land) drains the
+        // values it replaced from every node's cache before its commit returns (ADR-046).
+        if matches!(result, Ok(_) | Err(TxnError::CommitOutcomeUnknown(_)))
+            && let Some(cache) = self.core.schema.get()
+        {
+            let keys = self.written_under(cache.prefixes());
+            if !keys.is_empty() {
+                let at = result
+                    .as_ref()
+                    .map_or_else(|_| self.write_ts(), |i| i.commit_ts);
+                cache.drain(&keys, at);
+            }
+        }
         match result {
             // A read-write commit waited for its own log record, which is newer than anything
             // the transaction read; an unknown outcome must stay one.
@@ -213,6 +226,9 @@ impl Txn {
                 if refreshed_at.is_some_and(|at| commit_ts > at) {
                     // A push moved it: refresh the other ranges again.
                     continue;
+                }
+                if let Some(reason) = self.past_deadline(commit_ts) {
+                    return Err(CommitFailure::Refresh(reason));
                 }
                 self.shared.set_status(&mut st, Status::Committing);
                 commit_ts

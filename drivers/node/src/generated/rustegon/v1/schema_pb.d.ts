@@ -232,7 +232,9 @@ export declare type CreateCollectionRequest = Message<"rustegon.v1.CreateCollect
   name: string;
 
   /**
-   * Options (`WITH` option names).
+   * Options (`WITH` option names): `shard_key`, a string `"hashed"` (the default) or
+   * `"range"` (`"hashed(_id)"` / `"range(_id)"` too), immutable afterwards (FR-SHD-002,
+   * PD-601 (b)); any other name is RGN-1001.
    *
    * @generated from field: map<string, rustegon.v1.Value> options = 3;
    */
@@ -402,7 +404,8 @@ export declare type CollectionInfo = Message<"rustegon.v1.CollectionInfo"> & {
   name: string;
 
   /**
-   * Options.
+   * Options: `shard_key = "range"` for a range-sharded collection (the default `hashed` is
+   * not listed).
    *
    * @generated from field: map<string, rustegon.v1.Value> options = 2;
    */

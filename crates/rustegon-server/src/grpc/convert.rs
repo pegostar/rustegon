@@ -146,6 +146,14 @@ pub fn consistency_from_proto(c: Option<&pb::ReadConsistency>) -> Result<ReadCon
             pb::ReadConsistencyLevel::Follower => ReadConsistency::Follower {
                 max_staleness: staleness,
             },
+            pb::ReadConsistencyLevel::Session => ReadConsistency::Session,
+            pb::ReadConsistencyLevel::Snapshot => ReadConsistency::Snapshot {
+                at: c
+                    .at
+                    .as_deref()
+                    .map(crate::services::parse_causality_token)
+                    .transpose()?,
+            },
         },
     )
 }

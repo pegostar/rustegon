@@ -62,7 +62,9 @@ use rustegon_doc::{
 use rustegon_mvcc::{GcThreshold, Hlc, MvccGcFilter, Replica, Timestamp, mvcc_filter_options};
 use rustegon_sim_api::{Clock, FileSystem, Rng};
 use rustegon_storage::{EngineOptions, LsmEngine};
-use rustegon_txn::{Txn, TxnConfig, TxnCoordinator, TxnError, TxnOptions};
+use rustegon_txn::{
+    SCHEMA_LEASE, SchemaLeaseCache, Txn, TxnConfig, TxnCoordinator, TxnError, TxnOptions,
+};
 
 /// `_id` field name.
 pub const ID: &str = "_id";
@@ -129,6 +131,7 @@ mod system;
 mod schema;
 // Encryption at rest: the store's DEK registries under a KEK (M4 wave 3 lane M, PD-057).
 mod keys;
+pub use ddl::is_ddl;
 pub use query::{QueryInput, QuerySession};
 pub use system::SystemTxnHandle;
 // The store directory lock (M13a lane BD, PD-068).
@@ -137,10 +140,19 @@ pub use lock::{LOCK_FILE, StoreLock};
 // Backup primitives (M13a lane BD): the write fence, consistent checkpoints, GC pins, revert
 // to a timestamp, and opening a restored store (PD-063, PD-067).
 mod backup;
+// Protected timestamps in range 1 (ADR-048 points 3–7).
+mod protect;
+// Restore of a cluster backup with remapped ids (PD-758).
+mod restore_cluster;
 pub use backup::{
     CancelCheck, ConsistentCheckpoint, DEFAULT_FENCE_TIMEOUT, FenceOptions, GcOutcome,
     PinnedSnapshot, RESTORE_MARKER, RestorePoint, RevertOutcome,
 };
+pub use protect::{
+    DEFAULT_PROTECTION_LEASE, ExportedChanges, GC_MIN_TTL, ProtectionRecord, decode_protection,
+    encode_protection, protection_key,
+};
+pub use restore_cluster::{RestoreCollection, RestoreDatabase, RestoreMap};
 // The log-archive primitives a point-in-time archiver and restore need (FR-BKP-002/004,
 // PD-066), so `rustegon-backup` reaches them through the engine (PD-062 edge backup -> engine).
 pub use rustegon_raft::{
@@ -169,6 +181,8 @@ pub use ttl::{EXPIRES_AT, SWEEP_BATCH, TtlSweepOutcome, expiry_ms};
 mod records;
 // Cluster mode: the store's range on a Raft replica (M5 lane WR, FR-REP-001).
 mod cluster;
+// Per-operation read consistency and causality tokens (M10a lane RC, FR-CON-001/005).
+mod consistency;
 /// Range splits at runtime (M6 wave 3 lane ST).
 pub mod splits;
 pub use cluster::{ClusterReplication, RangeSender};
@@ -182,10 +196,16 @@ mod liveness;
 pub use rustegon_txn::SendError;
 // Bulk import fast path: SST ingestion, all at once (M7a, FR-BLK-002, DEC-030).
 mod import;
+// Cross-cluster replication, active-passive (ADR-049).
+mod xdc;
 pub use import::{
     FastImport, FastImportOptions, FastImportOutcome, FastImportTimings, IMPORT_DIR,
     IMPORT_JOB_FORMAT, ImportJobRecord, ImportMode, ImportTarget, SIDELOAD_DIR, decode_import_job,
     encode_import_job, import_job_key,
+};
+pub use xdc::{
+    PulledPage, SourceCollection, StreamRecord, StreamState, XDC_FORMAT, XDC_MAX_RETENTION,
+    XDC_OWNER_KIND, XDC_PREFIX, stream_key,
 };
 
 /// An embedded single-node, single-range document store (module docs).
@@ -234,6 +254,9 @@ pub struct EmbeddedDb {
     cdc_lag_ns: std::sync::atomic::AtomicU64,
     /// Wall nanoseconds of the last resolved timestamp handed out (0 = none; statistics).
     cdc_last_resolved_ns: std::sync::atomic::AtomicU64,
+    /// How long this node, as an XDC source, keeps a stream's history without a pull, in
+    /// nanoseconds (`xdc.max_retention_secs`; `embedded/xdc.rs`). `Relaxed`: read once per pull.
+    xdc_retention_ns: std::sync::atomic::AtomicU64,
     /// Serializes the MVCC GC threshold's advance past subscription frontiers with the creation
     /// of a subscription (`embedded/cdc.rs`, "Protected timestamps").
     cdc_gc: std::sync::Mutex<()>,
@@ -358,7 +381,7 @@ impl EmbeddedDb {
 
     /// [`EmbeddedDb::open_with_log_options`] with the store lock already held; with `cluster`
     /// the range is opened on a Raft replica instead (`embedded/cluster.rs`).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn open_locked(
         store_lock: StoreLock,
         fs: Arc<dyn FileSystem>,
@@ -428,6 +451,7 @@ impl EmbeddedDb {
                     range_id: RANGE_ID,
                     sideload: Some(Arc::clone(&import_files) as Arc<dyn rustegon_mvcc::Sideload>),
                 })?);
+                backup::load_gc_floor(&local, &gc)?;
                 let replica: Arc<dyn Replica> = Arc::clone(&local) as _;
                 (replica, Some(local), None, None)
             }
@@ -449,6 +473,7 @@ impl EmbeddedDb {
         let oids = ObjectIdGenerator::new(Arc::clone(&clock), rng.as_ref());
         let (coord, range_transport) =
             cluster::coordinator(opened, &replica, hlc, &clock, &rng, txn_config)?;
+        install_schema_leases(&coord, range_transport.as_ref(), &clock);
         let db = Self {
             coord,
             oids,
@@ -472,6 +497,9 @@ impl EmbeddedDb {
                 u64::try_from(DEFAULT_CDC_LAG.as_nanos()).unwrap_or(u64::MAX),
             ),
             cdc_last_resolved_ns: std::sync::atomic::AtomicU64::new(0),
+            xdc_retention_ns: std::sync::atomic::AtomicU64::new(
+                u64::try_from(XDC_MAX_RETENTION.as_nanos()).unwrap_or(u64::MAX),
+            ),
             cdc_gc: std::sync::Mutex::new(()),
             _store_lock: store_lock,
         };
@@ -749,6 +777,8 @@ impl EmbeddedDb {
 struct TxnReader<'a> {
     txn: RefCell<&'a mut Txn>,
     failed: RefCell<Option<TxnError>>,
+    /// Reads go through the schema lease cache ([`catalog_leased`]).
+    leased: bool,
 }
 
 impl TxnReader<'_> {
@@ -761,7 +791,11 @@ impl TxnReader<'_> {
 
 impl CatalogRead for TxnReader<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        let result = self.txn.borrow_mut().get(key);
+        let result = if self.leased {
+            self.txn.borrow_mut().leased_get(key)
+        } else {
+            self.txn.borrow_mut().get(key)
+        };
         result
             .map(|v| v.map(|b| b.to_vec()))
             .map_err(|e| self.fail(e))
@@ -771,7 +805,11 @@ impl CatalogRead for TxnReader<'_> {
         let Some(end) = prefix_end(prefix) else {
             return Err(Error::new(ErrorCode::Internal, "unbounded catalog scan"));
         };
-        let result = self.txn.borrow_mut().scan(prefix, &end, usize::MAX);
+        let result = if self.leased {
+            self.txn.borrow_mut().leased_scan(prefix, &end)
+        } else {
+            self.txn.borrow_mut().scan(prefix, &end, usize::MAX)
+        };
         result
             .map(|rows| rows.into_iter().map(|(k, v)| (k, v.to_vec())).collect())
             .map_err(|e| self.fail(e))
@@ -779,13 +817,33 @@ impl CatalogRead for TxnReader<'_> {
 }
 
 /// Runs a catalog operation over `txn`: outer error = transaction error, inner = request error.
+/// Every read is in the transaction: the serializable read DDL needs (it writes what it read).
 fn catalog<T>(
     txn: &mut Txn,
+    op: impl FnOnce(&TxnReader<'_>) -> Result<T, CatalogError>,
+) -> Body<T> {
+    catalog_with(txn, false, op)
+}
+
+/// As [`catalog`], for the data path (ADR-046): reads go through the schema lease cache, so a
+/// transaction acting under a cached descriptor version needs no read of range 1. Only for
+/// operations that write no catalog key from what they read.
+fn catalog_leased<T>(
+    txn: &mut Txn,
+    op: impl FnOnce(&TxnReader<'_>) -> Result<T, CatalogError>,
+) -> Body<T> {
+    catalog_with(txn, true, op)
+}
+
+fn catalog_with<T>(
+    txn: &mut Txn,
+    leased: bool,
     op: impl FnOnce(&TxnReader<'_>) -> Result<T, CatalogError>,
 ) -> Body<T> {
     let reader = TxnReader {
         txn: RefCell::new(txn),
         failed: RefCell::new(None),
+        leased,
     };
     let result = op(&reader);
     if let Some(e) = reader.failed.into_inner() {
@@ -811,6 +869,232 @@ fn require_database(r: &TxnReader<'_>, name: &str) -> Result<DatabaseDescriptor,
         kind: rustegon_catalog::ObjectKind::Database,
         name: name.to_owned(),
         hint: None,
+    })
+}
+
+/// The fragment filter of range fragments (PD-750): the query layer's stages, compiled once
+/// per distinct filter, applied to each stored row (`rustegon_query::fragment::keeps`).
+#[derive(Debug, Default)]
+struct QueryFragments(rustegon_query::fragment::StagesCache);
+
+impl rustegon_txn::fragment::FragmentFilter for QueryFragments {
+    fn prepare(
+        &self,
+        stages: &[u8],
+        read_ts: Timestamp,
+    ) -> Option<rustegon_txn::fragment::RowFilter> {
+        use rustegon_query::fragment::RowVerdict;
+        use rustegon_txn::fragment::Keep;
+
+        if let Ok(pred) = self.0.get(stages) {
+            return Some(Box::new(move |value| {
+                if rustegon_query::fragment::keeps(&pred, value) {
+                    Keep::Row
+                } else {
+                    Keep::Drop
+                }
+            }));
+        }
+        // Rows stages (increment 4): visibility first, then the filter and the projection.
+        let (spec, visible) = self.0.rows(stages).ok()?;
+        let visible = ttl::Visibility::from_value(&visible)?;
+        Some(Box::new(move |value| {
+            // Not a document (a counter): the gateway skips it by its key.
+            let Ok(doc) = rdoc::decode(value) else {
+                return Keep::Row;
+            };
+            if visible.expired(&doc, read_ts) {
+                return Keep::Drop;
+            }
+            match rustegon_query::fragment::row_verdict(&spec, doc) {
+                RowVerdict::Drop => Keep::Drop,
+                RowVerdict::Keep => Keep::Row,
+                RowVerdict::Trimmed(v) => Keep::Trimmed(v),
+            }
+        }))
+    }
+
+    fn reducer(
+        &self,
+        stages: &[u8],
+        read_ts: Timestamp,
+    ) -> Option<Box<dyn rustegon_txn::fragment::RowReducer>> {
+        let group =
+            self.0.group(stages).ok().and_then(|(reducer, visible)| {
+                Some((reducer, ttl::Visibility::from_value(&visible)?))
+            });
+        if let Some((reducer, visible)) = group {
+            return Some(Box::new(GroupRows {
+                reducer,
+                visible,
+                read_ts,
+                declined: false,
+            }));
+        }
+        let top =
+            self.0.top(stages).ok().and_then(|(reducer, visible)| {
+                Some((reducer, ttl::Visibility::from_value(&visible)?))
+            });
+        match top {
+            Some((reducer, visible)) => Some(Box::new(TopDocs {
+                reducer,
+                visible,
+                read_ts,
+                declined: false,
+            })),
+            // Reducing stages this node cannot use: decline at once (one small answer) rather
+            // than answer every row of the part as a plain scan would.
+            None if rustegon_query::fragment::is_reducing_stages(stages) => {
+                Some(Box::new(Declined))
+            }
+            None => None,
+        }
+    }
+}
+
+/// The top rows of a fragment's part (PD-750 increment 3): the documents its readers see at
+/// `read_ts` ([`ttl::Visibility`]), selected by the query layer's reducer.
+struct TopDocs {
+    reducer: rustegon_query::fragment::TopReducer,
+    visible: ttl::Visibility,
+    read_ts: Timestamp,
+    /// A stored document could not be decoded: the gateway reads it and fails as it would.
+    declined: bool,
+}
+
+impl rustegon_txn::fragment::RowReducer for TopDocs {
+    fn add(&mut self, key: &[u8], value: &[u8]) -> bool {
+        if !self.visible.is_document(key) {
+            return true;
+        }
+        let Ok(doc) = rdoc::decode(value) else {
+            self.declined = true;
+            return false;
+        };
+        if self.visible.expired(&doc, self.read_ts) {
+            return true;
+        }
+        self.reducer.add(key, value, &Value::Object(doc))
+    }
+
+    fn finish(self: Box<Self>) -> Vec<u8> {
+        if self.declined {
+            rustegon_query::fragment::GroupReducer::declined()
+        } else {
+            self.reducer.finish()
+        }
+    }
+}
+
+/// The answer of a fragment that cannot compute the reduction it was sent.
+struct Declined;
+
+impl rustegon_txn::fragment::RowReducer for Declined {
+    fn add(&mut self, _key: &[u8], _value: &[u8]) -> bool {
+        false
+    }
+
+    fn finish(self: Box<Self>) -> Vec<u8> {
+        rustegon_query::fragment::GroupReducer::declined()
+    }
+}
+
+/// The partial aggregates of a fragment's part (PD-750 increment 2): the documents its readers
+/// see at `read_ts` ([`ttl::Visibility`]), folded by the query layer's reducer.
+struct GroupRows {
+    reducer: rustegon_query::fragment::GroupReducer,
+    visible: ttl::Visibility,
+    read_ts: Timestamp,
+    /// A stored document could not be decoded: the gateway reads it and fails as it would.
+    declined: bool,
+}
+
+impl rustegon_txn::fragment::RowReducer for GroupRows {
+    fn add(&mut self, key: &[u8], value: &[u8]) -> bool {
+        if !self.visible.is_document(key) {
+            return true;
+        }
+        let Ok(doc) = rdoc::decode(value) else {
+            self.declined = true;
+            return false;
+        };
+        if self.visible.expired(&doc, self.read_ts) {
+            return true;
+        }
+        self.reducer.add(&Value::Object(doc))
+    }
+
+    fn finish(self: Box<Self>) -> Vec<u8> {
+        if self.declined {
+            rustegon_query::fragment::GroupReducer::declined()
+        } else {
+            self.reducer.finish()
+        }
+    }
+}
+
+/// Installs the schema lease cache on `coord` (ADR-046), draining through `transport`'s
+/// members in cluster mode.
+fn install_schema_leases(
+    coord: &TxnCoordinator,
+    transport: Option<&Arc<cluster::RaftRangeTransport>>,
+    clock: &Arc<dyn Clock>,
+) {
+    let schema = Arc::new(SchemaLeaseCache::new(
+        schema_lease_prefixes(),
+        SCHEMA_LEASE,
+        Arc::clone(coord.hlc()),
+        Arc::clone(clock),
+    ));
+    if let Some(transport) = transport {
+        // ADR-047 point 2: a node that runs liveness uses the cache once it committed a
+        // heartbeat, so a restarted decommissioned node (no heartbeat ever) never does.
+        if transport.runs_liveness() {
+            schema.hold();
+        }
+        transport.set_hlc(Arc::clone(coord.hlc()));
+        schema.set_peers(Arc::new(cluster::SchemaDrainBroadcast(Arc::clone(
+            transport,
+        ))));
+    }
+    coord.set_schema_leases(schema);
+    // XDC targets exist in cluster mode only (ADR-049 point 1): a single node pays no fence
+    // (its reads through the lease cache would also move the timestamps of clock-driven tests).
+    if transport.is_some() {
+        coord.set_write_fence(Arc::new(xdc::XdcTargetFence));
+    }
+    // Once per process: the filter is stateless (PD-750).
+    rustegon_txn::fragment::install_fragment_filter(Arc::new(QueryFragments::default()));
+}
+
+/// The keys of the schema lease cache (ADR-046): descriptors, the name index and index
+/// descriptors. The id sequence is not cached: only DDL reads it.
+fn schema_lease_prefixes() -> Vec<Vec<u8>> {
+    [
+        rustegon_catalog::keys::SUB_DESCRIPTOR,
+        rustegon_catalog::keys::SUB_NAME,
+        rustegon_catalog::index::ops::SUB_INDEX,
+    ]
+    .iter()
+    .map(|sub| vec![rustegon_doc::keyspace::NS_SYSTEM, *sub])
+    .collect()
+}
+
+/// Whether `txn` wrote catalog keys: it then reads the catalog in the transaction (ADR-046
+/// point 2 (a)) and may keep schema changes of its own inside it.
+fn wrote_schema(txn: &Txn) -> bool {
+    schema_lease_prefixes().iter().any(|p| txn.wrote_under(p))
+}
+
+/// As [`existing_collection`], through the schema lease cache (data path, ADR-046).
+fn existing_collection_leased(
+    txn: &mut Txn,
+    database: &str,
+    collection: &str,
+) -> Body<Option<CollectionDescriptor>> {
+    catalog_leased(txn, |r| {
+        let db = require_database(r, database)?;
+        get_collection(r, db.id, collection)
     })
 }
 
@@ -845,7 +1129,7 @@ fn doc_key(coll: &CollectionDescriptor, id: &Value) -> Result<Vec<u8>, Error> {
 
 /// The body of [`EmbeddedDb::get`]: the document `id`, `None` if it or the collection is missing.
 fn get_in(txn: &mut Txn, database: &str, collection: &str, id: &Value) -> Body<Option<Document>> {
-    let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
+    let Some(coll) = req!(existing_collection_leased(txn, database, collection)?) else {
         return Ok(Ok(None));
     };
     read_doc(txn, &coll, id)
@@ -879,7 +1163,8 @@ fn is_document_key(coll: &CollectionDescriptor, key: &[u8]) -> bool {
 /// At most `max` documents of `coll` with keys in `[start, end)`, in key order, skipping the
 /// keys that are not documents and, with `hide_expired`, the documents expired at the read
 /// timestamp. Also returns where to resume, `None` once the span is exhausted: fewer than
-/// `max` rows are returned only then, so a caller paging by row count never stops early.
+/// `max` rows come with a resume point only when a range fragment paused at its key budget
+/// (PD-750 increment 4b), so a caller pages by the resume point, never by the row count.
 type DocRows = (Vec<(Vec<u8>, Document)>, Option<Vec<u8>>);
 fn doc_rows(
     txn: &mut Txn,
@@ -888,6 +1173,7 @@ fn doc_rows(
     end: &[u8],
     max: usize,
     hide_expired: bool,
+    stages: Option<&[u8]>,
 ) -> Body<DocRows> {
     let mut out = Vec::new();
     let mut from = start.to_vec();
@@ -899,8 +1185,14 @@ fn doc_rows(
     };
     loop {
         let want = max - out.len();
-        let raw = txn.scan(&from, end, want)?;
-        let exhausted = raw.len() < want;
+        // With pushed stages the leaseholders keep only rows the filter may accept (PD-750);
+        // fewer than asked means the span was read to its end unless a fragment paused at its
+        // key budget (`Txn::scan_filtered`).
+        let (raw, paused) = match stages {
+            Some(stages) => txn.scan_filtered(&from, end, want, stages)?,
+            None => (txn.scan(&from, end, want)?, None),
+        };
+        let exhausted = paused.is_none() && raw.len() < want;
         for (key, value) in raw {
             // Past every version of `key` (`key ‖ 0x01`, see exec/read.rs on resume keys).
             from.clone_from(&key);
@@ -919,6 +1211,11 @@ fn doc_rows(
         }
         if exhausted {
             return Ok(Ok((out, None)));
+        }
+        // A paused fragment hands control back, rows or not: the caller checks its interrupt
+        // between calls (TC-QL-008, PD-750 increment 4b).
+        if let Some(at) = paused {
+            return Ok(Ok((out, Some(at))));
         }
         if out.len() >= max {
             return Ok(Ok((out, Some(from))));
@@ -1037,6 +1334,30 @@ fn txn_config(cluster: Option<&ClusterReplication>) -> TxnConfig {
         max_clock_offset: cluster.map_or(std::time::Duration::ZERO, |c| c.max_clock_offset),
         deferred_resolution: cluster.is_some(),
         ..TxnConfig::default()
+    }
+}
+
+impl EmbeddedDb {
+    /// Rotates the store's key-encryption key online (security.md §6.2, PD-763, AC-EAR-003):
+    /// `next` becomes the active KEK of the node's key ring and every DEK registry is rewrapped
+    /// under it; no data file is rewritten and reads and writes continue. The engine must have
+    /// been opened with a `KeyRing` (as `rustegond` does). Returns whether the active KEK
+    /// changed (a rotation to the active KEK only completes leftover registries).
+    ///
+    /// # Errors
+    /// `RGN-1001` for a plaintext store or one opened without a key ring; `RGN-4006` and I/O
+    /// errors from the chain or a registry (the store stays readable).
+    pub fn rotate_kek(
+        &self,
+        next: Arc<rustegon_storage::encryption::FileKekProvider>,
+    ) -> Result<bool, Error> {
+        let Some(keys) = &self.keys else {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "the store is not encrypted at rest: there is no key-encryption key to rotate",
+            ));
+        };
+        keys.rotate(next)
     }
 }
 

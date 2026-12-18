@@ -20,10 +20,11 @@
 //!   `/srv/backups/../etc` cannot pass a prefix check (`.` components name the same directory
 //!   and are dropped). Symbolic links inside an allowed
 //!   directory are not resolved: whoever can create links there controls that directory anyway.
-//! - An S3 destination is allowed when the bucket is the entry's and its prefix equals the
-//!   entry's or lies below it (segment-wise); the endpoint must match too, and an entry without
-//!   `endpoint=` admits only requests without one, so a caller cannot redirect an allowed
-//!   bucket name to a server of their own. The region is not part of the match.
+//! - An S3, Azure or GCS destination is allowed when the store (S3 or GCS bucket, Azure account
+//!   and container) is the entry's and its prefix equals the entry's or lies below it
+//!   (segment-wise); the endpoint must match too, and an entry without `endpoint=` admits only
+//!   requests without one, so a caller cannot redirect an allowed bucket name to a server of
+//!   their own. The region is not part of the match.
 //! - A refusal is `RGN-4002 PermissionDenied` with `details.reason = destination_not_allowed`.
 
 use std::path::{Component, Path, PathBuf};
@@ -43,15 +44,40 @@ pub enum AllowedDestination {
         /// Normalised absolute path.
         path: PathBuf,
     },
-    /// An S3 bucket (and key prefix) and everything below it.
-    S3 {
-        /// Bucket.
-        bucket: String,
-        /// Key prefix without leading/trailing `/` (empty = the whole bucket).
+    /// An object store (S3 or GCS bucket, Azure container) with a key prefix and everything
+    /// below it.
+    Remote {
+        /// `s3://bucket`, `gs://bucket` or `azure://account/container`.
+        store: String,
+        /// Key prefix without leading/trailing `/` (empty = the whole store).
         prefix: String,
         /// Custom endpoint, if the entry names one.
         endpoint: Option<String>,
     },
+}
+
+/// The store, prefix and endpoint of an object-store URL (`None` for a local one).
+fn remote_of(url: &DestinationUrl) -> Option<(String, &str, &Option<String>)> {
+    match url {
+        DestinationUrl::Local { .. } => None,
+        DestinationUrl::S3 {
+            bucket,
+            prefix,
+            endpoint,
+            ..
+        } => Some((format!("s3://{bucket}"), prefix, endpoint)),
+        DestinationUrl::Gcs {
+            bucket,
+            prefix,
+            endpoint,
+        } => Some((format!("gs://{bucket}"), prefix, endpoint)),
+        DestinationUrl::Azure {
+            account,
+            container,
+            prefix,
+            endpoint,
+        } => Some((format!("azure://{account}/{container}"), prefix, endpoint)),
+    }
 }
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -111,22 +137,19 @@ impl AllowedDestination {
     pub fn parse(text: &str) -> Result<Self, Error> {
         let url = DestinationUrl::parse(text.trim())
             .map_err(|e| invalid(format!("backup.allowed_destinations: {e}")))?;
-        match url {
-            DestinationUrl::Local { path } => Ok(Self::Local {
-                path: checked_local(&path)
+        if let DestinationUrl::Local { path } = &url {
+            return Ok(Self::Local {
+                path: checked_local(path)
                     .map_err(|e| invalid(format!("backup.allowed_destinations: {e}")))?,
-            }),
-            DestinationUrl::S3 {
-                bucket,
-                prefix,
-                endpoint,
-                ..
-            } => Ok(Self::S3 {
-                bucket,
-                prefix,
-                endpoint,
-            }),
+            });
         }
+        let (store, prefix, endpoint) = remote_of(&url)
+            .ok_or_else(|| invalid("backup.allowed_destinations: unsupported entry"))?;
+        Ok(Self::Remote {
+            store,
+            prefix: prefix.to_owned(),
+            endpoint: endpoint.clone(),
+        })
     }
 
     /// An absolute local directory entry (e.g. the default `<data_dir>/backups`).
@@ -147,19 +170,16 @@ impl AllowedDestination {
                 checked_local(path).is_ok_and(|p| path_below(&p, root))
             }
             (
-                Self::S3 {
-                    bucket: b,
+                Self::Remote {
+                    store: s,
                     prefix: p,
                     endpoint: e,
                 },
-                DestinationUrl::S3 {
-                    bucket,
-                    prefix,
-                    endpoint,
-                    ..
-                },
-            ) => b == bucket && e == endpoint && prefix_below(prefix, p),
-            _ => false,
+                url,
+            ) => remote_of(url).is_some_and(|(store, prefix, endpoint)| {
+                *s == store && e == endpoint && prefix_below(prefix, p)
+            }),
+            (Self::Local { .. }, _) => false,
         }
     }
 }
@@ -168,8 +188,9 @@ impl std::fmt::Display for AllowedDestination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local { path } => write!(f, "{}", path.display()),
-            Self::S3 { bucket, prefix, .. } if prefix.is_empty() => write!(f, "s3://{bucket}"),
-            Self::S3 { bucket, prefix, .. } => write!(f, "s3://{bucket}/{prefix}"),
+            Self::Remote { store, prefix, .. } => {
+                write!(f, "{}", crate::dest::join_key(&[store, prefix]))
+            }
         }
     }
 }

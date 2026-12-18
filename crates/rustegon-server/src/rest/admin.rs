@@ -45,6 +45,7 @@ pub(super) fn routes() -> OpenApiRouter<RestState> {
         .routes(routes!(revoke_api_key))
         .routes(routes!(get_settings, update_settings))
         .routes(routes!(restart_node))
+        .routes(routes!(rotate_kek))
         .routes(routes!(list_cluster_members))
         .routes(routes!(set_cluster_member, remove_cluster_member))
         .routes(routes!(list_cluster_ranges))
@@ -433,6 +434,18 @@ pub struct RestartResponse {
     pub restarting: bool,
 }
 
+/// `POST /node/kek/rotate` response (PD-763).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RotateKekResponse {
+    /// The KEK id active before the call (`file:<kcv>`, a key check value).
+    pub previous_kek_id: String,
+    /// The KEK id active after the call.
+    pub kek_id: String,
+    /// Whether the active KEK changed (`false`: the pending key was already active).
+    pub rotated: bool,
+}
+
 /// A node's role in the cluster's Raft configuration (PD-380).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -470,6 +483,11 @@ pub struct ClusterMemberJson {
     /// node has seen no record of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness: Option<MemberLivenessJson>,
+    /// Its locality as the allocator sees it, in the `node.locality` syntax
+    /// (`region=eu,zone=a`): the answering node's `cluster.localities` entry, else the node's
+    /// own declared record (PD-770); absent when neither is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locality: Option<String>,
 }
 
 /// A node's liveness status by the answering node's clock (distributed-architecture.md §2).
@@ -1086,6 +1104,37 @@ async fn update_settings(
     ))
 }
 
+/// Rotates the answering node's key-encryption key online to the one its pending `[storage]`
+/// names (security.md §6.2, PD-763; rule of `RotateKek`, `key_manage` on `cluster`). No data
+/// file is rewritten; the node keeps serving.
+#[utoipa::path(
+    post,
+    path = "/api/v1/node/kek/rotate",
+    tag = "admin",
+    operation_id = "rotateKek",
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The KEK of the pending configuration is active.", body = RotateKekResponse))
+)]
+async fn rotate_kek(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+) -> Result<Reply<RotateKekResponse>, ApiError> {
+    let r = state
+        .services
+        .admin()
+        .rotate_kek(&ctx)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(
+        RotateKekResponse {
+            previous_kek_id: r.previous_kek_id,
+            kek_id: r.kek_id,
+            rotated: r.rotated,
+        },
+        &ctx,
+    ))
+}
+
 /// Restarts the node in the same process so that pending static settings take effect (PD-230;
 /// rule of `UpdateSettings`, `cluster_manage`). The answer comes before the stop: poll
 /// `/health/ready` until it answers again.
@@ -1138,6 +1187,13 @@ fn members_out(m: ClusterMembers) -> ClusterMembersResponse {
                 leader: n.leader,
                 local: n.local,
                 liveness: n.liveness.map(liveness_out),
+                locality: (!n.locality.is_empty()).then(|| {
+                    n.locality
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }),
             })
             .collect(),
     }

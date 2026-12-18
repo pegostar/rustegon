@@ -121,6 +121,8 @@ impl AllocatorSetup {
 pub const PROPOSAL_WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// Staging directory of the snapshots being received, under the data directory (emptied at
 /// every start, its files encrypted under keys held in memory only, PD-298).
+/// How often the job loop looks for a job to claim.
+const JOB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STAGING_DIR: &str = "peer-staging";
 /// Period of the background bootstrap's look at the store and the leadership.
 const BOOTSTRAP_POLL: Duration = Duration::from_millis(200);
@@ -236,6 +238,27 @@ pub fn replication(
     Ok((transport, replication))
 }
 
+/// `node.locality` as tiers (FR-MDC-001, PD-770), checked against what the locality record
+/// can hold: a value the record cannot say is refused at start, not left unpublished.
+///
+/// # Errors
+/// RGN-1001 with `field = node.locality`.
+pub fn declared_locality(text: &str) -> Result<Vec<(String, String)>> {
+    // The field is named in the message too: the start-up error prints the message only.
+    let refused = |e: String| {
+        Error::new(ErrorCode::InvalidArgument, format!("node.locality: {e}"))
+            .with_detail("field", "node.locality")
+    };
+    let tiers = rustegon_cluster::allocator::parse_locality(text).map_err(refused)?;
+    rustegon_cluster::locality::LocalityRecord {
+        node_id: 0,
+        tiers: tiers.clone(),
+    }
+    .encode()
+    .map_err(|e| refused(e.message().to_owned()))?;
+    Ok(tiers)
+}
+
 /// What the peer transport needs besides the store.
 pub struct PeerSecurity<'a> {
     /// The resolved `[tls]` files (the CA file is the cluster CA).
@@ -249,6 +272,10 @@ pub struct PeerSecurity<'a> {
 /// queue costs one check.
 pub const INTENT_RESOLUTION_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How often the schema lease cache is checked for entries due a re-read (ADR-046 point 3):
+/// entries are re-read once 2.5 s old, so they stay valid through a range-1 outage of 7.5 s.
+pub const SCHEMA_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+
 /// The running cluster tasks of a serving period.
 pub struct ClusterRuntime {
     tasks: Option<PeerTasks>,
@@ -258,12 +285,18 @@ pub struct ClusterRuntime {
     closer: Option<JoinHandle<()>>,
     /// The drain of deferred intent resolutions (PD-640).
     resolver: Option<JoinHandle<()>>,
+    /// The re-reads of the schema lease cache (ADR-046).
+    schema: Option<JoinHandle<()>>,
     /// The lease balancing rounds.
     balancer: Option<JoinHandle<()>>,
     /// The split queue's passes.
     splitter: Option<JoinHandle<()>>,
     /// The liveness heartbeats.
     heartbeats: Option<JoinHandle<()>>,
+    /// The durable job loop (cluster backups, PD-755, PD-757).
+    /// The job loops: durable jobs (backups, restores), and XDC streams, whose jobs never end
+    /// and must not keep the others waiting (ADR-049 point 2).
+    jobs: Vec<JoinHandle<()>>,
     /// The clock offset monitor: completes, with its report, only when this node's clock is out
     /// of bound ([`ClusterRuntime::clock_fault`]).
     monitor: JoinHandle<String>,
@@ -347,9 +380,11 @@ impl ClusterRuntime {
             bootstrap: None,
             closer: None,
             resolver: None,
+            schema: None,
             balancer: None,
             splitter: None,
             heartbeats: None,
+            jobs: Vec::new(),
             monitor,
             transport: Arc::clone(transport),
             clock: Arc::clone(clock),
@@ -403,6 +438,7 @@ impl ClusterRuntime {
         engine: Arc<EmbeddedDb>,
         liveness: Arc<NodeLiveness>,
         readiness: Arc<rustegon_server::health::Readiness>,
+        locality: Vec<(String, String)>,
     ) -> Result<()> {
         let store =
             Arc::clone(engine.raft_store().ok_or_else(|| {
@@ -411,13 +447,67 @@ impl ClusterRuntime {
         let node_id = liveness.node_id();
         let clock = Arc::clone(&self.clock);
         self.balancer = Some(tokio::spawn(async move {
+            // This node's last published counts and when (PD-749).
+            let mut published: Option<((u32, u32), Duration)> = None;
+            // Every node's lease count from the capacity records, read with each publication.
+            let mut known: Arc<std::collections::BTreeMap<u64, usize>> = Arc::default();
+            // This node's locality record (PD-770): written once, tried every round until then.
+            let locality = Arc::new(locality);
+            let mut declared = false;
             loop {
                 clock.sleep(LEASE_BALANCE_INTERVAL).await;
-                let (store, engine, liveness, readiness) = (
+                if !declared {
+                    let (engine, locality) = (Arc::clone(&engine), Arc::clone(&locality));
+                    let done = tokio::task::spawn_blocking(move || {
+                        engine.publish_locality(node_id, &locality)
+                    })
+                    .await;
+                    match done {
+                        Ok(Ok(())) => declared = true,
+                        Ok(Err(e)) => tracing::debug!(error = %e, "locality record not written"),
+                        Err(e) => tracing::error!(error = %e, "locality task failed"),
+                    }
+                }
+                let now = clock.monotonic();
+                let due =
+                    published.is_none_or(|(_, at)| now.saturating_sub(at) >= CAPACITY_INTERVAL);
+                if due {
+                    let engine = Arc::clone(&engine);
+                    let last = published.map(|(counts, at)| (counts, now.saturating_sub(at)));
+                    let written = tokio::task::spawn_blocking(move || {
+                        let read: std::collections::BTreeMap<u64, usize> = engine
+                            .capacities()
+                            .into_iter()
+                            .map(|(n, c)| (n, usize::try_from(c.leases).unwrap_or(usize::MAX)))
+                            .collect();
+                        let counts = engine.own_capacity();
+                        // Unchanged counts are written again only every CAPACITY_REFRESH.
+                        if last.is_some_and(|(c, age)| c == counts && age < CAPACITY_REFRESH) {
+                            return (read, Ok(None));
+                        }
+                        (read, engine.publish_capacity(node_id).map(Some))
+                    })
+                    .await;
+                    match written {
+                        Ok((read, outcome)) => {
+                            known = Arc::new(read);
+                            match outcome {
+                                Ok(Some(counts)) => published = Some((counts, now)),
+                                Ok(None) => {}
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "capacity record not written");
+                                }
+                            }
+                        }
+                        Err(e) => tracing::error!(error = %e, "capacity task failed"),
+                    }
+                }
+                let (store, engine, liveness, readiness, known) = (
                     Arc::clone(&store),
                     Arc::clone(&engine),
                     Arc::clone(&liveness),
                     Arc::clone(&readiness),
+                    Arc::clone(&known),
                 );
                 // It takes worker locks, proposes and may write the liveness record: off the
                 // executor.
@@ -433,7 +523,7 @@ impl ClusterRuntime {
                         return (drain.started.first().copied(), Some(drain));
                     }
                     let excluded = EmbeddedDb::lease_excluded(&liveness);
-                    (store.balance_leases_excluding(node_id, &excluded), None)
+                    (store.balance_leases_with(node_id, &excluded, &known), None)
                 })
                 .await;
                 match round {
@@ -733,6 +823,71 @@ impl ClusterRuntime {
         }));
     }
 
+    /// Starts this node's durable job loop (PD-755): every [`JOB_POLL_INTERVAL`] it claims a
+    /// job one of `handlers` runs (a pending one, or one whose lease expired: adoption) and
+    /// runs it to its end on the blocking pool. Stopping the loop does not interrupt a job
+    /// already running; one cut off by a stop is adopted after its lease (30 s).
+    pub fn spawn_jobs(
+        &mut self,
+        engine: Arc<EmbeddedDb>,
+        node_id: u64,
+        handlers: Vec<Arc<dyn rustegon_jobs::JobHandler>>,
+        clock: Arc<dyn Clock>,
+    ) {
+        let jobs = Arc::new(rustegon_jobs::Jobs::new(
+            rustegon_backup::job_store::EngineJobStore(engine),
+        ));
+        let handlers: Vec<Arc<dyn rustegon_jobs::JobHandler>> = handlers
+            .into_iter()
+            .map(|h| Arc::new(LoggedJob(h)) as Arc<dyn rustegon_jobs::JobHandler>)
+            .collect();
+        self.jobs.push(tokio::spawn(async move {
+            loop {
+                clock.sleep(JOB_POLL_INTERVAL).await;
+                let (jobs, handlers, now) =
+                    (Arc::clone(&jobs), handlers.clone(), Arc::clone(&clock));
+                let step = tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&dyn rustegon_jobs::JobHandler> =
+                        handlers.iter().map(AsRef::as_ref).collect();
+                    let now_ms = || {
+                        now.wall()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                    };
+                    rustegon_jobs::run_once(&jobs, node_id, &refs, &now_ms)
+                })
+                .await;
+                match step {
+                    Ok(Ok(Some((id, state)))) => {
+                        tracing::info!(job = %rustegon_jobs::hex(&id), ?state, "job run");
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => tracing::debug!(code = %e.code(), error = %e, "job loop"),
+                    Err(e) => tracing::error!(error = %e, "job task failed"),
+                }
+            }
+        }));
+    }
+
+    /// Starts the re-reads of the schema lease cache (ADR-046 point 3): every
+    /// [`SCHEMA_REFRESH_INTERVAL`], the entries due are read again on the blocking pool. A
+    /// failed round (range 1 without a leaseholder) leaves them valid until their deadlines.
+    pub fn spawn_schema_refresh(&mut self, engine: Arc<EmbeddedDb>, clock: Arc<dyn Clock>) {
+        self.schema = Some(tokio::spawn(async move {
+            loop {
+                let engine = Arc::clone(&engine);
+                match tokio::task::spawn_blocking(move || engine.refresh_schema_leases()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!(code = %e.code(), error = %e, "schema leases not refreshed");
+                    }
+                    Err(e) => tracing::error!(error = %e, "schema lease refresh task failed"),
+                }
+                clock.sleep(SCHEMA_REFRESH_INTERVAL).await;
+            }
+        }));
+    }
+
     /// Starts the background bootstrap of the first administrator (module docs): `bootstrap`
     /// is the single-node bootstrap step, run on the leader once the store has no user.
     pub fn spawn_bootstrap(
@@ -792,6 +947,9 @@ impl ClusterRuntime {
         if let Some(r) = self.resolver.take() {
             r.abort();
         }
+        if let Some(s) = self.schema.take() {
+            s.abort();
+        }
         if let Some(b) = self.balancer.take() {
             b.abort();
         }
@@ -800,6 +958,9 @@ impl ClusterRuntime {
         }
         if let Some(h) = self.heartbeats.take() {
             h.abort();
+        }
+        for j in self.jobs.drain(..) {
+            j.abort();
         }
         self.ticker.abort();
         self.monitor.abort();
@@ -822,6 +983,9 @@ impl Drop for ClusterRuntime {
         if let Some(r) = self.resolver.take() {
             r.abort();
         }
+        if let Some(s) = self.schema.take() {
+            s.abort();
+        }
         if let Some(b) = self.balancer.take() {
             b.abort();
         }
@@ -830,6 +994,9 @@ impl Drop for ClusterRuntime {
         }
         if let Some(h) = self.heartbeats.take() {
             h.abort();
+        }
+        for j in self.jobs.drain(..) {
+            j.abort();
         }
         self.ticker.abort();
         self.monitor.abort();
@@ -947,6 +1114,13 @@ impl ForwardRoute for RangeRoute {
 /// leads and applies its first entry) never piles up.
 pub const LEASE_BALANCE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often a node checks whether its capacity record (PD-749) needs writing.
+pub const CAPACITY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// An unchanged capacity record is written again this often (a node restarted elsewhere, a
+/// write lost to a range-1 failover).
+pub const CAPACITY_REFRESH: Duration = Duration::from_secs(30);
+
 /// Longest wait of a membership change for its outcome (PD-380); past it the call answers
 /// RGN-3002 and the operator calls again (the changes are idempotent).
 const MEMBERSHIP_WAIT: Duration = Duration::from_secs(30);
@@ -973,8 +1147,11 @@ pub struct MembershipControl {
     peers: Vec<Peer>,
     clock: Arc<dyn Clock>,
     liveness: Arc<NodeLiveness>,
-    /// For the liveness record changes of drain and decommission (PD-701).
+    /// For the liveness record changes of drain and decommission (PD-701), and the nodes'
+    /// declared localities.
     engine: Option<Arc<EmbeddedDb>>,
+    /// `cluster.localities`: overrides a node's declared locality, as in the allocator.
+    localities: std::collections::BTreeMap<u64, Vec<(String, String)>>,
 }
 
 impl MembershipControl {
@@ -1015,6 +1192,9 @@ impl MembershipControl {
             clock,
             liveness,
             engine: None,
+            localities: cluster
+                .locality_map()
+                .map_err(|e| Error::new(ErrorCode::InvalidArgument, e))?,
         })
     }
 
@@ -1149,6 +1329,12 @@ impl ClusterControl for MembershipControl {
         ids.insert(self.node_id);
         ids.extend(self.peers.iter().map(|p| p.node_id));
         let liveness = self.liveness.list();
+        // The allocator's view (allocator.rs `NodeInfo::locality`): configuration first.
+        let declared = self
+            .engine
+            .as_ref()
+            .map(|e| e.localities())
+            .unwrap_or_default();
         let members = ids
             .into_iter()
             .map(|node_id| {
@@ -1177,6 +1363,12 @@ impl ClusterControl for MembershipControl {
                         .iter()
                         .find(|n| n.record.node_id == node_id)
                         .copied(),
+                    locality: self
+                        .localities
+                        .get(&node_id)
+                        .or_else(|| declared.get(&node_id))
+                        .cloned()
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -1356,4 +1548,21 @@ enum Step {
     Propose(Change),
     /// Nothing to propose yet.
     Wait,
+}
+
+/// Logs where a job starts: which node runs a job, and whether it resumes another node's
+/// checkpoint (an adoption after a lost lease), is the first thing an operator asks.
+struct LoggedJob(Arc<dyn rustegon_jobs::JobHandler>);
+
+impl rustegon_jobs::JobHandler for LoggedJob {
+    fn kind(&self) -> &str {
+        self.0.kind()
+    }
+
+    fn run(&self, ctx: &mut rustegon_jobs::JobContext<'_>) -> Result<()> {
+        let r = ctx.record();
+        tracing::info!(job = %rustegon_jobs::hex(&r.id), kind = %r.kind,
+            resumed = !r.checkpoint.is_empty(), "job started");
+        self.0.run(ctx)
+    }
 }

@@ -7,6 +7,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -17,12 +18,16 @@ use std::{
 
 use bytes::Bytes;
 use rustegon_cluster::{LocalReplica, LocalReplicaConfig};
+use rustegon_common::{Error, ErrorCode};
 use rustegon_mvcc::{Hlc, Replica};
 use rustegon_raft::LogStoreOptions;
 use rustegon_sim::SimFileSystem;
 use rustegon_sim_api::{BoxFuture, Clock, Rng, SystemClock};
 use rustegon_storage::{EngineOptions, LsmEngine};
-use rustegon_txn::{RangeEvaluator, StaticRouter, TxnConfig, TxnCoordinator};
+use rustegon_txn::{
+    Range, RangeEvaluator, RangeTransport, RoutedRange, SendError, StaticRouter, TxnConfig,
+    TxnCoordinator,
+};
 
 /// Engine directory.
 pub const LSM_DIR: &str = "/store/lsm";
@@ -263,4 +268,93 @@ pub fn int(v: i64) -> Bytes {
 /// Decodes an integer value (absent = 0).
 pub fn as_int(v: Option<&Bytes>) -> i64 {
     v.map_or(0, |b| i64::from_be_bytes(b[..8].try_into().unwrap()))
+}
+
+/// Two "nodes" over a split store, each a coordinator with its own HLC over `RoutedRange`s
+/// (PD-550): node 1 serves range [`RANGE`] (`[∅, split)`), node 2 range [`RANGE_B`]. A request
+/// for a range the node does not serve is encoded and evaluated by the serving node's
+/// `TxnCoordinator::serve_range_request` (an in-memory transport: the frame is the wire), so a
+/// transaction coordinated on one node writes the other node's range as a gateway does.
+pub struct RoutedNet {
+    pub coords: Mutex<BTreeMap<u64, TxnCoordinator>>,
+    pub owner: BTreeMap<u64, u64>,
+    /// Range requests that crossed to the other node.
+    pub remote_requests: AtomicU64,
+}
+
+struct RoutedTransport {
+    node: u64,
+    net: Arc<RoutedNet>,
+}
+
+impl RangeTransport for RoutedTransport {
+    fn serves(&self, range_id: u64) -> bool {
+        self.net.owner.get(&range_id) == Some(&self.node)
+    }
+
+    fn send(
+        &self,
+        range_id: u64,
+        request: Vec<u8>,
+        _deadline: Option<Duration>,
+    ) -> Result<Vec<u8>, SendError> {
+        let owner = self.net.owner[&range_id];
+        let co = self.net.coords.lock().unwrap().get(&owner).cloned();
+        let co = co.ok_or_else(|| {
+            SendError::NotSent(Error::new(ErrorCode::NotLeaseholder, "node down"))
+        })?;
+        self.net.remote_requests.fetch_add(1, Ordering::Relaxed);
+        Ok(co.serve_range_request(&request))
+    }
+}
+
+/// The two nodes of [`RoutedNet`] on `clock`, with `config` (node 1, node 2).
+pub fn routed_pair(
+    clock: &Arc<dyn Clock>,
+    config: &TxnConfig,
+) -> (Arc<RoutedNet>, TxnCoordinator, TxnCoordinator) {
+    let fs = Arc::new(SimFileSystem::new());
+    let (a, b) = open_split(&fs).unwrap();
+    let (a, b): (Arc<dyn Replica>, Arc<dyn Replica>) = (a, b);
+    let net = Arc::new(RoutedNet {
+        coords: Mutex::new(BTreeMap::new()),
+        owner: BTreeMap::from([(RANGE, 1), (RANGE_B, 2)]),
+        remote_requests: AtomicU64::new(0),
+    });
+    for node in [1, 2] {
+        let hlc = Arc::new(Hlc::new(Arc::clone(clock)));
+        let transport: Arc<dyn RangeTransport> = Arc::new(RoutedTransport {
+            node,
+            net: Arc::clone(&net),
+        });
+        let handle = |replica: &Arc<dyn Replica>| -> Range {
+            let local = RangeEvaluator::new(
+                Arc::clone(replica),
+                Arc::clone(&hlc),
+                config.ts_cache_capacity,
+            );
+            Arc::new(RoutedRange::new(
+                Arc::new(local),
+                Arc::clone(&transport),
+                Arc::clone(clock),
+            ))
+        };
+        let router =
+            StaticRouter::with_handles(vec![(Vec::new(), handle(&a)), (split_key(), handle(&b))])
+                .unwrap();
+        let co = TxnCoordinator::with_router(
+            Arc::new(router),
+            hlc,
+            Arc::clone(clock),
+            TestRng::new(node),
+            TxnConfig {
+                fault_node: node,
+                ..config.clone()
+            },
+        );
+        net.coords.lock().unwrap().insert(node, co);
+    }
+    let co = |n: u64| net.coords.lock().unwrap()[&n].clone();
+    let (one, two) = (co(1), co(2));
+    (net, one, two)
 }

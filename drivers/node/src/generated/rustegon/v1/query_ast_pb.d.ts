@@ -3713,6 +3713,14 @@ export declare type AstAlterCollectionAction = Message<"rustegon.v1.AstAlterColl
      */
     value: AstSetRevisions;
     case: "setRevisions";
+  } | {
+    /**
+     * `UNSPLIT AT …` (PD-592): the points to forget, in the form of `SPLIT AT`.
+     *
+     * @generated from field: rustegon.v1.AstSplitAt unsplit_at = 4;
+     */
+    value: AstSplitAt;
+    case: "unsplitAt";
   } | { case: undefined; value?: undefined };
 };
 

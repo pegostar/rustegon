@@ -21,9 +21,9 @@
 //!   compaction holds (storage-engine.md, compaction implementation).
 //! - **MVCC GC loop** (one, PD-232; storage-engine.md §11): every [`GC_POLL`] advances the GC
 //!   threshold to `wall clock − gc.ttl` and deletes the versions no read at or above it can see
-//!   (`EmbeddedDb::collect_garbage_holding_subscriptions`, held back by backup pins and, for at
-//!   most `cdc.subscription_retention_secs`, by the oldest acknowledged frontier of a data
-//!   subscription, PD-338); compactions then drop them physically. Without it every overwritten or deleted version stayed on disk forever (first
+//!   (`EmbeddedDb::collect_garbage_protected`, held back by backup pins, by unexpired
+//!   protected timestamp records (ADR-048) and, for at most `cdc.subscription_retention_secs`,
+//!   by the oldest acknowledged frontier of a data subscription, PD-338); compactions then drop them physically. Without it every overwritten or deleted version stayed on disk forever (first
 //!   24 h soak: 6 GB for ~100 MB of live data). The physical clock is never ahead of the HLC,
 //!   so the threshold is at most `HLC now − gc.ttl`; `gc.ttl ≥ 10 min` is far above
 //!   `txn.max_duration` (60 s), so no read-write transaction reads below it.
@@ -40,8 +40,10 @@
 //! - **Revision prune loop** (one, FR-REV-001; database-engine.md §7 `revisions_prune`): every
 //!   [`REVISIONS_POLL`] (hourly) deletes the revisions older than their collection's `maxAge`
 //!   (`EmbeddedDb::prune_revisions`); writes prune their own document's revisions already.
-//! - **Cluster mode**: GC, TTL and revision prune run on the leader of the store's range only
-//!   (their deletions are replicated); flush and compaction run on every node.
+//! - **Cluster mode**: GC runs on every node and collects the ranges that node serves (their
+//!   deletions are replicated; PD-754 (2)); TTL and revision prune run on range 1's
+//!   leaseholder only (their transactions reach every range); flush and compaction run on every
+//!   node.
 //! - **Errors** (I/O, ENOSPC, corruption): logged, then the loop waits [`ERROR_BACKOFF`]
 //!   before retrying (storage-engine.md §11, "retries every 10 s"); a failed flush or
 //!   compaction loses nothing (the log keeps every acknowledged commit, a failed compaction's
@@ -63,7 +65,6 @@ use std::{
 };
 
 use rustegon_engine::{EmbeddedDb, embedded::TtlSweepOutcome};
-use rustegon_mvcc::Timestamp;
 use rustegon_sim_api::Clock;
 use tokio::{sync::Notify, sync::watch, task::JoinHandle};
 
@@ -281,21 +282,16 @@ fn flush_step(engine: &EmbeddedDb, flushed: &Notify) -> Step {
 
 /// Collects the MVCC versions shadowed for longer than `gc.ttl` (module docs, "MVCC GC loop").
 fn gc_step(engine: &EmbeddedDb, clock: &dyn Clock, gc: GcWindows) -> Step {
-    if is_follower(engine) {
+    if !engine.serves_any_range() {
         return Step::Idle;
     }
     let now = clock
         .wall()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    let Some(cutoff) = now.checked_sub(gc.ttl) else {
-        // The clock is less than `ttl` past the epoch: nothing is old enough.
-        return Step::Idle;
-    };
-    let ts = |d: Duration| Timestamp::new(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX), 0);
-    // Subscription frontiers older than this are no longer protected.
-    let floor = now.saturating_sub(gc.subscription_retention);
-    match engine.collect_garbage_holding_subscriptions(ts(cutoff), ts(floor)) {
+    // ADR-048 point 4: the threshold comes from the pass's serializable read of the protected
+    // timestamps and subscription records, held back by both.
+    match engine.collect_garbage_protected(gc.ttl, gc.subscription_retention) {
         Ok(outcome) => {
             // Info, one line per GC_POLL: the duration of the full-store scan is what PD-233
             // matches against the soak's latency bursts.

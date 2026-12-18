@@ -33,11 +33,13 @@ pub struct SnapshotData {
 /// logged.
 pub trait SnapshotSource: Send + Sync {
     /// The state of `group` at the node's applied index, for its replica `to` (a source that
-    /// stages large snapshots on disk keeps at most one per follower).
+    /// stages large snapshots on disk keeps at most one per follower). `None`: it is being
+    /// generated off the caller's thread (raft-rs asks again, as for any refusal) — a source
+    /// must not hold its caller (a Raft pass, with its groups locked) for a long generation.
     ///
     /// # Errors
     /// Why no snapshot can be built now (storage errors, a store layout it cannot cover).
-    fn snapshot(&self, group: u64, to: u64) -> Result<SnapshotData, String>;
+    fn snapshot(&self, group: u64, to: u64) -> Result<Option<SnapshotData>, String>;
 }
 
 /// What became of a snapshot a leader sent ([`crate::group::RaftGroup::report_snapshot`]).

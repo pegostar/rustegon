@@ -76,7 +76,28 @@ pub fn plan(me: u64, view: &[RangeLeases]) -> Option<(u64, u64)> {
 /// nodes (FR-OPS-005, PD-701), which refuse new leases.
 #[must_use]
 pub fn plan_excluding(me: u64, view: &[RangeLeases], excluded: &[u64]) -> Option<(u64, u64)> {
-    let counts = lease_counts(view);
+    plan_with(me, view, excluded, &BTreeMap::new())
+}
+
+/// [`plan_excluding`] with `known`, cluster-wide lease counts of other nodes (their capacity
+/// records, PD-749): a node's view only shows the leases of the ranges it holds a replica of,
+/// so it undercounts the others and could hand a lease to a node that holds as many already
+/// (PD-746: a balanced {3,3,3,3,3} moved to {2,4,3,3,3}). Another node's count is the larger of
+/// the two; this node's own comes from its view, which holds every range it leases.
+#[must_use]
+pub fn plan_with(
+    me: u64,
+    view: &[RangeLeases],
+    excluded: &[u64],
+    known: &BTreeMap<u64, usize>,
+) -> Option<(u64, u64)> {
+    let mut counts = lease_counts(view);
+    for (&node, &n) in known {
+        if node != me {
+            let c = counts.entry(node).or_default();
+            *c = (*c).max(n);
+        }
+    }
     let mine = counts.get(&me).copied().unwrap_or(0);
     view.iter()
         .filter(|r| r.holder == Some(me))
@@ -242,5 +263,23 @@ mod tests {
         view.push(range(5, Some(1), 1));
         assert_eq!(plan_excluding(1, &view, &[2, 3]), None);
         assert!(plan_excluding(1, &view, &[2]).is_some_and(|(_, t)| t == 3));
+    }
+
+    /// PD-746: a view that undercounts the target (it sees one of its three leases) would hand
+    /// it a lease at a balanced state; its capacity record prevents it.
+    #[test]
+    fn pd_746_known_counts_prevent_a_transfer_the_partial_view_would_make() {
+        let view = vec![
+            range(1, Some(1), 1),
+            range(2, Some(1), 1),
+            range(3, Some(1), 1),
+            range(4, Some(2), 1),
+        ];
+        assert!(
+            plan(1, &view).is_some(),
+            "the view alone undercounts node 2"
+        );
+        let known: BTreeMap<u64, usize> = [(2, 3), (3, 3)].into_iter().collect();
+        assert_eq!(plan_with(1, &view, &[], &known), None);
     }
 }

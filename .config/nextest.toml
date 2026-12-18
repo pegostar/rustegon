@@ -2,3 +2,18 @@
 # Report every failure in one run; flaky tests are bugs (implementation-rules.md §4), no retries.
 fail-fast = false
 retries = 0
+
+# The five-node AC-MM-003 test (PD-746) starts five `rustegond` for up to two minutes: run alone,
+# so it does not starve the cluster tests that time their own convergence (tc_mm_007 waited
+# past its patience when they overlapped, 2026-12-10).
+[[profile.default.overrides]]
+filter = 'test(tc_mm_008_steady_state_lease_counts_are_within_20_percent_of_the_mean)'
+threads-required = "num-cpus"
+
+# The XDC adoption test (DEC-050 (4), PD-774) runs four `rustegond` for minutes and waits for
+# job leases (30 s) and bootstrap pages: run alone. Under a whole suite's load a page of 1 000
+# documents outlasted the lease and even the transaction limit (60 s), which is how PD-774 was
+# found; the fencing is tested deterministically at the engine level (`pd_774_*`).
+[[profile.default.overrides]]
+filter = 'test(tc_mdc_006_xdc_job_is_adopted_after_its_node_is_killed_during_steps)'
+threads-required = "num-cpus"

@@ -5,6 +5,7 @@
 
 pub mod audit;
 pub mod authn;
+pub mod kms;
 pub mod lockout;
 pub mod ratelimit;
 pub mod rbac;

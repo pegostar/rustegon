@@ -10,6 +10,7 @@
 //!
 //! Options: `--workload rw-register | rw-register-faults | index-build | multi-range |
 //! multi-range-faults | split-merge | split-merge-faults | rebalance | rebalance-faults |
+//! schema-changes | schema-changes-faults |
 //! clock-skew | deadlock |
 //! deadlock-faults | all` (default `all`, which runs every workload but the multi-range,
 //! split-merge, clock-skew and deadlock ones; the deadlock workloads take `--txns N` as their
@@ -64,6 +65,8 @@ struct Args {
     split_merge: bool,
     /// The rebalance workloads (`MultiRangeConfig::rebalance`, FR-SHD-003).
     rebalance: bool,
+    /// The schema-change workloads (`MultiRangeConfig::schema_changes`, ADR-046, ADR-047).
+    schema_changes: bool,
     crash_point: Option<(String, u64)>,
     isolations: Vec<Isolation>,
     start: u64,
@@ -114,6 +117,7 @@ fn parse_args() -> Result<Args, String> {
         cross_range: false,
         split_merge: false,
         rebalance: false,
+        schema_changes: false,
         crash_point: None,
         isolations: ISOLATIONS.to_vec(),
         start: 1,
@@ -146,6 +150,9 @@ fn parse_args() -> Result<Args, String> {
                 args.rebalance = workload
                     .as_deref()
                     .is_some_and(|w| w.starts_with("rebalance"));
+                args.schema_changes = workload
+                    .as_deref()
+                    .is_some_and(|w| w.starts_with("schema-changes"));
                 args.deadlock = match workload.as_deref() {
                     Some("deadlock") => vec![false],
                     Some("deadlock-faults") => vec![true],
@@ -156,12 +163,15 @@ fn parse_args() -> Result<Args, String> {
                     Some("rw-register-faults") => (vec![true], false, vec![]),
                     Some("index-build") => (vec![], true, vec![]),
                     // The split-merge workloads are multi-range runs (`args.split_merge`).
-                    Some("multi-range" | "split-merge" | "rebalance") => {
+                    Some("multi-range" | "split-merge" | "rebalance" | "schema-changes") => {
                         (vec![], false, vec![false])
                     }
-                    Some("multi-range-faults" | "split-merge-faults" | "rebalance-faults") => {
-                        (vec![], false, vec![true])
-                    }
+                    Some(
+                        "multi-range-faults"
+                        | "split-merge-faults"
+                        | "rebalance-faults"
+                        | "schema-changes-faults",
+                    ) => (vec![], false, vec![true]),
                     Some("clock-skew" | "deadlock" | "deadlock-faults") => (vec![], false, vec![]),
                     Some("all") => (vec![false, true], true, vec![]),
                     other => return Err(format!("unknown workload {other:?}")),
@@ -251,7 +261,9 @@ fn run_multi_ranges(args: &Args, out: &mut impl Write) -> Result<u64, Box<dyn Er
         for &isolation in &args.isolations {
             let (mut passed, mut total) = (0u64, MultiRangeStats::default());
             for seed in args.start..args.start.saturating_add(args.seeds) {
-                let mut config = if args.rebalance {
+                let mut config = if args.schema_changes {
+                    MultiRangeConfig::schema_changes(seed, isolation, faults)
+                } else if args.rebalance {
                     MultiRangeConfig::rebalance(seed, isolation, faults)
                 } else if args.split_merge {
                     MultiRangeConfig::split_merge(seed, isolation, faults)
@@ -276,7 +288,9 @@ fn run_multi_ranges(args: &Args, out: &mut impl Write) -> Result<u64, Box<dyn Er
                     }
                 }
             }
-            let name = if args.rebalance {
+            let name = if args.schema_changes {
+                MultiRangeConfig::schema_changes(0, isolation, faults)
+            } else if args.rebalance {
                 MultiRangeConfig::rebalance(0, isolation, faults)
             } else if args.split_merge {
                 MultiRangeConfig::split_merge(0, isolation, faults)

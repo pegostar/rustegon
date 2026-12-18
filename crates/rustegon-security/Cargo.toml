@@ -17,9 +17,14 @@ rustegon-catalog.workspace = true
 rustegon-common.workspace = true
 rustegon-doc.workspace = true
 rustegon-sim-api.workspace = true
+rustegon-net.workspace = true
+rustegon-storage.workspace = true
 argon2.workspace = true
 base64.workspace = true
+bytes.workspace = true
 hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
 pbkdf2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,8 +32,18 @@ sha2.workspace = true
 stringprep.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 x509-cert.workspace = true
 zeroize.workspace = true
 
+# The `dpapi` key provider (PD-014, DEC-045 (3)): crypt32 through the `windows-sys` already in
+# the tree (tokio, windows-service).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
 [dev-dependencies]
+# The fake cloud services of the KMS contract tests (PD-762).
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros"] }

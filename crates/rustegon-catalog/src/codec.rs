@@ -18,6 +18,15 @@
 //! options: { …, ttl?: { expireAfterSeconds?: int64, resetOnUpdate: bool },
 //!               revisions?: { maxRevisions: int64, maxAgeSeconds?: int64, purgeOnDelete: bool } }
 //! ```
+//! Catalog format 3 (FR-MDC-002; PD-770) adds an optional string to the options of a database,
+//! written only when it is not `"zone"`, so every database descriptor without it keeps its
+//! format-1 bytes; collections stay at formats 1 and 2:
+//! ```text
+//! options: { implicitCollectionCreation: bool, survivalGoal?: "zone"|"region",
+//!            xdcRole?: "source"|"target", xdcStream?: string }
+//! ```
+//! `xdcStream` is present exactly when `xdcRole` is `"target"` (ADR-049 point 7); a format-3
+//! descriptor carries a survival goal other than `"zone"` or an XDC role.
 //! Integers are `int64`; ids must fit in u32 and versions are ≥ 1. Decoding is strict: unknown
 //! fields, wrong types and unknown enum strings are corruption, because a new field or value
 //! means a new `catalog_format` (implementation-rules.md §6) and silently dropping it on a
@@ -29,15 +38,17 @@ use crate::{
     descriptor::{
         CollectionDescriptor, CollectionKind, CollectionOptions, DatabaseDescriptor,
         DatabaseOptions, Descriptor, DescriptorState, RevisionOptions, ShardKey, ShardStrategy,
-        TtlOptions, ValidationAction, ValidationLevel,
+        SurvivalGoal, TtlOptions, ValidationAction, ValidationLevel, XdcRole,
     },
     error::{CatalogError, CatalogResult},
 };
 
 /// Newest catalog format written by this crate (the `catalog_format` field; module docs).
-pub const CATALOG_FORMAT: i64 = 2;
-/// The format of every descriptor without TTL or revision options.
+pub const CATALOG_FORMAT: i64 = 3;
+/// The format of every descriptor without TTL or revision options or a survival goal.
 const CATALOG_FORMAT_V1: i64 = 1;
+/// A collection with TTL or revision options.
+const CATALOG_FORMAT_V2: i64 = 2;
 
 const F_FORMAT: &str = "catalog_format";
 const F_TYPE: &str = "type";
@@ -52,6 +63,9 @@ const F_STRATEGY: &str = "strategy";
 const F_FIELDS: &str = "fields";
 const F_OPTIONS: &str = "options";
 const F_IMPLICIT: &str = "implicitCollectionCreation";
+const F_SURVIVAL: &str = "survivalGoal";
+const F_XDC_ROLE: &str = "xdcRole";
+const F_XDC_STREAM: &str = "xdcStream";
 const F_VALIDATOR: &str = "validator";
 const F_LEVEL: &str = "validationLevel";
 const F_ACTION: &str = "validationAction";
@@ -66,9 +80,10 @@ const TYPE_DATABASE: &str = "database";
 const TYPE_COLLECTION: &str = "collection";
 
 /// String forms of the enums; one table per enum keeps encode and decode in sync.
-const STATES: [(DescriptorState, &str); 2] = [
+const STATES: [(DescriptorState, &str); 3] = [
     (DescriptorState::Public, "public"),
     (DescriptorState::Dropping, "dropping"),
+    (DescriptorState::Offline, "offline"),
 ];
 const KINDS: [(CollectionKind, &str); 3] = [
     (CollectionKind::Document, "document"),
@@ -78,6 +93,10 @@ const KINDS: [(CollectionKind, &str); 3] = [
 const STRATEGIES: [(ShardStrategy, &str); 2] = [
     (ShardStrategy::Hashed, "hashed"),
     (ShardStrategy::Range, "range"),
+];
+const GOALS: [(SurvivalGoal, &str); 2] = [
+    (SurvivalGoal::Zone, "zone"),
+    (SurvivalGoal::Region, "region"),
 ];
 const LEVELS: [(ValidationLevel, &str); 3] = [
     (ValidationLevel::Off, "off"),
@@ -127,6 +146,11 @@ pub fn encode_descriptor(desc: &Descriptor) -> CatalogResult<Vec<u8>> {
     let mut doc = Document::new();
     let format = match desc {
         Descriptor::Collection(c) if c.options.ttl.is_some() || c.options.revisions.is_some() => {
+            CATALOG_FORMAT_V2
+        }
+        Descriptor::Database(d)
+            if d.options.survival_goal != SurvivalGoal::Zone || d.options.xdc.is_some() =>
+        {
             CATALOG_FORMAT
         }
         _ => CATALOG_FORMAT_V1,
@@ -144,6 +168,19 @@ pub fn encode_descriptor(desc: &Descriptor) -> CatalogResult<Vec<u8>> {
                 F_IMPLICIT,
                 Value::Bool(d.options.implicit_collection_creation),
             );
+            if d.options.survival_goal != SurvivalGoal::Zone {
+                opts.insert(F_SURVIVAL, s(to_str(&GOALS, d.options.survival_goal)));
+            }
+            match &d.options.xdc {
+                None => {}
+                Some(XdcRole::Source) => {
+                    opts.insert(F_XDC_ROLE, s("source"));
+                }
+                Some(XdcRole::Target { stream }) => {
+                    opts.insert(F_XDC_ROLE, s("target"));
+                    opts.insert(F_XDC_STREAM, s(stream));
+                }
+            }
             doc.insert(F_OPTIONS, Value::Object(opts));
         }
         Descriptor::Collection(c) => {
@@ -295,13 +332,13 @@ const COLLECTION_FIELDS: &[&str] = &[
 /// Decodes a descriptor written by [`encode_descriptor`].
 ///
 /// # Errors
-/// [`CatalogError::Corrupt`] for bytes that are not a valid catalog-format-1 or 2 descriptor
+/// [`CatalogError::Corrupt`] for bytes that are not a valid catalog-format-1, 2 or 3 descriptor
 /// (including an unsupported `catalog_format`).
 pub fn decode_descriptor(bytes: &[u8]) -> CatalogResult<Descriptor> {
     let doc =
         rdoc::decode(bytes).map_err(|e| CatalogError::corrupt(format!("descriptor RDoc: {e}")))?;
     let format = match doc.get(F_FORMAT) {
-        Some(Value::Int64(v @ (CATALOG_FORMAT_V1 | CATALOG_FORMAT))) => *v,
+        Some(Value::Int64(v @ (CATALOG_FORMAT_V1 | CATALOG_FORMAT_V2 | CATALOG_FORMAT))) => *v,
         Some(Value::Int64(v)) => {
             return Err(CatalogError::corrupt(format!(
                 "unsupported catalog_format {v}"
@@ -310,21 +347,72 @@ pub fn decode_descriptor(bytes: &[u8]) -> CatalogResult<Descriptor> {
         _ => return Err(CatalogError::corrupt("missing catalog_format")),
     };
     match doc.get(F_TYPE) {
-        Some(Value::String(t)) if t == TYPE_DATABASE && format == CATALOG_FORMAT_V1 => {
-            decode_database(&doc)
+        Some(Value::String(t))
+            if t == TYPE_DATABASE && matches!(format, CATALOG_FORMAT_V1 | CATALOG_FORMAT) =>
+        {
+            decode_database(&doc, format)
         }
-        Some(Value::String(t)) if t == TYPE_COLLECTION => decode_collection(&doc, format),
+        Some(Value::String(t))
+            if t == TYPE_COLLECTION && matches!(format, CATALOG_FORMAT_V1 | CATALOG_FORMAT_V2) =>
+        {
+            decode_collection(&doc, format)
+        }
         _ => Err(CatalogError::corrupt("unknown descriptor type")),
     }
 }
 
-fn decode_database(doc: &Document) -> CatalogResult<Descriptor> {
+fn decode_database(doc: &Document, format: i64) -> CatalogResult<Descriptor> {
     let f = Fields::new(doc, DATABASE_FIELDS, "database descriptor")?;
-    let o = Fields::new(f.object(F_OPTIONS)?, &[F_IMPLICIT], "database options")?;
+    // Format 1 knows no survival goal: such a field there is corruption.
+    let allowed: &'static [&'static str] = if format == CATALOG_FORMAT_V1 {
+        &[F_IMPLICIT]
+    } else {
+        &[F_IMPLICIT, F_SURVIVAL, F_XDC_ROLE, F_XDC_STREAM]
+    };
+    let o = Fields::new(f.object(F_OPTIONS)?, allowed, "database options")?;
     let implicit = match o.req(F_IMPLICIT)? {
         Value::Bool(b) => *b,
         _ => return Err(o.wrong(F_IMPLICIT, "a bool")),
     };
+    let goal = if format == CATALOG_FORMAT_V1 {
+        None
+    } else {
+        o.opt(F_SURVIVAL)
+    };
+    let survival_goal = match goal {
+        None => SurvivalGoal::Zone,
+        Some(Value::String(g)) => from_str(&GOALS, F_SURVIVAL, g)?,
+        Some(_) => return Err(o.wrong(F_SURVIVAL, "a string")),
+    };
+    let text = |name: &str| match o.opt(name) {
+        None => Ok(None),
+        Some(Value::String(v)) => Ok(Some(v.as_str())),
+        Some(_) => Err(o.wrong(name, "a string")),
+    };
+    let (role, stream) = if format == CATALOG_FORMAT_V1 {
+        (None, None)
+    } else {
+        (text(F_XDC_ROLE)?, text(F_XDC_STREAM)?)
+    };
+    let xdc = match (role, stream) {
+        (None, None) => None,
+        (Some("source"), None) => Some(XdcRole::Source),
+        (Some("target"), Some(stream)) if !stream.is_empty() => Some(XdcRole::Target {
+            stream: stream.to_owned(),
+        }),
+        _ => {
+            return Err(CatalogError::corrupt(
+                "database options: bad xdcRole/xdcStream",
+            ));
+        }
+    };
+    // The encoder writes format 3 only for a goal other than `zone` or an XDC role (as format
+    // 2 for TTL).
+    if format == CATALOG_FORMAT && survival_goal == SurvivalGoal::Zone && xdc.is_none() {
+        return Err(CatalogError::corrupt(
+            "database descriptor of catalog_format 3 without a survival goal or an XDC role",
+        ));
+    }
     Ok(Descriptor::Database(DatabaseDescriptor {
         id: f.id(F_ID)?,
         name: f.string(F_NAME)?.to_owned(),
@@ -332,6 +420,8 @@ fn decode_database(doc: &Document) -> CatalogResult<Descriptor> {
         state: from_str(&STATES, F_STATE, f.string(F_STATE)?)?,
         options: DatabaseOptions {
             implicit_collection_creation: implicit,
+            survival_goal,
+            xdc,
         },
     }))
 }
@@ -449,9 +539,9 @@ mod tests {
         let err = decode_descriptor(&rdoc::encode(&doc).unwrap()).unwrap_err();
         assert!(matches!(err, CatalogError::Corrupt(_)), "{err}");
         doc = rdoc::decode(&encode_descriptor(&db()).unwrap()).unwrap();
-        doc.insert(F_FORMAT, Value::Int64(3));
+        doc.insert(F_FORMAT, Value::Int64(4));
         let err = decode_descriptor(&rdoc::encode(&doc).unwrap()).unwrap_err();
-        assert!(err.to_string().contains("catalog_format 3"), "{err}");
+        assert!(err.to_string().contains("catalog_format 4"), "{err}");
         assert!(decode_descriptor(b"junk").is_err());
     }
 
@@ -462,6 +552,83 @@ mod tests {
         assert!(decode_descriptor(&rdoc::encode(&doc).unwrap()).is_err());
         doc = rdoc::decode(&encode_descriptor(&db()).unwrap()).unwrap();
         doc.insert(F_VERSION, Value::Int64(0));
+        assert!(decode_descriptor(&rdoc::encode(&doc).unwrap()).is_err());
+    }
+
+    /// FR-MDC-002, PD-770: format 3 only for a database with a survival goal other than
+    /// `zone`; format 1 never carries one, format 3 always does, and no collection is format 3.
+    #[test]
+    fn tc_mdc_002_format_3_only_with_a_survival_goal() {
+        let region = Descriptor::Database(DatabaseDescriptor {
+            options: DatabaseOptions {
+                survival_goal: SurvivalGoal::Region,
+                ..DatabaseOptions::default()
+            },
+            ..match db() {
+                Descriptor::Database(d) => d,
+                Descriptor::Collection(_) => unreachable!(),
+            }
+        });
+        let bytes = encode_descriptor(&region).unwrap();
+        assert_eq!(decode_descriptor(&bytes).unwrap(), region);
+        let mut doc = rdoc::decode(&bytes).unwrap();
+        assert_eq!(doc.get(F_FORMAT), Some(&Value::Int64(3)));
+        // The goal under format 1 is corruption.
+        doc.insert(F_FORMAT, Value::Int64(1));
+        assert!(decode_descriptor(&rdoc::encode(&doc).unwrap()).is_err());
+        // Format 3 without a goal, or with `zone`, was not written by the encoder.
+        let mut plain = rdoc::decode(&encode_descriptor(&db()).unwrap()).unwrap();
+        assert_eq!(plain.get(F_FORMAT), Some(&Value::Int64(1)));
+        plain.insert(F_FORMAT, Value::Int64(3));
+        assert!(decode_descriptor(&rdoc::encode(&plain).unwrap()).is_err());
+        let Some(Value::Object(opts)) = plain.get_mut(F_OPTIONS) else {
+            unreachable!()
+        };
+        opts.insert(F_SURVIVAL, Value::String("zone".into()));
+        assert!(decode_descriptor(&rdoc::encode(&plain).unwrap()).is_err());
+        // An unknown goal, and a collection of format 3.
+        let Some(Value::Object(opts)) = plain.get_mut(F_OPTIONS) else {
+            unreachable!()
+        };
+        opts.insert(F_SURVIVAL, Value::String("planet".into()));
+        assert!(decode_descriptor(&rdoc::encode(&plain).unwrap()).is_err());
+        let mut c =
+            rdoc::decode(&encode_descriptor(&coll(CollectionOptions::default())).unwrap()).unwrap();
+        c.insert(F_FORMAT, Value::Int64(3));
+        assert!(decode_descriptor(&rdoc::encode(&c).unwrap()).is_err());
+    }
+
+    /// ADR-049 point 7: `xdcStream` exactly with `xdcRole = "target"`, never under format 1.
+    #[test]
+    fn adr_049_xdc_role_is_format_3_and_strict() {
+        let with = |opts: &[(&str, &str)]| {
+            let mut doc = rdoc::decode(&encode_descriptor(&db()).unwrap()).unwrap();
+            doc.insert(F_FORMAT, Value::Int64(3));
+            let Some(Value::Object(o)) = doc.get_mut(F_OPTIONS) else {
+                unreachable!()
+            };
+            for (k, v) in opts {
+                o.insert(*k, Value::String((*v).into()));
+            }
+            decode_descriptor(&rdoc::encode(&doc).unwrap())
+        };
+        assert!(with(&[(F_XDC_ROLE, "source")]).is_ok());
+        assert!(with(&[(F_XDC_ROLE, "target"), (F_XDC_STREAM, "s")]).is_ok());
+        for bad in [
+            &[(F_XDC_ROLE, "target")][..],
+            &[(F_XDC_ROLE, "source"), (F_XDC_STREAM, "s")][..],
+            &[(F_XDC_STREAM, "s")][..],
+            &[(F_XDC_ROLE, "mirror")][..],
+            &[(F_XDC_ROLE, "target"), (F_XDC_STREAM, "")][..],
+        ] {
+            assert!(with(bad).is_err(), "{bad:?}");
+        }
+        // Under format 1 the role is corruption.
+        let mut doc = rdoc::decode(&encode_descriptor(&db()).unwrap()).unwrap();
+        let Some(Value::Object(o)) = doc.get_mut(F_OPTIONS) else {
+            unreachable!()
+        };
+        o.insert(F_XDC_ROLE, Value::String("source".into()));
         assert!(decode_descriptor(&rdoc::encode(&doc).unwrap()).is_err());
     }
 

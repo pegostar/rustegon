@@ -444,6 +444,9 @@ impl Settings for DevSettings {
 pub struct NodeSettings {
     /// Data directory (stores, Raft logs, default log directory).
     pub data_dir: PathBuf,
+    /// The locality this node declares, `tier=value,tier=value`, widest tier first
+    /// (FR-MDC-001, PD-770); empty: none.
+    pub locality: String,
 }
 
 impl Default for NodeSettings {
@@ -451,19 +454,31 @@ impl Default for NodeSettings {
         // Relative default suits development; packages set an absolute path (linux.md, windows.md).
         Self {
             data_dir: PathBuf::from("rustegon-data"),
+            locality: String::new(),
         }
     }
 }
 
 impl Settings for NodeSettings {
     const SECTION: &'static str = "node";
-    const FIELDS: &'static [FieldSpec] = &[FieldSpec {
-        name: "data_dir",
-        kind: Kind::Path,
-        mutability: Mutability::Static,
-        sensitivity: Sensitivity::Public,
-        doc: "Data directory of the node.",
-    }];
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec {
+            name: "data_dir",
+            kind: Kind::Path,
+            mutability: Mutability::Static,
+            sensitivity: Sensitivity::Public,
+            doc: "Data directory of the node.",
+        },
+        FieldSpec {
+            name: "locality",
+            kind: Kind::String,
+            mutability: Mutability::Static,
+            sensitivity: Sensitivity::Public,
+            doc: "Cluster mode: the locality this node declares for replica placement, \
+                  tier=value,tier=value with the widest tier first, e.g. region=eu,zone=a \
+                  (default none); cluster.localities overrides it per node.",
+        },
+    ];
 
     fn validate(&self) -> std::result::Result<(), String> {
         if self.data_dir.as_os_str().is_empty() {

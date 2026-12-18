@@ -13,10 +13,10 @@ use proptest::prelude::*;
 use rustegon_catalog::{
     CacheUpdate, CatalogError, CollectionDescriptor, CollectionForWrite, CollectionKind,
     CollectionOptions, CollectionSpec, DatabaseDescriptor, DatabaseOptions, Descriptor,
-    DescriptorState, LeaseCache, ShardKey, ShardStrategy, ValidationAction, ValidationLevel,
-    allocate_id, create_collection, create_database, decode_descriptor, drop_collection,
-    drop_database, encode_descriptor, get_collection, get_database, get_descriptor, keys,
-    list_names, resolve_collection_for_write,
+    DescriptorState, LeaseCache, ShardKey, ShardStrategy, SurvivalGoal, ValidationAction,
+    ValidationLevel, XdcRole, allocate_id, create_collection, create_database, decode_descriptor,
+    drop_collection, drop_database, encode_descriptor, get_collection, get_database,
+    get_descriptor, keys, list_names, resolve_collection_for_write,
 };
 use rustegon_common::ErrorCode;
 
@@ -92,8 +92,14 @@ fn arb_database() -> impl Strategy<Value = Descriptor> {
         1..=i64::MAX as u64,
         arb_state(),
         any::<bool>(),
+        any::<bool>(),
+        prop_oneof![
+            Just(None),
+            Just(Some(XdcRole::Source)),
+            "[a-z]{1,8}".prop_map(|stream| Some(XdcRole::Target { stream })),
+        ],
     )
-        .prop_map(|(id, name, version, state, implicit)| {
+        .prop_map(|(id, name, version, state, implicit, region, xdc)| {
             Descriptor::Database(DatabaseDescriptor {
                 id,
                 name,
@@ -101,6 +107,12 @@ fn arb_database() -> impl Strategy<Value = Descriptor> {
                 state,
                 options: DatabaseOptions {
                     implicit_collection_creation: implicit,
+                    survival_goal: if region {
+                        SurvivalGoal::Region
+                    } else {
+                        SurvivalGoal::Zone
+                    },
+                    xdc,
                 },
             })
         })
@@ -244,6 +256,7 @@ fn tc_sch_001_implicit_create_or_rgn_1030() {
         "strict",
         DatabaseOptions {
             implicit_collection_creation: false,
+            ..DatabaseOptions::default()
         },
     );
 

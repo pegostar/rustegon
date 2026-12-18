@@ -87,6 +87,11 @@
                   "rdocValue": {
                     "$rdocValue": true
                   }
+                },
+                "survival_goal": {
+                  "rdocValue": {
+                    "$rdocValue": "zone"
+                  }
                 }
               }
             }

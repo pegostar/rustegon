@@ -63,7 +63,7 @@ use super::{
     SchemaGrpc, SessionGrpc, TransactionGrpc,
     data::DataGrpc,
     forward::{FORWARDED_CONNECTION, Forwarder, MAX_FORWARDED_STREAMS, decode_connection},
-    gate,
+    gate, local_read,
     metadata::{CAUSALITY_TOKEN, NODE_ID, ResponseTrailers, SERVER_TIME},
 };
 pub use crate::listener::{ConnectionInfo, ListenerSecurity, ServerError};
@@ -187,9 +187,17 @@ fn routes(services: &Services, options: &GrpcServerOptions) -> Routes {
                 )
                 // Change streams and subscriptions (FR-CDC-001…005).
                 .add_service(
-                    ChangeStreamServiceServer::new(ChangeStreamGrpc(data))
+                    ChangeStreamServiceServer::new(ChangeStreamGrpc(data.clone()))
                         .max_decoding_message_size(max)
                         .max_encoding_message_size(max),
+                )
+                // Cross-cluster replication, active-passive (FR-MDC-004, ADR-049).
+                .add_service(
+                    rustegon_proto::v1::xdc_service_server::XdcServiceServer::new(super::XdcGrpc(
+                        data,
+                    ))
+                    .max_decoding_message_size(max)
+                    .max_encoding_message_size(max),
                 );
         }
     }
@@ -368,6 +376,8 @@ where
         let node_id = self.node_id.clone();
         let clock = Arc::clone(&self.clock);
         let forwarded = self.forwarded;
+        // One body type for both ways a call goes (the forwarder reads some first, PD-767).
+        let mut request = request.map(local_read::boxed);
         Box::pin(async move {
             let path = request.uri().path().to_owned();
             let timer = services.metrics().start(Route::grpc(&path), &clock);
@@ -384,10 +394,21 @@ where
                 && let Some(forwarder) = services.forwarder()
                 && let Some(node) = forwarder.target().await
             {
-                let response = forwarder
-                    .forward(node, request, conn.as_ref(), services.deps())
-                    .await;
-                return Ok(with_trailers(response, node_id, clock.as_ref(), timer));
+                let (read, here) =
+                    match local_read::stays_here(request, &path, services.data()).await {
+                        Ok(peeked) => peeked,
+                        Err(status) => {
+                            let response = status.into_http();
+                            return Ok(with_trailers(response, node_id, clock.as_ref(), timer));
+                        }
+                    };
+                request = read;
+                if !here {
+                    let response = forwarder
+                        .forward(node, request, conn.as_ref(), services.deps())
+                        .await;
+                    return Ok(with_trailers(response, node_id, clock.as_ref(), timer));
+                }
             }
             let started = clock.monotonic();
             let admitted = gate::admit(&services, &path, request.headers(), conn.as_ref()).await;
@@ -403,7 +424,10 @@ where
                     // The clone was not polled for readiness; tonic's router is always ready,
                     // but the tower contract is honoured anyway.
                     std::future::poll_fn(|cx| {
-                        tower_service::Service::<http::Request<B>>::poll_ready(&mut routes, cx)
+                        tower_service::Service::<http::Request<local_read::BoxedBody>>::poll_ready(
+                            &mut routes,
+                            cx,
+                        )
                     })
                     .await?;
                     routes.call(request).await?

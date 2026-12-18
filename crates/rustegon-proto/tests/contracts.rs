@@ -213,6 +213,8 @@ const M4_SURFACE: &[(&str, &[&str])] = &[
             "RevokeApiKey",
             "GetSettings",
             "UpdateSettings",
+            // M13b (PD-763): online KEK rotation, added additively.
+            "RotateKek",
         ],
     ),
     // M13a (PD-062, PD-077): added additively after `api-v1-alpha`.
@@ -231,6 +233,15 @@ const M4_SURFACE: &[(&str, &[&str])] = &[
             // ADR-037: online whole-node restore, added additively.
             "RestoreBackup",
             "GetRestoreStatus",
+            // M13b (PD-757, PD-760): cluster backups as durable jobs, added additively.
+            "StartClusterBackup",
+            "GetBackupJob",
+            // M13b (PD-765): backup schedules and retention, added additively.
+            "CreateBackupSchedule",
+            "ListBackupSchedules",
+            "DeleteBackupSchedule",
+            // PD-758: cluster restores as durable jobs.
+            "StartClusterRestore",
         ],
     ),
     // M7a (FR-BLK-002, DEC-030): bulk import fast path, added additively.
@@ -244,6 +255,19 @@ const M4_SURFACE: &[(&str, &[&str])] = &[
             "DeleteSubscription",
             "ListSubscriptions",
             "Consume",
+        ],
+    ),
+    // M10a (FR-MDC-004, ADR-049): XDC active-passive, added additively.
+    (
+        "XdcService",
+        &[
+            "CreateStream",
+            "GetStream",
+            "ListStreams",
+            "DropStream",
+            "Failover",
+            "PullChanges",
+            "ReleaseSource",
         ],
     ),
 ];
@@ -359,6 +383,7 @@ fn tc_api_001_generated_clients_and_servers_exist() {
         pb::schema_service_server::SERVICE_NAME,
         pb::session_service_server::SERVICE_NAME,
         pb::transaction_service_server::SERVICE_NAME,
+        pb::xdc_service_server::SERVICE_NAME,
     ];
     let expected: Vec<String> = M4_SURFACE
         .iter()
@@ -379,6 +404,7 @@ fn tc_api_001_generated_clients_and_servers_exist() {
         std::any::type_name::<pb::schema_service_client::SchemaServiceClient<Channel>>(),
         std::any::type_name::<pb::session_service_client::SessionServiceClient<Channel>>(),
         std::any::type_name::<pb::transaction_service_client::TransactionServiceClient<Channel>>(),
+        std::any::type_name::<pb::xdc_service_client::XdcServiceClient<Channel>>(),
     ];
     assert!(clients.iter().all(|name| name.contains("ServiceClient")));
 }

@@ -58,6 +58,7 @@ pub fn registry() -> Result<Registry> {
         .register::<ClosedTsSettings>()?
         .register::<CdcSettings>()?
         .register::<TtlSettings>()?
+        .register::<XdcSettings>()?
         .register::<ImportSettings>()?
         .register::<ClusterSettings>()?
         .register::<RangeSettings>()?
@@ -208,6 +209,12 @@ pub const DEFAULT_GC_TTL_SECS: u64 = 4 * 3600;
 /// Smallest `gc.ttl_secs`: 10 min (storage-engine.md §11), far above `txn.max_duration` (60 s),
 /// so GC never removes a version a read-write transaction can still read.
 const MIN_GC_TTL_SECS: i64 = 600;
+// The creation rule of protected timestamps (ADR-048 point 5) relies on this minimum.
+#[allow(clippy::cast_sign_loss)]
+const _: () = assert!(
+    MIN_GC_TTL_SECS as u64 == rustegon_engine::embedded::GC_MIN_TTL.as_secs(),
+    "gc.ttl_secs minimum and the engine's GC_MIN_TTL must agree"
+);
 /// Largest `gc.ttl_secs`: 30 days.
 const MAX_GC_TTL_SECS: i64 = 30 * 86_400;
 
@@ -386,6 +393,64 @@ impl Settings for CdcSettings {
          position (0..2592000, default 86400; values up to gc.ttl_secs change nothing): a \
          subscription idle for longer fails with RGN-1032, and until then its history uses disk.",
     )];
+}
+
+/// `[xdc]`: cross-datacenter streams (ADR-049 points 6 and 11, DEC-050 (3)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct XdcSettings {
+    /// Seconds this node, as a source, keeps a stream's history without a pull.
+    pub max_retention_secs: u64,
+    /// Milliseconds a stream job on this node, as a target, waits between two steps.
+    pub poll_interval_ms: u64,
+}
+
+impl Default for XdcSettings {
+    fn default() -> Self {
+        Self {
+            max_retention_secs: 86_400,
+            poll_interval_ms: 1_000,
+        }
+    }
+}
+
+impl XdcSettings {
+    /// The source's history retention ([`rustegon_engine::EmbeddedDb::set_xdc_max_retention`]).
+    #[must_use]
+    pub fn max_retention(&self) -> Duration {
+        Duration::from_secs(self.max_retention_secs)
+    }
+
+    /// The target job's pause between two steps.
+    #[must_use]
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_millis(self.poll_interval_ms)
+    }
+}
+
+impl Settings for XdcSettings {
+    const SECTION: &'static str = "xdc";
+    const FIELDS: &'static [FieldSpec] = &[
+        spec(
+            "max_retention_secs",
+            Kind::Integer {
+                min: 60,
+                max: 2_592_000,
+            },
+            "Cluster mode, as an XDC source: seconds a stream's history is kept without a pull \
+             from its target (60..2592000, default 86400); a target away longer must re-create \
+             its stream.",
+        ),
+        spec(
+            "poll_interval_ms",
+            Kind::Integer {
+                min: 10,
+                max: 60_000,
+            },
+            "Cluster mode, as an XDC target: milliseconds a stream job waits between two steps \
+             (10..60000, default 1000).",
+        ),
+    ];
 }
 
 /// `[ttl]`: pacing of the `ttl_delete` job (FR-TTL-002, AC-TTL-001; indexing.md §5.4,
@@ -1583,6 +1648,33 @@ mod tests {
         assert_eq!(cdc.subscription_retention(), Duration::ZERO);
         let err = load(&["cdc.subscription_retention_secs=2592001"]).unwrap_err();
         assert!(err.message().contains("outside"), "{err}");
+    }
+
+    /// DEC-050 (3), ADR-049 points 6 and 11: `[xdc]` defaults (24 h, 1 s), overrides and
+    /// ranges.
+    #[test]
+    fn adr_049_xdc_section_defaults_overrides_and_ranges() {
+        let xdc: XdcSettings = load(&[]).unwrap().section().unwrap();
+        assert_eq!(
+            xdc.max_retention(),
+            rustegon_engine::embedded::XDC_MAX_RETENTION
+        );
+        assert_eq!(xdc.poll_interval(), rustegon_xdc::XDC_POLL_INTERVAL);
+        let set: XdcSettings = load(&["xdc.max_retention_secs=3600", "xdc.poll_interval_ms=50"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(set.max_retention(), Duration::from_hours(1));
+        assert_eq!(set.poll_interval(), Duration::from_millis(50));
+        for flag in [
+            "xdc.max_retention_secs=59",
+            "xdc.max_retention_secs=2592001",
+            "xdc.poll_interval_ms=9",
+            "xdc.poll_interval_ms=60001",
+        ] {
+            let err = load(&[flag]).unwrap_err();
+            assert!(err.message().contains("outside"), "{flag}: {err}");
+        }
     }
 
     /// FR-TTL-002 / AC-TTL-001 (PD-390): the sweeper runs every 60 s at ≤ 10 000 docs/s and

@@ -34,7 +34,7 @@ use rustegon_net::{
 use rustegon_raft::{
     LogStore, LogStoreOptions,
     group::Membership,
-    wire::{Envelope, FrameKind, PEER_ALPN},
+    wire::{AppliedReport, Envelope, FrameKind, PEER_ALPN},
 };
 use rustegon_sim::SimFileSystem;
 use rustegon_sim_api::{
@@ -532,6 +532,89 @@ async fn tc_mm_007_peer_of_another_wire_version_is_refused() {
     assert!(!matches!(tls.read(&mut buf).await, Ok(n) if n > 0));
     until("no version refused", || {
         target.transport.stats().refused() == 2
+    })
+    .await;
+}
+
+/// TC-CON-005 at the transport (FR-CON-002, PD-769): over peer wire version 3 every replica
+/// reports its applied index to the other voters, so the leader learns when all of them applied
+/// its index; with a voter down the wait ends at its limit, `false`. A dialler offering only
+/// `rgn-peer/2` (a 0.3 node) is still served, and an applied report on its connection is
+/// refused like an unknown kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tc_con_005_voters_report_their_applied_index_over_peer_wire_version_3() {
+    let pki = Pki::new();
+    let (mut nodes, addresses) = cluster(&pki).await;
+    write(&nodes, 0, 3).await;
+    let at = leader(&nodes).unwrap();
+    for peer in NODES.into_iter().filter(|&id| id != nodes[at].id) {
+        until("a version-3 connection", || {
+            nodes[at].transport.wire_version_to(peer) == 3
+        })
+        .await;
+    }
+    let wait = |store: Arc<RaftStore>, limit: Duration| {
+        tokio::task::spawn_blocking(move || {
+            store.await_voters_applied(RANGE, &SystemClock::new(), limit)
+        })
+    };
+    let all = wait(Arc::clone(&nodes[at].store), Duration::from_secs(10)).await;
+    assert!(all.unwrap(), "every voter applied the leader's index");
+    // Quiet: nothing moved since the transport took the reports, yet a full round resends
+    // them (what a full queue lost is sent again within a second, consistency.md §3).
+    SystemClock::new().sleep(Duration::from_millis(200)).await;
+    let store = &nodes[at].store;
+    assert!(
+        store.take_applied_reports(false).is_empty(),
+        "nothing moved"
+    );
+    let resent = store.take_applied_reports(true);
+    for peer in NODES.into_iter().filter(|&id| id != nodes[at].id) {
+        assert!(
+            resent
+                .get(&peer)
+                .is_some_and(|e| e.iter().any(|(range, _)| *range == RANGE)),
+            "no full report to {peer}: {resent:?}"
+        );
+    }
+
+    // One follower down: a write still commits on two of three, but not every voter applies it.
+    let down = (0..nodes.len()).find(|&i| i != at).unwrap();
+    nodes[down].kill().await;
+    write(&nodes, 10, 1).await;
+    let at = leader(&nodes).unwrap();
+    let timer = SystemClock::new();
+    let started = timer.monotonic();
+    let all = wait(Arc::clone(&nodes[at].store), Duration::from_millis(500)).await;
+    assert!(!all.unwrap(), "a voter that is down applied nothing");
+    assert!(timer.monotonic().saturating_sub(started) >= Duration::from_millis(500));
+
+    // A version-2 dialler (it speaks as the node that is down) is served ...
+    let (from, to) = (nodes[down].id, nodes[at].id);
+    let target = &nodes[at];
+    let refused = target.transport.stats().refused();
+    let me = pki.node(&format!("n{from}"));
+    let beat = Envelope::frame(FrameKind::Message, RANGE, from, to, &heartbeat(from, to)).unwrap();
+    let mut v2 = send_raw(&pki, addresses[at], Arc::clone(&me), &beat).await;
+    SystemClock::new().sleep(Duration::from_millis(200)).await;
+    assert_eq!(target.transport.stats().refused(), refused);
+    // ... but an applied report on its connection closes it.
+    let report = AppliedReport {
+        entries: vec![(RANGE, 1)],
+    }
+    .encode();
+    let frame = Envelope::frame(FrameKind::AppliedReport, 0, from, to, &report).unwrap();
+    v2.write_all(&frame).await.unwrap();
+    v2.flush().await.unwrap();
+    let mut buf = [0u8; 1];
+    // Bounded: a receiver that accepted the report would keep the connection open.
+    let read = tokio::time::timeout(Duration::from_secs(10), v2.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "connection not closed: {read:?}"
+    );
+    until("the report on a version-2 connection refused", || {
+        target.transport.stats().refused() == refused + 1
     })
     .await;
 }

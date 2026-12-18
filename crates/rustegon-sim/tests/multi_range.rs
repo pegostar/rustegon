@@ -216,3 +216,35 @@ fn tc_txn_004_every_txn_fault_point_reached_in_the_cluster_is_survived() {
         }
     }
 }
+
+/// PD-747 follow-up 2 (ADR-046, ADR-047): two gateways with schema lease caches, schema
+/// changes during the run, network faults, restarts and fault points: every transaction that
+/// committed after a change's drain point acted under the new version (or a later one), none
+/// under a version not written yet; the multi-range checks hold too. Both isolation levels
+/// that read through the cache.
+#[test]
+fn pd_747_schema_changes_under_faults_keep_the_two_version_invariant() {
+    for isolation in [Isolation::Serializable, Isolation::Snapshot] {
+        let total = sweep(&MultiRangeConfig::schema_changes(0, isolation, true));
+        assert!(
+            total.schema_changes > 0 && total.schema_checked > 0,
+            "{total:?}"
+        );
+    }
+}
+
+/// Negative control of the checker: with lost drains not waited out, a gateway keeps acting
+/// under the replaced version after the drain point, which the check reports.
+#[test]
+fn pd_747_schema_check_catches_a_drain_not_waited_out() {
+    let start = env("RUSTEGON_SIM_SEED", 1);
+    let caught = (start..start + 20).any(|seed| {
+        let config = MultiRangeConfig {
+            seed,
+            schema_drain_waits: false,
+            ..MultiRangeConfig::schema_changes(seed, Isolation::Serializable, false)
+        };
+        run_multi_range(&config).is_err_and(|f| f.what.contains("two-version invariant"))
+    });
+    assert!(caught, "no seed caught the missing wait");
+}

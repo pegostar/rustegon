@@ -19,28 +19,45 @@
 //! All I/O goes through [`rustegon_sim_api::FileSystem`] (local destination, staged directory,
 //! restore target), so the crash tests run everything on the simulated file system.
 
+pub mod any;
 pub mod archive;
 pub mod bak;
+pub mod cluster;
+pub mod cluster_manifest;
+pub mod cluster_restore;
 pub mod dest;
 pub mod error;
 mod fsutil;
 pub mod id;
+pub mod job_store;
 pub mod manifest;
 pub mod offline;
 pub mod physical;
 pub mod pitr;
 pub mod policy;
 pub mod restore;
+pub mod rexp;
+pub mod schedule;
 pub mod settings;
 pub mod url;
 pub mod verify;
 pub mod writer;
 
-pub use archive::{ArchiveBuilder, ArchiveKind, DUMPS_DIR, ZSTD_LEVEL, write_nbck};
+pub use any::{AnyListing, AnyManifest, AnyVerifyReport, list_any, load_any_manifest, verify_any};
+pub use archive::{
+    ArchiveBuilder, ArchiveKind, CLUSTER_ZSTD_LEVEL, DUMPS_DIR, ZSTD_LEVEL, write_nbck,
+};
 pub use bak::{BAK_EXTENSION, BakDestination, bak_id, bak_key, write_bak};
+pub use cluster_manifest::{
+    CLUSTER_MANIFEST_FORMAT_VERSION, Chain, ClusterEncryption, ClusterManifest, CollectionEntry,
+    DatabaseEntry, Scope,
+};
 pub use dest::{
     Destination, ObjectReader,
+    azure::{AzureCredentials, AzureDestination, AzureLocation},
+    gcs::{GcsDestination, GcsLocation},
     local::LocalDestination,
+    remote::ObjectStoreSettings,
     s3::{S3Credentials, S3Destination, S3Io, S3Location, S3Settings},
     validate_key,
 };
@@ -59,6 +76,7 @@ pub use physical::{
 };
 pub use policy::{AllowedDestination, DestinationPolicy};
 pub use restore::restore_files;
+pub use rexp::{RexpEntry, RexpFile, RexpSummary, RexpWriter};
 pub use settings::{BackupSettings, PitrSettings};
 pub use url::{DestinationUrl, open_destination};
 pub use verify::{

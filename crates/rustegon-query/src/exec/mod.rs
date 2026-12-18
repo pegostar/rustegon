@@ -39,6 +39,7 @@
 
 mod cursor;
 mod explain;
+pub(crate) mod partials;
 mod pipeline;
 mod project;
 mod read;
@@ -104,7 +105,10 @@ pub trait QueryStore: CatalogView {
     fn get(&mut self, coll: &CollectionDescriptor, id: &Value) -> ExecResult<Option<Document>>;
 
     /// Documents of `coll` with keys in `[start, end)`, ascending, at most `max` (a store may
-    /// leave out documents its readers must not see, e.g. expired ones, FR-TTL-002).
+    /// leave out documents its readers must not see, e.g. expired ones, FR-TTL-002), and where
+    /// to continue: `None` once the span is exhausted. A store may stop before `max` documents,
+    /// even at none, with a key to continue from (range fragments pausing at their budget,
+    /// PD-750 increment 4b), so that the caller checks its interrupt between calls.
     ///
     /// # Errors
     /// Transaction or decoding errors.
@@ -114,7 +118,54 @@ pub trait QueryStore: CatalogView {
         start: &[u8],
         end: &[u8],
         max: usize,
-    ) -> ExecResult<Vec<(Vec<u8>, Document)>>;
+    ) -> ExecResult<(KeyedDocs, Option<Vec<u8>>)>;
+
+    /// The partial aggregates of the statement's `Group` stage over every document of `coll`
+    /// (query-engine.md §6, PD-750): one encoded partial per range part (or per budget of a
+    /// part, `interrupt` checked between fragment requests), in key order, read as
+    /// [`QueryStore::scan`] reads, the hidden documents left out. `accept` is called first
+    /// with the stages the store would push; `None` when it pushes none for `coll`, `accept`
+    /// refused them, or a fragment could not compute them (the caller groups the documents).
+    ///
+    /// # Errors
+    /// Transaction errors.
+    fn group_partials(
+        &mut self,
+        coll: &CollectionDescriptor,
+        accept: &mut dyn FnMut(&[u8]) -> bool,
+        interrupt: &Interrupt,
+    ) -> ExecResult<Option<Vec<Vec<u8>>>> {
+        let _ = (coll, accept, interrupt);
+        Ok(None)
+    }
+
+    /// The documents of `coll` that range fragments selected for the statement's `ORDER BY …
+    /// LIMIT` (query-engine.md §6, PD-750 increment 3): a superset of the visible documents the
+    /// sort keeps, read as [`QueryStore::scan`] reads. `accept` is called first with the stages
+    /// the store would push; `None` when it pushes none for `coll`, `accept` refused them, or a
+    /// fragment declined (the caller scans every document).
+    ///
+    /// # Errors
+    /// Transaction or decoding errors.
+    fn top_rows(
+        &mut self,
+        coll: &CollectionDescriptor,
+        accept: &mut dyn FnMut(&[u8]) -> bool,
+        interrupt: &Interrupt,
+    ) -> ExecResult<Option<KeyedDocs>> {
+        let _ = (coll, accept, interrupt);
+        Ok(None)
+    }
+
+    /// The stages the store pushes to the range fragments of `coll` for the statement
+    /// (PD-750): `EXPLAIN` reports which operators run in the fragments.
+    ///
+    /// # Errors
+    /// Transaction errors.
+    fn pushed_stages(&mut self, coll: &CollectionDescriptor) -> ExecResult<PushedStages> {
+        let _ = coll;
+        Ok(PushedStages::default())
+    }
 
     /// At most `max` index entries within `[lower, upper]` strictly after the raw entry key
     /// `after` (`rustegon_index::scan_index_page`; the page's `resume` continues the range).
@@ -401,6 +452,23 @@ impl QueryResult {
             .collect()
     }
 }
+
+/// The stages a store pushes to range fragments ([`QueryStore::pushed_stages`]; stages formats
+/// of `crate::fragment`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushedStages {
+    /// Filter only (format 1).
+    pub filter: Option<Vec<u8>>,
+    /// Filter and projection (format 4).
+    pub rows: Option<Vec<u8>>,
+    /// Partial aggregates (format 2).
+    pub group: Option<Vec<u8>>,
+    /// Top rows (format 3).
+    pub top: Option<Vec<u8>>,
+}
+
+/// Documents with their stored keys, in key order ([`QueryStore::top_rows`]).
+pub type KeyedDocs = Vec<(Vec<u8>, Document)>;
 
 /// Per-execution context shared by the operators.
 pub(crate) struct ExecCtx<'a> {

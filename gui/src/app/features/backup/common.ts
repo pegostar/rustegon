@@ -77,6 +77,20 @@ export async function destinationSuggestions(api: ApiClient): Promise<string[]> 
       >
       <a
         class="nav-link"
+        routerLink="/backup/cluster"
+        routerLinkActive="active"
+        ariaCurrentWhenActive="page"
+        ><rg-icon name="backup" /><span i18n="@@backup.cluster">Cluster backups</span></a
+      >
+      <a
+        class="nav-link"
+        routerLink="/backup/schedules"
+        routerLinkActive="active"
+        ariaCurrentWhenActive="page"
+        ><rg-icon name="history" /><span i18n="@@backup.schedules">Schedules</span></a
+      >
+      <a
+        class="nav-link"
         routerLink="/backup/restore"
         routerLinkActive="active"
         ariaCurrentWhenActive="page"

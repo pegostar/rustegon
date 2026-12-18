@@ -174,6 +174,12 @@ impl RangeEvaluator {
         f()
     }
 
+    /// The closed timestamp this replica applied (replication.md §5): its state at or below it
+    /// is final. `None` without closed timestamps.
+    pub(crate) fn applied_closed(&self) -> Option<Timestamp> {
+        self.replica.applied_closed()
+    }
+
     /// Takes the range latch for a read at `read_ts`, once the replica may serve it
     /// ([`Replica::read_fence`]: `RGN-3001` on a replica without a valid lease). With `local`
     /// a replica without a lease serves the read from its applied state instead (replication.md
@@ -544,17 +550,37 @@ pub trait RangeTransport: Send + Sync {
     fn refused(&self, range_id: u64, error: &Error) {
         let _ = (range_id, error);
     }
+
+    /// After a refusal of `range_id` that named no leader (a lease in transit, PD-751): blocks
+    /// at most `slice` and returns whether the caller should keep waiting, `true` while this
+    /// node still knows no leader of the range. Default: no wait, `false`.
+    fn pause(&self, range_id: u64, slice: Duration) -> bool {
+        let _ = (range_id, slice);
+        false
+    }
 }
 
 /// Attempts of one request through a [`RoutedRange`]: the first, then two after refusals (a
 /// lease that just moved: the refusal names the new holder). Each attempt reaches one node,
-/// which evaluates or refuses and never forwards (one hop).
+/// which evaluates or refuses and never forwards (one hop). A refusal naming no leader is not
+/// counted here but in [`NO_LEADER_ATTEMPTS`] (PD-751).
 pub const ROUTED_ATTEMPTS: u32 = 3;
+
+/// Attempts after a refusal that names no leader (PD-751), each after a
+/// [`RangeTransport::pause`] of at most [`NO_LEADER_PAUSE`], on top of [`ROUTED_ATTEMPTS`].
+pub const NO_LEADER_ATTEMPTS: u32 = 10;
+
+/// Longest [`RangeTransport::pause`] before an attempt after a refusal that names no leader.
+pub const NO_LEADER_PAUSE: Duration = Duration::from_millis(100);
+
+/// Most [`RangeTransport::pause`] calls within one [`NO_LEADER_PAUSE`].
+const PAUSE_TURNS: u32 = 64;
 
 /// A range evaluated where its lease is (module docs; PD-550): on this node's evaluator while
 /// [`RangeTransport::serves`], else on the leaseholder through the transport. Refusals before
 /// evaluation (`RGN-3001`, `RGN-3003`) are reported to the transport and retried, at most
-/// [`ROUTED_ATTEMPTS`] times in all and never past the request's deadline.
+/// [`ROUTED_ATTEMPTS`] times, plus [`NO_LEADER_ATTEMPTS`] after a pause for refusals naming no
+/// leader (PD-751), and never past the request's deadline.
 pub struct RoutedRange {
     local: Arc<RangeEvaluator>,
     transport: Arc<dyn RangeTransport>,
@@ -590,12 +616,16 @@ impl RoutedRange {
         let range_id = self.local.range_id();
         let deadline = crate::settle::request_deadline();
         let mut last = None;
-        for attempt in 1..=ROUTED_ATTEMPTS {
+        // Sends refused by a node naming the holder (rerouted at once), and refusals naming no
+        // leader (paused on first): a lease in transit between its old holder and a new leader
+        // that has not won its election yet (PD-751).
+        let (mut rerouted, mut leaderless) = (0, 0);
+        while rerouted < ROUTED_ATTEMPTS {
             let left = deadline.map(|d| d.saturating_sub(self.clock.monotonic()));
             if left == Some(Duration::ZERO) {
                 break;
             }
-            if attempt > 1 && self.transport.serves(range_id) {
+            if (rerouted, leaderless) != (0, 0) && self.transport.serves(range_id) {
                 // The lease came here meanwhile.
                 return self.local.evaluate(req, config);
             }
@@ -609,6 +639,7 @@ impl RoutedRange {
                 Ok(answer) => answer,
                 Err(SendError::NotSent(e)) => {
                     self.transport.refused(range_id, &e);
+                    self.after_refusal(range_id, &e, left, &mut rerouted, &mut leaderless);
                     last = Some(e);
                     continue;
                 }
@@ -635,6 +666,7 @@ impl RoutedRange {
                 }
                 Err(e) if is_refusal(&e) => {
                     self.transport.refused(range_id, &e);
+                    self.after_refusal(range_id, &e, left, &mut rerouted, &mut leaderless);
                     last = Some(e);
                 }
                 Err(e) => return Err(wire::txn_error(e)),
@@ -646,6 +678,39 @@ impl RoutedRange {
                 format!("range {range_id}: request deadline passed before routing"),
             )
         })))
+    }
+}
+
+impl RoutedRange {
+    /// Counts a refusal of `range_id`: one naming no leader pauses (at most [`NO_LEADER_PAUSE`]
+    /// and what is `left` of the deadline) and is not a rerouted attempt, up to
+    /// [`NO_LEADER_ATTEMPTS`] times; any other is one of the [`ROUTED_ATTEMPTS`].
+    fn after_refusal(
+        &self,
+        range_id: u64,
+        e: &Error,
+        left: Option<Duration>,
+        rerouted: &mut u32,
+        leaderless: &mut u32,
+    ) {
+        let names_leader = e.details().contains_key("leader");
+        if e.code() == ErrorCode::NotLeaseholder
+            && !names_leader
+            && *leaderless < NO_LEADER_ATTEMPTS
+        {
+            *leaderless += 1;
+            let slice = left.map_or(NO_LEADER_PAUSE, |l| l.min(NO_LEADER_PAUSE));
+            let until = self.clock.monotonic().saturating_add(slice);
+            // Bounded also in turns: a simulated clock may not move while this thread waits.
+            for _ in 0..PAUSE_TURNS {
+                let now = self.clock.monotonic();
+                if now >= until || !self.transport.pause(range_id, until.saturating_sub(now)) {
+                    break;
+                }
+            }
+        } else {
+            *rerouted += 1;
+        }
     }
 }
 

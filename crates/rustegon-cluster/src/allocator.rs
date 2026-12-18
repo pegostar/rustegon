@@ -16,9 +16,30 @@
 //! 3. *under-replicated*: the best target is added;
 //! 4. a *dead* voter, or one outside the constraints, is *replaced*: the best target is added
 //!    first (the next pass, now over-replicated, removes the dead one: add-then-remove);
+//!
+//!    **4b.** *raise locality diversity* (AC-MDC-001, PD-770), with every voter live: a voter
+//!    other than the leaseholder moves to the best target when the target's spread against
+//!    the voters that stay is higher than the voter's (strictly: every such move raises the
+//!    range's diversity, which no rule lowers, so they are finite);
 //! 5. *rebalance by replica count*: when the best target holds at least two replicas fewer
 //!    than the most loaded voter and either is outside ±`rebalance_threshold` of the mean, a
-//!    move from that voter to the target (add, then remove).
+//!    move from that voter to the target (add, then remove). A voter that is a *lease target*
+//!    (at least two leases fewer than the leaseholder: lease balancing will hand it this
+//!    range's lease) is never the one moved away, or rule 6's move could be undone before the
+//!    lease follows it;
+//! 6. *rebalance by lease count* (PD-746, owner's choice (a)): when no voter of the range is a
+//!    lease target, so lease balancing (`lease_balance`, which hands a lease only to a voter
+//!    two leases behind) has no move for it, and some eligible node holds at least two leases
+//!    fewer than the leaseholder, a voter other than the leaseholder moves to the eligible node
+//!    with the fewest leases (then the best spread, the fewest replicas, the lowest id), from
+//!    the voter with the most replicas that the target does not lower the spread against, and
+//!    only if the target holds no more replicas than it; the lease follows by the existing
+//!    rule. Lease counts are cluster-wide (`capacity` records), the leaseholder's its own.
+//!    *Why it ends*: each such move makes the range's lease transferable, and that transfer
+//!    lowers `Σ leases²` by at least 2 (`lease_balance`); while the voter waits for the lease
+//!    rule 6 sees a lease target and stays quiet, and rule 5 never moves it away, so moves of
+//!    rule 6 are at most as many as lease transfers, and rule 5's moves between them are
+//!    finite (replica counts converge).
 //!
 //! **Targets** are live nodes only (never suspect, dead, draining or decommissioning), not
 //! holding a replica of the range, satisfying every constraint; the best maximizes locality
@@ -49,6 +70,8 @@ pub struct NodeInfo {
     pub locality: Vec<(String, String)>,
     /// Replicas it holds (all ranges), as this node knows.
     pub replicas: usize,
+    /// Leases it holds (all ranges), from its capacity record; exact for this node.
+    pub leases: usize,
 }
 
 impl NodeInfo {
@@ -318,6 +341,29 @@ pub fn plan(range: &RangeReplicas, nodes: &[NodeInfo], options: &AllocatorOption
     if live_voters < range.voters.len() {
         return Decision::Keep;
     }
+    // 4b. Raise locality diversity (AC-MDC-001, PD-770): a range placed before the localities
+    // were known (or by count) keeps two voters in one zone otherwise, as rules 5 and 6 never
+    // lower the spread but never raise it either. Each such move strictly raises the range's
+    // diversity, which no rule lowers, so these moves are finite.
+    for from in voters_info
+        .iter()
+        .copied()
+        .filter(|n| n.node_id != range.leaseholder)
+    {
+        let staying: Vec<&NodeInfo> = voters_info
+            .iter()
+            .copied()
+            .filter(|n| n.node_id != from.node_id)
+            .collect();
+        if let Some(to) = target(&staying)
+            && spread(to, &staying) > spread(from, &staying) + 1e-9
+        {
+            return Decision::Move {
+                from: from.node_id,
+                to: to.node_id,
+            };
+        }
+    }
     let eligible: Vec<&NodeInfo> = nodes
         .iter()
         .filter(|n| n.live() && !n.leaving && fits(n))
@@ -327,34 +373,83 @@ pub fn plan(range: &RangeReplicas, nodes: &[NodeInfo], options: &AllocatorOption
     }
     #[allow(clippy::cast_precision_loss)]
     let mean = eligible.iter().map(|n| n.replicas).sum::<usize>() as f64 / eligible.len() as f64;
-    let Some(from) = voters_info
+    let holder_leases = node(range.leaseholder).map_or(0, |n| n.leases);
+    let lease_target = |n: &NodeInfo| n.leases + 2 <= holder_leases;
+    if let Some(from) = voters_info
         .iter()
         .copied()
-        .filter(|n| n.node_id != range.leaseholder)
+        .filter(|n| n.node_id != range.leaseholder && !lease_target(n))
         .max_by(|a, b| a.replicas.cmp(&b.replicas).then(b.node_id.cmp(&a.node_id)))
+    {
+        let staying: Vec<&NodeInfo> = voters_info
+            .iter()
+            .copied()
+            .filter(|n| n.node_id != from.node_id)
+            .collect();
+        if let Some(to) = target(&staying) {
+            #[allow(clippy::cast_precision_loss)]
+            let outside = from.replicas as f64 > mean * (1.0 + options.rebalance_threshold)
+                || (to.replicas as f64) < mean * (1.0 - options.rebalance_threshold);
+            // Never trade diversity for count.
+            let keeps_spread = spread(to, &staying) >= spread(from, &staying);
+            if to.replicas + 2 <= from.replicas && outside && keeps_spread {
+                return Decision::Move {
+                    from: from.node_id,
+                    to: to.node_id,
+                };
+            }
+        }
+    }
+
+    // 6. Rebalance by lease count, when lease balancing has no move for this range.
+    if voters_info
+        .iter()
+        .any(|n| n.node_id != range.leaseholder && lease_target(n))
+    {
+        return Decision::Keep;
+    }
+    let Some(to) = nodes
+        .iter()
+        .filter(|n| {
+            n.live()
+                && !n.leaving
+                && fits(n)
+                && lease_target(n)
+                && !range.voters.contains(&n.node_id)
+                && !range.learners.contains(&n.node_id)
+        })
+        .min_by(|a, b| {
+            a.leases
+                .cmp(&b.leases)
+                .then(spread(b, &voters_info).total_cmp(&spread(a, &voters_info)))
+                .then(a.replicas.cmp(&b.replicas))
+                .then(a.node_id.cmp(&b.node_id))
+        })
     else {
         return Decision::Keep;
     };
-    let staying: Vec<&NodeInfo> = voters_info
+    let from = voters_info
         .iter()
         .copied()
-        .filter(|n| n.node_id != from.node_id)
-        .collect();
-    let Some(to) = target(&staying) else {
-        return Decision::Keep;
-    };
-    #[allow(clippy::cast_precision_loss)]
-    let outside = from.replicas as f64 > mean * (1.0 + options.rebalance_threshold)
-        || (to.replicas as f64) < mean * (1.0 - options.rebalance_threshold);
-    // Never trade diversity for count.
-    let keeps_spread = spread(to, &staying) >= spread(from, &staying);
-    if to.replicas + 2 <= from.replicas && outside && keeps_spread {
-        return Decision::Move {
+        .filter(|f| {
+            if f.node_id == range.leaseholder || to.replicas > f.replicas {
+                return false;
+            }
+            let staying: Vec<&NodeInfo> = voters_info
+                .iter()
+                .copied()
+                .filter(|n| n.node_id != f.node_id)
+                .collect();
+            spread(to, &staying) >= spread(f, &staying)
+        })
+        .max_by(|a, b| a.replicas.cmp(&b.replicas).then(b.node_id.cmp(&a.node_id)));
+    match from {
+        Some(from) => Decision::Move {
             from: from.node_id,
             to: to.node_id,
-        };
+        },
+        None => Decision::Keep,
     }
-    Decision::Keep
 }
 
 #[cfg(test)]
@@ -367,6 +462,7 @@ mod tests {
 
     fn node(id: u64, status: LivenessStatus, replicas: usize, zone: &str) -> NodeInfo {
         NodeInfo {
+            leases: 0,
             node_id: id,
             status: Some(status),
             leaving: false,
@@ -524,6 +620,36 @@ mod tests {
         );
     }
 
+    /// AC-MDC-001 (PD-770): two voters in one zone with a live node in a zone the range lacks:
+    /// one of them moves there, whatever the counts; a range already spread over every zone
+    /// stays, and so does one that no node could spread further.
+    #[test]
+    fn tc_mdc_001_a_voter_moves_to_a_missing_zone() {
+        let nodes = vec![
+            node(1, Live, 3, "a"),
+            node(2, Live, 3, "a"),
+            node(3, Live, 3, "b"),
+            node(4, Live, 3, "b"),
+            node(5, Live, 3, "c"),
+            node(6, Live, 3, "c"),
+        ];
+        let d = plan(&range(&[1, 2, 3], 1), &nodes, &AllocatorOptions::default());
+        assert!(matches!(d, Decision::Move { from: 2, to: 5 | 6 }), "{d:?}");
+        assert_eq!(
+            plan(&range(&[1, 3, 5], 1), &nodes, &AllocatorOptions::default()),
+            Decision::Keep
+        );
+        let two_zones: Vec<NodeInfo> = nodes.iter().take(4).cloned().collect();
+        assert_eq!(
+            plan(
+                &range(&[1, 2, 3], 1),
+                &two_zones,
+                &AllocatorOptions::default()
+            ),
+            Decision::Keep
+        );
+    }
+
     fn status() -> impl Strategy<Value = LivenessStatus> {
         prop_oneof![Just(Live), Just(Suspect), Just(Dead)]
     }
@@ -575,6 +701,190 @@ mod tests {
                     prop_assert!(check_after(&after));
                 }
             }
+        }
+    }
+
+    /// A cluster for the convergence tests: every range's voters and leaseholder.
+    #[derive(Debug, Clone)]
+    struct Model {
+        nodes: Vec<u64>,
+        ranges: Vec<(Vec<u64>, u64)>,
+    }
+
+    impl Model {
+        fn infos(&self) -> Vec<NodeInfo> {
+            self.nodes
+                .iter()
+                .map(|&id| NodeInfo {
+                    node_id: id,
+                    status: Some(Live),
+                    leaving: false,
+                    locality: Vec::new(),
+                    replicas: self.ranges.iter().filter(|(v, _)| v.contains(&id)).count(),
+                    leases: self.ranges.iter().filter(|(_, h)| *h == id).count(),
+                })
+                .collect()
+        }
+
+        fn leases(&self) -> Vec<usize> {
+            self.infos().iter().map(|n| n.leases).collect()
+        }
+
+        /// One allocator decision (the first range that has one), carried out at once.
+        fn allocate(&mut self) -> Option<Decision> {
+            let infos = self.infos();
+            for (i, (voters, holder)) in self.ranges.iter().enumerate() {
+                let range = RangeReplicas {
+                    range_id: i as u64,
+                    voters: voters.clone(),
+                    learners: Vec::new(),
+                    leaseholder: *holder,
+                };
+                let d = plan(&range, &infos, &AllocatorOptions::default());
+                if let Decision::Move { from, to } = d {
+                    assert_ne!(from, *holder, "the leaseholder moved");
+                    let voters = &mut self.ranges[i].0;
+                    voters.retain(|v| *v != from);
+                    voters.push(to);
+                    return Some(d);
+                }
+                assert_eq!(d, Decision::Keep, "range {i}");
+            }
+            None
+        }
+
+        /// One lease transfer of `lease_balance` (every node's view global, every voter ready).
+        fn balance(&mut self) -> bool {
+            let view: Vec<crate::lease_balance::RangeLeases> = self
+                .ranges
+                .iter()
+                .enumerate()
+                .map(|(i, (voters, holder))| crate::lease_balance::RangeLeases {
+                    range_id: i as u64,
+                    holder: Some(*holder),
+                    voters: voters.clone(),
+                    ready_targets: voters.iter().copied().filter(|v| v != holder).collect(),
+                })
+                .collect();
+            for &me in &self.nodes {
+                let mine: Vec<_> = view
+                    .iter()
+                    .map(|r| crate::lease_balance::RangeLeases {
+                        ready_targets: if r.holder == Some(me) {
+                            r.ready_targets.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        ..r.clone()
+                    })
+                    .collect();
+                if let Some((range, to)) = crate::lease_balance::plan(me, &mine) {
+                    self.ranges[usize::try_from(range).unwrap()].1 = to;
+                    return true;
+                }
+            }
+            false
+        }
+
+        /// Lease balancing first, the allocator when it has nothing: until neither moves.
+        /// Returns the number of replica moves.
+        fn settle(&mut self) -> usize {
+            let mut moves = 0;
+            for _ in 0..10_000 {
+                if self.balance() {
+                    continue;
+                }
+                if self.allocate().is_some() {
+                    moves += 1;
+                    continue;
+                }
+                return moves;
+            }
+            panic!("no fixpoint: {self:?}");
+        }
+    }
+
+    /// PD-746 as measured (five nodes, RF 3, fifteen ranges, leases stuck at {4,3,4,2,2}: the
+    /// ranges of nodes 1 and 3 have no voter on nodes 4 or 5): rule 6 moves voters toward the
+    /// nodes with the fewest leases until lease counts differ by at most one.
+    #[test]
+    fn pd_746_lease_counts_stuck_at_rf3_on_five_nodes_converge() {
+        let mut ranges = Vec::new();
+        // Nodes 1 and 3 hold four leases each over voters {1,2,3}; node 2 three over {1,2,3};
+        // nodes 4 and 5 two each over ranges spread to them.
+        for holder in [1, 1, 1, 1, 3, 3, 3, 3, 2, 2, 2] {
+            ranges.push((vec![1, 2, 3], holder));
+        }
+        for (voters, holder) in [
+            (vec![4, 5, 1], 4),
+            (vec![4, 5, 2], 4),
+            (vec![5, 4, 3], 5),
+            (vec![5, 4, 1], 5),
+        ] {
+            ranges.push((voters, holder));
+        }
+        let mut m = Model {
+            nodes: vec![1, 2, 3, 4, 5],
+            ranges,
+        };
+        assert_eq!(m.leases(), [4, 3, 4, 2, 2]);
+        assert!(!m.balance(), "lease balancing alone is stuck (PD-746)");
+        let moves = m.settle();
+        let leases = m.leases();
+        assert!(moves > 0);
+        assert!(
+            leases.iter().max().unwrap() - leases.iter().min().unwrap() <= 1,
+            "{leases:?}"
+        );
+        assert!(leases.iter().all(|&n| n == 3), "{leases:?}");
+    }
+
+    /// Rule 5 never moves away a voter that is a lease target (it would undo rule 6's move
+    /// before the lease follows it).
+    #[test]
+    fn pd_746_replica_rebalancing_keeps_a_lease_target_voter() {
+        let mut nodes: Vec<NodeInfo> = (1..=5).map(|i| node(i, Live, 6, "a")).collect();
+        nodes[0].leases = 5; // the leaseholder
+        nodes[1].replicas = 12; // most loaded voter, but a lease target
+        nodes[1].leases = 1;
+        nodes[2].leases = 4;
+        let d = plan(&range(&[1, 2, 3], 1), &nodes, &AllocatorOptions::default());
+        assert_eq!(d, Decision::Keep, "a lease target is not moved away: {d:?}");
+    }
+
+    proptest! {
+        /// Random placements of RF-3 ranges over four to seven nodes: alternating lease
+        /// balancing and the allocator reaches a fixpoint where lease counts differ by at most
+        /// one (PD-746, AC-MM-003).
+        #[test]
+        fn pd_746_any_placement_settles_with_lease_counts_within_one(
+            n in 4usize..=7,
+            picks in proptest::collection::vec((0u64..1000, 0usize..3), 6..24),
+        ) {
+            let nodes: Vec<u64> = (1..=n as u64).collect();
+            let ranges: Vec<(Vec<u64>, u64)> = picks
+                .iter()
+                .map(|(seed, h)| {
+                    // Three distinct nodes drawn without replacement.
+                    let mut pool: Vec<u64> = (1..=n as u64).collect();
+                    let mut voters: Vec<u64> = Vec::new();
+                    let mut x = *seed;
+                    for _ in 0..3 {
+                        let i = usize::try_from(x % pool.len() as u64).unwrap();
+                        voters.push(pool.remove(i));
+                        x /= 7;
+                    }
+                    let holder = voters[*h];
+                    (voters, holder)
+                })
+                .collect();
+            let mut m = Model { nodes, ranges };
+            m.settle();
+            let leases = m.leases();
+            prop_assert!(
+                leases.iter().max().unwrap() - leases.iter().min().unwrap() <= 1,
+                "{leases:?} {m:?}"
+            );
         }
     }
 }

@@ -42,7 +42,7 @@ use rustegon_mvcc::{MvccError, RangeAppliedState, ReplicaError, replica::read_ap
 use rustegon_raft::{SnapshotData, group::Membership};
 use rustegon_sim_api::File;
 use rustegon_storage::{
-    InternalKey, LsmEngine, StorageError, ValueKind,
+    InternalKey, LsmEngine, Snapshot, StorageError, ValueKind,
     ingest::MemFile,
     range_del::RangeTombstone,
     sst::{FilterPolicy, SstWriter, SstWriterOptions},
@@ -296,23 +296,37 @@ pub fn generate_range(
     range: &RangeDescriptor,
     spill: Option<SpillTo>,
 ) -> Result<(SnapshotData, Option<Arc<dyn File>>), ReplicaError> {
+    generate_range_at(engine, &engine.snapshot(), range, spill)
+}
+
+/// As [`generate_range`], from the engine snapshot `snap`: the applied state, the membership
+/// and the data all come from it, so a caller may take `snap` (and the descriptor) at one
+/// instant and generate later, while the store keeps applying (PD-753).
+///
+/// # Errors
+/// As [`generate_spilled`].
+pub fn generate_range_at(
+    engine: &LsmEngine,
+    snap: &Snapshot,
+    range: &RangeDescriptor,
+    spill: Option<SpillTo>,
+) -> Result<(SnapshotData, Option<Arc<dyn File>>), ReplicaError> {
     let range_id = range.range_id;
-    let snap = engine.snapshot();
     let state = match engine
-        .get(&RangeAppliedState::engine_key(range_id), Some(&snap))
+        .get(&RangeAppliedState::engine_key(range_id), Some(snap))
         .map_err(MvccError::from)?
     {
         Some(bytes) => RangeAppliedState::decode(&bytes)?,
         None => RangeAppliedState::initial(range_id),
     };
     let membership = engine
-        .get(&membership_key(range_id), Some(&snap))
+        .get(&membership_key(range_id), Some(snap))
         .map_err(MvccError::from)?
         .map(|bytes| Membership::decode(&bytes))
         .transpose()
         .map_err(|e| corrupt(format!("range {range_id}: {e}")))?;
     let storage = |e| ReplicaError::from(MvccError::from(e));
-    let mut it = engine.iterator(Some(&snap)).map_err(storage)?;
+    let mut it = engine.iterator(Some(snap)).map_err(storage)?;
     let options = SstWriterOptions {
         // The receiver reads the file once, front to back.
         filter: FilterPolicy::Disabled,

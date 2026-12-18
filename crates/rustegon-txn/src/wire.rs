@@ -381,15 +381,18 @@ fn put_request(w: &mut Vec<u8>, req: &RangeRequest) {
             put_ts(w, *commit_ts);
             put_keys(w, keys);
         }
+        RangeRequest::AwaitVoters { limit_ms } => put_await_voters(w, *limit_ms),
         other => put_record_request(w, other),
     }
 }
 
 /// The record, resolution and recovery requests (tags 8–16) of [`put_request`].
+#[allow(clippy::too_many_lines)] // One arm per tag of the format, the exhaustive match kept.
 fn put_record_request(w: &mut Vec<u8>, req: &RangeRequest) {
     match req {
-        // Tags 1–7: written by `put_request`, which never passes them here.
-        RangeRequest::Get(_)
+        // Tags 1–7 and 28: written by `put_request`, which never passes them here.
+        RangeRequest::AwaitVoters { .. }
+        | RangeRequest::Get(_)
         | RangeRequest::Scan(_)
         | RangeRequest::Write(_)
         | RangeRequest::FastWrite { .. }
@@ -483,7 +486,70 @@ fn put_record_request(w: &mut Vec<u8>, req: &RangeRequest) {
             w.push(23);
             put_bytes(w, update);
         }
+        RangeRequest::SchemaDrain { commit_ts, keys } => put_schema_drain(w, *commit_ts, keys),
+        RangeRequest::Fragment { read, stages } => put_fragment(w, read, stages),
+        RangeRequest::ExportAt { .. } => put_export_at(w, req),
+        RangeRequest::ExportChanges { .. } => put_export_changes(w, req),
     }
+}
+
+/// Write concern `all` (PD-769): `28 ‖ limit_ms u32`, added to frame v1 (an older node refuses
+/// it as an unknown tag); answered by `Present`.
+fn put_await_voters(w: &mut Vec<u8>, limit_ms: u32) {
+    w.push(28);
+    put_u32(w, limit_ms);
+}
+
+/// A cluster snapshot read (PD-303, ADR-048 point 7): `26 ‖ start bytes ‖ end bytes ‖ ts ‖
+/// max_keys u32`; answered by `Rows`.
+fn put_export_at(w: &mut Vec<u8>, req: &RangeRequest) {
+    if let RangeRequest::ExportAt {
+        start,
+        end,
+        ts,
+        max_keys,
+    } = req
+    {
+        w.push(26);
+        put_bytes(w, start);
+        put_bytes(w, end);
+        put_ts(w, *ts);
+        put_u32(w, *max_keys);
+    }
+}
+
+/// An incremental export (PD-757): `27 ‖ start bytes ‖ end bytes ‖ from ts ‖ to ts ‖ max_keys
+/// u32`; answered by `ExportRows`.
+fn put_export_changes(w: &mut Vec<u8>, req: &RangeRequest) {
+    if let RangeRequest::ExportChanges {
+        start,
+        end,
+        from,
+        to,
+        max_keys,
+    } = req
+    {
+        w.push(27);
+        put_bytes(w, start);
+        put_bytes(w, end);
+        put_ts(w, *from);
+        put_ts(w, *to);
+        put_u32(w, *max_keys);
+    }
+}
+
+/// A range fragment (PD-750): `25 ‖ read (as a Scan) ‖ stages bytes`.
+fn put_fragment(w: &mut Vec<u8>, read: &ReadRequest, stages: &[u8]) {
+    w.push(25);
+    put_read(w, read);
+    put_bytes(w, stages);
+}
+
+/// A schema drain (ADR-046): `24 ‖ commit ts ‖ list<key>`.
+fn put_schema_drain(w: &mut Vec<u8>, commit_ts: Timestamp, keys: &[Vec<u8>]) {
+    w.push(24);
+    put_ts(w, commit_ts);
+    put_keys(w, keys);
 }
 
 /// The deadlock-probe requests (PD-562): `tag ‖ waiter id 16 ‖ anchor bytes ‖ …` (an edge for
@@ -510,6 +576,14 @@ fn put_wait_request(w: &mut Vec<u8>, req: &RangeRequest, waiter: &TxnId, anchor:
     }
 }
 
+/// `list<key bytes ‖ value bytes>`.
+fn put_rows(w: &mut Vec<u8>, rows: &[(Vec<u8>, Bytes)]) {
+    put_list(w, rows, |w, (k, v)| {
+        put_bytes(w, k);
+        put_bytes(w, v);
+    });
+}
+
 fn put_response(w: &mut Vec<u8>, resp: &RangeResponse) {
     match resp {
         RangeResponse::Value { value, fenced } => {
@@ -519,10 +593,7 @@ fn put_response(w: &mut Vec<u8>, resp: &RangeResponse) {
         }
         RangeResponse::Rows { rows, fenced } => {
             w.push(2);
-            put_list(w, rows, |w, (k, v)| {
-                put_bytes(w, k);
-                put_bytes(w, v);
-            });
+            put_rows(w, rows);
             put_bool(w, *fenced);
         }
         RangeResponse::Intents(intents) => {
@@ -595,7 +666,33 @@ fn put_response(w: &mut Vec<u8>, resp: &RangeResponse) {
             w.push(18);
             put_keys(w, entries);
         }
+        RangeResponse::Drained(ts) => {
+            w.push(19);
+            put_ts(w, *ts);
+        }
+        // PD-750 increment 4b: `20 ‖ rows ‖ fenced ‖ opt<resume key>`.
+        RangeResponse::FragmentRows {
+            rows,
+            fenced,
+            resume,
+        } => {
+            w.push(20);
+            put_rows(w, rows);
+            put_bool(w, *fenced);
+            put_opt(w, resume.as_deref(), put_bytes);
+        }
+        RangeResponse::ExportRows { rows, resume } => put_export_rows(w, rows, resume.as_deref()),
     }
+}
+
+/// PD-757: `21 ‖ list<key bytes ‖ opt<value bytes>> ‖ opt<resume key>`.
+fn put_export_rows(w: &mut Vec<u8>, rows: &[(Vec<u8>, Option<Bytes>)], resume: Option<&[u8]>) {
+    w.push(21);
+    put_list(w, rows, |w, (k, v)| {
+        put_bytes(w, k);
+        put_opt(w, v.as_deref(), put_bytes);
+    });
+    put_opt(w, resume, put_bytes);
 }
 
 /// A copy of a replica error for encoding (`ReplicaError` is not `Clone`: its log errors carry
@@ -916,7 +1013,46 @@ impl Reader<'_> {
             23 => RangeRequest::MetaPut {
                 update: self.bytes()?,
             },
+            24 => RangeRequest::SchemaDrain {
+                commit_ts: self.ts()?,
+                keys: self.keys()?,
+            },
+            25 => RangeRequest::Fragment {
+                read: self.read()?,
+                stages: self.bytes()?,
+            },
+            26 => self.export_at()?,
+            27 => self.export_changes()?,
+            28 => self.await_voters()?,
             t => return Err(malformed(format!("unknown request tag {t}"))),
+        })
+    }
+
+    /// A wait for every voter, tag 28 (`put_await_voters`).
+    fn await_voters(&mut self) -> DecodeResult<RangeRequest> {
+        Ok(RangeRequest::AwaitVoters {
+            limit_ms: self.u32()?,
+        })
+    }
+
+    /// A cluster snapshot read, tag 26 (`put_export_at`).
+    fn export_at(&mut self) -> DecodeResult<RangeRequest> {
+        Ok(RangeRequest::ExportAt {
+            start: self.bytes()?,
+            end: self.bytes()?,
+            ts: self.ts()?,
+            max_keys: self.u32()?,
+        })
+    }
+
+    /// An incremental export, tag 27 (`put_export_changes`).
+    fn export_changes(&mut self) -> DecodeResult<RangeRequest> {
+        Ok(RangeRequest::ExportChanges {
+            start: self.bytes()?,
+            end: self.bytes()?,
+            from: self.ts()?,
+            to: self.ts()?,
+            max_keys: self.u32()?,
         })
     }
 
@@ -985,6 +1121,16 @@ impl Reader<'_> {
             16 => RangeResponse::Done,
             17 => RangeResponse::Edge(self.opt(Self::edge)?),
             18 => RangeResponse::Meta(self.keys()?),
+            19 => RangeResponse::Drained(self.ts()?),
+            20 => RangeResponse::FragmentRows {
+                rows: self.list(|r| Ok((r.bytes()?, Bytes::from(r.bytes()?))))?,
+                fenced: self.bool()?,
+                resume: self.opt(Self::bytes)?,
+            },
+            21 => RangeResponse::ExportRows {
+                rows: self.list(|r| Ok((r.bytes()?, r.opt(Self::bytes)?.map(Bytes::from))))?,
+                resume: self.opt(Self::bytes)?,
+            },
             t => return Err(malformed(format!("unknown response tag {t}"))),
         })
     }

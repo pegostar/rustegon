@@ -144,6 +144,61 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/backup-jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A backup job's state (`BackupService.GetBackupJob`; `backup`; PD-760). */
+        get: operations["getBackupJob"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backup-schedules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The backup schedules (`BackupService.ListBackupSchedules`; `backup`; PD-765). */
+        get: operations["listBackupSchedules"];
+        put?: never;
+        /** Creates a backup schedule (`BackupService.CreateBackupSchedule`; `backup`; PD-765). */
+        post: operations["createBackupSchedule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/backup-schedules/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Deletes a backup schedule; its backups stay (`BackupService.DeleteBackupSchedule`;
+         *     `backup`; PD-765).
+         */
+        delete: operations["deleteBackupSchedule"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/backups": {
         parameters: {
             query?: never;
@@ -216,6 +271,46 @@ export interface paths {
          *     RGN-5002.
          */
         post: operations["verifyBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster-backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Starts a backup of the cluster as a durable job (`BackupService.StartClusterBackup`;
+         *     `backup`; PD-757, PD-760).
+         */
+        post: operations["startClusterBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster-restores": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restores a cluster backup chain into this cluster under new ids, as a durable job
+         *     (`BackupService.StartClusterRestore`; `restore`; PD-758).
+         */
+        post: operations["startClusterRestore"];
         delete?: never;
         options?: never;
         head?: never;
@@ -894,6 +989,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/node/kek/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotates the answering node's key-encryption key online to the one its pending `[storage]`
+         *     names (security.md §6.2, PD-763; rule of `RotateKek`, `key_manage` on `cluster`). No data
+         *     file is rewritten; the node keeps serving.
+         */
+        post: operations["rotateKek"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/node/restart": {
         parameters: {
             query?: never;
@@ -1323,10 +1439,30 @@ export interface components {
              */
             size: number;
         };
+        /** @description `GET /backup-jobs/{job_id}` response. */
+        BackupJobResponse: {
+            /** @description The backup it writes. */
+            backupId: string;
+            /** @description Why it failed. */
+            error?: string | null;
+            /** @description The job (32 hex digits). */
+            jobId: string;
+            /** @description Its kind, e.g. `cluster_backup`. */
+            kind: string;
+            /**
+             * Format: int32
+             * @description Progress in basis points (0–10000).
+             */
+            progress: number;
+            /** @description `pending`, `running`, `succeeded`, `failed` or `cancelled`. */
+            state: string;
+        };
         /** @description Summary of one complete backup. */
         BackupJson: {
             /** @description Backup id. */
             backupId: string;
+            /** @description Cluster backups: `full` or `incremental`. */
+            chain?: string | null;
             /** @description Consistency point. */
             consistency: components["schemas"]["ConsistencyJson"];
             /**
@@ -1334,6 +1470,8 @@ export interface components {
              * @description Creation time (Unix ms).
              */
             createdAtUnixMs: number;
+            /** @description Cluster backups: the databases it holds. */
+            databases?: string[];
             /** @description Encryption scope. */
             encryption: components["schemas"]["BackupEncryptionName"];
             /**
@@ -1348,6 +1486,10 @@ export interface components {
             formatVersion: number;
             /** @description KEK needed to restore (`kek` encryption only). */
             kekId?: string | null;
+            /** @description `node` (a whole node) or `cluster` (databases of a cluster, PD-761). */
+            kind: string;
+            /** @description Cluster incremental backups: the backup it continues. */
+            previousBackupId?: string | null;
             /** @description Cluster id of the source. */
             sourceClusterId: string;
             /** @description Node id of the source. */
@@ -1373,6 +1515,58 @@ export interface components {
             backup: components["schemas"]["BackupJson"];
             /** @description Its files, sorted by path. */
             files: components["schemas"]["BackupFileJson"][];
+        };
+        /** @description A backup schedule (PD-765, backup-restore.md §6). */
+        BackupScheduleJson: {
+            /**
+             * Format: int64
+             * @description Creation time (ms since the Unix epoch).
+             */
+            createdAtUnixMs: number;
+            /** @description The principal that created it. */
+            createdBy: string;
+            /** @description Databases of a cluster backup; empty = the whole cluster. */
+            databases?: string[];
+            /** @description Destination; one schedule per destination. */
+            destination: string;
+            /** @description Five-field cron (UTC) of full backups. */
+            fullCron: string;
+            /** @description Five-field cron (UTC) of incremental backups (cluster mode only). */
+            incrementalCron?: string | null;
+            /**
+             * Format: int64
+             * @description The cron time that ran last (the creation time before the first run).
+             */
+            lastFireUnixMs: number;
+            /** @description What the last run did. */
+            lastOutcome?: string | null;
+            /** @description 1–64 characters of `[A-Za-z0-9._-]`. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Next full backup time.
+             */
+            nextFullUnixMs?: number | null;
+            /**
+             * Format: int64
+             * @description Next incremental backup time.
+             */
+            nextIncrementalUnixMs?: number | null;
+            /**
+             * Format: int32
+             * @description Backup chains older than this many days are deleted at each run.
+             */
+            retentionDays: number;
+        };
+        /** @description `POST /backup-schedules` response. */
+        BackupScheduleResponse: {
+            /** @description The stored schedule. */
+            schedule: components["schemas"]["BackupScheduleJson"];
+        };
+        /** @description `GET /backup-schedules` response. */
+        BackupSchedulesResponse: {
+            /** @description Every schedule, by name. */
+            schedules: components["schemas"]["BackupScheduleJson"][];
         };
         /** @description One batch of results. */
         BatchResponse: {
@@ -1532,6 +1726,12 @@ export interface components {
             liveness?: components["schemas"]["MemberLivenessJson"] | null;
             /** @description It is the answering node. */
             local: boolean;
+            /**
+             * @description Its locality as the allocator sees it, in the `node.locality` syntax
+             *     (`region=eu,zone=a`): the answering node's `cluster.localities` entry, else the node's
+             *     own declared record (PD-770); absent when neither is known.
+             */
+            locality?: string | null;
             /** @description CN of its node certificate (from the answering node's `cluster.peers`). */
             name?: string | null;
             /**
@@ -1636,6 +1836,8 @@ export interface components {
         };
         /** @description Read consistency of a read outside transactions. */
         Consistency: {
+            /** @description The snapshot of `snapshot`, as a causality token. */
+            at?: string | null;
             /** @description Level. */
             level: components["schemas"]["ConsistencyLevel"];
             /**
@@ -1668,7 +1870,7 @@ export interface components {
          * @description Read consistency level (protocol.md §3 `ReadConsistencyLevel`; omitted = server default).
          * @enum {string}
          */
-        ConsistencyLevel: "linearizable" | "bounded_staleness" | "follower";
+        ConsistencyLevel: "linearizable" | "bounded_staleness" | "follower" | "session" | "snapshot" | "one" | "local_one" | "quorum" | "local_quorum" | "each_quorum" | "all" | "serial" | "local_serial";
         /** @description One increment. */
         CounterIncrementJson: {
             /**
@@ -1737,6 +1939,24 @@ export interface components {
             backup: components["schemas"]["BackupJson"];
             /** @description Non-fatal conditions. */
             warnings: components["schemas"]["WarningJson"][];
+        };
+        /** @description `POST /backup-schedules` body (PD-765). */
+        CreateBackupScheduleRequest: {
+            /** @description Databases of a cluster backup; empty = the whole cluster. */
+            databases?: string[];
+            /** @description Destination (absolute path, `file://`, `s3://`, `azure://` or `gs://` URL). */
+            destination: string;
+            /** @description Five-field cron (UTC) of full backups. */
+            fullCron: string;
+            /** @description Five-field cron (UTC) of incremental backups (cluster mode only). */
+            incrementalCron?: string | null;
+            /** @description Name. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Retention in days (at least 1).
+             */
+            retentionDays: number;
         };
         /** @description `POST …/collections` body. */
         CreateCollectionRequest: {
@@ -1846,13 +2066,18 @@ export interface components {
         DatabaseJson: {
             /** @description Name. */
             name: string;
-            /** @description Options (`implicit_collection_creation`) as extended-JSON values. */
+            /** @description Options (`implicit_collection_creation`, `survival_goal`) as extended-JSON values. */
             options: Record<string, never>;
         };
         /** @description `GET /databases` response. */
         DatabaseList: {
             /** @description Databases the caller holds any privilege on. */
             databases: components["schemas"]["DatabaseJson"][];
+        };
+        /** @description `DELETE /backup-schedules/{name}` response. */
+        DeleteBackupScheduleResponse: {
+            /** @description Always `true` (an unknown name is RGN-1030). */
+            deleted: boolean;
         };
         /** @description `DELETE …/documents/{id}` response. */
         DeleteResponse: {
@@ -2409,6 +2634,15 @@ export interface components {
             /** @description The role. */
             role: components["schemas"]["RoleJson"];
         };
+        /** @description `POST /node/kek/rotate` response (PD-763). */
+        RotateKekResponse: {
+            /** @description The KEK id active after the call. */
+            kekId: string;
+            /** @description The KEK id active before the call (`file:<kcv>`, a key check value). */
+            previousKekId: string;
+            /** @description Whether the active KEK changed (`false`: the pending key was already active). */
+            rotated: boolean;
+        };
         /** @description `POST /auth/scram/finish` body. */
         ScramFinishRequest: {
             /** @description SASL client-final message. */
@@ -2531,6 +2765,46 @@ export interface components {
         SnapshotResponse: {
             /** @description The snapshot. */
             snapshot: components["schemas"]["SnapshotJson"];
+        };
+        /** @description `POST /cluster-backups` body (PD-760). */
+        StartClusterBackupRequest: {
+            /** @description Single collections, `db.collection`. */
+            collections?: string[];
+            /** @description Whole databases; with `collections` empty too, every user database. */
+            databases?: string[];
+            /** @description Destination: absolute path on the server, `file://…` or `s3://…` URL. */
+            destination: string;
+            /** @description The directory form instead of one `<id>.cbck` file. */
+            directory?: boolean;
+            /** @description The backup an incremental continues. */
+            incrementalFrom?: string | null;
+        };
+        /** @description `POST /cluster-backups` response. */
+        StartClusterBackupResponse: {
+            /** @description The backup's id once the job succeeded. */
+            backupId: string;
+            /** @description The job (32 hex digits). */
+            jobId: string;
+        };
+        /** @description `POST /cluster-restores` body (PD-758). */
+        StartClusterRestoreRequest: {
+            /** @description The newest backup of the chain to restore. */
+            backupId: string;
+            /** @description Single collections, `db.collection`. */
+            collections?: string[];
+            /** @description Databases to restore; with `collections` empty too, every database of the backup. */
+            databases?: string[];
+            /** @description Destination holding the backups. */
+            destination: string;
+            /** @description Databases restored under another name: name in the backup → name here. */
+            rename?: {
+                [key: string]: string;
+            };
+        };
+        /** @description `POST /cluster-restores` response. */
+        StartClusterRestoreResponse: {
+            /** @description The job (32 hex digits); `GET /backup-jobs/{job_id}` follows it. */
+            jobId: string;
         };
         /** @description `GET /transactions/{id}` response. */
         StatusResponse: {
@@ -3228,6 +3502,156 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getBackupJob: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Job id (32 hex digits). */
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The job. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupJobResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    listBackupSchedules: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The schedules. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupSchedulesResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    createBackupSchedule: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateBackupScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description The stored schedule. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupScheduleResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteBackupSchedule: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Schedule name. */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteBackupScheduleResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     listBackups: {
         parameters: {
             query: {
@@ -3425,6 +3849,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VerifyBackupResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    startClusterBackup: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartClusterBackupRequest"];
+            };
+        };
+        responses: {
+            /** @description The started job. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StartClusterBackupResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    startClusterRestore: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartClusterRestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description The started job. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StartClusterRestoreResponse"];
                 };
             };
             default: components["responses"]["Error"];
@@ -4274,6 +4776,8 @@ export interface operations {
                 consistency?: components["schemas"]["ConsistencyLevel"];
                 /** @description Staleness bound in milliseconds. */
                 maxStalenessMs?: number;
+                /** @description The snapshot of `snapshot`, as a causality token. */
+                at?: string;
             };
             header?: {
                 /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
@@ -4363,6 +4867,8 @@ export interface operations {
                 consistency?: components["schemas"]["ConsistencyLevel"];
                 /** @description Staleness bound in milliseconds for `bounded_staleness` / `follower`. */
                 maxStalenessMs?: number;
+                /** @description The snapshot of `snapshot`, as a causality token. */
+                at?: string;
             };
             header?: {
                 /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
@@ -5527,6 +6033,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReadyResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    rotateKek: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The KEK of the pending configuration is active. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RotateKekResponse"];
                 };
             };
             default: components["responses"]["Error"];

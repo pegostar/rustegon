@@ -418,6 +418,12 @@ impl PeerMessage {
             .collect()
     }
 
+    /// The raft message type's name (e.g. `MsgTimeoutNow`), for diagnostics.
+    #[must_use]
+    pub fn kind(&self) -> String {
+        format!("{:?}", self.0.get_msg_type())
+    }
+
     /// Whether the message is a heartbeat or a heartbeat response.
     #[must_use]
     pub fn is_heartbeat(&self) -> bool {
@@ -827,10 +833,14 @@ impl Storage for LogView {
         let Some(source) = &self.snapshots else {
             return Err(unavailable());
         };
-        let built = source.snapshot(self.group, to).map_err(|e| {
-            tracing::warn!(group = self.group, to, error = %e, "no snapshot for a follower");
-            unavailable()
-        })?;
+        let built = source
+            .snapshot(self.group, to)
+            .map_err(|e| {
+                tracing::warn!(group = self.group, to, error = %e, "no snapshot for a follower");
+                unavailable()
+            })?
+            // Being generated off the pass: raft-rs asks again after the next heartbeat.
+            .ok_or_else(unavailable)?;
         if built.index == 0 || built.index < request_index {
             return Err(unavailable());
         }

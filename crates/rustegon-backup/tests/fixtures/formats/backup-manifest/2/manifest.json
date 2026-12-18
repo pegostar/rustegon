@@ -1,0 +1,70 @@
+{
+  "format_version": 2,
+  "kind": "cluster",
+  "backup_id": "20261214T090000Z-0c0c0c0c",
+  "created_at": "2026-12-14T09:00:00Z",
+  "consistency": {
+    "timestamp": {
+      "wall": 1797238800000000000,
+      "logical": 2
+    }
+  },
+  "source": {
+    "cluster_id": "c-fixture",
+    "node_id": "2",
+    "server_version": "0.1.0"
+  },
+  "chain": {
+    "type": "full"
+  },
+  "scope": {
+    "databases": [
+      "shop"
+    ]
+  },
+  "encryption": {
+    "mode": "kek",
+    "kek_id": "file:/kek",
+    "dek": "keys/dek.wrapped"
+  },
+  "databases": [
+    {
+      "name": "shop",
+      "source_id": 1,
+      "descriptor": "AQID",
+      "collections": [
+        {
+          "name": "orders",
+          "source_id": 2,
+          "descriptor": "BAUG",
+          "files": [
+            "data/1/2-000000.rexp"
+          ],
+          "entries": 3,
+          "deletes": 0
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "path": "data/1/2-000000.rexp",
+      "size": 114,
+      "blake3": "530280c2a8ff72aa98a723c046817d0276123b2ecbd1000fdb9c3a3f4cc320af"
+    },
+    {
+      "path": "keys/dek.wrapped",
+      "size": 4,
+      "blake3": "cfb512454670106b7092063f42fa98f430d41746cbd0f3d66ebd14f9243bf1c7"
+    }
+  ],
+  "excluded": [
+    "users",
+    "roles",
+    "settings",
+    "jobs",
+    "statistics",
+    "cdc",
+    "pitr"
+  ]
+}

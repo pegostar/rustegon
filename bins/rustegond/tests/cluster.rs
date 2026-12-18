@@ -33,11 +33,12 @@ use rustegon_proto::{
     status::error_detail_of,
     v1::{
         self as pb, AuthMechanism, AuthenticateRequest, CreateDatabaseRequest,
-        auth_service_client::AuthServiceClient, authenticate_response::Step,
+        admin_service_client::AdminServiceClient, auth_service_client::AuthServiceClient,
+        authenticate_response::Step, backup_service_client::BackupServiceClient,
         change_stream_service_client::ChangeStreamServiceClient,
-        document_service_client::DocumentServiceClient, query_service_client::QueryServiceClient,
-        schema_service_client::SchemaServiceClient,
-        transaction_service_client::TransactionServiceClient,
+        document_service_client::DocumentServiceClient, dump_response,
+        query_service_client::QueryServiceClient, schema_service_client::SchemaServiceClient,
+        transaction_service_client::TransactionServiceClient, xdc_service_client::XdcServiceClient,
     },
 };
 use rustegon_security::authn::{
@@ -78,12 +79,36 @@ struct Cluster {
 }
 
 /// A port free right now (the node binds it a moment later; loopback makes a clash unlikely).
+/// A peer port that is free now. Picked below the OS ephemeral range (Windows starts it at
+/// 49152, Linux at 32768): a port taken from `bind(:0)` is released before the node binds it,
+/// and in that window another process's `bind(:0)` could get it (os error 10048 in the gates
+/// of 2026-12-08 and 2026-12-15). Each test process starts at its own offset.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const LOW: u32 = 20_000;
+    const SPAN: u32 = 12_000;
+    let start = std::process::id().wrapping_mul(7919) % SPAN;
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(n < SPAN, "no free peer port in {LOW}..{}", LOW + SPAN);
+        let port = u16::try_from(LOW + (start + n) % SPAN).unwrap();
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+impl Drop for Cluster {
+    /// A failed test keeps the nodes' data and JSON logs (`n<id>/data/logs`): the load-sensitive
+    /// failures of the gate do not reproduce alone, so their logs are the only evidence.
+    /// `RGN_KEEP_CLUSTER_FILES` keeps them after a passing run too (chaos runs measured, not
+    /// asserted, such as their liveness gaps).
+    fn drop(&mut self) {
+        if std::thread::panicking() || std::env::var_os("RGN_KEEP_CLUSTER_FILES").is_some() {
+            self.root.disable_cleanup(true);
+            eprintln!("cluster files kept at {}", self.root.path().display());
+        }
+    }
 }
 
 impl Cluster {
@@ -188,6 +213,10 @@ impl Cluster {
             .arg(&self.password_file);
         for s in set.iter().chain(&self.extra) {
             cmd.arg("--set").arg(s);
+        }
+        // Diagnosis: e.g. `info,rustegon_cluster=debug` logs every lease applied.
+        if let Ok(level) = std::env::var("RGN_NODE_LOG_LEVEL") {
+            cmd.arg("--set").arg(format!("log.level={level}"));
         }
         cmd.args(extra);
         cmd
@@ -472,6 +501,7 @@ async fn found(channel: &Channel, token: &str, id: i64) -> Result<bool, tonic::S
                 consistency: Some(pb::ReadConsistency {
                     level: pb::ReadConsistencyLevel::Linearizable as i32,
                     max_staleness_ms: None,
+                    at: None,
                 }),
                 ..pb::GetRequest::default()
             },
@@ -528,6 +558,549 @@ async fn create_shop(channel: &Channel, token: &str) {
         ))
         .await
         .unwrap();
+}
+
+/// PD-303 lifted (ADR-048 point 7): a logical dump over gRPC on a node of a three-node cluster
+/// that is not range 1's leaseholder holds every document written before it, at the
+/// snapshot's `T`; it was refused in cluster mode before.
+#[test]
+fn pd_303_cluster_dump_over_grpc_holds_every_document() {
+    let cluster = Cluster::new(&[]);
+    let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (at, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        for id in 0..30 {
+            insert(&channel, &token, id).await;
+        }
+        // `T` is the smallest closed timestamp, `closed_ts.target_duration_ms` (3 s) behind.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let other = cluster.channel(live[(at + 1) % live.len()].grpc).await;
+        let mut stream = BackupServiceClient::new(other)
+            .dump(authed(pb::DumpRequest::default(), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut started = false;
+        let mut files = std::collections::BTreeMap::<String, Vec<u8>>::default();
+        while let Some(message) = stream.message().await.unwrap() {
+            match message.item {
+                Some(dump_response::Item::Started(_)) => started = true,
+                Some(dump_response::Item::Chunk(c)) => {
+                    files.entry(c.path).or_default().extend(c.data);
+                }
+                None => {}
+            }
+        }
+        assert!(started);
+        let data = files
+            .get("shop/items.ndjson")
+            .unwrap_or_else(|| panic!("files: {:?}", files.keys().collect::<Vec<_>>()));
+        let lines = String::from_utf8(data.clone()).unwrap();
+        assert_eq!(lines.lines().count(), 30, "{lines}");
+    });
+}
+
+/// PD-761: `ListBackups`, `GetBackup` and `VerifyBackup` show `backup_id` as a full cluster
+/// backup of `shop` holding the files of `manifest`.
+async fn listed_as_cluster(
+    client: &mut BackupServiceClient<tonic::transport::Channel>,
+    token: &str,
+    destination: &str,
+    backup_id: &str,
+    manifest: &rustegon_backup::ClusterManifest,
+) {
+    let listed = client
+        .list_backups(authed(
+            pb::ListBackupsRequest {
+                destination: destination.to_owned(),
+            },
+            token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed.unreadable.is_empty(), "{listed:?}");
+    let info = listed
+        .backups
+        .iter()
+        .find(|b| b.backup_id == backup_id)
+        .unwrap();
+    assert_eq!(
+        (info.kind.as_str(), info.chain.as_str(), info.format_version),
+        ("cluster", "full", 2)
+    );
+    assert_eq!(info.databases, ["shop"]);
+    assert_eq!(info.file_count, manifest.files.len() as u64);
+    let got = client
+        .get_backup(authed(
+            pb::GetBackupRequest {
+                destination: destination.to_owned(),
+                backup_id: backup_id.to_owned(),
+            },
+            token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(got.files.len(), manifest.files.len());
+    let verified = client
+        .verify_backup(authed(
+            pb::VerifyBackupRequest {
+                destination: destination.to_owned(),
+                backup_id: backup_id.to_owned(),
+                deep: true,
+            },
+            token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(verified.files_checked, manifest.files.len() as u64);
+    assert_eq!(verified.backup.unwrap().kind, "cluster");
+}
+
+/// Reads a backup or restore job until it ends (or two minutes pass), through retryable errors.
+async fn wait_job(
+    client: &mut BackupServiceClient<tonic::transport::Channel>,
+    token: &str,
+    job_id: &str,
+) -> pb::GetBackupJobResponse {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let read = client
+            .get_backup_job(authed(
+                pb::GetBackupJobRequest {
+                    job_id: job_id.to_owned(),
+                },
+                token,
+            ))
+            .await;
+        // Range 1 changing hands (a killed node) answers with a retryable error for a while.
+        let job = match read {
+            Ok(r) => r.into_inner(),
+            Err(e) if retryable(&e) && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            Err(e) => panic!("job {job_id}: {e}"),
+        };
+        if !matches!(job.state.as_str(), "pending" | "running") || Instant::now() > deadline {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// TC-BKP-018 (PD-757, PD-760): a cluster backup started over gRPC on a node that is not the
+/// leader runs as a durable job on some node of three, ends `succeeded`, and its `.cbck` at
+/// the destination deep-verifies and holds every document written before it.
+#[test]
+fn tc_bkp_018_cluster_backup_job_over_grpc_on_three_nodes() {
+    let cluster = Cluster::new(&[]);
+    let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (at, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        for id in 0..30 {
+            insert(&channel, &token, id).await;
+        }
+        // `T` is the smallest closed timestamp, `closed_ts.target_duration_ms` (3 s) behind.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let node = live[(at + 1) % live.len()];
+        // The default allowed destination of that node (PD-082).
+        let dest = cluster.dir(node.id).join("data").join("backups");
+        let mut client = BackupServiceClient::new(cluster.channel(node.grpc).await);
+        let started = client
+            .start_cluster_backup(authed(
+                pb::StartClusterBackupRequest {
+                    destination: dest.to_string_lossy().into_owned(),
+                    databases: vec!["shop".into()],
+                    ..pb::StartClusterBackupRequest::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let job = wait_job(&mut client, &token, &started.job_id).await;
+        assert_eq!(job.state, "succeeded", "{job:?}");
+        assert_eq!(job.backup_id, started.backup_id);
+        let local =
+            rustegon_backup::LocalDestination::open(Arc::new(StdFileSystem), &dest).unwrap();
+        let id = rustegon_backup::BackupId::parse(&started.backup_id).unwrap();
+        let manifest = rustegon_backup::cluster::verify_cluster_backup(&local, &id, true).unwrap();
+        let items = manifest.databases[0]
+            .collections
+            .iter()
+            .find(|c| c.name == "items")
+            .unwrap();
+        // 30 documents, plus nothing else in the span of a collection without indexes.
+        assert_eq!(items.entries, 30, "{manifest:?}");
+        assert!(
+            rustegon_backup::Destination::exists(&local, &format!("{}.cbck", started.backup_id))
+                .unwrap()
+        );
+        // PD-761: the backup RPCs list, describe and verify it as a cluster backup.
+        let destination = dest.to_string_lossy().into_owned();
+        listed_as_cluster(
+            &mut client,
+            &token,
+            &destination,
+            &started.backup_id,
+            &manifest,
+        )
+        .await;
+
+        // PD-758: the backup restored under another name, by a job on any node.
+        let restore = client
+            .start_cluster_restore(authed(
+                pb::StartClusterRestoreRequest {
+                    destination: dest.to_string_lossy().into_owned(),
+                    backup_id: started.backup_id.clone(),
+                    rename: [("shop".to_owned(), "shop_r".to_owned())].into(),
+                    ..pb::StartClusterRestoreRequest::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let job = wait_job(&mut client, &token, &restore.job_id).await;
+        assert_eq!(job.state, "succeeded", "{job:?}");
+        assert_eq!(job.kind, "cluster_restore");
+        for id in [0, 17, 29] {
+            assert!(
+                found_in(&channel, &token, "shop_r", id).await,
+                "document {id}"
+            );
+        }
+    });
+}
+
+/// Inserts documents `ids` of `shop.items` in one request, each with 64 bytes of padding.
+async fn insert_padded(channel: &Channel, token: &str, ids: std::ops::Range<i64>) {
+    let documents = ids
+        .map(|id| {
+            let mut d = Document::new();
+            d.insert("_id", Value::Int64(id));
+            d.insert("pad", Value::String("x".repeat(64)));
+            pb::Document {
+                rdoc: rdoc::encode(&d).unwrap(),
+            }
+        })
+        .collect();
+    DocumentServiceClient::new(channel.clone())
+        .insert(authed(
+            pb::InsertRequest {
+                database: "shop".into(),
+                collection: "items".into(),
+                documents,
+                ..pb::InsertRequest::default()
+            },
+            token,
+        ))
+        .await
+        .unwrap();
+}
+
+/// Starts a cluster backup of `shop` to `destination` through `channel`: (job id, backup id).
+async fn start_shop_backup(channel: Channel, token: &str, destination: &str) -> (String, String) {
+    let started = BackupServiceClient::new(channel)
+        .start_cluster_backup(authed(
+            pb::StartClusterBackupRequest {
+                destination: destination.to_owned(),
+                databases: vec!["shop".into()],
+                ..pb::StartClusterBackupRequest::default()
+            },
+            token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    (started.job_id, started.backup_id)
+}
+
+/// The JSON lines node `id` has logged so far (a line still being written is skipped).
+fn node_log(cluster: &Cluster, id: u64) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(cluster.dir(id).join("data").join("logs")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .flat_map(|text| {
+            text.lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The `job started` lines of job `job_id` in node `id`'s log.
+fn job_starts(cluster: &Cluster, id: u64, job_id: &str) -> Vec<serde_json::Value> {
+    node_log(cluster, id)
+        .into_iter()
+        .filter(|l| l["msg"] == "job started" && l["job"] == job_id)
+        .collect()
+}
+
+/// TC-BKP-003 / AC-BKP-001 (DEC-045 (8), PD-758): a backup of cluster A, written to a
+/// destination both clusters may use, is restored into cluster B (its own CA, data and ids)
+/// after A has stopped; B then holds every document of the backup and nothing written after.
+#[test]
+fn tc_bkp_003_cluster_backup_restores_into_another_cluster() {
+    let shared = tempfile::tempdir().unwrap();
+    let dest = shared.path().display().to_string();
+    let allowed = format!("backup.allowed_destinations={dest}");
+    let rt = runtime();
+
+    let a = Cluster::new(&[&allowed]);
+    let a_nodes: Vec<Daemon> = NODES.iter().map(|&id| a.start(id)).collect();
+    let backup_id = rt.block_on(async {
+        let live: Vec<&Daemon> = a_nodes.iter().collect();
+        let (_, channel, token) = leader(&a, &live).await;
+        create_shop(&channel, &token).await;
+        insert_padded(&channel, &token, 0..200).await;
+        // The backup reads at the closed timestamp, 3 s behind (as TC-BKP-018).
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let (job_id, backup_id) = start_shop_backup(channel.clone(), &token, &dest).await;
+        let mut client = BackupServiceClient::new(channel.clone());
+        let job = wait_job(&mut client, &token, &job_id).await;
+        assert_eq!(job.state, "succeeded", "{job:?}");
+        // Written after the backup: never in cluster B.
+        insert_padded(&channel, &token, 200..210).await;
+        backup_id
+    });
+    drop(a_nodes);
+
+    let b = Cluster::new(&[&allowed]);
+    let b_nodes: Vec<Daemon> = NODES.iter().map(|&id| b.start(id)).collect();
+    rt.block_on(async {
+        let live: Vec<&Daemon> = b_nodes.iter().collect();
+        let (_, channel, token) = leader(&b, &live).await;
+        let mut client = BackupServiceClient::new(channel.clone());
+        // Cluster B lists the backup cluster A wrote.
+        let listed = client
+            .list_backups(authed(
+                pb::ListBackupsRequest {
+                    destination: dest.clone(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            listed.backups.iter().any(|x| x.backup_id == backup_id),
+            "{listed:?}"
+        );
+        let restore = client
+            .start_cluster_restore(authed(
+                pb::StartClusterRestoreRequest {
+                    destination: dest.clone(),
+                    backup_id: backup_id.clone(),
+                    ..pb::StartClusterRestoreRequest::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let job = wait_job(&mut client, &token, &restore.job_id).await;
+        assert_eq!(job.state, "succeeded", "{job:?}");
+        for id in [0, 1, 99, 150, 199] {
+            assert!(
+                found_in(&channel, &token, "shop", id).await,
+                "document {id}"
+            );
+        }
+        for id in [200, 209] {
+            assert!(
+                !found_in(&channel, &token, "shop", id).await,
+                "document {id}"
+            );
+        }
+    });
+}
+
+/// TC-BKP-012 (PD-755, PD-757): the node running a cluster backup job is killed while it
+/// exports (parts of 2 KiB, so the export lasts seconds); after the job's lease (30 s) another
+/// node adopts it from its checkpoint, logs `resumed`, and finishes it at the same T: the
+/// backup holds every document written before it started and none of those written after
+/// the kill.
+#[test]
+fn tc_bkp_012_cluster_backup_job_resumes_on_another_node_after_its_node_is_killed() {
+    const DOCS: i64 = 2000;
+    let shared = tempfile::tempdir().unwrap();
+    let dest = shared.path().display().to_string();
+    let allowed = format!("backup.allowed_destinations={dest}");
+    let cluster = Cluster::new(&[&allowed, "backup.export_part_bytes=2048"]);
+    let mut nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    let rt = runtime();
+
+    let (job_id, backup_id, runner) = rt.block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        for start in (0..DOCS).step_by(250) {
+            insert_padded(&channel, &token, start..start + 250).await;
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let (job_id, backup_id) = start_shop_backup(channel.clone(), &token, &dest).await;
+        let mut client = BackupServiceClient::new(channel.clone());
+        // Wait for the export to be under way (progress > 0: T is in the checkpoint and parts
+        // are uploaded) and for the log naming the node that runs it.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let job = client
+                .get_backup_job(authed(
+                    pb::GetBackupJobRequest {
+                        job_id: job_id.clone(),
+                    },
+                    &token,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(
+                matches!(job.state.as_str(), "pending" | "running"),
+                "the job ended before its node could be killed: {job:?}"
+            );
+            let runner = NODES
+                .iter()
+                .copied()
+                .find(|&id| !job_starts(&cluster, id, &job_id).is_empty());
+            if let (Some(runner), true) = (runner, job.progress > 0) {
+                return (job_id, backup_id, runner);
+            }
+            assert!(Instant::now() < deadline, "the job did not start: {job:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let at = nodes.iter().position(|n| n.id == runner).unwrap();
+    nodes.remove(at).kill();
+
+    rt.block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        // After T: an adopter that took a new snapshot would include these.
+        insert_padded(&channel, &token, DOCS..DOCS + 10).await;
+        let mut client = BackupServiceClient::new(channel.clone());
+        let job = wait_job(&mut client, &token, &job_id).await;
+        assert_eq!(job.state, "succeeded", "{job:?}");
+        assert_eq!(job.backup_id, backup_id);
+    });
+    let adopters: Vec<u64> = nodes
+        .iter()
+        .map(|n| n.id)
+        .filter(|&id| {
+            job_starts(&cluster, id, &job_id)
+                .iter()
+                .any(|l| l["resumed"] == true)
+        })
+        .collect();
+    assert_eq!(adopters.len(), 1, "one surviving node resumed the job");
+    let local =
+        rustegon_backup::LocalDestination::open(Arc::new(StdFileSystem), shared.path()).unwrap();
+    let id = rustegon_backup::BackupId::parse(&backup_id).unwrap();
+    let manifest = rustegon_backup::cluster::verify_cluster_backup(&local, &id, true).unwrap();
+    assert_eq!(manifest.source.node_id, format!("node{}", adopters[0]));
+    let items = manifest.databases[0]
+        .collections
+        .iter()
+        .find(|c| c.name == "items")
+        .unwrap();
+    assert_eq!(
+        items.entries,
+        u64::try_from(DOCS).unwrap(),
+        "the adopter kept T: {manifest:?}"
+    );
+}
+
+/// TC-BKP-011 / AC-BKP-005 in cluster mode (PD-765): every node of three ticks every second
+/// on the same schedule `* * * * *`; exactly one node takes the minute (the claim is a
+/// serializable transaction) and starts one `cluster_backup` job, recorded as the outcome
+/// `job <id> backup <id>`, which ends `succeeded` with one `.cbck` at the shared destination.
+#[test]
+fn tc_bkp_011_cluster_schedule_fire_is_taken_by_one_node_and_starts_one_job() {
+    let shared = tempfile::tempdir().unwrap();
+    let dest = shared.path().display().to_string();
+    let allowed = format!("backup.allowed_destinations={dest}");
+    let cluster = Cluster::new(&["backup.schedule_tick_secs=1", &allowed]);
+    let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (at, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        insert(&channel, &token, 1).await;
+        // The backup reads at the closed timestamp, 3 s behind (as TC-BKP-018).
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let node = live[(at + 1) % live.len()];
+        let mut client = BackupServiceClient::new(cluster.channel(node.grpc).await);
+        client
+            .create_backup_schedule(authed(
+                pb::CreateBackupScheduleRequest {
+                    schedule: Some(pb::BackupSchedule {
+                        name: "every-minute".into(),
+                        destination: dest.clone(),
+                        full_cron: "* * * * *".into(),
+                        retention_days: 7,
+                        ..pb::BackupSchedule::default()
+                    }),
+                },
+                &token,
+            ))
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let schedule = loop {
+            let listed = client
+                .list_backup_schedules(authed(pb::ListBackupSchedulesRequest {}, &token))
+                .await
+                .unwrap()
+                .into_inner();
+            let s = listed.schedules.into_iter().next().unwrap();
+            if s.last_outcome.starts_with("job ") {
+                break s;
+            }
+            assert!(
+                !s.last_outcome.starts_with("failed") && Instant::now() < deadline,
+                "schedule did not fire: {s:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        // No second minute can fire while the job is followed.
+        client
+            .delete_backup_schedule(authed(
+                pb::DeleteBackupScheduleRequest {
+                    name: "every-minute".into(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(schedule.last_fire_unix_ms % 60_000, 0, "{schedule:?}");
+        let words: Vec<&str> = schedule.last_outcome.split(' ').collect();
+        let ["job", job_id, "backup", backup_id] = words[..] else {
+            panic!("{schedule:?}");
+        };
+        let job = wait_job(&mut client, &token, job_id).await;
+        assert_eq!(job.state, "succeeded", "{job:?}");
+        assert_eq!(job.backup_id, backup_id);
+        let local = rustegon_backup::LocalDestination::open(Arc::new(StdFileSystem), shared.path())
+            .unwrap();
+        let backups = rustegon_backup::list_any(&local).unwrap().backups;
+        let ids: Vec<&str> = backups
+            .iter()
+            .map(rustegon_backup::AnyManifest::backup_id)
+            .collect();
+        assert_eq!(ids, [backup_id], "one node took the minute");
+    });
 }
 
 /// FR-REP-001 / FR-CON-004: three nodes elect a leader that creates the first administrator;
@@ -607,6 +1180,7 @@ async fn write_and_read_through(channel: &Channel, id: i64) {
                 consistency: Some(pb::ReadConsistency {
                     level: pb::ReadConsistencyLevel::Linearizable as i32,
                     max_staleness_ms: None,
+                    at: None,
                 }),
                 ..pb::BeginRequest::default()
             },
@@ -666,6 +1240,346 @@ async fn leader_known(cluster: &Cluster, nodes: &[&Daemon], token: &str, holder:
 fn retryable(status: &tonic::Status) -> bool {
     status.code() == tonic::Code::DeadlineExceeded
         || error_detail_of(status).is_some_and(|d| d.retryable)
+}
+
+/// The timestamp of a causality token (`1.<wall_ns>.<logical>`, PD-768) in `metadata`.
+fn causality_of(metadata: &tonic::metadata::MetadataMap) -> (u64, u32) {
+    let text = metadata
+        .get("rgn-causality-token")
+        .expect("a data response carries a causality token")
+        .to_str()
+        .unwrap();
+    let parts: Vec<&str> = text.split('.').collect();
+    assert_eq!((parts.len(), parts[0]), (3, "1"), "{text}");
+    (parts[1].parse().unwrap(), parts[2].parse().unwrap())
+}
+
+/// A `Get` of `shop.items` document `id` at `level`, with the session's causality token.
+fn read_request(
+    id: i64,
+    token: &str,
+    level: pb::ReadConsistencyLevel,
+    max_staleness_ms: Option<u32>,
+    session: Option<(u64, u32)>,
+) -> Request<pb::GetRequest> {
+    let mut request = authed(
+        pb::GetRequest {
+            database: "shop".into(),
+            collection: "items".into(),
+            id: Some(pb::Value {
+                rdoc_value: rdoc::encode_value(&Value::Int64(id)).unwrap(),
+            }),
+            consistency: Some(pb::ReadConsistency {
+                level: level as i32,
+                max_staleness_ms,
+                at: None,
+            }),
+            ..pb::GetRequest::default()
+        },
+        token,
+    );
+    with_session(&mut request, session);
+    request
+}
+
+fn with_session<T>(request: &mut Request<T>, session: Option<(u64, u32)>) {
+    if let Some((wall, logical)) = session {
+        request.metadata_mut().insert(
+            "rgn-causality-token",
+            MetadataValue::try_from(format!("1.{wall}.{logical}")).unwrap(),
+        );
+    }
+}
+
+/// A small deterministic generator (the seed is printed, so a failure can be replayed).
+fn next_random(state: &mut u64) -> usize {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    usize::try_from(*state >> 33).unwrap()
+}
+
+/// TC-CON-003 (AC-CON-005, FR-CON-005; consistency.md §2 `session`, §7 (5); PD-767, PD-768):
+/// one session on three nodes sends every write and every `session` read through a gateway
+/// picked at random, carrying the newest causality token it was given. Every read sees the
+/// session's own write just made (read-your-writes) and an earlier one picked at random
+/// (monotonic reads), and the tokens never go back (monotonic writes: each write commits above
+/// the token it carried).
+#[test]
+fn tc_con_003_session_through_random_gateways_keeps_the_session_guarantees() {
+    const OPS: i64 = 60;
+    let cluster = Cluster::new(&[]);
+    let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    let mut state = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_007,
+    )
+    .unwrap();
+    eprintln!("TC-CON-003 seed {state}");
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        let mut gateways = Vec::new();
+        for node in &nodes {
+            gateways.push(cluster.channel(node.grpc).await);
+        }
+        let mut session = None;
+        let advance = |session: &mut Option<(u64, u32)>, seen: (u64, u32)| {
+            assert!(
+                Some(seen) >= *session,
+                "token went back: {seen:?} < {session:?}"
+            );
+            *session = Some(seen);
+        };
+        for id in 0..OPS {
+            let gateway = &gateways[next_random(&mut state) % gateways.len()];
+            let mut write = insert_request(id, &token);
+            with_session(&mut write, session);
+            let written = DocumentServiceClient::new(gateway.clone())
+                .insert(write)
+                .await
+                .unwrap();
+            advance(&mut session, causality_of(written.metadata()));
+            let earlier = i64::try_from(next_random(&mut state)).unwrap() % (id + 1);
+            for wanted in [id, earlier] {
+                let gateway = &gateways[next_random(&mut state) % gateways.len()];
+                let read = DocumentServiceClient::new(gateway.clone())
+                    .get(read_request(
+                        wanted,
+                        &token,
+                        pb::ReadConsistencyLevel::Session,
+                        None,
+                        session,
+                    ))
+                    .await
+                    .unwrap();
+                advance(&mut session, causality_of(read.metadata()));
+                assert!(
+                    read.get_ref().document.is_some(),
+                    "session read of {wanted} after writing {id} missed it"
+                );
+            }
+        }
+    });
+}
+
+/// TC-CON-002 (AC-CON-001, FR-CON-001; consistency.md §2, §7 (4); PD-767): on three nodes a
+/// `follower` read through each gateway sees a write once the closed timestamps passed it, and
+/// a `bounded_staleness(Δ)` read returns a state no older than its arrival − Δ −
+/// `max_clock_offset` (its causality token names the read timestamp). Then two nodes are killed: the
+/// survivor, without a quorum, still serves `follower` reads from its own replica (available
+/// while any replica is up), refuses `linearizable` ones, and answers a bound it cannot meet
+/// with `RGN-3007`.
+#[test]
+#[allow(clippy::too_many_lines)] // One scenario: bounds with a quorum, then without one.
+fn tc_con_002_staleness_bounds_and_follower_reads_without_a_quorum() {
+    const BOUND_MS: u32 = 5_000;
+    let offset = Duration::from_millis(500);
+    let cluster = Cluster::new(&[]);
+    let mut nodes: Vec<Option<Daemon>> = NODES.iter().map(|&id| Some(cluster.start(id))).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().flatten().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        insert(&channel, &token, 1).await;
+        let mut gateways = Vec::new();
+        for node in &live {
+            gateways.push(cluster.channel(node.grpc).await);
+        }
+        drop(live);
+        let wall_ns = || {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            )
+            .unwrap()
+        };
+        // The closed timestamps pass the write on every node (target 3 s, published every
+        // 200 ms): every gateway's follower read then sees it.
+        let start = Instant::now();
+        for gateway in &gateways {
+            loop {
+                let read = DocumentServiceClient::new(gateway.clone())
+                    .get(read_request(
+                        1,
+                        &token,
+                        pb::ReadConsistencyLevel::Follower,
+                        None,
+                        None,
+                    ))
+                    .await;
+                // Below the database's creation the catalog has no `shop` yet: not yet.
+                if read.is_ok_and(|r| r.get_ref().document.is_some()) {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < PATIENCE,
+                    "follower reads never saw the write"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        // Once the closed timestamps passed it, a bounded read through each gateway.
+        for gateway in &gateways {
+            let arrival = wall_ns();
+            let read = DocumentServiceClient::new(gateway.clone())
+                .get(read_request(
+                    1,
+                    &token,
+                    pb::ReadConsistencyLevel::BoundedStaleness,
+                    Some(BOUND_MS),
+                    None,
+                ))
+                .await
+                .unwrap();
+            let (read_at, _) = causality_of(read.metadata());
+            let floor = arrival
+                - u64::from(BOUND_MS) * 1_000_000
+                - u64::try_from(offset.as_nanos()).unwrap();
+            assert!(read_at >= floor, "read at {read_at}, older than {floor}");
+        }
+        // Two nodes die: the last one has no quorum, no lease, no leaseholder to ask.
+        nodes[0].take().unwrap().kill();
+        nodes[1].take().unwrap().kill();
+        let survivor = gateways.pop().unwrap();
+        let follower = DocumentServiceClient::new(survivor.clone())
+            .get(read_request(
+                1,
+                &token,
+                pb::ReadConsistencyLevel::Follower,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(follower.get_ref().document.is_some());
+        let err = DocumentServiceClient::new(survivor.clone())
+            .get(read_request(
+                1,
+                &token,
+                pb::ReadConsistencyLevel::Linearizable,
+                None,
+                None,
+            ))
+            .await
+            .expect_err("no linearizable read without a leaseholder");
+        assert!(retryable(&err), "{err:?}");
+        // A 1 ms bound is beyond the survivor's closed timestamp, which stopped advancing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let err = DocumentServiceClient::new(survivor)
+            .get(read_request(
+                1,
+                &token,
+                pb::ReadConsistencyLevel::BoundedStaleness,
+                Some(1),
+                None,
+            ))
+            .await
+            .expect_err("no replica fresh enough");
+        let detail = error_detail_of(&err).expect("an error detail");
+        assert_eq!(detail.code, 3007, "{err:?}");
+    });
+}
+
+/// TC-CON-005 (AC-CON-002, FR-CON-002; PD-769): the write concern `all` on three nodes. With
+/// every voter up an insert with `ALL` is acknowledged at once. With a follower down the insert
+/// still commits on the other two, but waits the 5 s bound and answers `RGN-3006` with
+/// `committed = true`, not retryable, and the document is there; the same holds for the commit
+/// of an explicit transaction begun with `ALL`. A `MAJORITY` insert does not wait.
+#[test]
+fn tc_con_005_write_concern_all_waits_for_every_voter_then_reports_committed() {
+    let cluster = Cluster::new(&[]);
+    let mut nodes: Vec<Option<Daemon>> = NODES.iter().map(|&id| Some(cluster.start(id))).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().flatten().collect();
+        let (at, channel, token) = leader(&cluster, &live).await;
+        drop(live);
+        create_shop(&channel, &token).await;
+        let with = |id: i64, concern: pb::WriteConcern| {
+            let mut request = insert_request(id, &token);
+            request.get_mut().options = Some(pb::WriteOptions {
+                write_concern: concern as i32,
+            });
+            request
+        };
+        let started = Instant::now();
+        DocumentServiceClient::new(channel.clone())
+            .insert(with(1, pb::WriteConcern::All))
+            .await
+            .expect("every voter is up");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let follower = (0..nodes.len()).find(|&i| i != at).unwrap();
+        nodes[follower].take().unwrap().kill();
+        let started = Instant::now();
+        DocumentServiceClient::new(channel.clone())
+            .insert(with(2, pb::WriteConcern::Majority))
+            .await
+            .expect("a majority is up");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let check = |err: &tonic::Status, waited: Duration| {
+            let detail = error_detail_of(err).expect("an error detail");
+            assert_eq!(detail.code, 3006, "{err:?}");
+            assert_eq!(detail.committed, Some(true), "{err:?}");
+            assert!(!detail.retryable, "{err:?}");
+            assert!(waited >= Duration::from_millis(4900), "{waited:?}");
+        };
+        let started = Instant::now();
+        let err = DocumentServiceClient::new(channel.clone())
+            .insert(with(3, pb::WriteConcern::All))
+            .await
+            .expect_err("a voter is down");
+        check(&err, started.elapsed());
+        assert!(
+            found(&channel, &token, 3).await.unwrap(),
+            "committed all the same"
+        );
+
+        let mut txns = TransactionServiceClient::new(channel.clone());
+        let txn = txns
+            .begin(authed(
+                pb::BeginRequest {
+                    write_concern: pb::WriteConcern::All as i32,
+                    ..pb::BeginRequest::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .txn_id;
+        let mut request = insert_request(4, &token);
+        request.get_mut().txn_id = Some(txn.clone());
+        DocumentServiceClient::new(channel.clone())
+            .insert(request)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let err = txns
+            .commit(authed(pb::CommitRequest { txn_id: txn }, &token))
+            .await
+            .expect_err("a voter is down");
+        check(&err, started.elapsed());
+        assert!(
+            found(&channel, &token, 4).await.unwrap(),
+            "committed all the same"
+        );
+    });
 }
 
 /// TC-MM-007 (AC-MM-002, FR-MM-001; PD-445, PD-480): on three nodes, for every ordered pair
@@ -1040,8 +1954,8 @@ fn fr_rep_004_epoch_lease_failover_is_within_the_target() {
             token
         };
         let mut acked = 0;
-        move_lease(&cluster, &nodes, &token, 1, 1).await;
         move_lease(&cluster, &nodes, &token, 2, VICTIM).await;
+        move_lease(&cluster, &nodes, &token, 1, 1).await;
         let mut survivors = Vec::new();
         for node in nodes.iter().filter(|n| n.id != VICTIM) {
             survivors.push(cluster.channel(node.grpc).await);
@@ -1139,11 +2053,11 @@ fn fr_rep_004_epoch_lease_failover_is_within_the_target() {
 /// expiry, so node 2's heartbeats fail meanwhile: it must fall back to an expiration lease
 /// through range 2's own log and keep serving, and nobody may increment its epoch. Asserted:
 /// node 2 keeps its epoch, and the longest gap between two acknowledged writes to range 2 stays
-/// within FR-REP-004's 4.5 s plus 1.5 s for a loaded host (the gap is printed: 2.4–2.7 s
-/// measured, a pause whose cause is not isolated yet, PD-683).
+/// below 1 s: with schema leases (ADR-046, PD-683) the writes read no descriptor from range 1
+/// (61–148 ms measured; with the cache off, the negative control, 2.4 s, as before the fix).
 #[test]
 fn fr_rep_004_range_1_failover_keeps_a_live_nodes_epoch_lease_serving() {
-    const LIMIT: Duration = Duration::from_secs(6);
+    const LIMIT: Duration = Duration::from_secs(1);
     const ATTEMPT: Duration = Duration::from_secs(1);
     const WATCH: Duration = Duration::from_secs(8);
     let cluster = Cluster::new(&["range.auto_split=false", "range.auto_merge=false"]);
@@ -1163,8 +2077,8 @@ fn fr_rep_004_range_1_failover_keeps_a_live_nodes_epoch_lease_serving() {
             ranges_everywhere(&cluster, &live, &token, 2).await;
             token
         };
-        move_lease(&cluster, &nodes, &token, 1, 1).await;
         move_lease(&cluster, &nodes, &token, 2, 2).await;
+        move_lease(&cluster, &nodes, &token, 1, 1).await;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let split = range_2_start(&cluster, &nodes[1], &token).await;
         let in_range_2 = |id: i64| doc_key_of(&split, id) >= split;
@@ -1739,16 +2653,27 @@ fn fr_rep_001_cluster_init_join_list_and_remove_through_the_membership_api() {
 
 /// `GET /cluster/ranges` on `node`: the leaseholder it names for each range.
 async fn leaseholders(cluster: &Cluster, node: &Daemon, token: &str) -> Vec<Option<u64>> {
-    let (status, body) = rest_json(
-        cluster,
-        node.http,
-        token,
-        "GET",
-        "/api/v1/cluster/ranges",
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
+    // The listing reads meta1 through range 1: while its lease moves it answers a retryable
+    // RGN-3001 (503), which a client retries.
+    let mut attempts = 0;
+    let body = loop {
+        let (status, body) = rest_json(
+            cluster,
+            node.http,
+            token,
+            "GET",
+            "/api/v1/cluster/ranges",
+            None,
+        )
+        .await;
+        attempts += 1;
+        if status == 503 && body["error"]["retryable"] == true && attempts < 20 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        assert_eq!(status, 200, "{body}");
+        break body;
+    };
     body["ranges"]
         .as_array()
         .unwrap()
@@ -1759,9 +2684,51 @@ async fn leaseholders(cluster: &Cluster, node: &Daemon, token: &str) -> Vec<Opti
 
 /// Moves range `range`'s lease to node `target` with the transfer API on its holder and waits
 /// until every node names `target`.
+///
+/// The lease balancer runs too (every second, `rustegond` `spawn_lease_balancer`): a node
+/// holding two leases more than another hands one over, the lowest range id first. So callers
+/// pinning range 1 and range 2 move range 2 first (afterwards no node holds two, and the
+/// balancer leaves the 1/1/0 layout alone), and a lease the balancer moves while the nodes are
+/// still catching up is moved again here.
 async fn move_lease(cluster: &Cluster, nodes: &[Daemon], token: &str, range: u64, target: u64) {
+    // How long the nodes get to name the new holder before the move is checked again.
+    const AGREE: Duration = Duration::from_secs(5);
     let index = usize::try_from(range - 1).unwrap();
     let start = Instant::now();
+    'moved: loop {
+        transfer_lease(cluster, nodes, token, range, target, start).await;
+        let round = Instant::now();
+        for node in nodes {
+            loop {
+                let seen = leaseholders(cluster, node, token).await;
+                if seen[index] == Some(target) {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < PATIENCE,
+                    "node {} disagrees on range {range} (target {target}): leaseholders {seen:?}",
+                    node.id
+                );
+                if round.elapsed() > AGREE {
+                    continue 'moved;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        return;
+    }
+}
+
+/// The transfer half of [`move_lease`]: until node 1 names `target` as range `range`'s holder.
+async fn transfer_lease(
+    cluster: &Cluster,
+    nodes: &[Daemon],
+    token: &str,
+    range: u64,
+    target: u64,
+    start: Instant,
+) {
+    let index = usize::try_from(range - 1).unwrap();
     loop {
         assert!(
             start.elapsed() < PATIENCE,
@@ -1769,7 +2736,7 @@ async fn move_lease(cluster: &Cluster, nodes: &[Daemon], token: &str, range: u64
         );
         let holder = leaseholders(cluster, &nodes[0], token).await[index];
         if holder == Some(target) {
-            break;
+            return;
         }
         let Some(holder) = holder.and_then(|h| nodes.iter().find(|n| n.id == h)) else {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1786,12 +2753,6 @@ async fn move_lease(cluster: &Cluster, nodes: &[Daemon], token: &str, range: u64
                 "{status} {answer}"
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-    for node in nodes {
-        while leaseholders(cluster, node, token).await[index] != Some(target) {
-            assert!(start.elapsed() < PATIENCE, "node {} disagrees", node.id);
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -1816,7 +2777,19 @@ fn insert_into(db: &str, id: i64, token: &str, txn: Option<&str>) -> Request<pb:
 
 /// Whether `db.items` document `id` is visible through `channel` (a linearizable read).
 async fn found_in(channel: &Channel, token: &str, db: &str, id: i64) -> bool {
-    DocumentServiceClient::new(channel.clone())
+    try_found_in(channel, token, db, id)
+        .await
+        .unwrap_or_else(|e| panic!("read of {db}/{id}: {e}"))
+}
+
+/// Whether `db.items` holds document `id`, read linearizably through `channel`.
+async fn try_found_in(
+    channel: &Channel,
+    token: &str,
+    db: &str,
+    id: i64,
+) -> Result<bool, tonic::Status> {
+    Ok(DocumentServiceClient::new(channel.clone())
         .get(authed(
             pb::GetRequest {
                 database: db.into(),
@@ -1827,16 +2800,16 @@ async fn found_in(channel: &Channel, token: &str, db: &str, id: i64) -> bool {
                 consistency: Some(pb::ReadConsistency {
                     level: pb::ReadConsistencyLevel::Linearizable as i32,
                     max_staleness_ms: None,
+                    at: None,
                 }),
                 ..pb::GetRequest::default()
             },
             token,
         ))
-        .await
-        .unwrap_or_else(|e| panic!("read of {db}/{id}: {e}"))
+        .await?
         .into_inner()
         .document
-        .is_some()
+        .is_some())
 }
 
 /// Through `channel` (a gateway): a login, a write to each range and an explicit transaction
@@ -1960,8 +2933,8 @@ fn tc_mm_007_split_store_routes_every_key_to_its_leaseholder() {
         .await;
         ranges_everywhere(&cluster, &live, &token, 2).await;
         drop(live);
-        move_lease(&cluster, &nodes, &token, 1, 1).await;
         move_lease(&cluster, &nodes, &token, 2, 2).await;
+        move_lease(&cluster, &nodes, &token, 1, 1).await;
         let mut next = 7000;
         for node in &nodes {
             serve_both_ranges(&cluster.channel(node.grpc).await, next).await;
@@ -2027,8 +3000,8 @@ fn fr_cdc_004_change_stream_on_a_split_cluster_sees_every_range() {
         .await;
         ranges_everywhere(&cluster, &live, &token, 2).await;
         drop(live);
-        move_lease(&cluster, &nodes, &token, 1, 1).await;
         move_lease(&cluster, &nodes, &token, 2, 2).await;
+        move_lease(&cluster, &nodes, &token, 1, 1).await;
         let gateway = cluster.channel(nodes[2].grpc).await;
         let request = pb::WatchRequest {
             scope: Some(pb::ChangeScope {
@@ -2140,6 +3113,7 @@ async fn found_retrying(channel: &Channel, token: &str, id: i64) -> bool {
                     consistency: Some(pb::ReadConsistency {
                         level: pb::ReadConsistencyLevel::Linearizable as i32,
                         max_staleness_ms: None,
+                        at: None,
                     }),
                     ..pb::GetRequest::default()
                 },
@@ -2892,8 +3866,12 @@ fn tc_shd_004_restart_after_a_merge_keeps_every_write_and_the_closed_timestamp()
         "range.split_qps=5",
         "range.split_qps_secs=2",
         "range.auto_merge=true",
-        "range.merge_qps=100",
-        // A split_qps of 5 sits below range 1's own system load; merges need 100 (PD-594 (b)).
+        "range.merge_qps=200",
+        // A split_qps of 5 sits below range 1's own system load (PD-594 (b)). A range is cold
+        // below half of merge_qps: range 1 carries 35–80 requests/s here (system load, the
+        // open transactions' heartbeats, this test's polling), so at 100 it was cold for the
+        // 2 s a merge needs only by chance and the right range chased its lease for minutes
+        // (measured 2026-12-16); 200 keeps it cold.
         "range.allow_merge_qps_above_split_qps=true",
         "range.merge_after_secs=2",
         "range.queue_interval_ms=500",
@@ -3572,6 +4550,7 @@ async fn found_in_retrying(channel: &Channel, token: &str, db: &str, id: i64) ->
                     consistency: Some(pb::ReadConsistency {
                         level: pb::ReadConsistencyLevel::Linearizable as i32,
                         max_staleness_ms: None,
+                        at: None,
                     }),
                     ..pb::GetRequest::default()
                 },
@@ -3778,8 +4757,8 @@ async fn await_drain_state(
 #[allow(clippy::too_many_lines)]
 fn tc_ops_007_drain_moves_leases_and_decommission_empties_the_node() {
     let cluster = Cluster::with_nodes(4, &["range.num_replicas=3", "range.queue_interval_ms=500"]);
-    let nodes: Vec<Daemon> = (1..=4).map(|id| cluster.start(id)).collect();
-    runtime().block_on(async {
+    let mut nodes: Vec<Daemon> = (1..=4).map(|id| cluster.start(id)).collect();
+    let (token, leaving) = runtime().block_on(async {
         let live: Vec<&Daemon> = nodes.iter().collect();
         let (_, channel, token) = leader(&cluster, &live).await;
         SchemaServiceClient::new(channel.clone())
@@ -3969,10 +4948,41 @@ fn tc_ops_007_drain_moves_leases_and_decommission_empties_the_node() {
                 );
             }
         }
+        (token, leaving)
     });
+    // ADR-047: the decommissioned node fenced its schema lease cache before it wrote its
+    // record, so once it is stopped a schema change no longer waits the 10 s lease out for it.
+    let at = nodes.iter().position(|n| n.id == leaving).unwrap();
+    nodes.remove(at).kill();
+    let took = runtime().block_on(async {
+        let ch = cluster.channel(nodes[0].grpc).await;
+        let start = Instant::now();
+        execute_retrying(&ch, &token, "CREATE COLLECTION shop2.more").await;
+        start.elapsed()
+    });
+    eprintln!("ADR-047: schema change with the decommissioned node stopped took {took:?}");
+    assert!(
+        took < Duration::from_secs(9),
+        "the drain waited for the decommissioned node: {took:?}"
+    );
     for node in nodes {
         let id = node.id;
         assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// [`single_count`], retrying a retryable refusal (a range still without a leader after a
+/// restart) for up to `PATIENCE`.
+async fn single_count_retrying(channel: &Channel, token: &str, statement: &str) -> i64 {
+    let start = Instant::now();
+    loop {
+        match single_count(channel, token, statement).await {
+            Ok(n) => return n,
+            Err(e) if retryable(&e) && start.elapsed() < PATIENCE => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => panic!("{statement}: {e}"),
+        }
     }
 }
 
@@ -4279,22 +5289,13 @@ fn m6_w5_unique_index_holds_across_a_node_kill_and_restart() {
         let mut by_index = 0;
         for round in 0..30_i64 {
             let statement = format!("FROM shop.items WHERE e = 'c{round}' SELECT count(*) AS n");
-            let start = Instant::now();
-            let n = loop {
-                match single_count(ch, &token, &statement).await {
-                    Ok(n) => break n,
-                    Err(e) if retryable(&e) && start.elapsed() < PATIENCE => {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    Err(e) => panic!("{statement}: {e}"),
-                }
-            };
+            let n = single_count_retrying(ch, &token, &statement).await;
             assert!(n <= 1, "c{round} held {n} times");
             by_index += n;
         }
-        let scanned = single_count(ch, &token, "FROM shop.items SELECT count(*) AS n")
-            .await
-            .unwrap();
+        // Retried like the counts above: it failed once on range 2 still without a leader
+        // after node 3's restart (`RGN-3001`, gate 3 of DEC-050).
+        let scanned = single_count_retrying(ch, &token, "FROM shop.items SELECT count(*) AS n").await;
         eprintln!(
             "M6 wave 5: {won_total} acknowledged racing inserts, {by_index} through the index, {scanned} by scan"
         );
@@ -4373,10 +5374,12 @@ async fn lease_counts(
 
 /// AC-MM-003, TC-MM-008 (FR-MM-002; lease balancing, PD-520): five `rustegond`,
 /// `range.num_replicas = 3`, `shop.items` split at 1..=14 (fifteen ranges with range 1, mean
-/// three leases per node): every node reaches the mean ± 20 % (three each) by lease balancing
-/// alone and stays there for 10 s.
+/// three leases per node): every node reaches the mean ± 20 % (three each) and stays there for
+/// 10 s. Lease balancing alone stopped at {4,3,4,2,2} (PD-746): with RF 3 on five nodes a
+/// node's ranges may have no voter two leases behind; the allocator's rule 6 moves such a
+/// voter toward the nodes with the fewest leases (capacity records, PD-749) and the lease
+/// follows.
 #[test]
-#[ignore = "PD-746: lease balancing stops in a local optimum when not every node is a voter of every range (5 nodes, RF 3: {4,3,4,2,2} on 2026-12-09)"]
 fn tc_mm_008_steady_state_lease_counts_are_within_20_percent_of_the_mean() {
     const SPLITS: i64 = 14;
     let cluster = Cluster::with_nodes(5, &["range.num_replicas=3", "range.queue_interval_ms=500"]);
@@ -4435,6 +5438,22 @@ async fn data_replica_counts(
     nodes: &[&Daemon],
     token: &str,
 ) -> Option<(std::collections::BTreeMap<u64, usize>, usize)> {
+    let voters = data_range_voters(cluster, nodes, token).await?;
+    let mut counts: std::collections::BTreeMap<u64, usize> =
+        nodes.iter().map(|n| (n.id, 0)).collect();
+    for v in voters.values().flatten() {
+        *counts.entry(*v).or_default() += 1;
+    }
+    Some((counts, voters.len()))
+}
+
+/// The voters of every data range (range 1 aside) as the nodes of `nodes` list them; `None`
+/// while a voter does not list its range or lists other voters (a stale replica disagrees).
+async fn data_range_voters(
+    cluster: &Cluster,
+    nodes: &[&Daemon],
+    token: &str,
+) -> Option<std::collections::BTreeMap<u64, Vec<u64>>> {
     let mut views: std::collections::BTreeMap<u64, Vec<(u64, Vec<u64>)>> =
         std::collections::BTreeMap::new();
     for node in nodes {
@@ -4463,19 +5482,15 @@ async fn data_replica_counts(
             }
         }
     }
-    let mut counts: std::collections::BTreeMap<u64, usize> =
-        nodes.iter().map(|n| (n.id, 0)).collect();
-    for seen in views.values() {
+    let mut out = std::collections::BTreeMap::new();
+    for (range, seen) in views {
         let voters = &seen[0].1;
-        // Every voter lists the range, with the same voters (a stale replica disagrees).
         if seen.iter().any(|(_, v)| v != voters) || seen.len() != voters.len() {
             return None;
         }
-        for v in voters {
-            *counts.entry(*v).or_default() += 1;
-        }
+        out.insert(range, voters.clone());
     }
-    Some((counts, views.len()))
+    Some(out)
 }
 
 /// Waits (at most `patience`) until the data ranges' replica counts per node of `nodes` are
@@ -4548,6 +5563,7 @@ async fn probe_availability(
                     consistency: Some(pb::ReadConsistency {
                         level: pb::ReadConsistencyLevel::Linearizable as i32,
                         max_staleness_ms: None,
+                        at: None,
                     }),
                     ..pb::GetRequest::default()
                 },
@@ -4699,6 +5715,681 @@ fn tc_shd_005_adding_and_removing_nodes_rebalances_without_unavailability() {
     }
 }
 
+/// TC-MDC-001's layout: two nodes per zone, `a` = 1, 2; `b` = 3, 4; `c` = 5, 6.
+fn mdc_zone(id: u64) -> String {
+    ["a", "b", "c"][usize::try_from((id - 1) / 2).unwrap()].to_owned()
+}
+
+/// Node `id` started with `node.locality = region=eu,zone=<zone>`.
+fn start_in_zone(cluster: &Cluster, id: u64, zone: &str) -> Daemon {
+    let flag = format!("node.locality=region=eu,zone={zone}");
+    Daemon::spawn(id, cluster.command(id, &["--set", &flag]))
+}
+
+/// Creates `shop.items`, splits it at 100, 200, …, `100 × splits` and writes one document at
+/// 1 and at each split point; returns their ids.
+async fn split_shop(channel: &Channel, token: &str, splits: i64) -> Vec<i64> {
+    SchemaServiceClient::new(channel.clone())
+        .create_database(authed(
+            CreateDatabaseRequest {
+                name: "shop".into(),
+                ..CreateDatabaseRequest::default()
+            },
+            token,
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("create shop: {e}"));
+    execute_retrying(channel, token, "CREATE COLLECTION shop.items").await;
+    for k in 1..=splits {
+        request_split(channel, token, 100 * k).await;
+    }
+    let ids: Vec<i64> = std::iter::once(1)
+        .chain((1..=splits).map(|k| 100 * k))
+        .collect();
+    for id in &ids {
+        assert!(
+            insert_acknowledged_with(channel, *id, || insert_into("shop", *id, token, None)).await,
+            "insert {id}"
+        );
+    }
+    ids
+}
+
+/// Waits (at most `patience`) until at least `ranges` data ranges are listed, each with three
+/// voters in three distinct zones of `zone_of` (AC-MDC-001: diversity maximal); returns them.
+async fn await_one_voter_per_zone(
+    cluster: &Cluster,
+    nodes: &[&Daemon],
+    token: &str,
+    ranges: usize,
+    zone_of: impl Fn(u64) -> String,
+    patience: Duration,
+) -> std::collections::BTreeMap<u64, Vec<u64>> {
+    let start = Instant::now();
+    let mut last = None;
+    loop {
+        if let Some(voters) = data_range_voters(cluster, nodes, token).await {
+            let spread = voters.values().all(|v| {
+                let zones: std::collections::BTreeSet<String> =
+                    v.iter().map(|id| zone_of(*id)).collect();
+                v.len() == 3 && zones.len() == 3
+            });
+            if voters.len() >= ranges && spread {
+                return voters;
+            }
+            last = Some(voters);
+        }
+        assert!(
+            start.elapsed() < patience,
+            "the data ranges never had one voter per zone: {last:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// TC-MDC-001, AC-MDC-001 (FR-MDC-001; distributed-architecture.md §5 "Node-declared
+/// localities", PD-770): six `rustegond` in three zones, each declaring its own locality
+/// (`node.locality = region=eu,zone=a|b|c`, two nodes per zone, no `cluster.localities`),
+/// `range.num_replicas = 3`. `shop.items` split at 100…600: every data range ends with one
+/// voter per zone. Then zone `c` goes down whole (both nodes killed): every document is read
+/// back and every range takes a new write through node 1.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tc_mdc_001_six_nodes_in_three_zones_one_voter_per_zone_survive_a_zone() {
+    const SPLITS: i64 = 6;
+    let cluster = Cluster::with_nodes(6, &["range.num_replicas=3", "range.queue_interval_ms=500"]);
+    let mut nodes: Vec<Option<Daemon>> = (1..=6)
+        .map(|id| Some(start_in_zone(&cluster, id, &mdc_zone(id))))
+        .collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().flatten().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        let ids = split_shop(&channel, &token, SPLITS).await;
+        let placed = await_one_voter_per_zone(
+            &cluster,
+            &live,
+            &token,
+            usize::try_from(SPLITS).unwrap(),
+            mdc_zone,
+            Duration::from_secs(240),
+        )
+        .await;
+        drop(live);
+        // Zone c goes down whole.
+        for victim in [5, 6] {
+            nodes[victim - 1].take().unwrap().kill();
+        }
+        let gateway = cluster.channel(nodes[0].as_ref().unwrap().grpc).await;
+        for id in &ids {
+            assert!(
+                found_in_retrying(&gateway, &token, "shop", *id).await,
+                "shop/{id} after zone c went down"
+            );
+        }
+        // A new write in every range (an unknown outcome takes the next id).
+        for id in &ids {
+            let mut written = false;
+            for next in id + 1..id + 6 {
+                if insert_acknowledged_with(&gateway, next, || {
+                    insert_into("shop", next, &token, None)
+                })
+                .await
+                {
+                    written = true;
+                    break;
+                }
+            }
+            assert!(written, "no write acknowledged next to shop/{id}");
+        }
+        eprintln!("TC-MDC-001: voters per data range {placed:?}; zone c down, every range served");
+    });
+    for node in nodes.into_iter().flatten() {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// TC-MDC-001, PD-770: an entry of `cluster.localities` overrides the record the node
+/// publishes. Four `rustegond`, RF 3: nodes 1, 2, 3 declare zones a, b, c and node 4 declares
+/// zone a, but `cluster.localities` (on every node) puts node 4 in zone c. Every data range
+/// ends with one voter per zone of the override: nodes 1 and 2 in every range, 3 or 4 for the
+/// third. Read by the records instead, node 4 would share zone a with node 1 and ranges would
+/// hold 2 and 3 and either 1 or 4.
+#[test]
+fn tc_mdc_001_cluster_localities_entry_overrides_the_nodes_record() {
+    const SPLITS: i64 = 4;
+    let cluster = Cluster::with_nodes(
+        4,
+        &[
+            "range.num_replicas=3",
+            "range.queue_interval_ms=500",
+            "cluster.localities=4:region=eu;zone=c",
+        ],
+    );
+    let declared = |id: u64| ["a", "b", "c", "a"][usize::try_from(id - 1).unwrap()];
+    let effective = |id: u64| ["a", "b", "c", "c"][usize::try_from(id - 1).unwrap()].to_owned();
+    let nodes: Vec<Daemon> = (1..=4)
+        .map(|id| start_in_zone(&cluster, id, declared(id)))
+        .collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        split_shop(&channel, &token, SPLITS).await;
+        let placed = await_one_voter_per_zone(
+            &cluster,
+            &live,
+            &token,
+            usize::try_from(SPLITS).unwrap(),
+            effective,
+            Duration::from_secs(240),
+        )
+        .await;
+        eprintln!("TC-MDC-001 override: voters per data range {placed:?}");
+        // DEC-050 (5): `GET /cluster/members` shows each node's locality as the allocator
+        // sees it, node 4's from `cluster.localities` rather than its own record.
+        let want: Vec<(u64, String)> = (1..=4)
+            .map(|id| (id, format!("region=eu,zone={}", effective(id))))
+            .collect();
+        let start = Instant::now();
+        loop {
+            let (status, body) = rest_json(
+                &cluster,
+                nodes[0].http,
+                &token,
+                "GET",
+                "/api/v1/cluster/members",
+                None,
+            )
+            .await;
+            let got: Vec<(u64, String)> = body["members"]
+                .as_array()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|n| {
+                            Some((n["nodeId"].as_u64()?, n["locality"].as_str()?.to_owned()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if status == 200 && got == want {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "localities {status} {body}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// TC-MDC-001, PD-770: a `node.locality` the node cannot declare is refused at start, before
+/// the store opens: no `=`, an empty value, and a value longer than the locality record holds
+/// (255 bytes).
+#[test]
+fn tc_mdc_001_malformed_node_locality_is_refused_at_start() {
+    let cluster = Cluster::new(&[]);
+    let long = format!("node.locality=zone={}", "z".repeat(256));
+    for bad in [
+        "node.locality=zone",
+        "node.locality=region=eu,zone=",
+        long.as_str(),
+    ] {
+        let out = cluster
+            .command(1, &["--set", bad])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{bad}: {stderr}");
+        assert!(stderr.contains("RGN-1001"), "{bad}: {stderr}");
+        assert!(stderr.contains("node.locality"), "{bad}: {stderr}");
+        assert!(!cluster.dir(1).join("data").join("store").exists(), "{bad}");
+    }
+}
+
+/// Waits (at most `patience`) until `check` accepts the target's view of XDC stream `name`;
+/// returns it.
+async fn await_stream(
+    channel: &Channel,
+    token: &str,
+    name: &str,
+    patience: Duration,
+    check: impl Fn(&pb::StreamStatus) -> bool,
+) -> pb::StreamStatus {
+    let start = Instant::now();
+    loop {
+        let got = XdcServiceClient::new(channel.clone())
+            .get_stream(authed(pb::GetStreamRequest { name: name.into() }, token))
+            .await;
+        if let Ok(r) = &got
+            && let Some(s) = &r.get_ref().stream
+            && check(s)
+        {
+            return s.clone();
+        }
+        assert!(
+            start.elapsed() < patience,
+            "stream {name} never reached the state wanted: {got:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Polls the target until `db.items/{id}` is there; how long it took.
+async fn await_document(channel: &Channel, token: &str, db: &str, id: i64) -> Duration {
+    let start = Instant::now();
+    while !found_in(channel, token, db, id).await {
+        assert!(start.elapsed() < PATIENCE, "{db}/{id} never arrived");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    start.elapsed()
+}
+
+/// TC-MDC-006, TC-MDC-005, TC-CON-008, TC-CON-012, AC-MDC-004 (FR-MDC-004, FR-CON-002;
+/// ADR-049): two one-member clusters, each with its own CA. The target creates a stream from
+/// the source database `orders` (TLS checked against the source's CA, an API key of the
+/// source's administrator) into `dr`; the bootstrap copies 50 documents. A write acknowledged
+/// with `ASYNC_CROSS_DC` on the source reaches the target (TC-CON-008/012); a probe document's
+/// arrival bounds the reported lag (TC-MDC-005). The target refuses user writes
+/// (`RGN-2009 reason = xdc_target`). Under a load of two-document transactions on the source,
+/// the stream fails over: the target holds every pair whole or not at all (a consistent cut),
+/// reports the cut, and takes writes. DEC-050 (3): the source is addressed by host name
+/// (`localhost:<port>`), and both clusters run with the `[xdc]` keys set.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tc_mdc_006_xdc_stream_bootstraps_follows_and_fails_over_at_a_consistent_cut() {
+    let src = Cluster::with_nodes(1, &["xdc.max_retention_secs=3600"]);
+    let dst = Cluster::with_nodes(1, &["xdc.poll_interval_ms=200"]);
+    let s1 = src.start(1);
+    let d1 = dst.start(1);
+    runtime().block_on(async {
+        let (_, sch, stoken) = leader(&src, &[&s1]).await;
+        let (_, dch, dtoken) = leader(&dst, &[&d1]).await;
+        SchemaServiceClient::new(sch.clone())
+            .create_database(authed(
+                CreateDatabaseRequest {
+                    name: "orders".into(),
+                    ..CreateDatabaseRequest::default()
+                },
+                &stoken,
+            ))
+            .await
+            .unwrap();
+        execute_retrying(&sch, &stoken, "CREATE COLLECTION orders.items").await;
+        for id in 0..50 {
+            assert!(
+                insert_acknowledged_with(&sch, id, || insert_into("orders", id, &stoken, None))
+                    .await
+            );
+        }
+        let key = AdminServiceClient::new(sch.clone())
+            .create_api_key(authed(
+                pb::CreateApiKeyRequest {
+                    description: "xdc to dr".into(),
+                    roles: vec![pb::RoleGrant {
+                        role: "root".into(),
+                        resource: "cluster".into(),
+                    }],
+                    ..pb::CreateApiKeyRequest::default()
+                },
+                &stoken,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .secret;
+        let ca = std::fs::read_to_string(src.dir(1).join("certs").join("ca.crt")).unwrap();
+        let name = "orders-dr";
+        XdcServiceClient::new(dch.clone())
+            .create_stream(authed(
+                pb::CreateStreamRequest {
+                    spec: Some(pb::StreamSpec {
+                        name: name.into(),
+                        source_addresses: vec![format!("localhost:{}", s1.grpc.port())],
+                        source_server_name: "localhost".into(),
+                        source_ca_pem: ca,
+                        source_api_key: key,
+                        source_database: "orders".into(),
+                        target_database: "dr".into(),
+                    }),
+                },
+                &dtoken,
+            ))
+            .await
+            .unwrap();
+        let running = |s: &pb::StreamStatus| s.state == pb::StreamState::Running as i32;
+        await_stream(&dch, &dtoken, name, PATIENCE, running).await;
+        for id in 0..50 {
+            assert!(
+                found_in(&dch, &dtoken, "dr", id).await,
+                "bootstrap: dr/{id}"
+            );
+        }
+        // TC-CON-008/012: acknowledged at the local commit, then on the target.
+        let mut async_write = insert_into("orders", 1000, &stoken, None);
+        async_write.get_mut().options = Some(pb::WriteOptions {
+            write_concern: pb::WriteConcern::AsyncCrossDc as i32,
+        });
+        DocumentServiceClient::new(sch.clone())
+            .insert(async_write)
+            .await
+            .unwrap();
+        await_document(&dch, &dtoken, "dr", 1000).await;
+        // TC-MDC-005: the probe's arrival bounds the reported lag.
+        assert!(
+            insert_acknowledged_with(&sch, 2000, || insert_into("orders", 2000, &stoken, None))
+                .await
+        );
+        let measured = await_document(&dch, &dtoken, "dr", 2000).await;
+        let status = await_stream(&dch, &dtoken, name, PATIENCE, running).await;
+        eprintln!(
+            "TC-MDC-005: probe arrived after {measured:?}; reported lag {:.3} s",
+            status.lag_seconds
+        );
+        assert!(
+            status.lag_seconds >= 0.0 && status.lag_seconds <= measured.as_secs_f64() + 2.0,
+            "lag {} against the probe's {measured:?}",
+            status.lag_seconds
+        );
+        let metrics = rest_raw(&dst, d1.http, &dtoken, "GET", "/metrics", None).await;
+        assert!(
+            metrics.contains("rustegon_xdc_lag_seconds{stream=\"orders-dr\"}"),
+            "{metrics}"
+        );
+        // The target is fenced.
+        let fenced = DocumentServiceClient::new(dch.clone())
+            .insert(insert_into("dr", 5000, &dtoken, None))
+            .await
+            .unwrap_err();
+        let detail = error_detail_of(&fenced).unwrap();
+        assert_eq!(detail.code, 2009, "{fenced:?}");
+        assert_eq!(detail.details["reason"], "xdc_target");
+        // TC-MDC-006: two-document transactions under way, then the failover.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (ch, token, stop) = (sch.clone(), stoken.clone(), Arc::clone(&stop));
+            tokio::spawn(async move {
+                let mut pairs = 0i64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut txns = TransactionServiceClient::new(ch.clone());
+                    let Ok(begun) = txns
+                        .begin(authed(pb::BeginRequest::default(), &token))
+                        .await
+                    else {
+                        continue;
+                    };
+                    let txn = begun.into_inner().txn_id;
+                    let (a, b) = (10_000 + 2 * pairs, 10_001 + 2 * pairs);
+                    for id in [a, b] {
+                        DocumentServiceClient::new(ch.clone())
+                            .insert(insert_into("orders", id, &token, Some(&txn)))
+                            .await
+                            .unwrap();
+                    }
+                    txns.commit(authed(pb::CommitRequest { txn_id: txn }, &token))
+                        .await
+                        .unwrap();
+                    pairs += 1;
+                }
+                pairs
+            })
+        };
+        // Under way on the target (the frontier trails the closed timestamp, about 3 s), then
+        // one more second of load before the failover.
+        await_document(&dch, &dtoken, "dr", 10_000).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let failed_over = XdcServiceClient::new(dch.clone())
+            .failover(authed(pb::FailoverRequest { name: name.into() }, &dtoken))
+            .await
+            .unwrap()
+            .into_inner();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let pairs = writer.await.unwrap();
+        let mut whole = 0;
+        for i in 0..pairs {
+            let a = found_in(&dch, &dtoken, "dr", 10_000 + 2 * i).await;
+            let b = found_in(&dch, &dtoken, "dr", 10_001 + 2 * i).await;
+            assert_eq!(a, b, "pair {i} split by the cut");
+            whole += usize::from(a);
+        }
+        eprintln!(
+            "TC-MDC-006: {pairs} pairs written, {whole} on the target at the cut {}",
+            failed_over.causality_token
+        );
+        assert!(whole > 0, "no pair reached the target before the failover");
+        let i64_whole = i64::try_from(whole).unwrap();
+        assert!(i64_whole < pairs, "the writer ran past the failover");
+        let status = await_stream(&dch, &dtoken, name, PATIENCE, |s| {
+            s.state == pb::StreamState::FailedOver as i32
+        })
+        .await;
+        assert_eq!(status.frontier, failed_over.cut);
+        DocumentServiceClient::new(dch.clone())
+            .insert(insert_into("dr", 5000, &dtoken, None))
+            .await
+            .unwrap();
+    });
+    for node in [s1, d1] {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// The `job started` lines of XDC stream jobs in node `id`'s log.
+fn xdc_job_starts(cluster: &Cluster, id: u64) -> usize {
+    node_log(cluster, id)
+        .iter()
+        .filter(|l| l["msg"] == "job started" && l["kind"] == "xdc_stream")
+        .count()
+}
+
+/// Waits (at most `PATIENCE`) for a node of `ids` to log one more XDC job start than `seen`
+/// holds for it: the node now running the stream. Records the new count.
+async fn await_xdc_runner(
+    cluster: &Cluster,
+    ids: &[u64],
+    seen: &mut std::collections::BTreeMap<u64, usize>,
+) -> u64 {
+    let start = Instant::now();
+    loop {
+        for &id in ids {
+            let n = xdc_job_starts(cluster, id);
+            if n > seen.get(&id).copied().unwrap_or(0) {
+                seen.insert(id, n);
+                return id;
+            }
+        }
+        assert!(
+            start.elapsed() < PATIENCE,
+            "no node of {ids:?} took the XDC job"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The target's view of stream `name` through `channel`.
+async fn stream_status(channel: &Channel, token: &str, name: &str) -> pb::StreamStatus {
+    XdcServiceClient::new(channel.clone())
+        .get_stream(authed(pb::GetStreamRequest { name: name.into() }, token))
+        .await
+        .unwrap()
+        .into_inner()
+        .stream
+        .unwrap()
+}
+
+/// DEC-050 (4), ADR-049 point 2, TC-MDC-006 (adoption): the stream job of a three-node target
+/// survives the kill (no shutdown) of the node running it, three times. Round 1 kills it once
+/// the bootstrap of 5 000 documents (five pages) has applied its first page, and checks the stream has no
+/// frontier yet (the kill landed inside the bootstrap). Rounds 2 and 3 kill it under a load of
+/// two-document transactions on the source, at a random point of its step loop (50 ms
+/// polls). Each time another node adopts the job after its lease (30 s) and the killed node
+/// restarts. After the writer stops, the target holds every acknowledged pair and a sample of
+/// the bootstrap: nothing was lost or split by an interrupted step.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tc_mdc_006_xdc_job_is_adopted_after_its_node_is_killed_during_steps() {
+    const DOCS: i64 = 5_000;
+    const ROUNDS: usize = 3;
+    const PAIRS_FROM: i64 = 1_000_000;
+    let src = Cluster::with_nodes(1, &[]);
+    let dst = Cluster::new(&["xdc.poll_interval_ms=50"]);
+    let s1 = src.start(1);
+    let mut targets: std::collections::BTreeMap<u64, Daemon> =
+        NODES.iter().map(|&id| (id, dst.start(id))).collect();
+    let ids = |t: &std::collections::BTreeMap<u64, Daemon>| t.keys().copied().collect::<Vec<_>>();
+    runtime().block_on(async {
+        let (_, sch, stoken) = leader(&src, &[&s1]).await;
+        create_shop(&sch, &stoken).await;
+        for start in (0..DOCS).step_by(500) {
+            insert_padded(&sch, &stoken, start..start + 500).await;
+        }
+        let key = AdminServiceClient::new(sch.clone())
+            .create_api_key(authed(
+                pb::CreateApiKeyRequest {
+                    description: "xdc to dr".into(),
+                    roles: vec![pb::RoleGrant {
+                        role: "root".into(),
+                        resource: "cluster".into(),
+                    }],
+                    ..pb::CreateApiKeyRequest::default()
+                },
+                &stoken,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .secret;
+        let ca = std::fs::read_to_string(src.dir(1).join("certs").join("ca.crt")).unwrap();
+        let name = "shop-dr";
+        let live: Vec<&Daemon> = targets.values().collect();
+        let (_, dch, dtoken) = leader(&dst, &live).await;
+        XdcServiceClient::new(dch.clone())
+            .create_stream(authed(
+                pb::CreateStreamRequest {
+                    spec: Some(pb::StreamSpec {
+                        name: name.into(),
+                        source_addresses: vec![s1.grpc.to_string()],
+                        source_server_name: "localhost".into(),
+                        source_ca_pem: ca,
+                        source_api_key: key,
+                        source_database: "shop".into(),
+                        target_database: "dr".into(),
+                    }),
+                },
+                &dtoken,
+            ))
+            .await
+            .unwrap();
+        let mut seen = std::collections::BTreeMap::new();
+        let mut runners = vec![await_xdc_runner(&dst, &ids(&targets), &mut seen).await];
+        // Round 1: inside the bootstrap, once a first page is on the target.
+        let sample: Vec<i64> = (0..DOCS).step_by(250).collect();
+        let started = Instant::now();
+        'applied: loop {
+            for &id in &sample {
+                // `items` appears on the target with its first document.
+                if try_found_in(&dch, &dtoken, "dr", id).await.unwrap_or(false) {
+                    break 'applied;
+                }
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the bootstrap applied nothing"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut writer = None;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for round in 0..ROUNDS {
+            let runner = *runners.last().unwrap();
+            targets.remove(&runner).unwrap().kill();
+            let live: Vec<&Daemon> = targets.values().collect();
+            let (_, dch, dtoken) = leader(&dst, &live).await;
+            if round == 0 {
+                let status = stream_status(&dch, &dtoken, name).await;
+                assert!(
+                    status.frontier.is_none()
+                        && status.state == pb::StreamState::Bootstrapping as i32,
+                    "the kill came after the bootstrap: {status:?}"
+                );
+            }
+            runners.push(await_xdc_runner(&dst, &ids(&targets), &mut seen).await);
+            targets.insert(runner, dst.start(runner));
+            if round == 0 {
+                // Rounds 2 and 3 run under a load of two-document transactions.
+                await_stream(&dch, &dtoken, name, PATIENCE, |s| {
+                    s.state == pb::StreamState::Running as i32
+                })
+                .await;
+                let (ch, token, stop) = (sch.clone(), stoken.clone(), Arc::clone(&stop));
+                writer = Some(tokio::spawn(async move {
+                    let mut pairs = 0i64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let mut txns = TransactionServiceClient::new(ch.clone());
+                        let Ok(begun) = txns
+                            .begin(authed(pb::BeginRequest::default(), &token))
+                            .await
+                        else {
+                            continue;
+                        };
+                        let txn = begun.into_inner().txn_id;
+                        let (a, b) = (PAIRS_FROM + 2 * pairs, PAIRS_FROM + 1 + 2 * pairs);
+                        for id in [a, b] {
+                            DocumentServiceClient::new(ch.clone())
+                                .insert(insert_into("shop", id, &token, Some(&txn)))
+                                .await
+                                .unwrap();
+                        }
+                        txns.commit(authed(pb::CommitRequest { txn_id: txn }, &token))
+                            .await
+                            .unwrap();
+                        pairs += 1;
+                        // Fewer pairs to check at the end; the steps still run under load.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    pairs
+                }));
+            }
+            // The adopter is under way with the load before the next kill.
+            let at = |s: &pb::StreamStatus| s.frontier.map(|f| (f.wall_ns, f.logical));
+            let before = at(&stream_status(&dch, &dtoken, name).await);
+            await_stream(&dch, &dtoken, name, PATIENCE, |s| {
+                s.state == pb::StreamState::Running as i32 && at(s) > before
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let pairs = writer.unwrap().await.unwrap();
+        let live: Vec<&Daemon> = targets.values().collect();
+        let (_, dch, dtoken) = leader(&dst, &live).await;
+        await_document(&dch, &dtoken, "dr", PAIRS_FROM + 2 * pairs - 1).await;
+        for i in 0..pairs {
+            for id in [PAIRS_FROM + 2 * i, PAIRS_FROM + 1 + 2 * i] {
+                assert!(
+                    found_in(&dch, &dtoken, "dr", id).await,
+                    "pair {i}: {id} missing"
+                );
+            }
+        }
+        for id in sample.iter().copied().chain([DOCS - 1]) {
+            assert!(
+                found_in(&dch, &dtoken, "dr", id).await,
+                "bootstrap document {id} missing"
+            );
+        }
+        eprintln!("DEC-050 (4): job runners {runners:?}, {pairs} pairs, all on the target");
+    });
+    assert!(s1.stop(), "source stopped with an error");
+    for (id, node) in targets {
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
 /// Real-process chaos run for M5 (docs/testing/chaos-testing.md §6, PD-430): ignored in the
 /// suite, run by the owner with `RGN_CHAOS_SECS` (see the test's docs).
 mod chaos {
@@ -4822,6 +6513,8 @@ mod chaos {
         /// Microseconds since `start` of the last acknowledged write, and the longest gap.
         last_write: AtomicU64,
         max_gap: AtomicU64,
+        /// Microseconds since `start` at which the longest gap ended.
+        max_gap_end: AtomicU64,
         /// Id of the node that acknowledged the last write (the leader, give or take a race).
         leader_hint: AtomicU64,
     }
@@ -4844,8 +6537,10 @@ mod chaos {
 
         fn acknowledged_write(&self, at: u64) {
             let last = self.last_write.swap(at, Ordering::Relaxed);
-            self.max_gap
-                .fetch_max(at.saturating_sub(last), Ordering::Relaxed);
+            let gap = at.saturating_sub(last);
+            if self.max_gap.fetch_max(gap, Ordering::Relaxed) < gap {
+                self.max_gap_end.store(at, Ordering::Relaxed);
+            }
         }
     }
 
@@ -4908,6 +6603,7 @@ mod chaos {
                 consistency: Some(pb::ReadConsistency {
                     level: pb::ReadConsistencyLevel::Linearizable as i32,
                     max_staleness_ms: None,
+                    at: None,
                 }),
                 ..pb::GetRequest::default()
             },
@@ -5034,6 +6730,8 @@ mod chaos {
         cluster: Arc<Cluster>,
         shared: Arc<Shared>,
         running: HashMap<u64, Daemon>,
+        /// Node 1 initializes and the others join (M5); otherwise the static peer list.
+        bootstrap: bool,
     }
 
     impl Nodes {
@@ -5043,7 +6741,11 @@ mod chaos {
             } else {
                 "cluster.bootstrap=join"
             };
-            let cmd = self.cluster.command(id, &["--set", flag]);
+            let cmd = if self.bootstrap {
+                self.cluster.command(id, &["--set", flag])
+            } else {
+                self.cluster.command(id, &[])
+            };
             let daemon = tokio::task::block_in_place(|| Daemon::spawn(id, cmd));
             self.shared.grpc.lock().unwrap()[usize::try_from(id - 1).unwrap()] = Some(daemon.grpc);
             self.running.insert(id, daemon);
@@ -5108,12 +6810,14 @@ mod chaos {
                 next_value: AtomicU64::new(1),
                 last_write: AtomicU64::new(0),
                 max_gap: AtomicU64::new(0),
+                max_gap_end: AtomicU64::new(0),
                 leader_hint: AtomicU64::new(0),
             });
             let mut nodes = Nodes {
                 cluster: Arc::clone(&cluster),
                 shared: Arc::clone(&shared),
                 running: HashMap::new(),
+                bootstrap: true,
             };
             for id in NODES {
                 nodes.start(id);
@@ -5267,5 +6971,519 @@ mod chaos {
                 assert!(clean, "node {id} stopped with an error");
             }
         });
+    }
+
+    /// Lists of the Elle run (`_id` 0..`LISTS`, field `l`) and registers (`_id` `REG_BASE`..,
+    /// field `v`), with split points among both (`ELLE_SPLITS`).
+    const LISTS: u64 = 8;
+    const REGS: u64 = 8;
+    const REG_BASE: u64 = 100;
+    const ELLE_SPLITS: [i64; 4] = [2, 5, 100, 104];
+    const ELLE_CLIENTS: u64 = 5;
+
+    /// `statement` in transaction `txn`; `true` when it completed.
+    async fn exec_in(channel: &Channel, token: &str, txn: &str, statement: String) -> bool {
+        let mut request = authed(
+            pb::ExecuteRequest {
+                database: "shop".into(),
+                query: Some(pb::execute_request::Query::Rgql(statement)),
+                txn_id: Some(txn.to_owned()),
+                ..pb::ExecuteRequest::default()
+            },
+            token,
+        );
+        request.set_timeout(CALL);
+        let mut client = QueryServiceClient::new(channel.clone());
+        let run = async {
+            let mut stream = client.execute(request).await?.into_inner();
+            while stream.message().await?.is_some() {}
+            Ok::<_, tonic::Status>(())
+        };
+        matches!(tokio::time::timeout(CALL, run).await, Ok(Ok(())))
+    }
+
+    /// Document `key` read in transaction `txn`: `None` when the call failed.
+    async fn get_in(
+        channel: &Channel,
+        token: &str,
+        txn: &str,
+        key: u64,
+    ) -> Option<Option<Document>> {
+        let mut request = authed(
+            pb::GetRequest {
+                database: "shop".into(),
+                collection: "items".into(),
+                id: Some(pb::Value {
+                    rdoc_value: rdoc::encode_value(&int(key)).unwrap(),
+                }),
+                txn_id: Some(txn.to_owned()),
+                ..pb::GetRequest::default()
+            },
+            token,
+        );
+        request.set_timeout(CALL);
+        let mut client = DocumentServiceClient::new(channel.clone());
+        let response = tokio::time::timeout(CALL, client.get(request))
+            .await
+            .ok()?
+            .ok()?;
+        Some(
+            response
+                .into_inner()
+                .document
+                .map(|d| rdoc::decode(&d.rdoc).unwrap()),
+        )
+    }
+
+    /// Register `key` set to `value` in transaction `txn`; `true` when acknowledged.
+    async fn upsert_in(channel: &Channel, token: &str, txn: &str, key: u64, value: u64) -> bool {
+        let mut d = Document::new();
+        d.insert("_id", int(key));
+        d.insert("v", int(value));
+        let mut request = authed(
+            pb::UpsertRequest {
+                database: "shop".into(),
+                collection: "items".into(),
+                document: Some(pb::Document {
+                    rdoc: rdoc::encode(&d).unwrap(),
+                }),
+                txn_id: Some(txn.to_owned()),
+                ..pb::UpsertRequest::default()
+            },
+            token,
+        );
+        request.set_timeout(CALL);
+        let mut client = DocumentServiceClient::new(channel.clone());
+        matches!(
+            tokio::time::timeout(CALL, client.upsert(request)).await,
+            Ok(Ok(_))
+        )
+    }
+
+    fn as_u64(v: &Value) -> u64 {
+        match v {
+            Value::Int64(n) => u64::try_from(*n).unwrap(),
+            other => panic!("not a counter value: {other:?}"),
+        }
+    }
+
+    /// One Elle client: SERIALIZABLE transactions of one to four operations — appends to and
+    /// reads of lists, writes and reads of registers, over keys on several ranges — through
+    /// whichever node answers. A transaction that failed before its commit was sent never
+    /// commits (`Fail`); one whose commit was not acknowledged is indeterminate (`Info`, its
+    /// reads dropped).
+    #[allow(clippy::too_many_lines)] // One transaction: begin, operations, outcome.
+    async fn elle_client(cluster: Arc<Cluster>, shared: Arc<Shared>, seed: u64) {
+        let mut rng = Rng(seed);
+        let mut channels: HashMap<SocketAddr, Channel> = HashMap::new();
+        let n = cluster.ids.len();
+        let mut node = usize::try_from(seed).unwrap() % n;
+        while Instant::now() < shared.deadline {
+            let addrs = shared.grpc.lock().unwrap().clone();
+            let Some(i) = (0..n).map(|d| (node + d) % n).find(|&i| addrs[i].is_some()) else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            node = i;
+            let addr = addrs[i].unwrap();
+            let channel = if let Some(c) = channels.get(&addr) {
+                c.clone()
+            } else {
+                let Some(c) = try_channel(&cluster, addr).await else {
+                    node = (node + 1) % n;
+                    continue;
+                };
+                channels.insert(addr, c.clone());
+                c
+            };
+            let token = shared.token.lock().unwrap().clone();
+            let mut txns = TransactionServiceClient::new(channel.clone());
+            let mut begin = authed(
+                pb::BeginRequest {
+                    isolation: pb::AstIsolation::Serializable as i32,
+                    ..pb::BeginRequest::default()
+                },
+                &token,
+            );
+            begin.set_timeout(CALL);
+            let Ok(Ok(opened)) = tokio::time::timeout(CALL, txns.begin(begin)).await else {
+                node = (node + 1) % n;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            let txn = opened.into_inner().txn_id;
+            let start = shared.micros();
+            let mut ops = Vec::new();
+            let mut failed = false;
+            for _ in 0..=rng.below(4) {
+                let ok = match rng.below(4) {
+                    0 => {
+                        let (key, value) = (
+                            rng.below(LISTS),
+                            shared.next_value.fetch_add(1, Ordering::Relaxed),
+                        );
+                        ops.push(Op::append(key, value));
+                        let statement =
+                            format!("UPDATE shop.items PUSH l VALUE {value} WHERE _id = {key}");
+                        exec_in(&channel, &token, &txn, statement).await
+                    }
+                    1 => {
+                        let key = rng.below(LISTS);
+                        match get_in(&channel, &token, &txn, key).await {
+                            Some(Some(doc)) => {
+                                let list: Vec<u64> = match doc.get("l") {
+                                    Some(Value::Array(items)) => items.iter().map(as_u64).collect(),
+                                    other => panic!("list {key} holds {other:?}"),
+                                };
+                                ops.push(Op::read_list(key, &list));
+                                true
+                            }
+                            Some(None) => panic!("list {key} is missing"),
+                            None => false,
+                        }
+                    }
+                    2 => {
+                        let (key, value) = (
+                            REG_BASE + rng.below(REGS),
+                            shared.next_value.fetch_add(1, Ordering::Relaxed),
+                        );
+                        ops.push(Op::write(key, value));
+                        upsert_in(&channel, &token, &txn, key, value).await
+                    }
+                    _ => {
+                        let key = REG_BASE + rng.below(REGS);
+                        match get_in(&channel, &token, &txn, key).await {
+                            Some(doc) => {
+                                let value = match doc {
+                                    None => RegisterRead::Nil,
+                                    Some(d) => RegisterRead::Value(as_u64(d.get("v").unwrap())),
+                                };
+                                ops.push(Op::ReadRegister { key, value });
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                };
+                if !ok {
+                    failed = true;
+                    break;
+                }
+            }
+            let writes = |ops: &[Op]| -> Vec<Op> {
+                ops.iter()
+                    .filter(|op| matches!(op, Op::Append { .. } | Op::Write { .. }))
+                    .cloned()
+                    .collect()
+            };
+            if failed {
+                // No commit was sent: it never commits (its intents are aborted when its
+                // heartbeat stops, or now).
+                let rollback = authed(pb::RollbackRequest { txn_id: txn }, &token);
+                let _ = tokio::time::timeout(CALL, txns.rollback(rollback)).await;
+                let id = shared.next_txn.fetch_add(1, Ordering::Relaxed);
+                let t = Txn::new(id, Outcome::Fail, writes(&ops)).with_time(start, None);
+                shared.history.lock().unwrap().push(t);
+                node = (node + 1) % n;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            let mut commit = authed(pb::CommitRequest { txn_id: txn }, &token);
+            commit.set_timeout(CALL);
+            let committed = matches!(
+                tokio::time::timeout(CALL, txns.commit(commit)).await,
+                Ok(Ok(_))
+            );
+            let end = shared.micros();
+            let id = shared.next_txn.fetch_add(1, Ordering::Relaxed);
+            let t = if committed {
+                shared.acknowledged_write(end);
+                Txn::new(id, Outcome::Ok, ops).with_time(start, Some(end))
+            } else {
+                // Any commit failure may still be a commit (outcome unknown): Info is sound.
+                Txn::new(id, Outcome::Info, writes(&ops)).with_time(start, None)
+            };
+            shared.history.lock().unwrap().push(t);
+            if !committed {
+                node = (node + 1) % n;
+            }
+        }
+    }
+
+    /// AC-TXN-001, scoped substitute on one Windows host (**DEC-043**; m6-exit.md "Open
+    /// points"): five `rustegond` processes (RF 3, the collection split on both its lists and
+    /// its registers, so transactions span ranges led by different nodes), every peer link
+    /// through a cuttable proxy, `ELLE_CLIENTS` clients running SERIALIZABLE list-append and
+    /// rw-register transactions through any node, and a seeded nemesis injecting one fault every
+    /// `RGN_CHAOS_INTERVAL_SECS` (default 15): kill a node and restart it 10 s later, isolate a
+    /// node for 20 s, or flap that isolation. **No clock skew and no pauses** (one host, one
+    /// clock; PD-430): those stay for the Linux run of M15. After `RGN_ELLE_SECS` (default 120;
+    /// the exit run uses 3600) every fault is healed and the history must show no G0, G1 or G2
+    /// anomaly at SERIALIZABLE (Elle); strict serializability is printed, not asserted.
+    #[test]
+    #[ignore = "long chaos run, owner only: see docs/testing/m6-exit.md (DEC-043)"]
+    #[allow(clippy::too_many_lines)] // One run: setup, nemesis, checks.
+    fn ac_txn_001_five_rustegond_nodes_elle_under_kills_and_partitions() {
+        let secs = env_u64("RGN_ELLE_SECS", 120);
+        let interval = Duration::from_secs(env_u64("RGN_CHAOS_INTERVAL_SECS", 15));
+        let seed = env_u64("RGN_CHAOS_SEED", 1).max(1);
+        eprintln!(
+            "elle: {secs} s, a fault every {interval:?}, seed {seed}; start {:?} after the Unix epoch",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+        );
+        let mut cluster = Cluster::with_nodes(
+            5,
+            &[
+                "range.num_replicas=3",
+                "range.auto_split=false",
+                "range.auto_merge=false",
+            ],
+        );
+        runtime().block_on(async move {
+            let (links, ports) = Links::bind(&cluster.peer_ports);
+            cluster.links = Some(ports);
+            let cluster = Arc::new(cluster);
+            let start = Instant::now();
+            let shared = Arc::new(Shared {
+                start,
+                deadline: start + Duration::from_secs(secs),
+                grpc: Mutex::new(vec![None; cluster.ids.len()]),
+                token: Mutex::new(String::new()),
+                history: Mutex::new(Vec::new()),
+                next_txn: AtomicU64::new(1),
+                next_value: AtomicU64::new(1),
+                last_write: AtomicU64::new(0),
+                max_gap: AtomicU64::new(0),
+                max_gap_end: AtomicU64::new(0),
+                leader_hint: AtomicU64::new(0),
+            });
+            let mut nodes = Nodes {
+                cluster: Arc::clone(&cluster),
+                shared: Arc::clone(&shared),
+                running: HashMap::new(),
+                bootstrap: false,
+            };
+            for id in 1..=5 {
+                nodes.start(id);
+            }
+            let live: Vec<&Daemon> = nodes.running.values().collect();
+            let (_, channel, token) = leader(&cluster, &live).await;
+            drop(live);
+            *shared.token.lock().unwrap() = token.clone();
+            create_shop(&channel, &token).await;
+            execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+            for key in 0..LISTS {
+                execute_retrying(
+                    &channel,
+                    &token,
+                    &format!("INSERT INTO shop.items VALUES {{_id: {key}, l: []}}"),
+                )
+                .await;
+            }
+            for at in ELLE_SPLITS {
+                request_split(&channel, &token, at).await;
+            }
+            shared.last_write.store(shared.micros(), Ordering::Relaxed);
+            let clients: Vec<_> = (0..ELLE_CLIENTS)
+                .map(|c| {
+                    let (cluster, shared) = (Arc::clone(&cluster), Arc::clone(&shared));
+                    tokio::spawn(elle_client(cluster, shared, seed * 8 + c))
+                })
+                .collect();
+
+            let mut rng = Rng(seed);
+            let mut faults: HashMap<&str, u32> = HashMap::new();
+            while Instant::now() + interval < shared.deadline {
+                tokio::time::sleep(interval).await;
+                let ids = nodes.ids();
+                let victim = ids[usize::try_from(rng.below(ids.len() as u64)).unwrap()];
+                let kind = ["kill", "partition", "flap"][usize::try_from(rng.below(3)).unwrap()];
+                eprintln!(
+                    "elle: {:>7.1} s {kind} node {victim}",
+                    start.elapsed().as_secs_f64()
+                );
+                *faults.entry(kind).or_default() += 1;
+                match kind {
+                    "kill" => {
+                        nodes.kill(victim);
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        nodes.start(victim);
+                    }
+                    "partition" => {
+                        links.isolate(victim, true);
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        links.isolate(victim, false);
+                    }
+                    _ => {
+                        for i in 0..5 {
+                            links.isolate(victim, i % 2 == 0);
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                        links.isolate(victim, false);
+                    }
+                }
+            }
+            for client in clients {
+                client.await.unwrap();
+            }
+
+            let history = History::new(std::mem::take(&mut *shared.history.lock().unwrap()));
+            let count = |o: Outcome| history.txns.iter().filter(|t| t.outcome == o).count();
+            let (ok, info, fail) = (
+                count(Outcome::Ok),
+                count(Outcome::Info),
+                count(Outcome::Fail),
+            );
+            eprintln!(
+                "elle: faults {faults:?}; transactions committed {ok}, indeterminate {info}, \
+                 failed {fail}; longest gap between commits {:.1} s, ending {:.1} s after the start",
+                Duration::from_micros(shared.max_gap.load(Ordering::Relaxed)).as_secs_f64(),
+                Duration::from_micros(shared.max_gap_end.load(Ordering::Relaxed)).as_secs_f64()
+            );
+            assert!(ok > 0, "no progress");
+            // Not vacuous: committed reads saw appended elements and written values.
+            let committed = || {
+                history
+                    .txns
+                    .iter()
+                    .filter(|t| t.outcome == Outcome::Ok)
+                    .flat_map(|t| &t.ops)
+            };
+            assert!(
+                committed()
+                    .any(|op| matches!(op, Op::ReadList { value: Some(l), .. } if !l.is_empty())),
+                "no committed read saw an appended element"
+            );
+            assert!(
+                committed().any(|op| matches!(
+                    op,
+                    Op::ReadRegister {
+                        value: RegisterRead::Value(_),
+                        ..
+                    }
+                )),
+                "no committed read saw a written register"
+            );
+            let serializable = CheckOptions::new(ConsistencyModel::Serializable);
+            let elle = checker::check(&history, &serializable).unwrap();
+            assert!(
+                elle.is_valid(),
+                "Elle at SERIALIZABLE: {:?}",
+                elle.forbidden
+            );
+            let strict = CheckOptions::new(ConsistencyModel::StrictSerializable);
+            let strict = checker::check(&history, &strict).unwrap();
+            eprintln!(
+                "elle: SERIALIZABLE clean; strict serializability {}",
+                if strict.is_valid() {
+                    "clean".to_owned()
+                } else {
+                    format!("violated: {:?}", strict.forbidden)
+                }
+            );
+            for (_, daemon) in nodes.running.drain() {
+                let id = daemon.id;
+                let clean = tokio::task::block_in_place(|| daemon.stop());
+                assert!(clean, "node {id} stopped with an error");
+            }
+        });
+    }
+}
+
+/// ADR-046 point 5 (PD-747, PD-683): gateways 2 and 3 cache `shop.items`' index `ix_t` as not
+/// multikey (they ran queries through it); gateway 1 then inserts the first array value. The
+/// insert marks the index multikey in its own transaction, drains every node and restarts, so
+/// a range query through gateways 2 and 3 right after it counts the array document once (a
+/// stale non-multikey plan would neither deduplicate it nor be exact).
+#[test]
+fn pd_747_index_made_multikey_through_one_gateway_is_planned_right_by_the_others() {
+    let cluster = Cluster::new(&[]);
+    let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, _, token) = leader(&cluster, &live).await;
+        let mut channels = Vec::new();
+        for node in &live {
+            channels.push(cluster.channel(node.grpc).await);
+        }
+        create_shop(&channels[0], &token).await;
+        execute_retrying(&channels[0], &token, "CREATE COLLECTION shop.items").await;
+        execute_retrying(&channels[0], &token, "CREATE INDEX ix_t ON shop.items (t)").await;
+        // A split store: every call runs on the gateway it reaches, under that node's cache
+        // (one range would forward each call whole to the leaseholder, PD-480).
+        for at in [50, 100, 150] {
+            request_split(&channels[0], &token, at).await;
+        }
+        ranges_at_least(&cluster, &live, &token, 4).await;
+        for k in 0..200 {
+            execute_retrying(
+                &channels[0],
+                &token,
+                &format!("INSERT INTO shop.items VALUE {{_id: {k}, t: {k}}}"),
+            )
+            .await;
+        }
+        let range = "FROM shop.items WHERE t >= 1 AND t <= 7 SELECT count(*) AS n";
+        for ch in &channels[1..] {
+            assert_eq!(single_count(ch, &token, range).await.unwrap(), 7);
+        }
+        execute_retrying(
+            &channels[0],
+            &token,
+            "INSERT INTO shop.items VALUE {_id: 1000, t: [1, 7]}",
+        )
+        .await;
+        for (i, ch) in channels.iter().enumerate() {
+            assert_eq!(
+                single_count(ch, &token, range).await.unwrap(),
+                8,
+                "through gateway {}",
+                i + 1
+            );
+        }
+    });
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// ADR-046 point 4 (PD-747): with node 3 down, a schema change through node 1 cannot drain it,
+/// so it waits until no transaction of node 3 could still act under the replaced descriptors
+/// (the 10 s schema lease) and then succeeds; node 2, drained, sees the new collection at once.
+#[test]
+fn pd_747_schema_change_with_a_member_down_waits_the_lease_out() {
+    let cluster = Cluster::new(&[]);
+    let mut nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    let took = runtime().block_on(async {
+        let (token, ch1) = {
+            let live: Vec<&Daemon> = nodes.iter().collect();
+            let (_, _, token) = leader(&cluster, &live).await;
+            let ch1 = cluster.channel(nodes[0].grpc).await;
+            create_shop(&ch1, &token).await;
+            execute_retrying(&ch1, &token, "CREATE COLLECTION shop.items").await;
+            (token, ch1)
+        };
+        nodes.remove(2).kill();
+        let start = Instant::now();
+        execute_retrying(&ch1, &token, "CREATE COLLECTION shop.more").await;
+        let took = start.elapsed();
+        let ch2 = cluster.channel(nodes[1].grpc).await;
+        execute(&ch2, &token, "INSERT INTO shop.more VALUE {_id: 1}")
+            .await
+            .unwrap();
+        took
+    });
+    eprintln!("PD-747: schema change with a member down took {took:?}");
+    assert!(
+        took >= Duration::from_secs(9),
+        "no wait for the down member: {took:?}"
+    );
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
     }
 }

@@ -56,8 +56,8 @@ use rustegon_security::rbac::{Action, Resource};
 use super::{
     RequestContext, ServiceDeps,
     data::{
-        DataPlane, ReadConsistency, WriteConcern, check_consistency, check_write_concern,
-        read_only, run_implicit, txn_id_of,
+        DataPlane, ReadConsistency, WriteConcern, check_consistency, level_error, read_only,
+        run_implicit, txn_id_of,
     },
     query::Warning,
 };
@@ -501,7 +501,7 @@ fn check_params(params: &Params) -> Result<(), Error> {
 #[derive(Debug, Clone)]
 pub struct DocumentService {
     pub(super) deps: ServiceDeps,
-    plane: Arc<DataPlane>,
+    pub(super) plane: Arc<DataPlane>,
 }
 
 impl DocumentService {
@@ -523,12 +523,14 @@ impl DocumentService {
         self.plane.authorize(ctx, &checks).await
     }
 
-    /// Runs a read: in the transaction, or in an implicit read-only one.
+    /// Runs a read: in the transaction (at its snapshot, whatever `consistency` says,
+    /// consistency.md §5), or in an implicit read-only one at the timestamp of `consistency`.
     pub(super) async fn read<T: Send + 'static>(
         &self,
         ctx: &RequestContext,
         target: &Target,
         actions: &[Action],
+        consistency: ReadConsistency,
         body: impl Fn(&Ops<'_>) -> Result<T, Error> + Send + Sync + 'static,
     ) -> Result<T, Error> {
         self.authorize(ctx, target, actions).await?;
@@ -551,19 +553,30 @@ impl DocumentService {
             self.plane.txns.mark_finished_if_done(lease.entry());
             return r;
         }
+        let at = self.plane.read_timestamp(ctx, consistency)?;
         let db = Arc::clone(&self.plane.db);
+        let run_ctx = ctx.clone();
         self.deps
             .executor
             .run(ctx, Completion::Abandon, move |token| {
-                run_implicit(&db, &read_only(), token, |txn| {
-                    body(&Ops {
-                        txn,
-                        database: &database,
-                        collection: &collection,
-                    })
-                })
+                run_implicit(
+                    &db,
+                    &run_ctx,
+                    &read_only(),
+                    at,
+                    WriteConcern::Default,
+                    token,
+                    |txn| {
+                        body(&Ops {
+                            txn,
+                            database: &database,
+                            collection: &collection,
+                        })
+                    },
+                )
             })
             .await
+            .map_err(|e| level_error(consistency, e))
     }
 
     /// Runs a write atomically (module docs): under a savepoint of the transaction, or in an
@@ -573,6 +586,7 @@ impl DocumentService {
         ctx: &RequestContext,
         target: &Target,
         name: &'static str,
+        concern: WriteConcern,
         actions: &[Action],
         body: impl Fn(&Ops<'_>, bool) -> Result<T, Error> + Send + Sync + 'static,
     ) -> Result<T, Error> {
@@ -605,19 +619,28 @@ impl DocumentService {
         let db = Arc::clone(&self.plane.db);
         let executor = self.deps.executor.clone();
         let run_ctx = ctx.clone();
+        let note = ctx.clone();
         let op = async move {
             executor
                 .run(&run_ctx, Completion::Await, move |token| {
-                    run_implicit(&db, &TxnOptions::default(), token, |txn| {
-                        body(
-                            &Ops {
-                                txn,
-                                database: &database,
-                                collection: &collection,
-                            },
-                            false,
-                        )
-                    })
+                    run_implicit(
+                        &db,
+                        &note,
+                        &TxnOptions::default(),
+                        None,
+                        concern,
+                        token,
+                        |txn| {
+                            body(
+                                &Ops {
+                                    txn,
+                                    database: &database,
+                                    collection: &collection,
+                                },
+                                false,
+                            )
+                        },
+                    )
                 })
                 .await
         };
@@ -637,8 +660,14 @@ impl DocumentService {
     ) -> Result<Option<Document>, Error> {
         ctx.check_deadline(self.deps.clock.as_ref())?;
         check_consistency(options.consistency)?;
-        self.read(ctx, target, &[Action::Find], move |ops| ops.get(&id))
-            .await
+        self.read(
+            ctx,
+            target,
+            &[Action::Find],
+            options.consistency,
+            move |ops| ops.get(&id),
+        )
+        .await
     }
 
     /// Reads several documents at one snapshot; missing ids are omitted, order is kept.
@@ -654,15 +683,21 @@ impl DocumentService {
     ) -> Result<Vec<Document>, Error> {
         ctx.check_deadline(self.deps.clock.as_ref())?;
         check_consistency(options.consistency)?;
-        self.read(ctx, target, &[Action::Find], move |ops| {
-            let mut out = Vec::with_capacity(ids.len());
-            for id in &ids {
-                if let Some(doc) = ops.get(id)? {
-                    out.push(doc);
+        self.read(
+            ctx,
+            target,
+            &[Action::Find],
+            options.consistency,
+            move |ops| {
+                let mut out = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    if let Some(doc) = ops.get(id)? {
+                        out.push(doc);
+                    }
                 }
-            }
-            Ok(out)
-        })
+                Ok(out)
+            },
+        )
         .await
     }
 
@@ -677,7 +712,9 @@ impl DocumentService {
         documents: Vec<Document>,
         options: WriteOptions,
     ) -> Result<InsertOutput, Error> {
-        check_write_concern(options.write_concern)?;
+        self.plane
+            .check_write_concern_on(&target.database, options.write_concern)
+            .await?;
         if documents.is_empty() {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -688,6 +725,7 @@ impl DocumentService {
             ctx,
             target,
             "DocumentService/Insert",
+            options.write_concern,
             &[Action::Insert],
             move |ops, _| {
                 let mut results = Vec::with_capacity(documents.len());
@@ -718,11 +756,14 @@ impl DocumentService {
         ret: ReturnDocument,
         options: WriteOptions,
     ) -> Result<WriteOutput, Error> {
-        check_write_concern(options.write_concern)?;
+        self.plane
+            .check_write_concern_on(&target.database, options.write_concern)
+            .await?;
         self.write(
             ctx,
             target,
             "DocumentService/Replace",
+            options.write_concern,
             &[Action::Update],
             move |ops, _| {
                 let (before, after) = ops.replace(&id, &document, if_rev.as_deref())?;
@@ -754,13 +795,16 @@ impl DocumentService {
         params: Params,
         options: WriteOptions,
     ) -> Result<WriteOutput, Error> {
-        check_write_concern(options.write_concern)?;
+        self.plane
+            .check_write_concern_on(&target.database, options.write_concern)
+            .await?;
         check_params(&params)?;
         let stmt = update_statement(&target.database, &target.collection, operations)?;
         self.write(
             ctx,
             target,
             "DocumentService/Update",
+            options.write_concern,
             &[Action::Update],
             move |ops, _| {
                 let (before, after) = ops.update(&id, &stmt, &params, if_rev.as_deref())?;
@@ -793,11 +837,14 @@ impl DocumentService {
         ret: ReturnDocument,
         options: WriteOptions,
     ) -> Result<WriteOutput, Error> {
-        check_write_concern(options.write_concern)?;
+        self.plane
+            .check_write_concern_on(&target.database, options.write_concern)
+            .await?;
         self.write(
             ctx,
             target,
             "DocumentService/Upsert",
+            options.write_concern,
             &[Action::Insert, Action::Update],
             move |ops, _| {
                 let (inserted, (before, after)) = ops.upsert(&document, if_rev.as_deref())?;
@@ -827,11 +874,14 @@ impl DocumentService {
         return_document: bool,
         options: WriteOptions,
     ) -> Result<DeleteOutput, Error> {
-        check_write_concern(options.write_concern)?;
+        self.plane
+            .check_write_concern_on(&target.database, options.write_concern)
+            .await?;
         self.write(
             ctx,
             target,
             "DocumentService/Delete",
+            options.write_concern,
             &[Action::Delete],
             move |ops, _| {
                 let deleted = ops.delete(&id, if_rev.as_deref())?;
@@ -859,7 +909,9 @@ impl DocumentService {
         params: Params,
         options: WriteOptions,
     ) -> Result<BulkWriteOutput, Error> {
-        check_write_concern(options.write_concern)?;
+        self.plane
+            .check_write_concern_on(&target.database, options.write_concern)
+            .await?;
         check_params(&params)?;
         if operations.len() > self.plane.config.max_bulk_ops {
             return Err(Error::new(
@@ -912,6 +964,7 @@ impl DocumentService {
             ctx,
             target,
             "DocumentService/BulkWrite",
+            WriteConcern::Default,
             &actions,
             move |ops, in_txn| bulk(ops, &prepared, ordered, &params, in_txn || strict),
         )
@@ -957,6 +1010,7 @@ impl DocumentService {
         let db = Arc::clone(&self.plane.db);
         let executor = self.deps.executor.clone();
         let run_ctx = ctx.clone();
+        let note = ctx.clone();
         let chunks = prepared.len().div_ceil(size.max(1));
         // Written by the work thread, read once `run` returned (the work is awaited).
         let committed = Arc::new(AtomicUsize::new(0));
@@ -967,14 +1021,22 @@ impl DocumentService {
                     let mut out = BulkWriteOutput::default();
                     for (n, chunk) in prepared.chunks(size).enumerate() {
                         let start = n * size;
-                        let part = run_implicit(&db, &TxnOptions::default(), token, |txn| {
-                            let ops = Ops {
-                                txn,
-                                database: &database,
-                                collection: &collection,
-                            };
-                            bulk(&ops, chunk, ordered, &params, false)
-                        });
+                        let part = run_implicit(
+                            &db,
+                            &note,
+                            &TxnOptions::default(),
+                            None,
+                            WriteConcern::Default,
+                            token,
+                            |txn| {
+                                let ops = Ops {
+                                    txn,
+                                    database: &database,
+                                    collection: &collection,
+                                };
+                                bulk(&ops, chunk, ordered, &params, false)
+                            },
+                        );
                         match part {
                             Ok(part) => {
                                 counter.fetch_add(1, Ordering::Relaxed);

@@ -120,27 +120,7 @@ fn bind_query_in(
     let implicit =
         q.implicit_group(&|name| AggFunc::lookup(name).is_some_and(|a| !a.has_scalar_form()));
     if q.group_by.is_empty() && !implicit {
-        eb.allow_counters(true);
-        let select = bind_select(&mut eb, q.select.as_ref());
-        eb.allow_counters(false);
-        bound.select = select?;
-        for item in &q.order_by {
-            let expr = match projection_alias(q.select.as_ref(), &bound.select, &item.expr) {
-                // Rows are sorted before they are projected, when no counter is read (PD-321).
-                Some(e) if e.uses_counter() => {
-                    return Err(type_error("ORDER BY cannot use counter()")
-                        .with_detail("function", "counter")
-                        .into());
-                }
-                Some(e) => e.clone(),
-                None => normalize(eb.bind(&item.expr)?),
-            };
-            bound.order.push(SortKey {
-                expr,
-                descending: item.descending,
-            });
-        }
-        (bound.limit, bound.offset) = bounds(&mut eb, q)?;
+        (bound.select, bound.order, bound.limit, bound.offset) = bind_plain(&mut eb, q)?;
     } else {
         // Everything after `WHERE` works on group rows: it is lowered to stages.
         bind_grouped(&mut eb, q, &mut bound.pipeline)?;
@@ -149,6 +129,140 @@ fn bind_query_in(
         bind_stage(b, &mut eb, stage, disk, &mut bound.pipeline)?;
     }
     Ok(bound)
+}
+
+/// `SELECT`, `ORDER BY`, `LIMIT` and `OFFSET` of a query without groups.
+pub(crate) type Plain = (BoundSelect, Vec<SortKey>, Option<u64>, u64);
+
+/// Binds the clauses after `WHERE` of a query without groups.
+fn bind_plain(eb: &mut ExprBinder<'_>, q: &Query) -> ExecResult<Plain> {
+    eb.allow_counters(true);
+    let select = bind_select(eb, q.select.as_ref());
+    eb.allow_counters(false);
+    let select = select?;
+    let mut order = Vec::with_capacity(q.order_by.len());
+    for item in &q.order_by {
+        let expr = match projection_alias(q.select.as_ref(), &select, &item.expr) {
+            // Rows are sorted before they are projected, when no counter is read (PD-321).
+            Some(e) if e.uses_counter() => {
+                return Err(type_error("ORDER BY cannot use counter()")
+                    .with_detail("function", "counter")
+                    .into());
+            }
+            Some(e) => e.clone(),
+            None => normalize(eb.bind(&item.expr)?),
+        };
+        order.push(SortKey {
+            expr,
+            descending: item.descending,
+        });
+    }
+    let (limit, offset) = bounds(eb, q)?;
+    Ok((select, order, limit, offset))
+}
+
+/// The `WHERE` and the clauses of [`bind_plain`] of a query without groups, bound exactly as
+/// [`bind_query`] binds them but without a catalog: what a range fragment filters, selects and
+/// projects rows with (PD-750 increments 3 and 4).
+///
+/// # Errors
+/// `RGN-1001` for a query with an alias or groups; binding errors.
+pub(crate) fn bind_fragment_rows(
+    params: &crate::params::Params,
+    q: &Query,
+) -> ExecResult<(Option<BExpr>, Plain)> {
+    let implicit =
+        q.implicit_group(&|name| AggFunc::lookup(name).is_some_and(|a| !a.has_scalar_form()));
+    if q.from.alias.is_some() || !q.group_by.is_empty() || implicit {
+        return Err(invalid("not a query without groups over one collection").into());
+    }
+    let mut eb = ExprBinder::new(params, None);
+    let filter = match &q.filter {
+        Some(f) => Some(normalize(eb.bind(f)?)),
+        None => None,
+    };
+    Ok((filter, bind_plain(&mut eb, q)?))
+}
+
+/// The `WHERE`, the row stages before the group, the keys and the aggregates of
+/// [`bind_fragment_group`].
+pub(crate) type FragmentGroup = (
+    Option<BExpr>,
+    Vec<BoundStage>,
+    Vec<(String, BExpr)>,
+    Vec<BoundAgg>,
+);
+
+/// The `WHERE` and the first `Group` stage of a query over one collection, bound exactly as
+/// [`bind_query`] binds them but without a catalog: what a range fragment computes partial
+/// aggregates with (PD-750, `crate::fragment`). The group is the query's own (`GROUP BY` or an
+/// implicit group), or, for a query without groups or `SELECT`, `ORDER BY`, `LIMIT`, `OFFSET`,
+/// the first `|> GROUP BY` stage after only `|> MATCH` and `|> UNWIND` stages, which are
+/// returned as the row stages a fragment applies first (increment 5). The aggregates are named
+/// `$agg<n>` in the order the clauses meet them, so everything before the group is bound in the
+/// gateway's order. A SQL group followed by `|>` stages is not one of them.
+///
+/// # Errors
+/// `RGN-1001` for a query with an alias or without such a group; binding errors.
+pub(crate) fn bind_fragment_group(
+    params: &crate::params::Params,
+    q: &Query,
+) -> ExecResult<FragmentGroup> {
+    let not_grouped = || invalid("not a grouped query over one collection").into();
+    let implicit =
+        q.implicit_group(&|name| AggFunc::lookup(name).is_some_and(|a| !a.has_scalar_form()));
+    if q.from.alias.is_some() {
+        return Err(not_grouped());
+    }
+    let mut eb = ExprBinder::new(params, None);
+    let filter = match &q.filter {
+        Some(f) => Some(normalize(eb.bind(f)?)),
+        None => None,
+    };
+    if !q.group_by.is_empty() || implicit {
+        // A SQL group followed by `|>` stages stays at the gateway, as before increment 5.
+        if !q.pipeline.is_empty() {
+            return Err(not_grouped());
+        }
+        let mut stages = Vec::new();
+        bind_grouped(&mut eb, q, &mut stages)?;
+        return match stages.into_iter().next() {
+            Some(BoundStage::Group {
+                keys,
+                aggs,
+                buckets: None,
+            }) => Ok((filter, Vec::new(), keys, aggs)),
+            _ => Err(not_grouped()),
+        };
+    }
+    let plain = bind_plain(&mut eb, q)?;
+    if plain != (BoundSelect::Document, Vec::new(), None, 0) {
+        return Err(not_grouped());
+    }
+    let mut prefix = Vec::new();
+    for stage in &q.pipeline {
+        match stage {
+            Stage::Match { predicate } => prefix.push(bind_match(&mut eb, predicate)?),
+            Stage::Unwind {
+                path,
+                alias,
+                index,
+                preserve_empty,
+            } => prefix.push(bind_unwind(
+                &mut eb,
+                path,
+                alias.as_ref(),
+                index.as_ref(),
+                *preserve_empty,
+            )?),
+            Stage::Group(spec) => {
+                let (keys, aggs, _) = bind_group_spec(&mut eb, spec)?;
+                return Ok((filter, prefix, keys, aggs));
+            }
+            _ => break,
+        }
+    }
+    Err(not_grouped())
 }
 
 /// `LIMIT` and `OFFSET` of a query.
@@ -278,6 +392,42 @@ fn select_alias<'q>(select: Option<&'q Select>, key: &Expr) -> Option<&'q Expr> 
     })
 }
 
+/// `|> MATCH predicate` (shared with [`bind_fragment_group`]).
+fn bind_match(eb: &mut ExprBinder<'_>, predicate: &Expr) -> ExecResult<BoundStage> {
+    Ok(BoundStage::Match(normalize(eb.bind(predicate)?)))
+}
+
+/// `|> UNWIND path [AS alias] [WITH INDEX index] [PRESERVE EMPTY]` (shared with
+/// [`bind_fragment_group`]).
+fn bind_unwind(
+    eb: &mut ExprBinder<'_>,
+    path: &crate::ast::expr::Path,
+    alias: Option<&String>,
+    index: Option<&String>,
+    preserve_empty: bool,
+) -> ExecResult<BoundStage> {
+    Ok(BoundStage::Unwind {
+        source: BExpr::Field(static_path(eb, path)?),
+        alias: alias.cloned(),
+        index: index.cloned(),
+        preserve_empty,
+    })
+}
+
+/// Keys, aggregates and output items of a bound `|> GROUP BY`.
+type GroupBinding = (Vec<(String, BExpr)>, Vec<BoundAgg>, Vec<BoundProjection>);
+
+/// The keys, aggregates and output items of `|> GROUP BY … AGG …` (shared with
+/// [`bind_fragment_group`]).
+fn bind_group_spec(
+    eb: &mut ExprBinder<'_>,
+    spec: &crate::ast::query::GroupSpec,
+) -> ExecResult<GroupBinding> {
+    let keys = bind_keys(eb, &spec.keys)?;
+    let (aggs, items) = bind_agg_items(eb, &keys, &spec.aggs, true)?;
+    Ok((keys, aggs, items))
+}
+
 /// Binds one `|>` stage, appending its lowering to `out` (see [`BoundStage`]); `disk`: the
 /// statement allows disk use (inherited by sub-queries).
 // One arm per normative stage of query-language.md §7.
@@ -290,7 +440,7 @@ fn bind_stage(
     out: &mut Vec<BoundStage>,
 ) -> ExecResult<()> {
     match stage {
-        Stage::Match { predicate } => out.push(BoundStage::Match(normalize(eb.bind(predicate)?))),
+        Stage::Match { predicate } => out.push(bind_match(eb, predicate)?),
         Stage::Project { items } => out.push(BoundStage::Project(BoundSelect::Items(bind_items(
             eb, items,
         )?))),
@@ -310,8 +460,7 @@ fn bind_stage(
             )?)));
         }
         Stage::Group(spec) => {
-            let keys = bind_keys(eb, &spec.keys)?;
-            let (aggs, items) = bind_agg_items(eb, &keys, &spec.aggs, true)?;
+            let (keys, aggs, items) = bind_group_spec(eb, spec)?;
             out.push(BoundStage::Group {
                 keys,
                 aggs,
@@ -368,12 +517,13 @@ fn bind_stage(
             alias,
             index,
             preserve_empty,
-        } => out.push(BoundStage::Unwind {
-            source: BExpr::Field(static_path(eb, path)?),
-            alias: alias.clone(),
-            index: index.clone(),
-            preserve_empty: *preserve_empty,
-        }),
+        } => out.push(bind_unwind(
+            eb,
+            path,
+            alias.as_ref(),
+            index.as_ref(),
+            *preserve_empty,
+        )?),
         Stage::Count { name } => out.push(BoundStage::Count(name.clone())),
         Stage::ReplaceRoot { expr } => out.push(BoundStage::Project(BoundSelect::Value(
             normalize(eb.bind(expr)?),

@@ -25,7 +25,7 @@ pub mod replica;
 pub mod value;
 pub mod write;
 
-pub use changes::{KeyChange, just_below};
+pub use changes::{ChangedKeys, KeyChange, just_below};
 pub use error::{MvccError, Result};
 pub use gc::{
     GcPin, GcThreshold, MvccGcFilter, gc_batch, gc_batch_limited, mvcc_engine_options,

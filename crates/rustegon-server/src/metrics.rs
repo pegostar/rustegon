@@ -245,6 +245,10 @@ pub struct PeerClock {
 /// The fresh clock measurements of a node's peers.
 pub type ClockOffsets = Arc<dyn Fn() -> Vec<PeerClock> + Send + Sync>;
 
+/// The RPO of each XDC stream this node runs, in seconds (`rustegon_xdc_lag_seconds{stream}`,
+/// ADR-049 point 11).
+pub type XdcLags = Arc<dyn Fn() -> Vec<(String, f64)> + Send + Sync>;
+
 /// Everything `/metrics` exports besides what it pulls from the services (module docs).
 #[derive(Default)]
 pub struct ServerMetrics {
@@ -252,6 +256,7 @@ pub struct ServerMetrics {
     certs: Mutex<Vec<(&'static str, CertExpiry)>>,
     pitr: Mutex<Option<Arc<PitrMetrics>>>,
     clocks: Mutex<Option<ClockOffsets>>,
+    xdc: Mutex<Option<XdcLags>>,
 }
 
 impl fmt::Debug for ServerMetrics {
@@ -289,6 +294,12 @@ impl ServerMetrics {
     /// declared, with samples only in cluster mode.
     pub fn register_clock_offsets(&self, offsets: ClockOffsets) {
         *self.clocks.lock().unwrap_or_else(PoisonError::into_inner) = Some(offsets);
+    }
+
+    /// Exports the lag of the XDC streams this node runs as `rustegon_xdc_lag_seconds{stream}`
+    /// (ADR-049 point 11); the family is always declared.
+    pub fn register_xdc_lag(&self, lags: XdcLags) {
+        *self.xdc.lock().unwrap_or_else(PoisonError::into_inner) = Some(lags);
     }
 
     /// Starts timing a request on `route`; the returned guard records it when finished, or as
@@ -425,6 +436,7 @@ pub async fn render(services: &Services) -> String {
     write_certs(&mut out, services.metrics());
     write_pitr(&mut out, services.metrics());
     write_clocks(&mut out, services.metrics());
+    write_xdc_lag(&mut out, services.metrics());
     out.0.push_str("# EOF\n");
     out.0
 }
@@ -556,6 +568,7 @@ async fn write_data(out: &mut Exposition, services: &Services, data: &DataServic
             u8::from(engine.is_healthy()),
         );
         write_cdc(out, services, data).await;
+        write_protections(out, services, data).await;
         // Splits by trigger (lane ST, PD-576): atomics, no lock.
         out.family(
             "rustegon_range_splits",
@@ -703,6 +716,78 @@ async fn write_cdc(out: &mut Exposition, services: &Services, data: &DataService
             }
         }
         Err(e) => tracing::warn!(error = %e, "cannot read subscription statistics for /metrics"),
+    }
+}
+
+/// The history MVCC GC keeps for protected timestamps (ADR-048; backups).
+async fn write_protections(out: &mut Exposition, services: &Services, data: &DataServices) {
+    let now = services
+        .deps()
+        .clock
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    // Precision loss above 2^53 ns is irrelevant for an age.
+    #[allow(clippy::cast_precision_loss)]
+    let age = |ts: rustegon_mvcc::Timestamp| {
+        Float(now.saturating_sub(Duration::from_nanos(ts.wall)).as_nanos() as f64 / 1e9)
+    };
+    let db = Arc::clone(data.engine());
+    let records = services
+        .deps()
+        .executor
+        .run(&scrape_ctx(services), Completion::Abandon, move |_| {
+            db.protection_records()
+        })
+        .await;
+    out.family(
+        "rustegon_gc_protected_timestamp_age_seconds",
+        "gauge",
+        "Age of the oldest unexpired protected timestamp (ADR-048): the history MVCC GC keeps \
+         for a backup until its job releases it or its lease expires. No sample without one.",
+    );
+    let now_ms = i64::try_from(now.as_millis()).unwrap_or(i64::MAX);
+    match records {
+        Ok(records) => {
+            let oldest = records
+                .iter()
+                .filter(|r| r.expires_at_ms > now_ms)
+                .map(|r| r.ts)
+                .min();
+            if let Some(oldest) = oldest {
+                out.sample(
+                    "rustegon_gc_protected_timestamp_age_seconds",
+                    &[],
+                    age(oldest),
+                );
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot read protected timestamps for /metrics"),
+    }
+}
+
+/// The RPO of each XDC stream run here (ADR-049 point 11): target wall clock minus the stream's
+/// frontier. Declared on every node; samples only where a stream's job runs.
+fn write_xdc_lag(out: &mut Exposition, metrics: &ServerMetrics) {
+    let lags = metrics
+        .xdc
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|f| f())
+        .unwrap_or_default();
+    out.family(
+        "rustegon_xdc_lag_seconds",
+        "gauge",
+        "Recovery point of an XDC stream run on this node: its target's wall clock minus the \
+         source timestamp the target database is at.",
+    );
+    for (stream, seconds) in &lags {
+        out.sample(
+            "rustegon_xdc_lag_seconds",
+            &[("stream", stream)],
+            Float(*seconds),
+        );
     }
 }
 

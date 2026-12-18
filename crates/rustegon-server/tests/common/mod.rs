@@ -288,6 +288,7 @@ impl rustegon_server::services::admin::ClusterControl for RecordingCluster {
                 },
                 status: rustegon_engine::liveness::LivenessStatus::Live,
             }),
+            locality: vec![("region".into(), "eu".into()), ("zone".into(), "a".into())],
         }];
         members.extend(
             self.members
@@ -316,6 +317,7 @@ impl rustegon_server::services::admin::ClusterControl for RecordingCluster {
                             status: rustegon_engine::liveness::LivenessStatus::Live,
                         },
                     ),
+                    locality: Vec::new(),
                 }),
         );
         Ok(ClusterMembers {
@@ -636,7 +638,6 @@ impl Harness {
                             node_id: "node7".into(),
                             server_version: "test".into(),
                         },
-                        None,
                     ),
                 )
                 .unwrap();

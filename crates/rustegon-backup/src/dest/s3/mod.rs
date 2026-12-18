@@ -12,13 +12,11 @@
 //!
 //! # Driving async I/O from the synchronous trait
 //! [`Destination`] is blocking and runs on the I/O / blocking pool (coding-standards.md §3.3).
-//! Each destination owns a small private Tokio runtime (2 workers): a call spawns its future on
-//! that runtime and waits for the result on a `std::sync::mpsc` channel. Unlike
-//! `Handle::block_on` this never panics when the calling thread belongs to another runtime's
-//! blocking pool, and the sockets are always driven by the runtime that created them. The runtime
-//! is shut down with `shutdown_background` when the destination and every reader opened from it
-//! are gone, which is legal from any thread. Calling a destination from an async worker thread
-//! would block that worker: callers must use `spawn_blocking`, as for every `Destination`.
+//! The HTTP machinery (private runtime, connection pool, TLS, retries with backoff) is
+//! [`rustegon_net::http`], shared with the KMS providers (PD-762); each destination owns one
+//! [`HttpRuntime`], shut down when the destination and every reader opened from it are gone.
+//! Calling a destination from an async worker thread would block that worker: callers must use
+//! `spawn_blocking`, as for every `Destination`.
 //!
 //! # Atomicity (same contract as [`super::local::LocalDestination`])
 //! - Objects up to the part size are one `PUT`; larger ones a multipart upload (initiate, parts,
@@ -50,30 +48,23 @@
 //! logged or put into messages.
 
 pub mod settings;
-pub(crate) mod sigv4;
-mod xml;
+pub(crate) mod xml;
 
 use std::{
-    future::Future,
     io,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use bytes::Bytes;
-use http::{HeaderMap, Method, StatusCode};
-use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::client::conn::http1::{self, SendRequest};
-use hyper_util::rt::TokioIo;
+use http::{Method, StatusCode};
+use http_body_util::Full;
 use rustegon_net::{
-    ClockTimeProvider, TlsMinVersion, TrustAnchors,
-    rustls::{
-        self, ClientConfig, RootCertStore, client::WebPkiServerVerifier, pki_types::ServerName,
-    },
-    tokio_rustls::TlsConnector,
+    TlsMinVersion,
+    http::{HttpClient, HttpIo, HttpOptions, HttpResponse, HttpRuntime, Origin, sigv4},
 };
-use rustegon_sim_api::{Clock, Connection, FileSystem, Network, Rng};
+use rustegon_sim_api::{Clock, FileSystem, Network, Rng};
 pub use settings::{S3Credentials, S3Settings};
 
 use super::{Destination, ObjectReader, join_key, validate_key};
@@ -89,12 +80,6 @@ const READ_AHEAD: u64 = 8 << 20;
 const MAX_PARTS: u64 = 10_000;
 /// Body limit of responses that are not object data (listings, errors, multipart replies).
 const MAX_META_BODY: usize = 16 << 20;
-/// Idle connections kept for reuse.
-const MAX_IDLE: usize = 4;
-/// First retry delay; doubled per attempt.
-const BACKOFF_BASE: Duration = Duration::from_millis(200);
-/// Longest retry delay.
-const BACKOFF_CAP: Duration = Duration::from_secs(10);
 /// Keys per listing page (S3 maximum).
 const LIST_PAGE: &str = "1000";
 
@@ -147,10 +132,7 @@ pub fn process_env(name: &str) -> Option<String> {
 /// The endpoint requests go to.
 #[derive(Debug, Clone)]
 struct Endpoint {
-    https: bool,
-    /// Host to connect to (DNS name or IP literal without brackets).
-    host: String,
-    port: u16,
+    origin: Origin,
     /// `Host` header (signed): `host[:port]`, IPv6 in brackets, default port omitted.
     host_header: String,
     /// Path-style (`/bucket/key`) or virtual-hosted (`bucket.` prefixed host, `/key`).
@@ -160,68 +142,18 @@ struct Endpoint {
 impl Endpoint {
     /// Parses `http(s)://host[:port][/]` and applies the addressing style for `bucket`.
     fn new(url: &str, bucket: &str, force_path_style: Option<bool>, custom: bool) -> Result<Self> {
-        let invalid = |why: &str| {
-            Err(BackupError::InvalidArgument(format!(
-                "S3 endpoint {url:?}: {why}"
-            )))
-        };
-        let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = url.strip_prefix("http://") {
-            (false, r)
-        } else {
-            return invalid("must start with http:// or https://");
-        };
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
-            return invalid("must be scheme://host[:port] without path, query or credentials");
-        }
-        let default_port = if https { 443 } else { 80 };
-        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-            let Some((h, after)) = v6.split_once(']') else {
-                return invalid("unterminated IPv6 address");
-            };
-            match after.strip_prefix(':') {
-                Some(p) => (h, p.parse::<u16>().ok()),
-                None if after.is_empty() => (h, Some(default_port)),
-                None => return invalid("bad port"),
-            }
-        } else {
-            match authority.rsplit_once(':') {
-                Some((h, p)) => (h, p.parse::<u16>().ok()),
-                None => (authority, Some(default_port)),
-            }
-        };
-        let Some(port) = port.filter(|p| *p != 0) else {
-            return invalid("bad port");
-        };
-        if host.is_empty() {
-            return invalid("missing host");
-        }
-        let ip = host.parse::<IpAddr>().is_ok();
+        let mut origin = Origin::parse(url)
+            .map_err(|why| BackupError::InvalidArgument(format!("S3 endpoint {url:?}: {why}")))?;
+        let ip = origin.host.parse::<IpAddr>().is_ok();
         // Virtual-hosted addressing needs a DNS name, and a bucket with dots would not match
         // the endpoint's wildcard certificate (`*.s3.amazonaws.com` covers one label only).
         let path_style = ip || force_path_style.unwrap_or(custom || bucket.contains('.'));
-        let host = if path_style {
-            host.to_owned()
-        } else {
-            format!("{bucket}.{host}")
-        };
-        let bracketed = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.clone()
-        };
-        let host_header = if port == default_port {
-            bracketed
-        } else {
-            format!("{bracketed}:{port}")
-        };
+        if !path_style {
+            origin.host = format!("{bucket}.{}", origin.host);
+        }
         Ok(Self {
-            https,
-            host,
-            port,
-            host_header,
+            host_header: origin.host_header(),
+            origin,
             path_style,
         })
     }
@@ -269,70 +201,30 @@ impl S3Request {
 }
 
 /// A complete response.
-struct S3Response {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Bytes,
+type S3Response = HttpResponse;
+
+/// `<Code>` of an S3 error body, if any.
+fn error_code(resp: &S3Response) -> Option<String> {
+    std::str::from_utf8(&resp.body)
+        .ok()
+        .and_then(|b| xml::first_text(b, "Code"))
 }
 
-impl S3Response {
-    /// `<Code>` of an S3 error body, if any.
-    fn error_code(&self) -> Option<String> {
-        std::str::from_utf8(&self.body)
-            .ok()
-            .and_then(|b| xml::first_text(b, "Code"))
-    }
-
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).and_then(|v| v.to_str().ok())
-    }
-
-    fn content_length(&self) -> Option<u64> {
-        self.header("content-length").and_then(|v| v.parse().ok())
-    }
-}
-
-/// Owner of the private runtime; dropped last (after every reader), on a caller thread.
-struct RuntimeOwner(Option<tokio::runtime::Runtime>);
-
-impl Drop for RuntimeOwner {
-    fn drop(&mut self) {
-        if let Some(rt) = self.0.take() {
-            // Never blocks, so it is legal from any context (a plain drop would panic inside
-            // an async context).
-            rt.shutdown_background();
-        }
-    }
+fn content_length(resp: &S3Response) -> Option<u64> {
+    resp.header("content-length").and_then(|v| v.parse().ok())
 }
 
 /// State shared by the destination, its readers and the futures on the runtime.
 struct Client {
-    handle: tokio::runtime::Handle,
+    http: HttpClient,
     endpoint: Endpoint,
     bucket: String,
     region: String,
     credentials: S3Credentials,
-    tls: Option<(TlsConnector, ServerName<'static>)>,
-    io: S3Io,
-    idle: Mutex<Vec<SendRequest<Full<Bytes>>>>,
-    max_attempts: u32,
-    connect_timeout: Duration,
-    request_timeout: Duration,
     describe: String,
 }
 
 impl Client {
-    /// Runs `fut` on the private runtime and waits for it (module docs).
-    fn run<T: Send + 'static>(&self, fut: impl Future<Output = T> + Send + 'static) -> Result<T> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.handle.spawn(async move {
-            // The receiver only disappears if the caller is gone; nothing to report then.
-            let _ = tx.send(fut.await);
-        });
-        rx.recv()
-            .map_err(|_| BackupError::Internal("the S3 client runtime stopped".into()))
-    }
-
     fn destination_error(&self, op: &'static str, key: &str, source: io::Error) -> BackupError {
         BackupError::Destination {
             destination: self.describe.clone(),
@@ -384,7 +276,7 @@ impl Client {
         } else {
             format!("{path}?{query}")
         };
-        let amz_date = UtcTime::from_system_time(self.io.clock.wall())
+        let amz_date = UtcTime::from_system_time(self.http.io().clock.wall())
             .map_err(|e| io::Error::other(e.to_string()))?
             .compact();
         let payload = sigv4::sha256_hex(&req.body);
@@ -437,188 +329,26 @@ impl Client {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
     }
 
-    /// A ready connection: an idle one if still usable (`true`), else a new one (`false`).
-    async fn checkout(&self) -> io::Result<(SendRequest<Full<Bytes>>, bool)> {
-        loop {
-            let idle = self
-                .idle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop();
-            let Some(mut sender) = idle else {
-                break;
-            };
-            if !sender.is_closed() && sender.ready().await.is_ok() {
-                return Ok((sender, true));
-            }
-        }
-        Ok((self.connect().await?, false))
-    }
-
-    fn checkin(&self, sender: SendRequest<Full<Bytes>>) {
-        if sender.is_closed() {
-            return;
-        }
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.len() < MAX_IDLE {
-            idle.push(sender);
-        }
-    }
-
-    /// Resolves the endpoint host (IP literals directly, names through the system resolver).
-    async fn resolve(&self) -> io::Result<Vec<SocketAddr>> {
-        if let Ok(ip) = self.endpoint.host.parse::<IpAddr>() {
-            return Ok(vec![SocketAddr::new(ip, self.endpoint.port)]);
-        }
-        let addrs: Vec<SocketAddr> =
-            tokio::net::lookup_host((self.endpoint.host.as_str(), self.endpoint.port))
-                .await?
-                .collect();
-        if addrs.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{}: no address", self.endpoint.host),
-            ));
-        }
-        Ok(addrs)
-    }
-
-    /// New connection: TCP through the sim-api network, TLS when https, HTTP/1.1 handshake.
-    async fn connect(&self) -> io::Result<SendRequest<Full<Bytes>>> {
-        let connect = async {
-            let mut last = None;
-            let mut stream = None;
-            for addr in self.resolve().await? {
-                match self.io.network.connect(addr).await {
-                    Ok(s) => {
-                        stream = Some(s);
-                        break;
-                    }
-                    Err(e) => last = Some(e),
-                }
-            }
-            let stream = match (stream, last) {
-                (Some(s), _) => s,
-                (None, Some(e)) => return Err(e),
-                (None, None) => return Err(io::Error::other("no address to connect to")),
-            };
-            let io: Box<dyn Connection> = match &self.tls {
-                Some((tls, name)) => Box::new(tls.connect(name.clone(), stream).await?),
-                None => stream,
-            };
-            http1::handshake::<_, Full<Bytes>>(TokioIo::new(io))
-                .await
-                .map_err(io::Error::other)
-        };
-        let (sender, connection) = tokio::select! {
-            r = connect => r?,
-            () = self.io.clock.sleep(self.connect_timeout) => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
-            }
-        };
-        // The connection task ends when the server closes the connection or every sender is
-        // dropped; its error, if any, is reported to the request that was in flight.
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        Ok(sender)
-    }
-
-    /// One attempt: connection, request, whole response body (bounded).
-    async fn attempt(&self, req: &S3Request) -> io::Result<S3Response> {
-        let (mut sender, reused) = self.checkout().await?;
-        let response = match sender.send_request(self.build(req)?).await {
-            Ok(r) => r,
-            // A pooled connection the server closed while idle fails before the request was
-            // processed: retry once on a fresh connection without spending a retry attempt.
-            Err(e) if reused && (e.is_canceled() || e.is_incomplete_message()) => {
-                sender = self.connect().await?;
-                sender
-                    .send_request(self.build(req)?)
-                    .await
-                    .map_err(io::Error::other)?
-            }
-            Err(e) => return Err(io::Error::other(e)),
-        };
-        let (parts, body) = response.into_parts();
-        let body = Limited::new(body, req.max_body)
-            .collect()
-            .await
-            .map_err(io::Error::other)?
-            .to_bytes();
-        self.checkin(sender);
-        Ok(S3Response {
-            status: parts.status,
-            headers: parts.headers,
-            body,
-        })
-    }
-
     /// Whether a response is a transient failure worth retrying.
     fn transient(resp: &S3Response) -> bool {
-        match resp.status.as_u16() {
-            429 | 500 | 502 | 503 | 504 => true,
-            400 => resp.error_code().as_deref() == Some("RequestTimeout"),
-            _ => false,
-        }
+        rustegon_net::http::transient_status(resp)
+            || (resp.status.as_u16() == 400
+                && error_code(resp).as_deref() == Some("RequestTimeout"))
     }
 
-    /// Backoff before attempt `attempt + 1`: exponential with "equal jitter" (half fixed, half
-    /// random) so that concurrent clients spread out without ever retrying immediately.
-    fn backoff(&self, attempt: u32) -> Duration {
-        let exp = BACKOFF_BASE.saturating_mul(1 << attempt.min(16).saturating_sub(1));
-        let ceiling = exp.min(BACKOFF_CAP);
-        let half = ceiling / 2;
-        let half_ms = u64::try_from(half.as_millis()).unwrap_or(u64::MAX).max(1);
-        half + Duration::from_millis(self.io.rng.next_u64() % half_ms)
-    }
-
-    /// Sends `req` with retries (module docs). Returns the last response for a final HTTP
-    /// status (including a transient one after the last attempt), or the last transport error.
+    /// Sends `req` with retries ([`HttpClient::execute`]).
     async fn execute(&self, req: S3Request) -> io::Result<S3Response> {
-        let mut attempt = 1;
-        loop {
-            let result = tokio::select! {
-                r = self.attempt(&req) => r,
-                () = self.io.clock.sleep(self.request_timeout) => {
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out"))
-                }
-            };
-            let retry = match &result {
-                Ok(resp) => Self::transient(resp),
-                Err(_) => true,
-            };
-            if !retry || attempt >= self.max_attempts {
-                return result;
-            }
-            let delay = self.backoff(attempt);
-            match &result {
-                Ok(resp) => tracing::debug!(
-                    destination = %self.describe,
-                    method = %req.method,
-                    status = resp.status.as_u16(),
-                    attempt,
-                    ?delay,
-                    "S3 request failed transiently, retrying"
-                ),
-                Err(e) => tracing::debug!(
-                    destination = %self.describe,
-                    method = %req.method,
-                    error = %e,
-                    attempt,
-                    ?delay,
-                    "S3 request failed, retrying"
-                ),
-            }
-            self.io.clock.sleep(delay).await;
-            attempt += 1;
-        }
+        self.http
+            .execute(&|| self.build(&req), req.max_body, &Self::transient)
+            .await
     }
 
     /// [`Self::execute`] from a synchronous caller.
     fn call(self: &Arc<Self>, op: &'static str, key: &str, req: S3Request) -> Result<S3Response> {
         let client = Arc::clone(self);
-        self.run(async move { client.execute(req).await })?
+        self.http
+            .run(async move { client.execute(req).await })
+            .map_err(|e| BackupError::Internal(format!("S3 client: {e}")))?
             .map_err(|e| self.destination_error(op, key, e))
     }
 }
@@ -626,7 +356,7 @@ impl Client {
 /// An S3-compatible destination (module docs).
 pub struct S3Destination {
     client: Arc<Client>,
-    runtime: Arc<RuntimeOwner>,
+    runtime: Arc<HttpRuntime>,
     prefix: String,
     part_size: u64,
 }
@@ -681,15 +411,18 @@ impl S3Destination {
             custom.is_some(),
         )?;
         let credentials = S3Credentials::resolve(settings, io.fs.as_ref(), env)?;
-        let tls = if endpoint.https {
-            let config = tls_config(settings, &io)?;
-            let name = ServerName::try_from(endpoint.host.clone()).map_err(|_| {
-                BackupError::InvalidArgument(format!(
-                    "S3 endpoint host {:?} is not a valid TLS server name",
-                    endpoint.host
-                ))
-            })?;
-            Some((TlsConnector::from(Arc::new(config)), name))
+        let tls = if endpoint.origin.https {
+            Some(
+                rustegon_net::http::client_tls_config(
+                    settings.ca_file.as_deref(),
+                    io.fs.as_ref(),
+                    &io.clock,
+                    // S3-compatible appliances still exist that stop at 1.2; the suites are
+                    // AEAD + ECDHE only either way.
+                    TlsMinVersion::Tls12,
+                )
+                .map_err(|e| BackupError::InvalidArgument(format!("backup.s3 TLS: {e}")))?,
+            )
         } else {
             tracing::warn!(
                 endpoint = %endpoint_url,
@@ -698,35 +431,41 @@ impl S3Destination {
             );
             None
         };
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("rustegon-s3")
-            .enable_io()
-            .enable_time()
-            .build()
+        let runtime = HttpRuntime::new("rustegon-s3")
             .map_err(|e| BackupError::Internal(format!("S3 client runtime: {e}")))?;
         let describe = if location.prefix.is_empty() {
             format!("s3://{}", location.bucket)
         } else {
             format!("s3://{}/{}", location.bucket, location.prefix)
         };
+        let http = HttpClient::new(
+            &runtime,
+            endpoint.origin.clone(),
+            tls,
+            HttpIo {
+                network: io.network,
+                clock: io.clock,
+                rng: io.rng,
+            },
+            HttpOptions {
+                max_attempts: settings.max_attempts,
+                connect_timeout: Duration::from_secs(settings.connect_timeout_secs),
+                request_timeout: Duration::from_secs(settings.request_timeout_secs),
+            },
+            describe.clone(),
+        )
+        .map_err(|e| BackupError::InvalidArgument(format!("S3 endpoint: {e}")))?;
         let client = Client {
-            handle: runtime.handle().clone(),
+            http,
             endpoint,
             bucket: location.bucket.clone(),
             region,
             credentials,
-            tls,
-            io,
-            idle: Mutex::new(Vec::new()),
-            max_attempts: settings.max_attempts,
-            connect_timeout: Duration::from_secs(settings.connect_timeout_secs),
-            request_timeout: Duration::from_secs(settings.request_timeout_secs),
             describe,
         };
         Ok(Self {
             client: Arc::new(client),
-            runtime: Arc::new(RuntimeOwner(Some(runtime))),
+            runtime: Arc::new(runtime),
             prefix: location.prefix.clone(),
             part_size: u64::from(settings.part_size_mib) << 20,
         })
@@ -752,7 +491,7 @@ impl S3Destination {
             )));
         }
         let resp = self.client.call("create bucket", "", req)?;
-        match (resp.status.as_u16(), resp.error_code().as_deref()) {
+        match (resp.status.as_u16(), error_code(&resp).as_deref()) {
             (200, _) | (409, Some("BucketAlreadyOwnedByYou")) => Ok(()),
             _ => Err(self.client.status_error("create bucket", "", &resp)),
         }
@@ -767,7 +506,7 @@ impl S3Destination {
         )?;
         match resp.status.as_u16() {
             200 => {
-                let size = resp.content_length().ok_or_else(|| {
+                let size = content_length(&resp).ok_or_else(|| {
                     self.client.destination_error(
                         "head",
                         key,
@@ -926,7 +665,7 @@ impl S3Destination {
             return Ok(());
         }
         if resp.status == StatusCode::NOT_FOUND
-            && resp.error_code().as_deref() == Some("NoSuchUpload")
+            && error_code(&resp).as_deref() == Some("NoSuchUpload")
             && self.head(key)?.is_some_and(|(s, _)| s == size)
         {
             // A retried complete whose first attempt succeeded (module docs).
@@ -996,55 +735,11 @@ impl S3Destination {
     }
 }
 
-/// TLS client configuration: the Rustegon `ring` provider, TLS 1.2 minimum (S3-compatible
-/// appliances still exist that stop at 1.2; the suites are AEAD + ECDHE only either way), and
-/// either the configured CA bundle or the operating-system roots.
-fn tls_config(settings: &S3Settings, io: &S3Io) -> Result<ClientConfig> {
-    let roots: Arc<RootCertStore> = if let Some(ca) = &settings.ca_file {
-        TrustAnchors::load(io.fs.as_ref(), ca)
-            .map_err(|e| BackupError::InvalidArgument(format!("backup.s3.ca_file: {e}")))?
-            .roots()
-    } else {
-        // The platform store is read directly (not through the sim-api FileSystem): it is the
-        // operating system's configuration, not Rustegon data, and has no simulated equivalent.
-        let native = rustls_native_certs::load_native_certs();
-        let mut roots = RootCertStore::empty();
-        let (added, _) = roots.add_parsable_certificates(native.certs);
-        if added == 0 {
-            return Err(BackupError::InvalidArgument(
-                "no trusted root certificates found in the operating-system store; set \
-                 backup.s3.ca_file"
-                    .into(),
-            ));
-        }
-        Arc::new(roots)
-    };
-    let provider = rustegon_net::crypto_provider();
-    let tls_err = |e: rustls::Error| BackupError::Internal(format!("S3 TLS configuration: {e}"));
-    let verifier = WebPkiServerVerifier::builder_with_provider(roots, Arc::clone(&provider))
-        .build()
-        .map_err(|e| BackupError::InvalidArgument(format!("S3 TLS trust anchors: {e}")))?;
-    let mut config = ClientConfig::builder_with_details(
-        provider,
-        Arc::new(ClockTimeProvider::new(Arc::clone(&io.clock))),
-    )
-    .with_protocol_versions(TlsMinVersion::Tls12.protocol_versions())
-    .map_err(tls_err)?
-    .with_webpki_verifier(verifier)
-    .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
-}
-
 impl Drop for S3Destination {
     fn drop(&mut self) {
         // Idle connections hold tasks on the runtime; dropping them first lets the runtime
         // shut down without stray I/O.
-        self.client
-            .idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.client.http.clear_idle();
     }
 }
 
@@ -1141,7 +836,7 @@ impl Destination for S3Destination {
 /// A ranged reader with a single read-ahead window.
 struct S3Object {
     client: Arc<Client>,
-    _runtime: Arc<RuntimeOwner>,
+    _runtime: Arc<HttpRuntime>,
     key: String,
     full_key: String,
     size: u64,

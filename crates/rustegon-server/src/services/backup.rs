@@ -44,8 +44,9 @@ use std::{
 };
 
 use rustegon_backup::{
-    BackupError, BackupId, Consistency, Destination, DestinationPolicy, DestinationUrl,
-    HlcTimestamp, ListedBackup, Manifest, S3Settings, VerifyMode, VerifyReport, validate_key,
+    AnyManifest, AnyVerifyReport, BackupError, BackupId, BackupSettings, Consistency, Destination,
+    DestinationPolicy, DestinationUrl, HlcTimestamp, Manifest, VerifyMode,
+    schedule::ScheduleRecord, validate_key,
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_security::{
@@ -384,6 +385,127 @@ pub trait BackupBackend: Send + Sync + 'static {
         let _ = (options, source, cancel);
         Err(not_implemented("LogicalRestore"))
     }
+
+    /// `StartClusterBackup`: creates the durable job of a cluster backup (PD-757, PD-760) and
+    /// returns its id; the job runs on whichever node claims it.
+    ///
+    /// # Errors
+    /// `RGN-1031` while another cluster backup runs; store errors.
+    fn start_cluster_backup(
+        &self,
+        request: &rustegon_backup::cluster::ClusterBackupRequest,
+        created_by: &str,
+        now_ms: i64,
+        rng: &dyn rustegon_sim_api::Rng,
+    ) -> Result<[u8; 16], Error> {
+        let _ = (request, created_by, now_ms, rng);
+        Err(not_implemented("StartClusterBackup"))
+    }
+
+    /// `StartClusterRestore`: creates the durable job of a cluster restore (PD-758) and returns
+    /// its id.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn start_cluster_restore(
+        &self,
+        request: &rustegon_backup::cluster_restore::ClusterRestoreRequest,
+        created_by: &str,
+        now_ms: i64,
+        rng: &dyn rustegon_sim_api::Rng,
+    ) -> Result<[u8; 16], Error> {
+        let _ = (request, created_by, now_ms, rng);
+        Err(not_implemented("StartClusterRestore"))
+    }
+
+    /// `GetBackupJob`: a backup job's state.
+    ///
+    /// # Errors
+    /// `RGN-1030` for an unknown job; store errors.
+    fn backup_job(&self, id: &[u8; 16]) -> Result<BackupJobStatus, Error> {
+        let _ = id;
+        Err(not_implemented("GetBackupJob"))
+    }
+
+    /// `CreateBackupSchedule` (PD-765): validates `record` for this node's mode and stores it.
+    ///
+    /// # Errors
+    /// RGN-1001 (fields), RGN-1031 (name or destination taken), store errors.
+    fn create_schedule(&self, record: &ScheduleRecord) -> Result<(), Error> {
+        let _ = record;
+        Err(not_implemented("CreateBackupSchedule"))
+    }
+
+    /// `ListBackupSchedules`.
+    ///
+    /// # Errors
+    /// Store errors.
+    fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, Error> {
+        Err(not_implemented("ListBackupSchedules"))
+    }
+
+    /// `DeleteBackupSchedule`.
+    ///
+    /// # Errors
+    /// RGN-1030 for an unknown name; store errors.
+    fn delete_schedule(&self, name: &str) -> Result<(), Error> {
+        let _ = name;
+        Err(not_implemented("DeleteBackupSchedule"))
+    }
+}
+
+/// A schedule as the API shows it: the record and its next run times (ms; PD-765).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleInfo {
+    /// The stored record.
+    pub record: ScheduleRecord,
+    /// Next full backup time.
+    pub next_full_ms: Option<i64>,
+    /// Next incremental backup time.
+    pub next_incremental_ms: Option<i64>,
+}
+
+/// The fields of a new schedule (`CreateBackupSchedule`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSchedule {
+    /// Name.
+    pub name: String,
+    /// Destination text.
+    pub destination: String,
+    /// Cron of full backups.
+    pub full_cron: String,
+    /// Cron of incremental backups.
+    pub incremental_cron: Option<String>,
+    /// Databases (cluster mode).
+    pub databases: Vec<String>,
+    /// Retention in days.
+    pub retention_days: u32,
+}
+
+/// A started cluster backup (`StartClusterBackup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedClusterBackup {
+    /// The job's id (32 hex digits).
+    pub job_id: String,
+    /// The id the backup will have at its destination.
+    pub backup_id: String,
+}
+
+/// A backup job as `GetBackupJob` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupJobStatus {
+    /// The job's id (32 hex digits).
+    pub job_id: String,
+    /// Its kind (`cluster_backup`).
+    pub kind: String,
+    /// `pending`, `running`, `succeeded`, `failed` or `cancelled`.
+    pub state: String,
+    /// Progress in basis points (0–10000).
+    pub progress: u32,
+    /// Why it failed.
+    pub error: Option<String>,
+    /// The backup it writes.
+    pub backup_id: String,
 }
 
 /// The backend of a node without one: every engine operation fails with [`not_implemented`].
@@ -451,8 +573,8 @@ pub trait RestoreScheduler: Send + Sync + 'static {
 /// Result of [`BackupService::list_backups`].
 #[derive(Debug)]
 pub struct BackupListing {
-    /// Complete backups with a readable manifest, oldest first.
-    pub backups: Vec<Manifest>,
+    /// Complete backups with a readable manifest, node and cluster, oldest first (PD-761).
+    pub backups: Vec<AnyManifest>,
     /// Complete backups whose manifest cannot be used: `(id, why)`.
     pub unreadable: Vec<(String, Error)>,
 }
@@ -468,7 +590,8 @@ pub struct BackupService {
     security: Option<Arc<Security>>,
     backend: Arc<dyn BackupBackend>,
     policy: Arc<DestinationPolicy>,
-    s3: Arc<S3Settings>,
+    /// `[backup]`: how `s3://`, `azure://` and `gs://` destinations are reached.
+    stores: Arc<BackupSettings>,
     /// The online restore of `rustegond` (ADR-037); `None`: `RestoreBackup` is not served.
     scheduler: Option<Arc<dyn RestoreScheduler>>,
     /// Spool directory of server-side dumps (`server_dump`); `None`: a temporary directory.
@@ -485,6 +608,25 @@ fn invalid(field: &str, msg: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidArgument, msg).with_detail("field", field)
 }
 
+/// A job id: 32 lowercase or uppercase hex digits.
+fn parse_job_id(text: &str) -> Result<[u8; 16], Error> {
+    let bad = || invalid("job_id", "a job id is 32 hex digits");
+    if text.len() != 32 {
+        return Err(bad());
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(text.get(2 * i..2 * i + 2).ok_or_else(bad)?, 16)
+            .map_err(|_| bad())?;
+    }
+    Ok(id)
+}
+
+fn unix_ms(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 /// The audit operation names (`details.op`).
 mod op {
     pub const CREATE_BACKUP: &str = "create_backup";
@@ -494,6 +636,10 @@ mod op {
     pub const DUMP: &str = "dump";
     pub const LOGICAL_RESTORE: &str = "logical_restore";
     pub const RESTORE_BACKUP: &str = "restore_backup";
+    pub const START_CLUSTER_BACKUP: &str = "start_cluster_backup";
+    pub const START_CLUSTER_RESTORE: &str = "start_cluster_restore";
+    pub const CREATE_BACKUP_SCHEDULE: &str = "create_backup_schedule";
+    pub const DELETE_BACKUP_SCHEDULE: &str = "delete_backup_schedule";
 }
 
 /// Start and end records of one audited operation.
@@ -575,7 +721,7 @@ impl BackupService {
             security: None,
             backend: Arc::new(NoBackupBackend),
             policy: Arc::new(DestinationPolicy::deny_all()),
-            s3: Arc::new(S3Settings::default()),
+            stores: Arc::new(BackupSettings::default()),
             scheduler: None,
             spool: None,
         }
@@ -595,10 +741,11 @@ impl BackupService {
         self
     }
 
-    /// The same service opening `s3://` destinations with `s3` (`[backup.s3]`).
+    /// The same service opening object-store destinations with `[backup.s3]`,
+    /// `[backup.azure]` and `[backup.gcs]` of `settings` (PD-764).
     #[must_use]
-    pub(crate) fn with_s3(mut self, s3: S3Settings) -> Self {
-        self.s3 = Arc::new(s3);
+    pub(crate) fn with_stores(mut self, settings: BackupSettings) -> Self {
+        self.stores = Arc::new(settings);
         self
     }
 
@@ -702,29 +849,25 @@ impl BackupService {
             .destination(sec, ctx, "ListBackups", destination)
             .await?;
         let fs = Self::fs(sec);
-        let s3 = Arc::clone(&self.s3);
+        let stores = Arc::clone(&self.stores);
         self.deps
             .executor
             .run(ctx, Completion::Abandon, move |_| {
-                let dest = open_existing(&url, fs, &s3)?;
-                let mut out = BackupListing {
-                    backups: Vec::new(),
-                    unreadable: Vec::new(),
-                };
-                for entry in rustegon_backup::list(dest.as_ref())? {
-                    match entry {
-                        ListedBackup::Complete(m) => out.backups.push(m),
-                        ListedBackup::Unreadable { id, error } => {
-                            out.unreadable.push((id.to_string(), Error::from(error)));
-                        }
-                    }
-                }
-                Ok(out)
+                let dest = open_existing(&url, fs, &stores)?;
+                let listing = rustegon_backup::list_any(dest.as_ref())?;
+                Ok(BackupListing {
+                    backups: listing.backups,
+                    unreadable: listing
+                        .unreadable
+                        .into_iter()
+                        .map(|(id, e)| (id.to_string(), e))
+                        .collect(),
+                })
             })
             .await
     }
 
-    /// Reads the manifest of the complete backup `id` at `destination`.
+    /// Reads the manifest of the complete backup `id` at `destination`, node or cluster.
     ///
     /// # Errors
     /// As [`Self::list_backups`]; RGN-1030 (absent or incomplete backup), RGN-5002 (corrupt
@@ -734,22 +877,22 @@ impl BackupService {
         ctx: &RequestContext,
         destination: &str,
         id: &str,
-    ) -> Result<Manifest, Error> {
+    ) -> Result<AnyManifest, Error> {
         let sec = self.guard(ctx, "GetBackup").await?;
         let url = self.destination(sec, ctx, "GetBackup", destination).await?;
         let id = parse_backup_id(id)?;
         let fs = Self::fs(sec);
-        let s3 = Arc::clone(&self.s3);
+        let stores = Arc::clone(&self.stores);
         self.deps
             .executor
             .run(ctx, Completion::Abandon, move |_| {
-                let dest = open_existing(&url, fs, &s3)?;
-                Ok(rustegon_backup::load_manifest(dest.as_ref(), &id)?)
+                let dest = open_existing(&url, fs, &stores)?;
+                rustegon_backup::load_any_manifest(dest.as_ref(), &id)
             })
             .await
     }
 
-    /// Verifies backup `id` at `destination` (TC-BKP-010). Audited as a `backup` event (a deep
+    /// Verifies backup `id` at `destination`, node or cluster (TC-BKP-010). Audited as a `backup` event (a deep
     /// verification reads every file of the backup).
     ///
     /// # Errors
@@ -761,7 +904,7 @@ impl BackupService {
         destination: &str,
         id: &str,
         deep: bool,
-    ) -> Result<VerifyReport, Error> {
+    ) -> Result<AnyVerifyReport, Error> {
         let sec = self.guard(ctx, "VerifyBackup").await?;
         Self::admin_op(sec, ctx)?;
         let url = self
@@ -777,7 +920,7 @@ impl BackupService {
         )
         .await?;
         let fs = Self::fs(sec);
-        let s3 = Arc::clone(&self.s3);
+        let stores = Arc::clone(&self.stores);
         let mode = if deep {
             VerifyMode::Deep
         } else {
@@ -787,8 +930,8 @@ impl BackupService {
             .deps
             .executor
             .run(ctx, Completion::Await, move |_| {
-                let dest = open_existing(&url, fs, &s3)?;
-                Ok(rustegon_backup::verify(dest.as_ref(), &id, mode)?)
+                let dest = open_existing(&url, fs, &stores)?;
+                rustegon_backup::verify_any(dest.as_ref(), &id, mode)
             })
             .await;
         audited
@@ -826,14 +969,15 @@ impl BackupService {
         )
         .await?;
         let fs = Self::fs(sec);
-        let s3 = Arc::clone(&self.s3);
+        let stores = Arc::clone(&self.stores);
         let backend = Arc::clone(&self.backend);
         let result = self
             .deps
             .executor
             .run(ctx, Completion::Await, move |cancel| {
                 // Opening creates a missing local destination: a backup target may be new.
-                let dest = rustegon_backup::open_destination(&url, fs, &s3).map_err(Error::from)?;
+                let dest =
+                    rustegon_backup::open_destination(&url, fs, &stores).map_err(Error::from)?;
                 backend.create_backup(dest.as_ref(), cancel)
             })
             .await;
@@ -846,6 +990,173 @@ impl BackupService {
             })
             .await;
         result
+    }
+
+    /// Starts a backup of the cluster (PD-757, PD-760): a durable job that exports `databases`
+    /// and `collections` (`db.coll`), or every user database when both are empty, at one
+    /// cluster snapshot to `destination`; an incremental on top of `incremental_from`; one
+    /// `<id>.cbck` file unless `directory`. Audited as a `backup` event; the job's own end is
+    /// in `GetBackupJob`.
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003, RGN-1001 (destination, ids, a collection not named `db.coll`),
+    /// RGN-1031 (a cluster backup already runs), the backend's errors.
+    pub async fn start_cluster_backup(
+        &self,
+        ctx: &RequestContext,
+        destination: &str,
+        databases: Vec<String>,
+        collections: Vec<String>,
+        incremental_from: Option<String>,
+        directory: bool,
+    ) -> Result<StartedClusterBackup, Error> {
+        let sec = self.guard(ctx, "StartClusterBackup").await?;
+        Self::admin_op(sec, ctx)?;
+        let url = self
+            .destination(sec, ctx, "StartClusterBackup", destination)
+            .await?;
+        if let Some(prev) = &incremental_from {
+            parse_backup_id(prev).map_err(|e| e.with_detail("field", "incremental_from"))?;
+        }
+        if let Some(bad) = collections.iter().find(|c| {
+            c.split_once('.')
+                .is_none_or(|(d, n)| d.is_empty() || n.is_empty())
+        }) {
+            return Err(invalid(
+                "collections",
+                format!("{bad:?} is not db.collection"),
+            ));
+        }
+        let scope = rustegon_backup::cluster_manifest::Scope {
+            cluster: databases.is_empty() && collections.is_empty(),
+            databases,
+            collections,
+        };
+        let backup_id = BackupId::generate(self.deps.clock.wall(), self.deps.rng.as_ref())?;
+        let created_by = ctx.require_principal()?.user.clone();
+        let audited = Audited::start(
+            sec,
+            ctx,
+            AuditEventKind::Backup,
+            op::START_CLUSTER_BACKUP,
+            format!("{url} {backup_id}"),
+        )
+        .await?;
+        let request = rustegon_backup::cluster::ClusterBackupRequest {
+            // The text as given: `DestinationUrl`'s display drops an S3 endpoint and region.
+            destination: destination.trim().to_owned(),
+            backup_id: backup_id.to_string(),
+            scope,
+            previous_id: incremental_from,
+            single_file: !directory,
+        };
+        let now_ms = unix_ms(self.deps.clock.wall());
+        let backend = Arc::clone(&self.backend);
+        let rng = Arc::clone(&self.deps.rng);
+        let result = self
+            .deps
+            .executor
+            .run(ctx, Completion::Await, move |_| {
+                let job =
+                    backend.start_cluster_backup(&request, &created_by, now_ms, rng.as_ref())?;
+                Ok(StartedClusterBackup {
+                    job_id: rustegon_jobs::hex(&job),
+                    backup_id: request.backup_id,
+                })
+            })
+            .await;
+        audited
+            .end(ctx, &result, |s| {
+                vec![
+                    ("job_id", s.job_id.clone()),
+                    ("backup_id", s.backup_id.clone()),
+                ]
+            })
+            .await;
+        result
+    }
+
+    /// Starts the restore of the cluster backup chain ending at `backup_id` (PD-758): a durable
+    /// job that restores `databases` and `collections` (`db.coll`), or every database of the
+    /// backup when both are empty, under new ids, databases renamed by `rename`. Audited as a
+    /// `restore` event.
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003, RGN-1001 (destination, ids, names), the backend's errors.
+    pub async fn start_cluster_restore(
+        &self,
+        ctx: &RequestContext,
+        destination: &str,
+        backup_id: &str,
+        databases: Vec<String>,
+        collections: Vec<String>,
+        rename: Vec<(String, String)>,
+    ) -> Result<String, Error> {
+        let sec = self.guard(ctx, "StartClusterRestore").await?;
+        Self::admin_op(sec, ctx)?;
+        let url = self
+            .destination(sec, ctx, "StartClusterRestore", destination)
+            .await?;
+        let id = parse_backup_id(backup_id)?;
+        if let Some(bad) = collections.iter().find(|c| {
+            c.split_once('.')
+                .is_none_or(|(d, n)| d.is_empty() || n.is_empty())
+        }) {
+            return Err(invalid(
+                "collections",
+                format!("{bad:?} is not db.collection"),
+            ));
+        }
+        let created_by = ctx.require_principal()?.user.clone();
+        let audited = Audited::start(
+            sec,
+            ctx,
+            AuditEventKind::Restore,
+            op::START_CLUSTER_RESTORE,
+            format!("{url} {id}"),
+        )
+        .await?;
+        let request = rustegon_backup::cluster_restore::ClusterRestoreRequest {
+            destination: destination.trim().to_owned(),
+            backup_id: id.to_string(),
+            databases,
+            collections,
+            rename,
+        };
+        let now_ms = unix_ms(self.deps.clock.wall());
+        let backend = Arc::clone(&self.backend);
+        let rng = Arc::clone(&self.deps.rng);
+        let result = self
+            .deps
+            .executor
+            .run(ctx, Completion::Await, move |_| {
+                let job =
+                    backend.start_cluster_restore(&request, &created_by, now_ms, rng.as_ref())?;
+                Ok(rustegon_jobs::hex(&job))
+            })
+            .await;
+        audited
+            .end(ctx, &result, |job| vec![("job_id", job.clone())])
+            .await;
+        result
+    }
+
+    /// A backup job's state (`backup` on `cluster`; PD-760).
+    ///
+    /// # Errors
+    /// RGN-4001/4002, RGN-1001 (a job id that is not 32 hex digits), RGN-1030 (unknown job).
+    pub async fn get_backup_job(
+        &self,
+        ctx: &RequestContext,
+        job_id: &str,
+    ) -> Result<BackupJobStatus, Error> {
+        self.guard(ctx, "GetBackupJob").await?;
+        let id = parse_job_id(job_id)?;
+        let backend = Arc::clone(&self.backend);
+        self.deps
+            .executor
+            .run(ctx, Completion::Await, move |_| backend.backup_job(&id))
+            .await
     }
 
     /// Schedules an online restore of the whole node from backup `id` at `destination`
@@ -885,12 +1196,12 @@ impl BackupService {
         )
         .await?;
         let fs = Self::fs(sec);
-        let s3 = Arc::clone(&self.s3);
+        let stores = Arc::clone(&self.stores);
         let result = self
             .deps
             .executor
             .run(ctx, Completion::Await, move |_| {
-                let dest = open_existing(&url, fs, &s3)?;
+                let dest = open_existing(&url, fs, &stores)?;
                 let report = rustegon_backup::verify(dest.as_ref(), &id, VerifyMode::Deep)?;
                 scheduler.schedule(ScheduledRestore {
                     destination: url,
@@ -970,6 +1281,119 @@ impl BackupService {
             .executor
             .run(ctx, Completion::Abandon, move |_| backend.list_snapshots())
             .await
+    }
+
+    fn schedule_info(&self, record: ScheduleRecord) -> ScheduleInfo {
+        let (next_full_ms, next_incremental_ms) =
+            record.next_times(unix_ms(self.deps.clock.wall()));
+        ScheduleInfo {
+            record,
+            next_full_ms,
+            next_incremental_ms,
+        }
+    }
+
+    /// `CreateBackupSchedule` (PD-765; `backup` on `cluster`): the destination passes the
+    /// allowlist; audited as a `backup` event.
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003, RGN-1001 (fields, destination), RGN-1031 (name or destination
+    /// taken), the backend's errors.
+    pub async fn create_backup_schedule(
+        &self,
+        ctx: &RequestContext,
+        input: NewSchedule,
+    ) -> Result<ScheduleInfo, Error> {
+        let sec = self.guard(ctx, "CreateBackupSchedule").await?;
+        Self::admin_op(sec, ctx)?;
+        self.destination(sec, ctx, "CreateBackupSchedule", &input.destination)
+            .await?;
+        let now_ms = unix_ms(self.deps.clock.wall());
+        let record = ScheduleRecord {
+            schedule_format: rustegon_backup::schedule::SCHEDULE_FORMAT_VERSION,
+            name: input.name,
+            destination: input.destination.trim().to_owned(),
+            full_cron: input.full_cron.trim().to_owned(),
+            incremental_cron: input
+                .incremental_cron
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty()),
+            databases: input.databases,
+            retention_days: input.retention_days,
+            created_by: ctx.require_principal()?.user.clone(),
+            created_at_ms: now_ms,
+            last_fire_ms: now_ms,
+            last_outcome: None,
+        };
+        let audited = Audited::start(
+            sec,
+            ctx,
+            AuditEventKind::Backup,
+            op::CREATE_BACKUP_SCHEDULE,
+            format!("{} {}", record.name, record.destination),
+        )
+        .await?;
+        let backend = Arc::clone(&self.backend);
+        let stored = record.clone();
+        let result = self
+            .deps
+            .executor
+            .run(ctx, Completion::Await, move |_| {
+                backend.create_schedule(&stored)
+            })
+            .await;
+        audited.end(ctx, &result, |()| Vec::new()).await;
+        result.map(|()| self.schedule_info(record))
+    }
+
+    /// `ListBackupSchedules` (`backup` on `cluster`).
+    ///
+    /// # Errors
+    /// RGN-4001/4002, the backend's errors.
+    pub async fn list_backup_schedules(
+        &self,
+        ctx: &RequestContext,
+    ) -> Result<Vec<ScheduleInfo>, Error> {
+        self.guard(ctx, "ListBackupSchedules").await?;
+        let backend = Arc::clone(&self.backend);
+        let records = self
+            .deps
+            .executor
+            .run(ctx, Completion::Await, move |_| backend.list_schedules())
+            .await?;
+        Ok(records.into_iter().map(|r| self.schedule_info(r)).collect())
+    }
+
+    /// `DeleteBackupSchedule` (`backup` on `cluster`); its backups stay. Audited.
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003, RGN-1030 (unknown name), the backend's errors.
+    pub async fn delete_backup_schedule(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+    ) -> Result<(), Error> {
+        let sec = self.guard(ctx, "DeleteBackupSchedule").await?;
+        Self::admin_op(sec, ctx)?;
+        let audited = Audited::start(
+            sec,
+            ctx,
+            AuditEventKind::Backup,
+            op::DELETE_BACKUP_SCHEDULE,
+            name.to_owned(),
+        )
+        .await?;
+        let backend = Arc::clone(&self.backend);
+        let name = name.to_owned();
+        let result = self
+            .deps
+            .executor
+            .run(ctx, Completion::Await, move |_| {
+                backend.delete_schedule(&name)
+            })
+            .await;
+        audited.end(ctx, &result, |()| Vec::new()).await;
+        result
     }
 
     /// Deletes a local snapshot (backend operation); `false` when it did not exist.
@@ -1125,7 +1549,7 @@ fn parse_backup_id(id: &str) -> Result<BackupId, Error> {
 fn open_existing(
     url: &DestinationUrl,
     fs: Arc<dyn FileSystem>,
-    s3: &S3Settings,
+    stores: &BackupSettings,
 ) -> Result<Box<dyn Destination>, Error> {
     if let DestinationUrl::Local { path } = url {
         match fs.read_dir(path) {
@@ -1147,7 +1571,7 @@ fn open_existing(
             }
         }
     }
-    Ok(rustegon_backup::open_destination(url, fs, s3)?)
+    Ok(rustegon_backup::open_destination(url, fs, stores)?)
 }
 
 // ---------------------------------------------------------------------------------------------

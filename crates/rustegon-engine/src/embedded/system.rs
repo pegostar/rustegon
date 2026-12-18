@@ -141,17 +141,42 @@ impl EmbeddedDb {
     /// (`RGN-2001`, …); `RGN-5001` for a write outside the system keyspace.
     pub fn system_transaction<T>(
         &self,
+        body: impl FnMut(&mut SystemTxnHandle<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.system_txn(true, body)
+    }
+
+    /// As [`Self::system_transaction`], but every read goes to the leaseholder of its range
+    /// (no local reads on a follower): what records whose writers must see each other need
+    /// (durable jobs, protected timestamps; PD-755, ADR-048), from any node of a split
+    /// cluster.
+    ///
+    /// # Errors
+    /// As [`Self::system_transaction`].
+    pub fn serializable_system_transaction<T>(
+        &self,
+        body: impl FnMut(&mut SystemTxnHandle<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.system_txn(false, body)
+    }
+
+    fn system_txn<T>(
+        &self,
+        local_reads: bool,
         mut body: impl FnMut(&mut SystemTxnHandle<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.run(|txn: &mut Txn| {
             // System state is read on every node (a follower checks sessions and settings
             // against what it has applied); a body that writes still needs the lease.
-            txn.allow_local_reads();
+            if local_reads {
+                txn.allow_local_reads();
+            }
             let (result, pending, failed) = {
                 let mut handle = SystemTxnHandle {
                     reader: TxnReader {
                         txn: RefCell::new(txn),
                         failed: RefCell::new(None),
+                        leased: false,
                     },
                     pending: BTreeMap::new(),
                 };

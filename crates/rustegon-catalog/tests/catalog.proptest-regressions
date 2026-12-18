@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2ca280c8ba04548575d9e62ee3e9428f9b9db0e4534d0f7f6c1cf9ea8771bbe5 # shrinks to desc = Database(DatabaseDescriptor { id: 0, name: "-", version: 1, state: Public, options: DatabaseOptions { implicit_collection_creation: false, survival_goal: Zone } })

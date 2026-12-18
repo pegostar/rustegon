@@ -21,11 +21,13 @@ service BackupService {
   // Takes an online backup of the node consistent at one MVCC timestamp T (PD-063) and writes
   // it to a destination (backup format v1, PD-064). Returns once `COMPLETE` is written.
   rpc CreateBackup(CreateBackupRequest) returns (CreateBackupResponse);
-  // Lists the complete backups at a destination, oldest first.
+  // Lists the complete backups at a destination, oldest first: node and cluster backups
+  // (`BackupInfo.kind`; PD-761).
   rpc ListBackups(ListBackupsRequest) returns (ListBackupsResponse);
-  // Describes one complete backup (its manifest).
+  // Describes one complete backup (its manifest), node or cluster.
   rpc GetBackup(GetBackupRequest) returns (GetBackupResponse);
-  // Verifies a backup against its manifest (shallow: presence and sizes; deep: checksums).
+  // Verifies a backup, node or cluster, against its manifest (shallow: presence and sizes;
+  // deep: checksums).
   rpc VerifyBackup(VerifyBackupRequest) returns (VerifyBackupResponse);
   // Creates a local snapshot (hard-link checkpoint) of the node's store (FR-BKP-003).
   rpc CreateSnapshot(CreateSnapshotRequest) returns (CreateSnapshotResponse);
@@ -47,6 +49,23 @@ service BackupService {
   rpc RestoreBackup(RestoreBackupRequest) returns (RestoreBackupResponse);
   // The outcome of the last online restore of this node (ADR-037).
   rpc GetRestoreStatus(GetRestoreStatusRequest) returns (GetRestoreStatusResponse);
+  // Starts a backup of the cluster (M13b, PD-757, PD-760): a durable job that exports the scope
+  // at one cluster snapshot to a destination (cluster backup format v2), resumed by another
+  // node if the one running it fails. Returns once the job exists; `GetBackupJob` follows it.
+  rpc StartClusterBackup(StartClusterBackupRequest) returns (StartClusterBackupResponse);
+  // A backup job's state and progress (PD-760); restore jobs too.
+  rpc GetBackupJob(GetBackupJobRequest) returns (GetBackupJobResponse);
+  // Restores a cluster backup chain into this cluster under new ids (M13b, PD-758): a durable
+  // job; the restored databases and collections stay invisible until all of their data is in,
+  // then appear at once. Returns once the job exists; `GetBackupJob` follows it.
+  rpc StartClusterRestore(StartClusterRestoreRequest) returns (StartClusterRestoreResponse);
+  // Creates a backup schedule (M13b, PD-765): full (and, in cluster mode, incremental) backups
+  // at cron times (UTC) to one destination, with retention by chain at each run.
+  rpc CreateBackupSchedule(CreateBackupScheduleRequest) returns (CreateBackupScheduleResponse);
+  // The backup schedules, with their next run times (PD-765).
+  rpc ListBackupSchedules(ListBackupSchedulesRequest) returns (ListBackupSchedulesResponse);
+  // Deletes a backup schedule; its backups stay (PD-765).
+  rpc DeleteBackupSchedule(DeleteBackupScheduleRequest) returns (DeleteBackupScheduleResponse);
 }
 
 // An HLC timestamp.
@@ -104,6 +123,16 @@ message BackupInfo {
   uint64 file_count = 10;
   // Total size of the files in bytes.
   uint64 total_bytes = 11;
+  // `node` (format 1, a whole node) or `cluster` (format 2, databases and collections of a
+  // cluster, M13b; PD-761). For a cluster backup `consistency` carries only the timestamp and
+  // `source_node_id` is the node that ran the job.
+  string kind = 12;
+  // Cluster backups: `full` or `incremental`.
+  string chain = 13;
+  // Cluster incremental backups: the backup it continues.
+  optional string previous_backup_id = 14;
+  // Cluster backups: the databases it holds, by name.
+  repeated string databases = 15;
 }
 
 // One file of a backup.
@@ -351,4 +380,130 @@ message GetRestoreStatusResponse {
   ErrorDetail error = 4;
   // Directory name, in the data directory, of the store the restore replaced (completed only).
   string previous_store = 5;
+}
+
+// Request of BackupService.StartClusterBackup.
+message StartClusterBackupRequest {
+  // Destination (as in CreateBackupRequest).
+  string destination = 1;
+  // Whole databases to back up; with `collections` empty too, every user database.
+  repeated string databases = 2;
+  // Single collections, `db.collection`.
+  repeated string collections = 3;
+  // The backup an incremental continues (empty: a full backup). Same destination, same scope.
+  string incremental_from = 4;
+  // Write the directory form instead of one `<id>.cbck` file.
+  bool directory = 5;
+}
+
+// Response of BackupService.StartClusterBackup.
+message StartClusterBackupResponse {
+  // The job (32 hex digits).
+  string job_id = 1;
+  // The id the backup has at the destination once the job succeeded.
+  string backup_id = 2;
+}
+
+// Request of BackupService.GetBackupJob.
+message GetBackupJobRequest {
+  // The job (32 hex digits).
+  string job_id = 1;
+}
+
+// Response of BackupService.GetBackupJob.
+message GetBackupJobResponse {
+  // The job (32 hex digits).
+  string job_id = 1;
+  // Its kind, e.g. `cluster_backup`.
+  string kind = 2;
+  // `pending`, `running`, `succeeded`, `failed` or `cancelled`.
+  string state = 3;
+  // Progress in basis points (0-10000).
+  uint32 progress = 4;
+  // Why it failed (state `failed` only).
+  string error = 5;
+  // The backup it writes.
+  string backup_id = 6;
+}
+
+// Request of BackupService.StartClusterRestore.
+message StartClusterRestoreRequest {
+  // Destination holding the backups (as in CreateBackupRequest).
+  string destination = 1;
+  // The newest backup of the chain to restore (its full backup and the incrementals between
+  // are found through their manifests).
+  string backup_id = 2;
+  // Databases to restore; with `collections` empty too, every database of the backup.
+  repeated string databases = 3;
+  // Single collections, `db.collection`.
+  repeated string collections = 4;
+  // Databases restored under another name: name in the backup -> name in this cluster.
+  map<string, string> rename = 5;
+}
+
+// Response of BackupService.StartClusterRestore.
+message StartClusterRestoreResponse {
+  // The job (32 hex digits).
+  string job_id = 1;
+}
+
+// A backup schedule (PD-765, backup-restore.md §6).
+message BackupSchedule {
+  // 1-64 characters of [A-Za-z0-9._-].
+  string name = 1;
+  // Destination (as in CreateBackupRequest); one schedule per destination.
+  string destination = 2;
+  // Five-field cron (UTC) of full backups.
+  string full_cron = 3;
+  // Five-field cron (UTC) of incremental backups; cluster mode only; empty = none.
+  string incremental_cron = 4;
+  // Databases of a cluster backup; empty = the whole cluster (cluster mode only).
+  repeated string databases = 5;
+  // Backup chains older than this many days are deleted at each run (at least 1).
+  uint32 retention_days = 6;
+  // Output only: the principal that created it.
+  string created_by = 7;
+  // Output only: creation time.
+  int64 created_at_unix_ms = 8;
+  // Output only: the cron time that ran last (the creation time before the first run).
+  int64 last_fire_unix_ms = 9;
+  // Output only: what the last run did (backup or job id, `missed`, or an error).
+  string last_outcome = 10;
+  // Output only: next full backup time (0: none).
+  int64 next_full_unix_ms = 11;
+  // Output only: next incremental backup time (0: none).
+  int64 next_incremental_unix_ms = 12;
+}
+
+// Request of BackupService.CreateBackupSchedule.
+message CreateBackupScheduleRequest {
+  // The schedule; output-only fields are ignored.
+  BackupSchedule schedule = 1;
+}
+
+// Response of BackupService.CreateBackupSchedule.
+message CreateBackupScheduleResponse {
+  // The stored schedule.
+  BackupSchedule schedule = 1;
+}
+
+// Request of BackupService.ListBackupSchedules.
+message ListBackupSchedulesRequest {}
+
+// Response of BackupService.ListBackupSchedules.
+message ListBackupSchedulesResponse {
+  // Every schedule, by name.
+  repeated BackupSchedule schedules = 1;
+}
+
+// Request of BackupService.DeleteBackupSchedule.
+message DeleteBackupScheduleRequest {
+  // The schedule.
+  string name = 1;
+}
+
+// Response of BackupService.DeleteBackupSchedule.
+message DeleteBackupScheduleResponse {
+  // Always true (an unknown name is RGN-1030).
+  bool deleted = 1;
 }

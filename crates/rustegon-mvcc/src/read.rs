@@ -83,12 +83,15 @@ enum KeyOutcome {
 pub struct MvccReader<'a> {
     pub(crate) engine: &'a LsmEngine,
     pub(crate) gc: Option<&'a GcThreshold>,
+    /// The replicated GC floor of the range read (ADR-048), checked like `gc`.
+    pub(crate) floor: Option<&'a GcThreshold>,
 }
 
 impl std::fmt::Debug for MvccReader<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MvccReader")
             .field("gc", &self.gc)
+            .field("floor", &self.floor)
             .finish_non_exhaustive()
     }
 }
@@ -97,7 +100,27 @@ impl<'a> MvccReader<'a> {
     /// A reader of `engine`; reads below `gc` fail with `RGN-2007`.
     #[must_use]
     pub fn new(engine: &'a LsmEngine, gc: Option<&'a GcThreshold>) -> Self {
-        Self { engine, gc }
+        Self {
+            engine,
+            gc,
+            floor: None,
+        }
+    }
+
+    /// Also refuses reads below `floor`, the range's replicated GC floor (ADR-048 point 1):
+    /// checked, like the store's threshold, after the engine view is pinned.
+    #[must_use]
+    pub fn with_floor(mut self, floor: Option<&'a GcThreshold>) -> Self {
+        self.floor = floor;
+        self
+    }
+
+    /// Refuses `ts` below the store's threshold or the range's floor (`RGN-2007`).
+    pub(crate) fn check_gc(&self, ts: Timestamp) -> Result<()> {
+        for gc in [self.gc, self.floor].into_iter().flatten() {
+            gc.check(ts)?;
+        }
+        Ok(())
     }
 
     /// Pins an engine view (`make`), then checks the GC threshold (module docs). A point read
@@ -114,9 +137,7 @@ impl<'a> MvccReader<'a> {
             ));
         }
         let iter = make(self.engine)?;
-        if let Some(gc) = self.gc {
-            gc.check(opts.read_ts)?;
-        }
+        self.check_gc(opts.read_ts)?;
         Ok(iter)
     }
 

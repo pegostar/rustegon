@@ -528,6 +528,7 @@ fn fr_rep_002_dead_node_replica_is_replaced_through_the_allocator() {
             leaving: false,
             locality: Vec::new(),
             replicas: 1,
+            leases: 0,
         })
         .collect();
     for _ in 0..4 {
@@ -694,6 +695,83 @@ fn pd_744_right_range_created_before_the_split_applies_has_one_copy() {
             "the leaseholder refused its own read (a second copy of range 12)"
         );
     }
+}
+
+/// PD-775 (FR-SHD-001, AC-SHD-001; found behind TC-SHD-005): a node misses the split of range
+/// 2 and so much of its log that it needs a snapshot of it; meanwhile it creates a replica of
+/// the right range (12, on another worker) for its leader's messages, which cannot install
+/// its snapshot while the node's range 2 still covers its keys. Then the snapshot of range 2
+/// installs. Its split-off record of range 12 must not open that range a second time: the
+/// copy took the range's messages at the record's old descriptor (in `rustegond`, where the
+/// first copy had installed its own snapshot meanwhile, the copy applied entries the other
+/// replicas rejected and the range's one document was lost on every replica). And the keys
+/// past range 2's new end are not cleared while the replica of range 12 awaits its snapshot:
+/// another worker may be installing it over them; the snapshot replaces them when it comes.
+#[test]
+fn pd_775_a_range_awaiting_its_snapshot_is_not_opened_again_from_a_split_off_record() {
+    let c = Cluster::new();
+    c.write(2, &[key(2, 1), key(6, 1)], b"before");
+    let holder = c.holder(2).unwrap();
+    let victim = FIRST.iter().copied().find(|n| *n != holder).unwrap();
+    assert_ne!(
+        c.store(victim).worker_of(12),
+        c.store(victim).worker_of(2),
+        "the scenario needs the right range on another worker"
+    );
+    c.cut_range.set(Some((victim, 2)));
+    c.store(holder).split_range(2, &db(5), 12, &c).unwrap();
+    c.write(12, &[key(6, 2)], b"right");
+    // The victim falls behind range 2's log by more than the retention; the others flush and
+    // write on, which purges what it misses: it will get a snapshot of range 2.
+    for n in 0..12 {
+        c.write(2, &[key(2, n + 10)], b"more");
+    }
+    for (id, store) in c.stores.borrow().iter() {
+        if *id != victim {
+            store.engine().flush().unwrap();
+        }
+    }
+    for n in 0..3 {
+        c.write(2, &[key(2, n + 30)], b"purge");
+    }
+    c.run_until("a replica of 12 created for a message", |c| {
+        c.store(victim).is_uninitialized(12)
+    });
+    for _ in 0..50 {
+        c.step();
+    }
+    assert!(
+        c.store(victim).is_uninitialized(12),
+        "range 12 installed over keys the victim's range 2 still holds"
+    );
+    // Range 2's snapshot installs while the replica of range 12 still awaits its own.
+    let installed = c.store(victim).snapshots_installed();
+    c.cut_range.set(Some((victim, 12)));
+    c.run_until("range 2's snapshot installed on the victim", |c| {
+        c.store(victim).snapshots_installed() > installed
+    });
+    assert_eq!(
+        c.store(victim).replica_copies(12),
+        1,
+        "a second copy of range 12, opened from the split-off record"
+    );
+    assert!(c.store(victim).is_uninitialized(12));
+    assert!(
+        c.store(victim)
+            .engine()
+            .get(&key(6, 1), None)
+            .unwrap()
+            .is_some(),
+        "the keys past range 2's new end were cleared while a snapshot of them was awaited"
+    );
+    c.cut_range.set(None);
+    let right = c.converge(12);
+    c.converge(2);
+    assert_eq!(c.store(victim).replica_copies(12), 1);
+    assert_eq!(
+        user_data(c.store(victim).engine(), &right),
+        user_data(c.store(c.holder(12).unwrap()).engine(), &right)
+    );
 }
 
 /// Power-cuts node `id` (memtables lost: the engine has no WAL) and reopens it.

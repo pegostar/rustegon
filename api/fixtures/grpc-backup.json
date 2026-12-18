@@ -41,6 +41,7 @@
               "encryption": "BACKUP_ENCRYPTION_MODE_PLAINTEXT",
               "fileCount": "4",
               "formatVersion": 1,
+              "kind": "node",
               "sourceClusterId": "cluster-test",
               "sourceNodeId": "7",
               "sourceServerVersion": "0.1.0",
@@ -76,6 +77,7 @@
             "encryption": "BACKUP_ENCRYPTION_MODE_PLAINTEXT",
             "fileCount": "4",
             "formatVersion": 1,
+            "kind": "node",
             "sourceClusterId": "cluster-test",
             "sourceNodeId": "7",
             "sourceServerVersion": "0.1.0",
@@ -155,6 +157,7 @@
             "encryption": "BACKUP_ENCRYPTION_MODE_PLAINTEXT",
             "fileCount": "4",
             "formatVersion": 1,
+            "kind": "node",
             "sourceClusterId": "cluster-test",
             "sourceNodeId": "7",
             "sourceServerVersion": "0.1.0",
@@ -206,6 +209,7 @@
             "encryption": "BACKUP_ENCRYPTION_MODE_PLAINTEXT",
             "fileCount": "4",
             "formatVersion": 1,
+            "kind": "node",
             "sourceClusterId": "cluster-test",
             "sourceNodeId": "7",
             "sourceServerVersion": "0.1.0",
@@ -280,6 +284,7 @@
             "encryption": "BACKUP_ENCRYPTION_MODE_PLAINTEXT",
             "fileCount": "<volatile>",
             "formatVersion": 1,
+            "kind": "node",
             "sourceClusterId": "single-node",
             "sourceNodeId": "node7",
             "sourceServerVersion": "test",
@@ -402,6 +407,116 @@
     },
     {
       "expect": {
+        "ok": {
+          "schedule": {
+            "createdAtUnixMs": "<unix-ms>",
+            "createdBy": "<volatile>",
+            "destination": "${backup_dest}",
+            "fullCron": "0 3 * * *",
+            "lastFireUnixMs": "<volatile>",
+            "name": "nightly",
+            "nextFullUnixMs": "<volatile>",
+            "retentionDays": 7
+          }
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "create a nightly backup schedule",
+      "request": {
+        "schedule": {
+          "destination": "${backup_dest}",
+          "fullCron": "0 3 * * *",
+          "name": "nightly",
+          "retentionDays": 7
+        }
+      },
+      "rpc": "rustegon.v1.BackupService/CreateBackupSchedule",
+      "volatile": [
+        "createdBy",
+        "lastFireUnixMs",
+        "nextFullUnixMs",
+        "nextIncrementalUnixMs"
+      ]
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 1001,
+            "details": {
+              "field": "incremental_cron"
+            },
+            "name": "InvalidArgument",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "InvalidArgument",
+          "message": "node backups have no incremental chain: incremental schedules need cluster mode"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "incremental schedules need cluster mode",
+      "request": {
+        "schedule": {
+          "destination": "${backup_dest}/hourly",
+          "fullCron": "0 3 * * *",
+          "incrementalCron": "0 * * * *",
+          "name": "hourly",
+          "retentionDays": 7
+        }
+      },
+      "rpc": "rustegon.v1.BackupService/CreateBackupSchedule"
+    },
+    {
+      "expect": {
+        "ok": {
+          "schedules": [
+            {
+              "createdAtUnixMs": "<unix-ms>",
+              "createdBy": "<volatile>",
+              "destination": "${backup_dest}",
+              "fullCron": "0 3 * * *",
+              "lastFireUnixMs": "<volatile>",
+              "name": "nightly",
+              "nextFullUnixMs": "<volatile>",
+              "retentionDays": 7
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "list backup schedules",
+      "request": {},
+      "rpc": "rustegon.v1.BackupService/ListBackupSchedules",
+      "volatile": [
+        "createdBy",
+        "lastFireUnixMs",
+        "nextFullUnixMs",
+        "nextIncrementalUnixMs"
+      ]
+    },
+    {
+      "expect": {
+        "ok": {
+          "deleted": true
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "delete the backup schedule",
+      "request": {
+        "name": "nightly"
+      },
+      "rpc": "rustegon.v1.BackupService/DeleteBackupSchedule"
+    },
+    {
+      "expect": {
         "messages": [
           {
             "started": {
@@ -456,6 +571,257 @@
         }
       ],
       "rpc": "rustegon.v1.BackupService/LogicalRestore"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "a cluster backup needs cluster mode; use CreateBackup on a single node"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "start a cluster backup (cluster mode only: refused on a single node)",
+      "request": {
+        "destination": "${backup_dest}"
+      },
+      "rpc": "rustegon.v1.BackupService/StartClusterBackup"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "backup jobs run in cluster mode only"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "a backup job (cluster mode only: refused on a single node)",
+      "request": {
+        "jobId": "00000000000000000000000000000000"
+      },
+      "rpc": "rustegon.v1.BackupService/GetBackupJob"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "a cluster restore runs as a job of cluster mode"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "start a cluster restore (cluster mode only: refused on a single node)",
+      "request": {
+        "backupId": "20261109T101500Z-3fa85f64",
+        "destination": "${backup_dest}"
+      },
+      "rpc": "rustegon.v1.BackupService/StartClusterRestore"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "XDC streams need cluster mode (ADR-049)"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "create an XDC stream (cluster mode only: refused on a single node)",
+      "request": {
+        "spec": {
+          "name": "orders-to-dr",
+          "sourceAddresses": [
+            "127.0.0.1:7443"
+          ],
+          "sourceApiKey": "rgn_k_s",
+          "sourceCaPem": "-----BEGIN CERTIFICATE-----\\n-----END CERTIFICATE-----\\n",
+          "sourceDatabase": "orders",
+          "sourceServerName": "source.example",
+          "targetDatabase": "orders-dr"
+        }
+      },
+      "rpc": "rustegon.v1.XdcService/CreateStream"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "XDC streams need cluster mode (ADR-049)"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "get an XDC stream (cluster mode only)",
+      "request": {
+        "name": "orders-to-dr"
+      },
+      "rpc": "rustegon.v1.XdcService/GetStream"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "XDC streams need cluster mode (ADR-049)"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "list XDC streams (cluster mode only)",
+      "request": {},
+      "rpc": "rustegon.v1.XdcService/ListStreams"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "XDC streams need cluster mode (ADR-049)"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "drop an XDC stream (cluster mode only)",
+      "request": {
+        "name": "orders-to-dr"
+      },
+      "rpc": "rustegon.v1.XdcService/DropStream"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "XDC streams need cluster mode (ADR-049)"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "fail an XDC stream over (cluster mode only)",
+      "request": {
+        "name": "orders-to-dr"
+      },
+      "rpc": "rustegon.v1.XdcService/Failover"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "XDC streams need cluster mode (ADR-049)"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "pull changes as an XDC source (cluster mode only)",
+      "request": {
+        "database": "orders",
+        "streamId": "00112233445566778899aabbccddeeff"
+      },
+      "rpc": "rustegon.v1.XdcService/PullChanges"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "name": "PreconditionFailed",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "XDC streams need cluster mode (ADR-049)"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "release an XDC source hold (cluster mode only)",
+      "request": {
+        "database": "orders",
+        "streamId": "00112233445566778899aabbccddeeff"
+      },
+      "rpc": "rustegon.v1.XdcService/ReleaseSource"
     }
   ]
 }

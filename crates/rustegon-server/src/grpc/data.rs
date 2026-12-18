@@ -25,12 +25,12 @@ impl DataGrpc {
             .ok_or_else(|| Status::unimplemented("this node serves no data plane"))
     }
 
-    /// Data calls do not issue causality tokens yet (consistency.md: HLC tokens come with
-    /// replication); the client's token is echoed so it keeps the newest one it was given.
-    #[allow(clippy::unused_self)] // Kept on the adapter: tokens will come from the services.
+    /// The response's causality token: the largest of the client's and the timestamps the
+    /// call read or committed at (PD-768).
+    #[allow(clippy::unused_self)] // On the adapter, beside the services it reads from.
     pub(crate) fn trailers(&self, ctx: &RequestContext) -> ResponseTrailers {
         ResponseTrailers {
-            causality_token: ctx.causality_token().map(str::to_owned),
+            causality_token: ctx.response_token(),
         }
     }
 }

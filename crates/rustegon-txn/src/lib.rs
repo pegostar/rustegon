@@ -67,6 +67,7 @@ pub mod deadlock;
 pub mod error;
 pub mod eval;
 mod fault;
+pub mod fragment;
 mod gc;
 pub mod load;
 pub mod lock_table;
@@ -74,6 +75,7 @@ pub mod range;
 pub mod read_set;
 mod recovery;
 pub mod registry;
+pub mod schema_lease;
 mod settle;
 pub mod stats;
 pub mod ts_cache;
@@ -81,7 +83,9 @@ mod txn;
 mod uncertainty;
 mod wire;
 
-pub use config::{AccessMode, Isolation, Priority, TxnConfig, TxnOptions};
+pub use config::{
+    AccessMode, Isolation, Priority, TxnConfig, TxnOptions, WRITE_CONCERN_ALL_TIMEOUT,
+};
 pub use conflict::OrphanStatus;
 pub use coordinator::{CommitInfo, IMPLICIT_READ_ATTEMPTS, TxnCoordinator};
 pub use deadlock::PROBE_LOST_POINT;
@@ -89,10 +93,14 @@ pub use error::{AbortReason, Result, TxnError};
 pub use fault::FAULT_POINTS;
 pub use gc::{MAX_DEFERRED_RESOLUTIONS, RecordGcStats};
 pub use range::{
-    DynamicRouter, LocalRange, ROUTED_ATTEMPTS, Range, RangeEvaluator, RangeHandle, RangeLayout,
-    RangeRouter, RangeSpan, RangeTransport, RoutedRange, SendError, SingleRange, StaticRouter,
+    DynamicRouter, LocalRange, NO_LEADER_ATTEMPTS, NO_LEADER_PAUSE, ROUTED_ATTEMPTS, Range,
+    RangeEvaluator, RangeHandle, RangeLayout, RangeRouter, RangeSpan, RangeTransport, RoutedRange,
+    SendError, SingleRange, StaticRouter,
+};
+pub use schema_lease::{
+    DrainPeers, DueKeys, SCHEMA_LEASE, SchemaLeaseCache, decode_drained, encode_drain,
 };
 pub use settle::{in_settled_scope, request_deadline, settled, with_deadline};
 pub use stats::{RestartReason, TxnStatsSnapshot};
-pub use txn::Txn;
+pub use txn::{CommitDeadline, Txn, WriteFence};
 pub use wire::RANGE_RPC_VERSION;

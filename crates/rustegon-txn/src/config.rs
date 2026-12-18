@@ -14,6 +14,10 @@ pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// `txn.max_duration`: hard cap on a transaction's lifetime (§9, `RGN-2003`).
 pub const DEFAULT_MAX_DURATION: Duration = Duration::from_secs(60);
+/// `txn.write_concern_all_timeout_ms`: how long an operation with the write concern `all` waits
+/// for every voter to apply it before `RGN-3006` (consistency.md §3, PD-769). Not a
+/// configuration key yet, like the other `txn.*` settings.
+pub const WRITE_CONCERN_ALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// `txn.max_write_bytes`: 64 MiB of written keys and values (§9, `RGN-2004`).
 pub const DEFAULT_MAX_WRITE_BYTES: u64 = 64 << 20;
 /// `txn.max_write_keys`: distinct keys written (§9, `RGN-2004`).

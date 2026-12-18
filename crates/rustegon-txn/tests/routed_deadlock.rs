@@ -18,104 +18,17 @@
 mod common;
 
 use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Barrier, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Barrier, atomic::Ordering},
     time::Duration,
 };
 
-use common::{RANGE, RANGE_B, TestRng, open_split, split_key};
-use rustegon_common::{Error, ErrorCode};
-use rustegon_mvcc::{Hlc, Replica};
-use rustegon_sim::SimFileSystem;
+use common::{RoutedNet, routed_pair, split_key};
 use rustegon_sim_api::{Clock, SystemClock};
-use rustegon_txn::{
-    Range, RangeEvaluator, RangeTransport, RoutedRange, SendError, StaticRouter, TxnConfig,
-    TxnCoordinator, TxnError, TxnOptions,
-};
+use rustegon_txn::{TxnConfig, TxnCoordinator, TxnError, TxnOptions};
 
-/// Every node's coordinator, and which node serves each range.
-struct Net {
-    coords: Mutex<BTreeMap<u64, TxnCoordinator>>,
-    owner: BTreeMap<u64, u64>,
-    remote_requests: AtomicU64,
-}
-
-struct Transport {
-    node: u64,
-    net: Arc<Net>,
-}
-
-impl RangeTransport for Transport {
-    fn serves(&self, range_id: u64) -> bool {
-        self.net.owner.get(&range_id) == Some(&self.node)
-    }
-
-    fn send(
-        &self,
-        range_id: u64,
-        request: Vec<u8>,
-        _deadline: Option<Duration>,
-    ) -> Result<Vec<u8>, SendError> {
-        let owner = self.net.owner[&range_id];
-        let co = self.net.coords.lock().unwrap().get(&owner).cloned();
-        let co = co.ok_or_else(|| {
-            SendError::NotSent(Error::new(ErrorCode::NotLeaseholder, "node down"))
-        })?;
-        self.net.remote_requests.fetch_add(1, Ordering::Relaxed);
-        Ok(co.serve_range_request(&request))
-    }
-}
-
-fn nodes() -> (Arc<Net>, TxnCoordinator, TxnCoordinator) {
-    let fs = Arc::new(SimFileSystem::new());
-    let (a, b) = open_split(&fs).unwrap();
-    let (a, b): (Arc<dyn Replica>, Arc<dyn Replica>) = (a, b);
-    let net = Arc::new(Net {
-        coords: Mutex::new(BTreeMap::new()),
-        owner: BTreeMap::from([(RANGE, 1), (RANGE_B, 2)]),
-        remote_requests: AtomicU64::new(0),
-    });
+fn nodes() -> (Arc<RoutedNet>, TxnCoordinator, TxnCoordinator) {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
-    let config = TxnConfig::default();
-    for node in [1, 2] {
-        let hlc = Arc::new(Hlc::new(Arc::clone(&clock)));
-        let transport: Arc<dyn RangeTransport> = Arc::new(Transport {
-            node,
-            net: Arc::clone(&net),
-        });
-        let handle = |replica: &Arc<dyn Replica>| -> Range {
-            let local = RangeEvaluator::new(
-                Arc::clone(replica),
-                Arc::clone(&hlc),
-                config.ts_cache_capacity,
-            );
-            Arc::new(RoutedRange::new(
-                Arc::new(local),
-                Arc::clone(&transport),
-                Arc::clone(&clock),
-            ))
-        };
-        let router =
-            StaticRouter::with_handles(vec![(Vec::new(), handle(&a)), (split_key(), handle(&b))])
-                .unwrap();
-        let co = TxnCoordinator::with_router(
-            Arc::new(router),
-            hlc,
-            Arc::clone(&clock),
-            TestRng::new(node),
-            TxnConfig {
-                fault_node: node,
-                ..config.clone()
-            },
-        );
-        net.coords.lock().unwrap().insert(node, co);
-    }
-    let co = |n: u64| net.coords.lock().unwrap()[&n].clone();
-    let (one, two) = (co(1), co(2));
-    (net, one, two)
+    routed_pair(&clock, &TxnConfig::default())
 }
 
 /// A key below the split (range 3, served by node 1) or above it (range 4, node 2).

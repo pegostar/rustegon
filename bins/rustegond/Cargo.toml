@@ -32,6 +32,9 @@ rustegon-security.workspace = true
 rustegon-server.workspace = true
 rustegon-sim-api.workspace = true
 rustegon-storage.workspace = true
+# The durable job loop of cluster mode (PD-755, PD-757).
+rustegon-jobs.workspace = true
+rustegon-xdc.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 # Records of the online restore (ADR-037).

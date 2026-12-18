@@ -58,10 +58,6 @@ use crate::{
     settle::settled_on,
     uncertainty::Uncertainty,
 };
-
-/// The `(key, value)` pairs of a scan.
-type Rows = Vec<(Vec<u8>, Bytes)>;
-
 /// Result of one evaluation attempt.
 pub(super) enum Step<T> {
     /// Evaluated (and proposed).
@@ -96,6 +92,16 @@ pub(super) struct PreparedWrite {
     write_bytes: u64,
 }
 
+/// The read of a read request kind.
+fn read_part(req: &mut RangeRequest) -> Option<&mut ReadRequest> {
+    match req {
+        RangeRequest::Get(read)
+        | RangeRequest::Scan(read)
+        | RangeRequest::Fragment { read, .. } => Some(read),
+        _ => None,
+    }
+}
+
 /// A response the request kind cannot produce: a bug on one side of the protocol.
 pub(crate) fn unexpected(resp: &RangeResponse) -> TxnError {
     TxnError::Internal(format!("unexpected range response {resp:?}"))
@@ -123,7 +129,7 @@ impl Txn {
         let mut retries = 0;
         loop {
             let req = RangeRequest::Get(self.read_request(key, &[], read_ts, read_past, 0));
-            match self.core.eval(range, &req)? {
+            match self.eval_read(range, req)? {
                 RangeResponse::Value { value, fenced } => {
                     self.unfenced |= !fenced;
                     self.note_point_read(key);
@@ -174,6 +180,31 @@ impl Txn {
         }
     }
 
+    /// Evaluates the read `req` on `range`. A transaction reading at a chosen timestamp
+    /// ([`Txn::read_at`]) is served by this node's replica when the closed timestamp it applied
+    /// covers the read: nothing at or below it can still be applied there, so the applied
+    /// state is the final one at the read timestamp, lease or not. Otherwise, or when that
+    /// replica refuses, the leaseholder serves it at the same timestamp (never this replica's
+    /// state above its closed timestamp, which may still change).
+    fn eval_read(&self, range: &Range, mut req: RangeRequest) -> Result<RangeResponse> {
+        if self.stale_reads
+            && let Some(local) = range.local()
+            && let Some(read) = read_part(&mut req)
+            && local.applied_closed().is_some_and(|ct| ct >= read.read_ts)
+        {
+            read.local = true;
+            match local.evaluate(&req, &self.core.config) {
+                Err(TxnError::Replica(_)) => {
+                    if let Some(read) = read_part(&mut req) {
+                        read.local = self.local_reads;
+                    }
+                }
+                other => return other,
+            }
+        }
+        self.core.eval(range, &req)
+    }
+
     /// Reads the visible `(key, value)` pairs of `[start, end)`, ascending, at most `max_keys`,
     /// across ranges at one snapshot (module docs, "Ranges"). The whole span counts as read
     /// (timestamp cache and refresh spans), even if `max_keys` cut it short.
@@ -186,9 +217,49 @@ impl Txn {
         end: &[u8],
         max_keys: usize,
     ) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.scan_with(start, end, max_keys, None)
+    }
+
+    /// As [`Txn::scan`], with each range's part read as a fragment whose rows the leaseholder
+    /// reduces with the query layer's `stages` (`crate::fragment`, PD-750): read and
+    /// registered exactly as the scan; `max_keys` counts the rows kept. Also returns where to
+    /// resume when a fragment stopped at its key budget (increment 4b): the parts after it are
+    /// not read, and only `[start, resume)` enters the read set. Without a resume point, fewer
+    /// rows than asked means the span was read to its end.
+    ///
+    /// # Errors
+    /// As [`Txn::scan`].
+    pub fn scan_filtered(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        max_keys: usize,
+        stages: &[u8],
+    ) -> Result<crate::fragment::PausedRows> {
+        self.scan_paused(start, end, max_keys, Some(stages))
+    }
+
+    fn scan_with(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        max_keys: usize,
+        stages: Option<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.scan_paused(start, end, max_keys, stages)
+            .map(|(rows, _)| rows)
+    }
+
+    fn scan_paused(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        max_keys: usize,
+        stages: Option<&[u8]>,
+    ) -> Result<crate::fragment::PausedRows> {
         rerouted(|| {
             let parts = self.core.router.ranges_for_span(start, end)?;
-            let rows = self.scan_unsettled(&parts, start, end, max_keys);
+            let rows = self.scan_unsettled(&parts, start, end, max_keys, stages);
             parts
                 .iter()
                 .fold(rows, |rows, part| settled_on(&part.range, rows))
@@ -201,18 +272,26 @@ impl Txn {
         start: &[u8],
         end: &[u8],
         max_keys: usize,
-    ) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        stages: Option<&[u8]>,
+    ) -> Result<crate::fragment::PausedRows> {
         self.check_active()?;
         self.keep_record_fresh()?;
         let mut read_ts = self.statement_read_ts();
         let mut retries = 0;
         'scan: loop {
             let mut rows = Vec::new();
+            let mut resume = None;
             for part in parts {
                 // Parts past `max_keys` are still read with a limit of zero: they count as read.
                 let left = max_keys.saturating_sub(rows.len());
-                match self.scan_part(part, read_ts, left)? {
-                    Ok(part_rows) => rows.extend(part_rows),
+                match self.scan_part(part, read_ts, left, stages)? {
+                    Ok((part_rows, None)) => rows.extend(part_rows),
+                    // A fragment stopped at its budget: the rest is for the next call.
+                    Ok((part_rows, Some(at))) => {
+                        rows.extend(part_rows);
+                        resume = Some(at);
+                        break;
+                    }
                     // The parts must be one snapshot: all of them again at the new timestamp.
                     Err(existing) => {
                         read_ts = self.uncertain(existing, read_ts, &mut retries)?;
@@ -222,9 +301,10 @@ impl Txn {
             }
             if self.options.isolation == Isolation::Serializable {
                 let limit = self.core.config.max_refresh_spans_bytes;
-                self.reads.add_span(start, end, limit);
+                self.reads
+                    .add_span(start, resume.as_deref().unwrap_or(end), limit);
             }
-            return Ok(rows);
+            return Ok((rows, resume));
         }
     }
 
@@ -235,19 +315,29 @@ impl Txn {
         part: &RangeSpan,
         read_ts: Timestamp,
         max_keys: usize,
-    ) -> Result<std::result::Result<Rows, Timestamp>> {
+        stages: Option<&[u8]>,
+    ) -> Result<std::result::Result<crate::fragment::PausedRows, Timestamp>> {
         loop {
-            let req = RangeRequest::Scan(self.read_request(
-                &part.start,
-                &part.end,
-                read_ts,
-                None,
-                max_keys,
-            ));
-            match self.core.eval(&part.range, &req)? {
+            let read = self.read_request(&part.start, &part.end, read_ts, None, max_keys);
+            let req = match stages {
+                Some(stages) => RangeRequest::Fragment {
+                    read,
+                    stages: stages.to_vec(),
+                },
+                None => RangeRequest::Scan(read),
+            };
+            match self.eval_read(&part.range, req)? {
                 RangeResponse::Rows { rows, fenced } => {
                     self.unfenced |= !fenced;
-                    return Ok(Ok(rows));
+                    return Ok(Ok((rows, None)));
+                }
+                RangeResponse::FragmentRows {
+                    rows,
+                    fenced,
+                    resume,
+                } => {
+                    self.unfenced |= !fenced;
+                    return Ok(Ok((rows, resume)));
                 }
                 RangeResponse::Intents(intents) => {
                     self.wait_conflicts(&intents, Access::Scan)?;
@@ -281,6 +371,7 @@ impl Txn {
     /// # Errors
     /// As [`Txn::put`].
     pub fn write(&mut self, key: &[u8], value: &VersionValue) -> Result<()> {
+        self.check_fence(key)?;
         // A write to a range that no longer holds the key is refused before anything is
         // logged (`RGN-3003`, `eval.rs`) and leaves nothing tracked: routed again.
         rerouted(|| {
@@ -538,7 +629,7 @@ impl Txn {
     /// one for READ COMMITTED, which also raises the provisional commit timestamp to it (a
     /// READ COMMITTED transaction never commits below a value it observed).
     fn statement_read_ts(&mut self) -> Timestamp {
-        if self.options.isolation != Isolation::ReadCommitted {
+        if self.options.isolation != Isolation::ReadCommitted || self.stale_reads {
             return self.read_ts;
         }
         let ts = self.core.hlc.now();

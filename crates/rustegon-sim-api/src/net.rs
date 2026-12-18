@@ -33,6 +33,19 @@ pub trait Network: Send + Sync + 'static {
 
     /// Opens a connection.
     fn connect(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<Box<dyn Connection>>>;
+
+    /// The addresses of `host_port` (`ip:port`, `[ipv6]:port` or `name:port`) to try in order.
+    /// The default takes IP literals only, so a simulated network stays deterministic.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a text that is no address (here: any host name); lookup errors.
+    fn resolve(&self, host_port: &str) -> BoxFuture<'_, io::Result<Vec<SocketAddr>>> {
+        let parsed = host_port
+            .parse::<SocketAddr>()
+            .map(|a| vec![a])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{host_port}: {e}")));
+        Box::pin(async move { parsed })
+    }
 }
 
 /// Production network over Tokio TCP. Requires a Tokio runtime with the I/O driver.
@@ -73,6 +86,11 @@ impl Network for TokioNetwork {
             Ok(Box::new(stream) as Box<dyn Connection>)
         })
     }
+
+    fn resolve(&self, host_port: &str) -> BoxFuture<'_, io::Result<Vec<SocketAddr>>> {
+        let host_port = host_port.to_owned();
+        Box::pin(async move { Ok(tokio::net::lookup_host(host_port).await?.collect()) })
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +117,24 @@ mod tests {
         client.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
         server.await.unwrap();
+    }
+
+    /// DEC-050 (3): the production network resolves host names; IP literals pass as they are,
+    /// and a text without a port is refused.
+    #[tokio::test]
+    async fn tokio_network_resolves_host_names_and_ip_literals() {
+        let net = TokioNetwork;
+        let local = net.resolve("localhost:7700").await.unwrap();
+        assert_ne!(local, Vec::new());
+        assert!(
+            local
+                .iter()
+                .all(|a| a.ip().is_loopback() && a.port() == 7700),
+            "{local:?}"
+        );
+        let literal = net.resolve("127.0.0.1:1").await.unwrap();
+        assert_eq!(literal, vec!["127.0.0.1:1".parse::<SocketAddr>().unwrap()]);
+        assert!(net.resolve("localhost").await.is_err());
     }
 
     #[tokio::test]

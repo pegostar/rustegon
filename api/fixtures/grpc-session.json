@@ -12,7 +12,7 @@
       "expect": {
         "ok": {
           "protocolVersion": "1.0",
-          "serverVersion": "0.1.0"
+          "serverVersion": "0.3.0"
         }
       },
       "name": "server info",

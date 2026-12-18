@@ -50,3 +50,38 @@ tests:
             "_rev": {"$$type": "string"}
             "_createdAt": {"$$type": "datetime"}
             "_updatedAt": {"$$type": "datetime"}
+
+  - id: TC-DRV-CONF-CRUD-037
+    description: "findById with a per-operation read consistency: every level and every Cassandra alias, spelled as the connection string spells them (case-insensitive), reads the document; a single node meets every level (consistency.md §2, PD-053; §4 aliases; DEC-050 (1))."
+    covers: [Collection.FindById]
+    setup:
+      collections: [{name: items}]
+      data: {items: [{"_id": 1, "a": "x"}]}
+    operations:
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "linearizable"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "bounded_staleness", maxStalenessMs: 5000}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "follower"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "session"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "snapshot"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "ONE"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "local_one"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "QUORUM"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "LOCAL_QUORUM"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "each_quorum"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "ALL"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "serial"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 1, readConsistency: "LOCAL_SERIAL"}, expect: {result: {"_id": 1, "a": "x"}}}
+      - {object: collection, name: findById, args: {id: 2, readConsistency: "follower"}, expect: {result: null}}
+
+  - id: TC-DRV-CONF-CRUD-038
+    description: "Session and Snapshot levels within a session: after a write in the session, a read at Session (at least the session's causality token) and a read at Snapshot (at the token) see it, and the token is kept (consistency.md §2, §4; PD-768, PD-769 (6); DEC-050 (1))."
+    covers: [Client.StartSession, Session.CausalityToken, Collection.InsertOne, Collection.FindById]
+    setup:
+      collections: [{name: items}]
+    operations:
+      - {object: client, name: startSession, args: {causalConsistency: true}, saveAs: s1}
+      - {object: collection, name: insertOne, session: s1, args: {document: {"_id": 7, "v": 1}}}
+      - {object: collection, name: findById, session: s1, args: {id: 7, readConsistency: "session"}, expect: {result: {"_id": 7, "v": 1}}}
+      - {object: collection, name: findById, session: s1, args: {id: 7, readConsistency: "snapshot"}, expect: {result: {"_id": 7, "v": 1}}}
+      - {object: s1, name: causalityToken, expect: {result: "$$any"}}
+      - {object: s1, name: close}

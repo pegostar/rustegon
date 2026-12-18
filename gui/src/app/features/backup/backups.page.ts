@@ -392,8 +392,11 @@ export class BackupsPage {
 
   protected readonly backups = resource({
     params: () => this.destination(),
-    loader: ({ params: destination }) =>
-      this.api.get('/api/v1/backups', { query: { destination } }),
+    // Cluster backups (PD-761) have their own page; this one lists whole-node backups.
+    loader: async ({ params: destination }) => {
+      const list = await this.api.get('/api/v1/backups', { query: { destination } });
+      return { ...list, backups: list.backups.filter((b) => b.kind !== 'cluster') };
+    },
   });
 
   protected readonly files = resource({

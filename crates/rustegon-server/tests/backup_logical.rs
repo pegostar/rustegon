@@ -301,6 +301,7 @@ fn populate(db: &EmbeddedDb) {
         "crm",
         &DatabaseOptions {
             implicit_collection_creation: false,
+            ..DatabaseOptions::default()
         },
     )
     .unwrap();

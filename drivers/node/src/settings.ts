@@ -10,7 +10,43 @@
 
 import { InvalidArgumentError } from './errors/errors.ts';
 
-export type ReadConsistency = 'linearizable' | 'bounded_staleness' | 'follower';
+/**
+ * Read consistency (consistency.md §2 and §4). The Cassandra aliases map as §4: `one`/`local_one`
+ * read like `follower`, the others like `linearizable`; as the client-wide `readConsistency`,
+ * `each_quorum`/`all` also make `all` the default write concern (PD-769). `snapshot` reads at the
+ * session's causality token, or now without a session.
+ */
+export type ReadConsistency =
+  | 'linearizable'
+  | 'bounded_staleness'
+  | 'follower'
+  | 'session'
+  | 'snapshot'
+  | 'one'
+  | 'local_one'
+  | 'quorum'
+  | 'local_quorum'
+  | 'each_quorum'
+  | 'all'
+  | 'serial'
+  | 'local_serial';
+
+/** Every accepted read consistency, for validation. */
+export const READ_CONSISTENCIES: readonly ReadConsistency[] = [
+  'linearizable',
+  'bounded_staleness',
+  'follower',
+  'session',
+  'snapshot',
+  'one',
+  'local_one',
+  'quorum',
+  'local_quorum',
+  'each_quorum',
+  'all',
+  'serial',
+  'local_serial',
+];
 export type WriteConcern = 'majority' | 'all';
 export type AuthMechanism = 'SCRAM-SHA-256' | 'X509' | 'APIKEY';
 
@@ -227,7 +263,7 @@ function applyQuery(options: ClientOptions, query: string): void {
         options.connectionsPerEndpoint = int(key, value, 1, 64);
         break;
       case 'READCONSISTENCY':
-        options.readConsistency = oneOf<ReadConsistency>(key, value, ['linearizable', 'bounded_staleness', 'follower']);
+        options.readConsistency = oneOf<ReadConsistency>(key, value, READ_CONSISTENCIES);
         break;
       case 'MAXSTALENESSMS':
         options.maxStalenessMs = int(key, value, 1, 2_147_483_647);
@@ -287,7 +323,7 @@ export function resolveSettings(base: ClientOptions, overrides: ClientOptions = 
   }
   const tls = o.tls ?? (otherTls || mechanism === 'X509');
 
-  if (o.readConsistency !== undefined && !['linearizable', 'bounded_staleness', 'follower'].includes(o.readConsistency)) {
+  if (o.readConsistency !== undefined && !READ_CONSISTENCIES.includes(o.readConsistency)) {
     throw new InvalidSettingsError('unknown readConsistency');
   }
   if (o.writeConcern !== undefined && !['majority', 'all'].includes(o.writeConcern)) {

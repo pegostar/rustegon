@@ -53,7 +53,7 @@ pub(super) fn routes() -> OpenApiRouter<RestState> {
 pub struct DatabaseJson {
     /// Name.
     pub name: String,
-    /// Options (`implicit_collection_creation`) as extended-JSON values.
+    /// Options (`implicit_collection_creation`, `survival_goal`) as extended-JSON values.
     #[schema(value_type = Object)]
     pub options: BTreeMap<String, Box<RawValue>>,
 }

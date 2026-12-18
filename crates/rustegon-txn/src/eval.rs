@@ -94,6 +94,48 @@ pub enum RangeRequest {
     Get(ReadRequest),
     /// Registered scan of a part `[start, end)` of this range.
     Scan(ReadRequest),
+    /// A registered scan whose rows the installed fragment filter reduces before the answer
+    /// (`crate::fragment`, PD-750): read and registered exactly as a `Scan`; `max_keys` counts
+    /// the rows kept.
+    Fragment {
+        /// The scan.
+        read: ReadRequest,
+        /// The query layer's stages (opaque here).
+        stages: Vec<u8>,
+    },
+    /// A committed-only read of `[start, end)` at `ts` for a cluster snapshot (PD-303, ADR-048
+    /// point 7): served only once the range's applied closed timestamp is at or above `ts`
+    /// (its state at `ts` is final, no intent at or below it), refused below its GC floor
+    /// (`RGN-2007`); at most `max_keys` rows. Nothing is registered in the timestamp cache: no
+    /// write can land at or below a closed timestamp anyway.
+    ExportAt {
+        /// First key.
+        start: Vec<u8>,
+        /// Exclusive end.
+        end: Vec<u8>,
+        /// The snapshot timestamp.
+        ts: Timestamp,
+        /// Row budget.
+        max_keys: u32,
+    },
+    /// The incremental export of a cluster backup (PD-757, DEC-047): every logical key of
+    /// `[start, end)` whose newest version at or below `to` is newer than `from` (merge operands
+    /// included), with its committed value at `to` or `None` (a delete); at most `max_keys`.
+    /// Served like [`Self::ExportAt`] (closed at `to`, nothing registered) and refused with
+    /// `RGN-2007` when the GC threshold or the range's floor is above `from`: deletes since
+    /// `from` may be gone, and an export without them would bring deleted keys back.
+    ExportChanges {
+        /// First key.
+        start: Vec<u8>,
+        /// Exclusive end.
+        end: Vec<u8>,
+        /// T of the previous backup (exclusive).
+        from: Timestamp,
+        /// T of this backup.
+        to: Timestamp,
+        /// Key budget.
+        max_keys: u32,
+    },
     /// Intent write.
     Write(WriteRequest),
     /// Single-key fast path: a committed version above the cache and the newest version.
@@ -205,6 +247,14 @@ pub enum RangeRequest {
     },
     /// Makes everything applied to the range durable (parallel commit's proof, recovery).
     Sync,
+    /// Write concern `all` (consistency.md §3, PD-769): answers [`RangeResponse::Present`]
+    /// `true` once every voter applied the leaseholder's applied index as of the request (which
+    /// covers the transaction's entries it answered earlier, as for [`Self::Sync`]), `false`
+    /// after `limit_ms`.
+    AwaitVoters {
+        /// The longest wait, in milliseconds.
+        limit_ms: u32,
+    },
     /// Deadlock probes (`crate::deadlock`, PD-560, PD-562): publishes `waiter`'s wait-for edge
     /// in the range of its own anchor.
     PublishWait {
@@ -263,6 +313,15 @@ pub enum RangeRequest {
         /// The meta1 update record.
         update: Vec<u8>,
     },
+    /// Retires schema keys written at `commit_ts` from the receiving node's schema lease cache
+    /// (ADR-046 point 4); answers [`RangeResponse::Drained`]. A node-level request: the
+    /// receiver serves it whatever range the frame names, holding a lease or not.
+    SchemaDrain {
+        /// Commit timestamp of the change.
+        commit_ts: Timestamp,
+        /// The schema keys it wrote.
+        keys: Vec<Vec<u8>>,
+    },
 }
 
 /// The answer to a [`RangeRequest`].
@@ -274,6 +333,23 @@ pub enum RangeResponse {
         value: Option<Bytes>,
         /// Whether a lease fenced the read.
         fenced: bool,
+    },
+    /// A fragment part's rows (PD-750 increment 4b): as `Rows`, with where the part continues
+    /// when the request stopped at its key budget before the part's end.
+    FragmentRows {
+        /// The rows (for reducing stages, one row with an empty key).
+        rows: Vec<(Vec<u8>, Bytes)>,
+        /// Whether a lease fenced the read.
+        fenced: bool,
+        /// The first key not read, `None`: the part was read to its end (or its limit).
+        resume: Option<Vec<u8>>,
+    },
+    /// The answer to [`RangeRequest::ExportChanges`] (PD-757).
+    ExportRows {
+        /// Changed keys with their value at `to`, `None` for a delete.
+        rows: Vec<(Vec<u8>, Option<Bytes>)>,
+        /// The first key not examined, `None`: the span was read to its end.
+        resume: Option<Vec<u8>>,
     },
     /// A scan part's rows.
     Rows {
@@ -327,6 +403,9 @@ pub enum RangeResponse {
     Edge(Option<WaitEdge>),
     /// [`RangeRequest::MetaScan`]'s entries (each a range descriptor v2, `rustegon-cluster`).
     Meta(Vec<Vec<u8>>),
+    /// [`RangeRequest::SchemaDrain`] done: the receiver's HLC when it retired the keys, at or
+    /// above which none of its transactions acting under them can commit.
+    Drained(Timestamp),
     /// Done, nothing to report.
     Done,
 }
@@ -337,7 +416,12 @@ impl RangeRequest {
     /// exclusive end is not a key of the range; it is checked as the span's last key instead.
     pub(crate) fn keys(&self) -> Vec<&[u8]> {
         match self {
-            Self::Get(r) | Self::Scan(r) => vec![r.start.as_slice()],
+            Self::Get(r) | Self::Scan(r) | Self::Fragment { read: r, .. } => {
+                vec![r.start.as_slice()]
+            }
+            Self::ExportAt { start, .. } | Self::ExportChanges { start, .. } => {
+                vec![start.as_slice()]
+            }
             // The anchor is a key of this range only when the record is written with it (the
             // first write); later intents merely point to a record that may be elsewhere.
             Self::Write(w) if w.record.is_some() => {
@@ -382,9 +466,12 @@ impl RangeRequest {
                 .collect(),
             // Meta1 requests name no key of the range: the replica refuses them unless it
             // holds meta1 (`Replica::meta_scan`).
-            Self::FindRecord { .. } | Self::Sync | Self::MetaScan { .. } | Self::MetaPut { .. } => {
-                Vec::new()
-            }
+            Self::FindRecord { .. }
+            | Self::Sync
+            | Self::AwaitVoters { .. }
+            | Self::MetaScan { .. }
+            | Self::MetaPut { .. }
+            | Self::SchemaDrain { .. } => Vec::new(),
         }
     }
 
@@ -392,7 +479,12 @@ impl RangeRequest {
     /// not reach past the range either.
     pub(crate) fn spans(&self) -> Vec<(&[u8], &[u8])> {
         match self {
-            Self::Scan(r) => vec![(r.start.as_slice(), r.end.as_slice())],
+            Self::Scan(r) | Self::Fragment { read: r, .. } => {
+                vec![(r.start.as_slice(), r.end.as_slice())]
+            }
+            Self::ExportAt { start, end, .. } | Self::ExportChanges { start, end, .. } => {
+                vec![(start.as_slice(), end.as_slice())]
+            }
             Self::Refresh { reads, .. } => reads
                 .spans()
                 .iter()
@@ -408,7 +500,7 @@ impl RangeRequest {
     /// PD-554).
     #[must_use]
     pub(crate) fn for_remote(mut self) -> Self {
-        if let Self::Get(r) | Self::Scan(r) = &mut self {
+        if let Self::Get(r) | Self::Scan(r) | Self::Fragment { read: r, .. } = &mut self {
             r.uncertainty = r.uncertainty.without_observed();
         }
         self
@@ -425,7 +517,9 @@ impl RangeEvaluator {
     pub fn evaluate(&self, req: &RangeRequest, config: &TxnConfig) -> Result<RangeResponse> {
         // The load a statement puts on the range (`crate::load`, the split queue's input).
         match req {
-            RangeRequest::Get(r) | RangeRequest::Scan(r) => self.load().record(&r.start),
+            RangeRequest::Get(r)
+            | RangeRequest::Scan(r)
+            | RangeRequest::Fragment { read: r, .. } => self.load().record(&r.start),
             RangeRequest::Write(w) => self.load().record(&w.key),
             RangeRequest::FastWrite { key, .. } => self.load().record(key),
             _ => {}
@@ -443,7 +537,11 @@ impl RangeEvaluator {
             Ok(_)
                 if matches!(
                     req,
-                    RangeRequest::Get(_) | RangeRequest::Scan(_) | RangeRequest::Refresh { .. }
+                    RangeRequest::Get(_)
+                        | RangeRequest::Scan(_)
+                        | RangeRequest::Refresh { .. }
+                        | RangeRequest::ExportAt { .. }
+                        | RangeRequest::ExportChanges { .. }
                 ) =>
             {
                 self.check_request(req)?;
@@ -464,6 +562,13 @@ impl RangeEvaluator {
             }
             other => other,
         }
+    }
+
+    /// [`RangeRequest::AwaitVoters`] (write concern `all`, PD-769).
+    fn await_voters(&self, limit_ms: u32) -> RangeResponse {
+        let limit = std::time::Duration::from_millis(u64::from(limit_ms));
+        let replica = self.replica();
+        RangeResponse::Present(crate::load::waiting(|| replica.await_voters(limit)))
     }
 
     /// Whether this range still holds every key and span `req` names
@@ -487,6 +592,54 @@ impl RangeEvaluator {
             self.check_keys(&span.start, Some(&span.end))?;
         }
         Ok(())
+    }
+
+    /// `RangeRequest::ExportAt` (its docs).
+    fn export_at(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        ts: Timestamp,
+        max_keys: u32,
+    ) -> Result<RangeResponse> {
+        let closed = self.replica().applied_closed();
+        if closed.is_none_or(|c| c < ts) {
+            return Err(TxnError::NotClosedYet { ts, closed });
+        }
+        let max = usize::try_from(max_keys).unwrap_or(usize::MAX).max(1);
+        let rows = self
+            .replica()
+            .reader()
+            .scan_committed(start, end, ts, max)?;
+        Ok(RangeResponse::Rows {
+            rows,
+            fenced: false,
+        })
+    }
+
+    /// `RangeRequest::ExportChanges` (its docs).
+    fn export_changes(&self, req: &RangeRequest) -> Result<RangeResponse> {
+        let RangeRequest::ExportChanges {
+            start,
+            end,
+            from,
+            to,
+            max_keys,
+        } = req
+        else {
+            return Err(TxnError::Internal("not an ExportChanges request".into()));
+        };
+        let (from, to, max_keys) = (*from, *to, *max_keys);
+        let closed = self.replica().applied_closed();
+        if closed.is_none_or(|c| c < to) {
+            return Err(TxnError::NotClosedYet { ts: to, closed });
+        }
+        let max = usize::try_from(max_keys).unwrap_or(usize::MAX).max(1);
+        let (rows, resume) = self
+            .replica()
+            .reader()
+            .scan_changed_keys(start, end, from, to, max)?;
+        Ok(RangeResponse::ExportRows { rows, resume })
     }
 
     /// `RangeRequest::Resolve`: the intents of `keys` resolved, the record deleted with them
@@ -527,6 +680,14 @@ impl RangeEvaluator {
                 self.read_point_locked(r, lease)
             }
             RangeRequest::Scan(r) => self.scan_part(r),
+            RangeRequest::Fragment { read, stages } => self.fragment_part(read, stages),
+            RangeRequest::ExportAt {
+                start,
+                end,
+                ts,
+                max_keys,
+            } => self.export_at(start, end, *ts, *max_keys),
+            RangeRequest::ExportChanges { .. } => self.export_changes(req),
             RangeRequest::Write(w) => {
                 let _latch = self.write_latch();
                 self.write_locked(w, config)
@@ -600,6 +761,7 @@ impl RangeEvaluator {
                 crate::load::waiting(|| replica.sync_through(replica.applied_index()))?;
                 Ok(RangeResponse::Done)
             }
+            RangeRequest::AwaitVoters { limit_ms } => Ok(self.await_voters(*limit_ms)),
             // Meta1 (PD-620): read where range 1 is current (the leaseholder: a replica whose
             // read fence refuses answers `RGN-3001`, and the router sends it there); written
             // through range 1's log by its leaseholder, which the replica checks itself.
@@ -745,6 +907,111 @@ impl RangeEvaluator {
             rows,
             fenced: lease.is_some(),
         })
+    }
+
+    /// A fragment's part (`RangeRequest::Fragment`, PD-750): the reads and registration of
+    /// [`RangeEvaluator::scan_part`] over the whole part, in pages of [`FRAGMENT_PAGE`] keys under
+    /// one latch (one snapshot), keeping the rows the fragment filter accepts until `max_keys`
+    /// are kept. Without a filter for the stages every row is kept. Reducing stages fold every
+    /// row of the part and answer one row with an empty key (`crate::fragment`).
+    fn fragment_part(&self, r: &ReadRequest, stages: &[u8]) -> Result<RangeResponse> {
+        if let Some(mut reducer) = crate::fragment::reducer(stages, r.read_ts) {
+            let (fenced, resume) =
+                match self.visit_part(r, true, |key, value| reducer.add(&key, &value))? {
+                    Ok(read) => read,
+                    Err(stopped) => return Ok(stopped),
+                };
+            crate::fragment::count_reduced();
+            return Ok(RangeResponse::FragmentRows {
+                rows: vec![(Vec::new(), reducer.finish().into())],
+                fenced,
+                resume,
+            });
+        }
+        let Some(keep) = crate::fragment::prepare(stages, r.read_ts) else {
+            return self.scan_part(r);
+        };
+        let want = usize::try_from(r.max_keys).unwrap_or(usize::MAX);
+        let mut kept = Vec::new();
+        let visited = self.visit_part(r, want > 0, |key, value| {
+            match keep(&value) {
+                crate::fragment::Keep::Row => kept.push((key, value)),
+                crate::fragment::Keep::Trimmed(v) => {
+                    crate::fragment::count_trimmed();
+                    kept.push((key, v.into()));
+                }
+                crate::fragment::Keep::Drop => crate::fragment::count_dropped(1),
+            }
+            kept.len() < want
+        })?;
+        match visited {
+            Ok((fenced, resume)) => Ok(RangeResponse::FragmentRows {
+                rows: kept,
+                fenced,
+                resume,
+            }),
+            Err(stopped) => Ok(stopped),
+        }
+    }
+
+    /// Reads and registers the part `r` as [`RangeEvaluator::scan_part`] does, under one latch,
+    /// passing its rows in key order to `visit` until it returns `false` (none when `read` is
+    /// `false`: the span is registered all the same), or until the fragment budget of keys is
+    /// read (`crate::fragment`): `Ok((fenced, resume))`, `resume` the first key not read when
+    /// the budget stopped it, or the response that stopped the read (conflicting intents,
+    /// uncertainty).
+    fn visit_part(
+        &self,
+        r: &ReadRequest,
+        read: bool,
+        mut visit: impl FnMut(Vec<u8>, Bytes) -> bool,
+    ) -> Result<Visited> {
+        let (_latch, lease) = self.read_latch(r.read_ts, r.local)?;
+        let fenced = lease.is_some();
+        let opts = ReadOptions {
+            read_ts: r.read_ts,
+            uncertainty_limit: r.uncertainty.limit(r.read_ts, lease),
+            txn: Some(&r.ctx),
+        };
+        self.ts_cache()
+            .record_span(&r.start, &r.end, r.read_ts, Some(r.reader));
+        let mut from = r.start.clone();
+        if !read {
+            return Ok(Ok((fenced, None)));
+        }
+        let mut budget = crate::fragment::budget();
+        loop {
+            let page =
+                match self
+                    .replica()
+                    .reader()
+                    .scan(&from, &r.end, &opts, FRAGMENT_PAGE.min(budget))
+                {
+                    Ok(page) => page,
+                    Err(e) => {
+                        return read_outcome(Err::<Vec<()>, _>(e), |_| RangeResponse::Done)
+                            .map(Err);
+                    }
+                };
+            let full = page.len() == FRAGMENT_PAGE.min(budget);
+            budget -= page.len();
+            for (key, value) in page {
+                // Past every version of `key` (`key ‖ 0x01`: no logical key starts with
+                // `key ‖ 0x00`, data-model.md §3.2).
+                from.clone_from(&key);
+                from.push(1);
+                if !visit(key, value) {
+                    return Ok(Ok((fenced, None)));
+                }
+            }
+            if !full {
+                return Ok(Ok((fenced, None)));
+            }
+            if budget == 0 {
+                // The whole span is registered above; the gateway reads on from `from`.
+                return Ok(Ok((fenced, Some(from))));
+            }
+        }
     }
 
     /// Evaluates and proposes one intent (`ops.rs` "Writes"). Must hold the exclusive latch.
@@ -1128,6 +1395,12 @@ pub(crate) fn record_expired(now: Timestamp, record: &TxnRecord, config: &TxnCon
 }
 
 /// The response of a read: the value, or the conflict or uncertainty that stopped it.
+/// What `RangeEvaluator::visit_part` read: `(fenced, resume)`, or the response that stopped it.
+type Visited = std::result::Result<(bool, Option<Vec<u8>>), RangeResponse>;
+
+/// Keys a fragment reads per page (`RangeEvaluator::fragment_part`).
+const FRAGMENT_PAGE: usize = 1024;
+
 fn read_outcome<T>(
     read: std::result::Result<T, MvccError>,
     done: impl FnOnce(T) -> RangeResponse,

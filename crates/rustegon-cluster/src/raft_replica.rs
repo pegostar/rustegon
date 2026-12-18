@@ -157,7 +157,7 @@ use rustegon_storage::{LsmEngine, SeqNo, ingest::MemFile};
 use tracing::{debug, error, info};
 
 use crate::{
-    closed_ts,
+    closed_ts, gc_floor,
     lease::{Lease, LeaseOptions, LeaseTerm, read_lease},
     lease_balance::{self, RangeLeases},
     liveness::{EpochLeaseState, NodeLiveness, holds_liveness},
@@ -172,6 +172,7 @@ use crate::{
 };
 
 mod admin;
+mod applied;
 mod replicas;
 pub use admin::{PumpWaiter, Waiter};
 
@@ -262,6 +263,9 @@ struct Range {
     closed_ts: Option<(Timestamp, u64)>,
     /// The largest closed timestamp this replica proposed: the next one must exceed it.
     closed_ts_proposed: Timestamp,
+    /// The range's replicated GC floor (ADR-048 point 1, `gc_floor` module): shared with the
+    /// store's registry ([`RaftStore::gc_floor`]), so this range's readers check it.
+    floor: Arc<GcThreshold>,
     /// Write floor a merge carried over (PD-582): the larger of the two ranges' closed
     /// timestamps (`ctR` below), while the applied one is the smaller. In memory only, which is
     /// safe because `ctR` is also below the merge command's own timestamp, which is persisted:
@@ -296,6 +300,10 @@ struct Range {
     /// Ticks since this replica last stepped a leader's message (append, heartbeat,
     /// snapshot): replica GC collects only quiet replicas (`replicas` module, PD-700).
     quiet: u64,
+    /// The applied index last put in an applied report to the other voters (`applied` module).
+    reported: u64,
+    /// The largest applied index each other node reported for this range (`applied` module).
+    peer_applied: BTreeMap<u64, u64>,
 }
 
 /// What a range's reads check without the store lock ([`RaftStore::read_fence`]).
@@ -340,6 +348,19 @@ impl Range {
             Ok(closed) => self.closed_ts = closed.map(|ts| (ts, state.applied_index)),
             Err(e) => {
                 error!(range_id = state.range_id, error = %e, "reading the closed timestamp failed");
+                self.poisoned = true;
+            }
+        }
+        // The floor as of `state` (ADR-048). After a snapshot install it is raised only once
+        // the snapshot's keys are written; harmless, because only a leaseholder serves reads
+        // and a snapshot is only ever installed on a follower.
+        match gc_floor::read_floor(engine, state.range_id) {
+            Ok(Some(floor)) => {
+                self.floor.advance(floor);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                error!(range_id = state.range_id, error = %e, "reading the GC floor failed");
                 self.poisoned = true;
             }
         }
@@ -486,6 +507,18 @@ fn parse_staged_token(data: &[u8]) -> Option<u64> {
 /// A generated snapshot waiting for the transport: `(serial, payload)`.
 type Outgoing = (u64, Arc<dyn File>);
 
+/// Runs one snapshot generation off the Raft pass (PD-753): `rustegond` hands it to its
+/// blocking pool. Without one (tests, the simulator) a snapshot is generated inside the pass.
+pub type SnapshotSpawner = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
+/// A snapshot generation started off the pass, by `(range, follower)`.
+enum Generation {
+    /// Still running.
+    Running,
+    /// Done: the snapshot (and its staged payload) or why it failed.
+    Done(Result<(SnapshotData, Option<Outgoing>), String>),
+}
+
 /// The node's engine as the [`SnapshotSource`] of its groups.
 struct EngineSnapshots {
     engine: Arc<LsmEngine>,
@@ -500,35 +533,90 @@ struct EngineSnapshots {
     /// The key spans of the store's ranges (a copy: raft-rs asks for a snapshot from inside a
     /// pass, with the store locked).
     ranges: Mutex<BTreeMap<u64, RangeDescriptor>>,
+    /// Where generations run off the pass ([`RaftStore::set_snapshot_spawner`]); `None`: in it.
+    spawner: Mutex<Option<SnapshotSpawner>>,
+    /// Generations started off the pass, by `(range, follower)`.
+    generations: Arc<Mutex<BTreeMap<(u64, u64), Generation>>>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl SnapshotSource for EngineSnapshots {
-    fn snapshot(&self, group: u64, to: u64) -> Result<SnapshotData, String> {
-        // The previous snapshot for this follower is stale once raft-rs asks for a new one.
-        drop(locked(&self.outgoing).remove(&(group, to)));
-        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-        let spill = locked(&self.staging).as_ref().map(|s| SpillTo {
+impl EngineSnapshots {
+    /// Where the payload of a snapshot of `group` spills, numbered `serial`.
+    fn spill(&self, serial: u64) -> Option<SpillTo> {
+        locked(&self.staging).as_ref().map(|s| SpillTo {
             fs: Arc::clone(&s.fs),
             rng: Arc::clone(&s.rng),
             path: s.dir.join(format!("out-{serial:020}.snap")),
             threshold: s.threshold,
-        });
-        let range = locked(&self.ranges)
-            .get(&group)
-            .cloned()
-            .ok_or_else(|| format!("no replica of range {group}"))?;
-        let (mut snapshot, staged) = raft_snapshot::generate_range(&self.engine, &range, spill)
-            .map_err(|e| e.to_string())?;
-        if let Some(payload) = staged {
+        })
+    }
+
+    /// Hands a generated snapshot to raft-rs, its staged payload to the transport.
+    fn hand_over(
+        &self,
+        group: u64,
+        to: u64,
+        (mut snapshot, staged): (SnapshotData, Option<Outgoing>),
+    ) -> SnapshotData {
+        if let Some((serial, payload)) = staged {
             snapshot.data = staged_token(serial);
             locked(&self.outgoing).insert((group, to), (serial, payload));
             self.staged.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(snapshot)
+        snapshot
+    }
+}
+
+impl SnapshotSource for EngineSnapshots {
+    fn snapshot(&self, group: u64, to: u64) -> Result<Option<SnapshotData>, String> {
+        let key = (group, to);
+        // A generation finished off the pass: it is the answer to this request (raft-rs checks
+        // it is recent enough, and asks again otherwise, which starts a new one).
+        // Taken out first: the guard must not live through the arms, which lock again.
+        let finished = locked(&self.generations).remove(&key);
+        match finished {
+            Some(Generation::Running) => {
+                locked(&self.generations).insert(key, Generation::Running);
+                return Ok(None);
+            }
+            Some(Generation::Done(done)) => {
+                return done.map(|d| Some(self.hand_over(group, to, d)));
+            }
+            None => {}
+        }
+        // The previous snapshot for this follower is stale once raft-rs asks for a new one.
+        drop(locked(&self.outgoing).remove(&key));
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed);
+        let spill = self.spill(serial);
+        let range = locked(&self.ranges)
+            .get(&group)
+            .cloned()
+            .ok_or_else(|| format!("no replica of range {group}"))?;
+        // The engine snapshot and the descriptor are taken here, inside the pass, at one
+        // instant: the generation reads only them, so the store may apply meanwhile (PD-753).
+        let at = self.engine.snapshot();
+        let spawner = locked(&self.spawner).clone();
+        let Some(spawner) = spawner else {
+            let generated = raft_snapshot::generate_range_at(&self.engine, &at, &range, spill)
+                .map_err(|e| e.to_string())?;
+            let staged = generated.1.map(|payload| (serial, payload));
+            return Ok(Some(self.hand_over(group, to, (generated.0, staged))));
+        };
+        // A long generation (tens of seconds for a large range under load, PD-753) inside the
+        // pass held the worker's lock, stalling every range of that worker: off the pass.
+        locked(&self.generations).insert(key, Generation::Running);
+        let (engine, generations) = (Arc::clone(&self.engine), Arc::clone(&self.generations));
+        spawner(Box::new(move || {
+            let done = raft_snapshot::generate_range_at(&engine, &at, &range, spill)
+                .map(|(snapshot, staged)| (snapshot, staged.map(|payload| (serial, payload))))
+                .map_err(|e| e.to_string());
+            drop(at);
+            locked(&generations).insert(key, Generation::Done(done));
+        }));
+        Ok(None)
     }
 }
 
@@ -561,6 +649,8 @@ pub struct RaftStore {
     /// Per range, what its reads check (module docs, "Leases"). Locked after a worker lock,
     /// never before it.
     serving: Mutex<BTreeMap<u64, Serving>>,
+    /// Per range, its replicated GC floor (ADR-048; [`RaftStore::gc_floor`]). A leaf lock.
+    floors: Mutex<BTreeMap<u64, Arc<GcThreshold>>>,
     /// Flow control bound of the groups opened from now on ([`RaftStore::with_max_inflight_bytes`]).
     max_inflight_bytes: u64,
     /// Set for good by the clock offset monitor ([`RaftStore::fence_clock`]).
@@ -609,6 +699,82 @@ struct Applier<'a> {
 fn merge_hlc(hlc: Option<&Hlc>, state: &RangeAppliedState) {
     if let Some(hlc) = hlc {
         hlc.update(state.max_ts);
+    }
+}
+
+/// ADR-048: raises `floor`, the range's GC floor, to the one `entry` sets, if any (before the
+/// caller writes the entry), and returns the entry to apply.
+fn floor_of(
+    engine: &LsmEngine,
+    store: &RaftStore,
+    group: u64,
+    floor: &GcThreshold,
+    trigger: Option<&Trigger>,
+    entry: Committed,
+) -> Committed {
+    let entry = with_trigger_floor(engine, store, group, floor.get(), trigger, entry);
+    if let Committed::Command { payload, .. } = &entry
+        && let Some(new) = gc_floor::in_command(group, payload)
+    {
+        floor.advance(new);
+    }
+    entry
+}
+
+/// ADR-048: a split gives the right range the left one's GC floor, a merge keeps the larger
+/// of the two. Decided here, from the replicated state at the entry's position, and added
+/// as the command's last put: a floor carried by the proposal could be older than a GC of
+/// the left range applied since, which would lower the persisted floor. The right range of
+/// a merge applied its freeze, which refuses GC commands, so its floor is final; a replica
+/// whose right range did not apply it waits for a snapshot of the merged range
+/// (`admin` module), which carries the leader's floor.
+fn with_trigger_floor(
+    engine: &LsmEngine,
+    store: &RaftStore,
+    group: u64,
+    left: Timestamp,
+    trigger: Option<&Trigger>,
+    entry: Committed,
+) -> Committed {
+    let (target, floor) = match trigger {
+        Some(Trigger::Split { right, .. }) => (*right, left),
+        Some(Trigger::Merge { right, .. }) => {
+            let persisted = gc_floor::read_floor(engine, *right)
+                .ok()
+                .flatten()
+                .unwrap_or(Timestamp::MIN);
+            let right = store.gc_floor(*right).get().max(persisted);
+            (group, left.max(right))
+        }
+        _ => return entry,
+    };
+    let Committed::Command {
+        index,
+        term,
+        payload,
+    } = entry
+    else {
+        return entry;
+    };
+    if floor == Timestamp::MIN {
+        return Committed::Command {
+            index,
+            term,
+            payload,
+        };
+    }
+    // An undecodable payload is left alone: its apply fails and poisons the replica.
+    let payload = match ReplicaCommand::decode(&payload) {
+        Ok(mut command) => {
+            gc_floor::append(&mut command.batch, target, floor);
+            command.encode().unwrap_or(payload)
+        }
+        Err(_) => payload,
+    };
+    Committed::Command {
+        index,
+        term,
+        payload,
     }
 }
 
@@ -745,6 +911,15 @@ impl Sink for Applier<'_> {
             }
             t => (entry, t),
         };
+        // ADR-048: the floor rises before the deletions it allows are written (`gc_floor`).
+        let entry = floor_of(
+            self.engine,
+            self.store,
+            group,
+            &range.floor,
+            trigger.as_ref(),
+            entry,
+        );
         let (lease, closed) = match &entry {
             Committed::Command { payload, .. } => {
                 let closed = closed_ts::in_command(group, payload);
@@ -925,6 +1100,8 @@ impl RaftStore {
             serial: AtomicU64::new(0),
             staged: AtomicU64::new(0),
             ranges: Mutex::new(BTreeMap::new()),
+            spawner: Mutex::new(None),
+            generations: Arc::new(Mutex::new(BTreeMap::new())),
         });
         let workers = vec![Self::new_worker(&log, &snapshots, 0)];
         let store = Self {
@@ -940,6 +1117,7 @@ impl RaftStore {
             liveness: None,
             epoch_increments: Mutex::new(std::collections::BTreeSet::new()),
             serving: Mutex::new(BTreeMap::new()),
+            floors: Mutex::new(BTreeMap::new()),
             max_inflight_bytes: rustegon_raft::settings::DEFAULT_MAX_INFLIGHT_BYTES,
             clock_fenced: std::sync::atomic::AtomicBool::new(false),
             layout: admin::Layout::default(),
@@ -1083,6 +1261,12 @@ impl RaftStore {
     pub fn with_liveness(mut self, liveness: Arc<NodeLiveness>) -> Self {
         self.liveness = Some(liveness);
         self
+    }
+
+    /// The node's liveness view, when it runs liveness ([`RaftStore::with_liveness`]).
+    #[must_use]
+    pub fn liveness(&self) -> Option<&Arc<NodeLiveness>> {
+        self.liveness.as_ref()
     }
 
     /// The epoch increments asked for since the last call, `(node, expected epoch)`: the
@@ -1807,11 +1991,14 @@ impl RaftStore {
             relinquished: None,
             closed_ts: None,
             closed_ts_proposed: Timestamp::MIN,
+            floor: self.gc_floor(state.range_id),
             merge_floor: Timestamp::MIN,
             frozen: None,
             trigger_pending: None,
             uninit: false,
             quiet: 0,
+            reported: 0,
+            peer_applied: BTreeMap::new(),
         };
         range.reload_lease(&self.engine, &state);
         self.layout
@@ -2752,10 +2939,22 @@ impl RaftStore {
     /// [`RaftStore::balance_leases`] that never targets `excluded` (draining or decommissioning
     /// nodes, PD-701).
     pub fn balance_leases_excluding(&self, node_id: u64, excluded: &[u64]) -> Option<(u64, u64)> {
+        self.balance_leases_with(node_id, excluded, &BTreeMap::new())
+    }
+
+    /// [`RaftStore::balance_leases_excluding`] with `known`, other nodes' cluster-wide lease
+    /// counts ([`lease_balance::plan_with`], PD-749).
+    pub fn balance_leases_with(
+        &self,
+        node_id: u64,
+        excluded: &[u64],
+        known: &BTreeMap<u64, usize>,
+    ) -> Option<(u64, u64)> {
         if self.clock_fenced() {
             return None;
         }
-        let (range_id, to) = lease_balance::plan_excluding(node_id, &self.lease_view(), excluded)?;
+        let (range_id, to) =
+            lease_balance::plan_with(node_id, &self.lease_view(), excluded, known)?;
         match self.transfer_lease(range_id, to) {
             Ok(()) => Some((range_id, to)),
             // The view is a snapshot: the state may have moved since (the next round looks
@@ -2880,6 +3079,18 @@ impl RaftStore {
             .map_or(lease.start, |(ct, _)| ct.max(lease.start))
             .max(range.merge_floor);
         valid.then(|| (group.term(), floor))
+    }
+
+    /// The replicated GC floor of `range_id` (ADR-048 point 1, `gc_floor` module): one shared
+    /// threshold per range, created at the beginning of time, raised as the range applies GC
+    /// commands, merges and snapshots and when it opens. It only rises.
+    #[must_use]
+    pub fn gc_floor(&self, range_id: u64) -> Arc<GcThreshold> {
+        Arc::clone(
+            locked(&self.floors)
+                .entry(range_id)
+                .or_insert_with(|| Arc::new(GcThreshold::default())),
+        )
     }
 
     /// Whether this replica serves the range now, reads and proposals: it leads with its own
@@ -3099,6 +3310,14 @@ impl RaftStore {
         self.sum_workers(|inner| inner.snapshots_installed)
     }
 
+    /// Generates the snapshots this store's leaders send off the Raft pass, on `spawner`
+    /// (PD-753): raft-rs is told "temporarily unavailable" until the generation is done and
+    /// gets it at its next request. `rustegond` sets its blocking pool; without a spawner
+    /// (tests, the simulator) a snapshot is generated inside the pass, deterministically.
+    pub fn set_snapshot_spawner(&self, spawner: SnapshotSpawner) {
+        *locked(&self.snapshots.spawner) = Some(spawner);
+    }
+
     /// Generates the snapshots this store sends as leader into encrypted staging files past
     /// `staging.threshold` bytes, instead of memory (PD-296, leader side; the peer transport
     /// sets this at start with its own staging directory and threshold). The message raft-rs
@@ -3250,6 +3469,8 @@ pub struct RaftReplica {
     store: Arc<RaftStore>,
     range_id: u64,
     gc: Option<Arc<GcThreshold>>,
+    /// The range's replicated GC floor ([`RaftStore::gc_floor`], ADR-048).
+    floor: Arc<GcThreshold>,
     /// See [`RaftReplica::with_idle`].
     idle: Option<Arc<dyn Fn() + Send + Sync>>,
     /// What the last [`Replica::fence`] saw (shared by clones: one proposer per range).
@@ -3283,10 +3504,12 @@ impl RaftReplica {
     /// The replica of `range_id` on `store` (opened with [`RaftStore::open_range`]).
     #[must_use]
     pub fn new(store: Arc<RaftStore>, range_id: u64, gc: Option<Arc<GcThreshold>>) -> Self {
+        let floor = store.gc_floor(range_id);
         Self {
             store,
             range_id,
             gc,
+            floor,
             idle: None,
             fence: Arc::new(Mutex::new(Fence::Unset)),
             clock: None,
@@ -3333,6 +3556,14 @@ impl Replica for RaftReplica {
 
     fn gc_threshold(&self) -> Option<&GcThreshold> {
         self.gc.as_deref()
+    }
+
+    fn gc_floor(&self) -> Option<&GcThreshold> {
+        Some(&self.floor)
+    }
+
+    fn applied_closed(&self) -> Option<Timestamp> {
+        self.store.closed_timestamp(self.range_id).map(|(ts, _)| ts)
     }
 
     fn fence(&self) -> Timestamp {
@@ -3397,6 +3628,17 @@ impl Replica for RaftReplica {
             self.wait(&ticket, deadline)?;
         }
         Ok(self.store.closed_timestamp(self.range_id).map(|(ts, _)| ts))
+    }
+
+    /// [`RaftStore::await_voters_applied`] on the replica's clock; not known (`false`) without
+    /// one or with an idle callback, under the conditions of `RaftReplica::await_extension`.
+    fn await_voters(&self, limit: Duration) -> bool {
+        match (&self.clock, &self.idle) {
+            (Some(clock), None) => self
+                .store
+                .await_voters_applied(self.range_id, &**clock, limit),
+            _ => false,
+        }
     }
 
     fn applied_state(&self) -> RangeAppliedState {
@@ -3668,6 +3910,82 @@ mod tests {
         });
         assert_eq!(stores[&f].snapshots_installed(), 1);
         assert_eq!(user_data(&stores[&f]).len(), 10);
+        assert_eq!(user_data(&stores[&f]), user_data(&stores[&l]));
+        assert_eq!(
+            stores[&f].applied_state(RANGE),
+            stores[&l].applied_state(RANGE)
+        );
+    }
+
+    /// PD-753: with a snapshot spawner, a leader generates the snapshot a follower needs off
+    /// its Raft pass. Until the queued generation runs, the follower has none and the leader
+    /// keeps committing with the other follower (its pass is not held); the generation then
+    /// reads the engine snapshot taken at the request, and the follower installs it and applies
+    /// every entry after it, ending equal to the leader.
+    #[test]
+    fn pd_753_snapshot_generated_off_the_pass_while_the_leader_keeps_committing() {
+        type Job = Box<dyn FnOnce() + Send>;
+        let net = Arc::new(Net::default());
+        let stores: BTreeMap<u64, Arc<RaftStore>> =
+            (1..=3).map(|id| (id, open(&net, id))).collect();
+        let queued: Arc<Mutex<Vec<Job>>> = Arc::default();
+        for store in stores.values() {
+            let queued = Arc::clone(&queued);
+            store.set_snapshot_spawner(Arc::new(move |job| locked(&queued).push(job)));
+        }
+        let leader = || {
+            stores
+                .iter()
+                .find(|(_, s)| s.leads_applied(RANGE))
+                .map(|(id, _)| *id)
+        };
+        run_until(&stores, &net, || leader().is_some());
+        let l = leader().unwrap();
+        let f = *stores.keys().find(|id| **id != l).unwrap();
+        let mut end = 0;
+        for k in 0..5 {
+            end = put(&stores[&l], k).index();
+        }
+        let applied = |id: u64| stores[&id].applied_state(RANGE).applied_index;
+        run_until(&stores, &net, || {
+            stores.keys().all(|&id| applied(id) >= end)
+        });
+        stores[&f]
+            .lock(RANGE)
+            .ranges
+            .get_mut(&RANGE)
+            .unwrap()
+            .poisoned = true;
+        // The follower asks for a snapshot; the leader queues its generation and goes on.
+        for k in 5..10 {
+            end = put(&stores[&l], k).index();
+        }
+        run_until(&stores, &net, || {
+            applied(l) >= end && !locked(&queued).is_empty()
+        });
+        assert!(
+            !stores[&f].is_healthy(RANGE),
+            "no snapshot before the generation ran"
+        );
+        assert_eq!(stores[&f].snapshots_installed(), 0);
+        let jobs: Vec<Job> = std::mem::take(&mut *locked(&queued));
+        for job in jobs {
+            job();
+        }
+        // Writes after the generation's instant reach the follower through its log.
+        for k in 10..12 {
+            put(&stores[&l], k);
+        }
+        run_until(&stores, &net, || {
+            // Later requests (if the first answer was stale) are queued too: run them.
+            let jobs: Vec<Job> = std::mem::take(&mut *locked(&queued));
+            for job in jobs {
+                job();
+            }
+            stores[&f].is_healthy(RANGE) && applied(f) == applied(l)
+        });
+        assert!(stores[&f].snapshots_installed() >= 1);
+        assert_eq!(user_data(&stores[&f]).len(), 12);
         assert_eq!(user_data(&stores[&f]), user_data(&stores[&l]));
         assert_eq!(
             stores[&f].applied_state(RANGE),

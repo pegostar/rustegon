@@ -1977,8 +1977,9 @@ dependencies = [
 
 [[package]]
 name = "rustegon-backup"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "hmac",
@@ -1987,15 +1988,17 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustegon-catalog",
+ "rustegon-cluster",
  "rustegon-common",
  "rustegon-doc",
  "rustegon-engine",
+ "rustegon-jobs",
  "rustegon-mvcc",
  "rustegon-net",
+ "rustegon-raft",
  "rustegon-sim",
  "rustegon-sim-api",
  "rustegon-storage",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2",
@@ -2009,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-bench"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "rustegon-catalog",
@@ -2026,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-catalog"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "regex",
@@ -2039,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-cdc"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "proptest",
@@ -2051,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-cli"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "hyper-util",
@@ -2076,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-cluster"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -2095,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-common"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "rustegon-sim-api",
  "serde",
@@ -2109,7 +2112,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-doc"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "rustegon-common",
@@ -2120,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-engine"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -2142,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-index"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -2157,11 +2160,16 @@ dependencies = [
 
 [[package]]
 name = "rustegon-jobs"
-version = "0.1.0"
+version = "0.3.0"
+dependencies = [
+ "rustegon-catalog",
+ "rustegon-common",
+ "rustegon-doc",
+]
 
 [[package]]
 name = "rustegon-mvcc"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -2176,13 +2184,23 @@ dependencies = [
 
 [[package]]
 name = "rustegon-net"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "rcgen",
  "rustegon-common",
  "rustegon-sim-api",
  "rustls",
+ "rustls-native-certs",
  "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -2191,11 +2209,12 @@ dependencies = [
  "toml",
  "tracing",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
 name = "rustegon-proto"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -2208,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-query"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "regex",
@@ -2227,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-raft"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "raft",
@@ -2244,17 +2263,24 @@ dependencies = [
 
 [[package]]
 name = "rustegon-security"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
  "blake3",
+ "bytes",
  "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "pbkdf2",
  "rustegon-catalog",
  "rustegon-common",
  "rustegon-doc",
+ "rustegon-net",
  "rustegon-sim-api",
+ "rustegon-storage",
  "serde",
  "serde_json",
  "sha2",
@@ -2262,13 +2288,16 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
  "x509-cert",
  "zeroize",
 ]
 
 [[package]]
 name = "rustegon-server"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -2291,6 +2320,7 @@ dependencies = [
  "rustegon-doc",
  "rustegon-engine",
  "rustegon-index",
+ "rustegon-jobs",
  "rustegon-mvcc",
  "rustegon-net",
  "rustegon-proto",
@@ -2300,6 +2330,7 @@ dependencies = [
  "rustegon-sim",
  "rustegon-sim-api",
  "rustegon-storage",
+ "rustegon-xdc",
  "serde",
  "serde_json",
  "subtle",
@@ -2322,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-sim"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "rustegon-catalog",
@@ -2343,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-sim-api"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.4.3",
  "tempfile",
@@ -2352,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-storage"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -2374,11 +2405,11 @@ dependencies = [
 
 [[package]]
 name = "rustegon-timeseries"
-version = "0.1.0"
+version = "0.3.0"
 
 [[package]]
 name = "rustegon-txn"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "rustegon-cluster",
@@ -2394,11 +2425,25 @@ dependencies = [
 
 [[package]]
 name = "rustegon-xdc"
-version = "0.1.0"
+version = "0.3.0"
+dependencies = [
+ "hyper-util",
+ "rustegon-common",
+ "rustegon-engine",
+ "rustegon-jobs",
+ "rustegon-mvcc",
+ "rustegon-net",
+ "rustegon-proto",
+ "rustegon-sim-api",
+ "tokio",
+ "tonic",
+ "tower",
+ "tracing",
+]
 
 [[package]]
 name = "rustegond"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "http",
@@ -2412,6 +2457,7 @@ dependencies = [
  "rustegon-doc",
  "rustegon-engine",
  "rustegon-index",
+ "rustegon-jobs",
  "rustegon-mvcc",
  "rustegon-net",
  "rustegon-proto",
@@ -2422,6 +2468,7 @@ dependencies = [
  "rustegon-sim",
  "rustegon-sim-api",
  "rustegon-storage",
+ "rustegon-xdc",
  "serde",
  "serde_json",
  "tempfile",
@@ -3605,7 +3652,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "flate2",

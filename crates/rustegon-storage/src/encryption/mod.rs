@@ -42,6 +42,7 @@
 
 mod kek;
 mod registry;
+pub mod ring;
 
 use std::fmt;
 
@@ -86,6 +87,13 @@ impl SecretKey {
 
     /// The key bytes. Call sites are the audit points for key use.
     pub(crate) fn expose(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+
+    /// The key bytes, outside the storage crate: only to hand a KEK to a KMS for wrapping
+    /// (`rustegon_security::kms`, PD-762). Every call site is an audit point.
+    #[must_use]
+    pub fn expose_secret(&self) -> &[u8; KEY_LEN] {
         &self.0
     }
 

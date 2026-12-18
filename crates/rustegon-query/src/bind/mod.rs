@@ -26,6 +26,7 @@ use rustegon_catalog::{CollectionDescriptor, DatabaseDescriptor, IndexDescriptor
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{Value, compare::compare};
 
+pub(crate) use self::query::{bind_fragment_group, bind_fragment_rows};
 pub use self::{
     doc_ops::{DocOp, DocTarget, bind_doc_op},
     expr::{ExprBinder, cmp, literal_value},

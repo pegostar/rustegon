@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18rustegon/v1/common.proto\x12\x0brustegon.v1\"\x18\n\x08\x44ocument\x12\x0c\n\x04rdoc\x18\x01 \x01(\x0c\"\x1b\n\x05Value\x12\x12\n\nrdoc_value\x18\x01 \x01(\x0c\"w\n\x0fReadConsistency\x12\x30\n\x05level\x18\x01 \x01(\x0e\x32!.rustegon.v1.ReadConsistencyLevel\x12\x1d\n\x10max_staleness_ms\x18\x02 \x01(\rH\x00\x88\x01\x01\x42\x13\n\x11_max_staleness_ms\"\x8c\x01\n\x07Warning\x12\x0c\n\x04kind\x18\x01 \x01(\t\x12\x0f\n\x07message\x18\x02 \x01(\t\x12\x32\n\x07\x64\x65tails\x18\x03 \x03(\x0b\x32!.rustegon.v1.Warning.DetailsEntry\x1a.\n\x0c\x44\x65tailsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"+\n\tRoleGrant\x12\x0c\n\x04role\x18\x01 \x01(\t\x12\x10\n\x08resource\x18\x02 \x01(\t*\xba\x01\n\x14ReadConsistencyLevel\x12&\n\"READ_CONSISTENCY_LEVEL_UNSPECIFIED\x10\x00\x12\'\n#READ_CONSISTENCY_LEVEL_LINEARIZABLE\x10\x01\x12,\n(READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS\x10\x02\x12#\n\x1fREAD_CONSISTENCY_LEVEL_FOLLOWER\x10\x03*\xc8\x01\n\x0cWriteConcern\x12\x1d\n\x19WRITE_CONCERN_UNSPECIFIED\x10\x00\x12\x1a\n\x16WRITE_CONCERN_MAJORITY\x10\x01\x12\x15\n\x11WRITE_CONCERN_ALL\x10\x02\x12#\n\x1fWRITE_CONCERN_LOCAL_DC_MAJORITY\x10\x03\x12\x1f\n\x1bWRITE_CONCERN_SYNC_CROSS_DC\x10\x04\x12 \n\x1cWRITE_CONCERN_ASYNC_CROSS_DC\x10\x05\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18rustegon/v1/common.proto\x12\x0brustegon.v1\"\x18\n\x08\x44ocument\x12\x0c\n\x04rdoc\x18\x01 \x01(\x0c\"\x1b\n\x05Value\x12\x12\n\nrdoc_value\x18\x01 \x01(\x0c\"\x8f\x01\n\x0fReadConsistency\x12\x30\n\x05level\x18\x01 \x01(\x0e\x32!.rustegon.v1.ReadConsistencyLevel\x12\x1d\n\x10max_staleness_ms\x18\x02 \x01(\rH\x00\x88\x01\x01\x12\x0f\n\x02\x61t\x18\x03 \x01(\tH\x01\x88\x01\x01\x42\x13\n\x11_max_staleness_msB\x05\n\x03_at\"\x8c\x01\n\x07Warning\x12\x0c\n\x04kind\x18\x01 \x01(\t\x12\x0f\n\x07message\x18\x02 \x01(\t\x12\x32\n\x07\x64\x65tails\x18\x03 \x03(\x0b\x32!.rustegon.v1.Warning.DetailsEntry\x1a.\n\x0c\x44\x65tailsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"+\n\tRoleGrant\x12\x0c\n\x04role\x18\x01 \x01(\t\x12\x10\n\x08resource\x18\x02 \x01(\t*\x83\x02\n\x14ReadConsistencyLevel\x12&\n\"READ_CONSISTENCY_LEVEL_UNSPECIFIED\x10\x00\x12\'\n#READ_CONSISTENCY_LEVEL_LINEARIZABLE\x10\x01\x12,\n(READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS\x10\x02\x12#\n\x1fREAD_CONSISTENCY_LEVEL_FOLLOWER\x10\x03\x12\"\n\x1eREAD_CONSISTENCY_LEVEL_SESSION\x10\x04\x12#\n\x1fREAD_CONSISTENCY_LEVEL_SNAPSHOT\x10\x05*\xc8\x01\n\x0cWriteConcern\x12\x1d\n\x19WRITE_CONCERN_UNSPECIFIED\x10\x00\x12\x1a\n\x16WRITE_CONCERN_MAJORITY\x10\x01\x12\x15\n\x11WRITE_CONCERN_ALL\x10\x02\x12#\n\x1fWRITE_CONCERN_LOCAL_DC_MAJORITY\x10\x03\x12\x1f\n\x1bWRITE_CONCERN_SYNC_CROSS_DC\x10\x04\x12 \n\x1cWRITE_CONCERN_ASYNC_CROSS_DC\x10\x05\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -33,20 +33,20 @@ if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
   _globals['_WARNING_DETAILSENTRY']._loaded_options = None
   _globals['_WARNING_DETAILSENTRY']._serialized_options = b'8\001'
-  _globals['_READCONSISTENCYLEVEL']._serialized_start=406
-  _globals['_READCONSISTENCYLEVEL']._serialized_end=592
-  _globals['_WRITECONCERN']._serialized_start=595
-  _globals['_WRITECONCERN']._serialized_end=795
+  _globals['_READCONSISTENCYLEVEL']._serialized_start=431
+  _globals['_READCONSISTENCYLEVEL']._serialized_end=690
+  _globals['_WRITECONCERN']._serialized_start=693
+  _globals['_WRITECONCERN']._serialized_end=893
   _globals['_DOCUMENT']._serialized_start=41
   _globals['_DOCUMENT']._serialized_end=65
   _globals['_VALUE']._serialized_start=67
   _globals['_VALUE']._serialized_end=94
-  _globals['_READCONSISTENCY']._serialized_start=96
-  _globals['_READCONSISTENCY']._serialized_end=215
-  _globals['_WARNING']._serialized_start=218
-  _globals['_WARNING']._serialized_end=358
-  _globals['_WARNING_DETAILSENTRY']._serialized_start=312
-  _globals['_WARNING_DETAILSENTRY']._serialized_end=358
-  _globals['_ROLEGRANT']._serialized_start=360
-  _globals['_ROLEGRANT']._serialized_end=403
+  _globals['_READCONSISTENCY']._serialized_start=97
+  _globals['_READCONSISTENCY']._serialized_end=240
+  _globals['_WARNING']._serialized_start=243
+  _globals['_WARNING']._serialized_end=383
+  _globals['_WARNING_DETAILSENTRY']._serialized_start=337
+  _globals['_WARNING_DETAILSENTRY']._serialized_end=383
+  _globals['_ROLEGRANT']._serialized_start=385
+  _globals['_ROLEGRANT']._serialized_end=428
 # @@protoc_insertion_point(module_scope)

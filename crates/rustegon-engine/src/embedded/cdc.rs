@@ -351,6 +351,7 @@ impl EmbeddedDb {
         let catalog = SnapshotCatalog {
             db: self,
             ts: req.upto,
+            cluster: None,
         };
         // A scope that does not exist at the window's end has no changes in it (yet): the
         // stream checked it exists when it opened ([`EmbeddedDb::check_change_scope`]).

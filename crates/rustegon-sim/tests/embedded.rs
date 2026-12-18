@@ -402,6 +402,7 @@ fn tc_sch_001_implicit_creation_disabled_rgn_1030() {
         "strict",
         &DatabaseOptions {
             implicit_collection_creation: false,
+            ..DatabaseOptions::default()
         },
     )
     .unwrap();

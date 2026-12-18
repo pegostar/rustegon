@@ -200,6 +200,11 @@ impl CursorRegistry {
         *lock(&entry.slot) = Some(cursor);
     }
 
+    /// Whether the cursor `id` is registered here.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.lock().cursors.contains_key(id)
+    }
+
     /// Forgets the cursor `id` (its handle, if checked in, is returned to be closed).
     pub(crate) fn remove(&self, id: &str) -> Option<OwnedCursor> {
         let mut inner = self.lock();

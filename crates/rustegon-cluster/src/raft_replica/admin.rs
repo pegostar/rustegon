@@ -37,7 +37,11 @@
 //! after a merge it missed too: the range wider than before, yet short of the condemned
 //! range's end, PD-660) leaves keys no local range holds: they are cleared, and the ranges
 //! split off are opened empty from the split-off records the snapshot carries; their logs
-//! start past the split, so their leaders give them snapshots.
+//! start past the split, so their leaders give them snapshots. Two exceptions (PD-775): a
+//! range that has a replica on this store already (created for its leader's message, awaiting
+//! its first snapshot, maybe on another worker) is not opened from a record, which would make
+//! a second copy at a descriptor the range left behind; and nothing is cleared while such a
+//! replica exists, since its snapshot may be installing over those keys at that moment.
 //!
 //! **Restart.** The engine recovers a prefix of the batches, so a range created by a split
 //! is on disk only with the split that created it; otherwise the left range's log replays
@@ -151,6 +155,19 @@ impl Layout {
 
     pub(super) fn is_condemned(&self, range_id: u64) -> bool {
         locked(&self.condemned).contains(&range_id)
+    }
+
+    /// The ranges that have a replica on this store, on whatever worker, but no descriptor in
+    /// `registry` yet, the condemned ones aside: replicas created for a leader's message
+    /// (PD-670) that await their first snapshot. Their keys are unknown until it installs,
+    /// which another worker may be doing right now (PD-775).
+    fn awaiting_snapshot(&self, registry: &BTreeMap<u64, RangeDescriptor>) -> Vec<u64> {
+        let condemned = locked(&self.condemned);
+        locked(&self.applied)
+            .keys()
+            .filter(|id| !registry.contains_key(id) && !condemned.contains(id))
+            .copied()
+            .collect()
     }
 
     fn condemn(&self, range_id: u64) {
@@ -624,6 +641,15 @@ impl Applier<'_> {
             if registry.contains_key(&record.range_id) {
                 continue;
             }
+            // PD-775: the range has a replica here already, created for its leader's message
+            // and awaiting its first snapshot, maybe on another worker. That snapshot brings
+            // its descriptor. Opened from this record it became a second copy, placed on this
+            // worker, at a descriptor the range had left behind: the copy took the range's
+            // messages and applied entries the other replicas rejected.
+            let awaited = store
+                .layout
+                .awaiting_snapshot(&registry)
+                .contains(&record.range_id);
             // A condemned range (the snapshot covered it) is being destroyed: not in the way.
             let covering: Vec<(u64, u64)> = registry
                 .iter()
@@ -644,6 +670,11 @@ impl Applier<'_> {
                 store.layout.condemn(id);
                 self.actions.push(Action::Destroy { range_id: id });
             }
+            // The stale ranges over its keys gave way as for a range opened here: its
+            // snapshot does not wait for them.
+            if awaited {
+                continue;
+            }
             registry.insert(record.range_id, record.clone());
             drop(registry);
             store.layout.place(record.range_id, self.worker);
@@ -658,6 +689,22 @@ impl Applier<'_> {
                 init_log: false,
                 campaign: false,
             })));
+        }
+        // PD-775: nothing is cleared while a replica of this store awaits its first snapshot.
+        // Its keys are unknown here, and since this range was narrowed in the registry above,
+        // another worker may be installing that snapshot over the gap: clearing would delete
+        // what it just brought. What stays is replaced by the snapshot of whichever range
+        // takes these keys over (a range tombstone over each of its spans).
+        let awaiting = store
+            .layout
+            .awaiting_snapshot(&locked(&store.snapshots.ranges));
+        if !awaiting.is_empty() {
+            info!(
+                range_id = group,
+                ?awaiting,
+                "keys split off not cleared: replicas await their snapshot"
+            );
+            return;
         }
         // What no local range holds in the gap is stale: cleared, so that no reader of the
         // engine meets it (a range opened over it installs a snapshot first).
@@ -712,7 +759,8 @@ impl RaftStore {
     }
 
     /// Whether [`RaftStore::hold_for_merge`] holds `range_id`.
-    pub(super) fn held_for_merge(&self, range_id: u64) -> bool {
+    #[must_use]
+    pub fn held_for_merge(&self, range_id: u64) -> bool {
         locked(&self.layout.held).contains(&range_id)
     }
 

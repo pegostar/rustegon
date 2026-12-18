@@ -19,9 +19,13 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use rustegon_catalog::{CatalogRead, Mutation};
 use rustegon_cluster::{
     allocator::{self, AllocatorOptions, Decision, NodeInfo, RangeReplicas},
+    capacity::{CAPACITY_PREFIX, CapacityRecord, capacity_key},
     liveness::{NodeLiveness, NodeMembership},
+    locality::{LOCALITY_PREFIX, LocalityRecord, locality_key},
+    raft_replica::RaftStore,
     range_desc::{FIRST_RANGE_ID, MetaReader, RangeDescriptor},
     split_queue::BlockingWaiter,
 };
@@ -42,7 +46,8 @@ pub struct AllocatorRun<'a> {
     pub liveness: &'a NodeLiveness,
     /// Every member node of the cluster (this one included).
     pub nodes: &'a [u64],
-    /// Localities by node (`cluster.localities`); a node missing has none.
+    /// Localities by node from `cluster.localities`: each overrides that node's own locality
+    /// record (PD-770); a node with neither has none.
     pub localities: &'a BTreeMap<u64, Vec<(String, String)>>,
     /// Replication factor and constraints.
     pub options: &'a AllocatorOptions,
@@ -88,6 +93,11 @@ impl EmbeddedDb {
                 *counts.entry(r.node_id).or_default() += 1;
             }
         }
+        // Lease counts: every node's capacity record (PD-749), this node's own exact.
+        let capacities = self.capacities();
+        // What the nodes declared themselves (PD-770); the configuration's entries win.
+        let declared = self.localities();
+        let (own_leases, _) = own_counts(store);
         let nodes: Vec<NodeInfo> = run
             .nodes
             .iter()
@@ -99,8 +109,20 @@ impl EmbeddedDb {
                     // A drain moves leases only and keeps replicas (distributed-architecture.md
                     // §2 "Drain"); a decommission moves the replicas away (PD-701).
                     leaving: record.is_some_and(|r| r.membership != NodeMembership::Active),
-                    locality: run.localities.get(&id).cloned().unwrap_or_default(),
+                    locality: run
+                        .localities
+                        .get(&id)
+                        .or_else(|| declared.get(&id))
+                        .cloned()
+                        .unwrap_or_default(),
                     replicas: counts.get(&id).copied().unwrap_or_default(),
+                    leases: if id == run.node_id {
+                        own_leases
+                    } else {
+                        capacities
+                            .get(&id)
+                            .map_or(0, |c| usize::try_from(c.leases).unwrap_or(usize::MAX))
+                    },
                 }
             })
             .collect();
@@ -152,6 +174,123 @@ impl EmbeddedDb {
         Ok(None)
     }
 
+    /// This node's lease and replica counts (`(0, 0)` on a single node).
+    #[must_use]
+    pub fn own_capacity(&self) -> (u32, u32) {
+        self.raft.as_ref().map_or((0, 0), |store| {
+            let (leases, replicas) = own_counts(store);
+            (
+                u32::try_from(leases).unwrap_or(u32::MAX),
+                u32::try_from(replicas).unwrap_or(u32::MAX),
+            )
+        })
+    }
+
+    /// Publishes this node's lease and replica counts as its capacity record (PD-749), read by
+    /// every node's allocator. Blocking; a no-op on a single node.
+    ///
+    /// # Errors
+    /// The system transaction's errors (range 1 unavailable): the next round writes again.
+    pub fn publish_capacity(&self, node_id: u64) -> Result<(u32, u32), Error> {
+        let Some(store) = self.raft.as_ref() else {
+            return Ok((0, 0));
+        };
+        let (leases, replicas) = own_counts(store);
+        let leases = u32::try_from(leases).unwrap_or(u32::MAX);
+        let replicas = u32::try_from(replicas).unwrap_or(u32::MAX);
+        let written_at = self
+            .clock
+            .wall()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let record = CapacityRecord {
+            node_id,
+            leases,
+            replicas,
+            written_at,
+        };
+        self.system_transaction(|t| {
+            t.apply(vec![Mutation::Put {
+                key: capacity_key(node_id),
+                value: record.encode(),
+            }])
+        })?;
+        Ok((leases, replicas))
+    }
+
+    /// Publishes this node's declared locality (`node.locality`) as its locality record
+    /// (FR-MDC-001, PD-770), read by every node's allocator; writes nothing when the stored
+    /// record already says it. Blocking; a no-op on a single node.
+    ///
+    /// # Errors
+    /// `RGN-1001` for tiers the record cannot hold; the system transaction's errors (range 1
+    /// unavailable): the caller tries again.
+    pub fn publish_locality(&self, node_id: u64, tiers: &[(String, String)]) -> Result<(), Error> {
+        if self.raft.is_none() {
+            return Ok(());
+        }
+        let key = locality_key(node_id);
+        let value = LocalityRecord {
+            node_id,
+            tiers: tiers.to_vec(),
+        }
+        .encode()?;
+        self.system_transaction(|t| {
+            let stored = t.scan_prefix(&key)?;
+            if stored.first().is_some_and(|(_, v)| *v == value) {
+                return Ok(());
+            }
+            t.apply(vec![Mutation::Put {
+                key: key.clone(),
+                value: value.clone(),
+            }])
+        })
+    }
+
+    /// Every node's declared locality (PD-770), by node; an undecodable record is skipped (it
+    /// only steers placement) and an unreadable range 1 gives none.
+    #[must_use]
+    pub fn localities(&self) -> BTreeMap<u64, Vec<(String, String)>> {
+        let rows = match self.system_transaction(|t| t.scan_prefix(&LOCALITY_PREFIX)) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::debug!(error = %e, "locality records not read");
+                return BTreeMap::new();
+            }
+        };
+        rows.iter()
+            .filter_map(|(_, v)| match LocalityRecord::decode(v) {
+                Ok(l) => Some((l.node_id, l.tiers)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "locality record skipped");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Every node's capacity record (PD-749), by node; an undecodable one is skipped (it only
+    /// steers rebalancing) and an unreadable range 1 gives none.
+    #[must_use]
+    pub fn capacities(&self) -> BTreeMap<u64, CapacityRecord> {
+        let rows = match self.system_transaction(|t| t.scan_prefix(&CAPACITY_PREFIX)) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::debug!(error = %e, "capacity records not read");
+                return BTreeMap::new();
+            }
+        };
+        rows.iter()
+            .filter_map(|(_, v)| match CapacityRecord::decode(v) {
+                Ok(c) => Some((c.node_id, c)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "capacity record skipped");
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// One replica GC pass (PD-700; `rustegon_cluster::replica_gc`): destroys this node's
     /// replicas that meta1, as this node's replica of range 1 holds it, shows are no longer
     /// part of their range (removed from it, or merged away, at a higher generation), and opens
@@ -179,4 +318,14 @@ impl EmbeddedDb {
         }
         done.len()
     }
+}
+
+/// The leases this store holds and serves, and its replicas (every range).
+fn own_counts(store: &RaftStore) -> (usize, usize) {
+    let descriptors = store.descriptors();
+    let leases = descriptors
+        .iter()
+        .filter(|d| store.serves(d.range_id))
+        .count();
+    (leases, descriptors.len())
 }

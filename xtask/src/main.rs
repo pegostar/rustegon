@@ -241,7 +241,27 @@ fn version_of(root: &Path) -> Result<String> {
     };
     let sha = git(root, &["rev-parse", "--short", "HEAD"])?;
     let dirty = !git(root, &["status", "--porcelain"])?.is_empty();
-    Ok(dev_version(env!("CARGO_PKG_VERSION"), commits, &sha, dirty))
+    let tag = git(
+        root,
+        &["describe", "--tags", "--exact-match", "--match", "v[0-9]*"],
+    )
+    .ok();
+    Ok(release_or_dev(
+        env!("CARGO_PKG_VERSION"),
+        tag.as_deref(),
+        commits,
+        &sha,
+        dirty,
+    ))
+}
+
+/// A release build is a clean tree whose HEAD carries the tag `v<workspace semver>`: its
+/// version is the semver itself (`0.3.0`); anything else is a dev version (PD-154).
+fn release_or_dev(semver: &str, tag: Option<&str>, commits: u64, sha: &str, dirty: bool) -> String {
+    if !dirty && tag.and_then(|t| t.strip_prefix('v')) == Some(semver) {
+        return semver.to_owned();
+    }
+    dev_version(semver, commits, sha, dirty)
 }
 
 /// Builds `gui/dist/` and makes the next `rustegond` build re-read it (PD-130).
@@ -798,6 +818,28 @@ mod tests {
             dev_version("0.1.0", 3, "abc1234", true),
             "0.1.0-dev.3+gabc1234.dirty"
         );
+    }
+
+    #[test]
+    fn fr_ins_003_release_version_only_on_a_clean_tagged_head() {
+        assert_eq!(
+            release_or_dev("0.3.0", Some("v0.3.0"), 0, "abc1234", false),
+            "0.3.0"
+        );
+        assert_eq!(
+            release_or_dev("0.3.0", Some("v0.3.0"), 0, "abc1234", true),
+            "0.3.0-dev.0+gabc1234.dirty"
+        );
+        assert_eq!(
+            release_or_dev("0.3.0", Some("v0.2.0"), 5, "abc1234", false),
+            "0.3.0-dev.5+gabc1234"
+        );
+        assert_eq!(
+            release_or_dev("0.3.0", None, 5, "abc1234", false),
+            "0.3.0-dev.5+gabc1234"
+        );
+        assert_eq!(msi_version("0.3.0").unwrap(), "0.3.0.0");
+        assert_eq!(package_version("0.3.0"), "0.3.0");
     }
 
     #[test]

@@ -43,6 +43,9 @@ service AdminService {
   rpc GetSettings(GetSettingsRequest) returns (GetSettingsResponse);
   // Changes runtime-mutable settings.
   rpc UpdateSettings(UpdateSettingsRequest) returns (UpdateSettingsResponse);
+  // Rotates the answering node's key-encryption key online to the one its pending [storage]
+  // names (security.md §6.2, PD-763).
+  rpc RotateKek(RotateKekRequest) returns (RotateKekResponse);
 }
 
 // A user (credentials are never returned).
@@ -321,4 +324,17 @@ message UpdateSettingsRequest {
 message UpdateSettingsResponse {
   // The changed settings after the update.
   repeated Setting settings = 1;
+}
+
+// Request of AdminService.RotateKek: no fields, the new KEK comes from the node's configuration.
+message RotateKekRequest {}
+
+// Response of AdminService.RotateKek.
+message RotateKekResponse {
+  // The KEK id that was active before the call (`file:<kcv>`).
+  string previous_kek_id = 1;
+  // The KEK id active after the call.
+  string kek_id = 2;
+  // Whether the active KEK changed (false: the pending key was already active).
+  bool rotated = 3;
 }

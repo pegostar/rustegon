@@ -217,7 +217,7 @@ available on a saved client (`object: <client>`, with `collection`) and on a tra
 | database | `query` (Database.Query) | `rgql`, `params?: {name: value}`, `batchSize?` | `[rows]` |
 | database | `createCollection` / `dropCollection` / `listCollectionNames` | `name`, `validator?`, `ifNotExists?` / `ifExists?` | `{created}` / `{dropped}` / `[names]` (sorted) |
 | collection | `insertOne` / `insertMany` | `document` / `documents` | `{insertedId}` / `{insertedIds}` |
-| collection | `findById` | `id`, `options?` | document or `null` |
+| collection | `findById` | `id`, `options?`, `readConsistency?` (a level or alias as the connection string spells it, case-insensitive: the operation's read consistency, DEC-050 (1)), `maxStalenessMs?` (its bound) | document or `null` |
 | collection | `find` | `filter`, `sort?`, `limit?`, `skip?`, `projection?`, `batchSize?`; `then` | `[docs]` / doc or `null` / saved cursor |
 | collection | `updateOne` / `updateMany` | `filter`, `update`, `options?: {ifRev?}` | `{matchedCount, modifiedCount}` |
 | collection | `replaceOne` | `filter`, `replacement`, `options?: {upsert?, ifRev?}` | `{matchedCount, modifiedCount, upsertedId?}` |

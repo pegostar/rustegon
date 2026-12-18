@@ -188,11 +188,15 @@ impl SnapshotScan {
     /// One read from `start`: `None` when it found no document.
     fn batch_from(&mut self, start: &[u8]) -> Result<Option<Vec<Document>>, Error> {
         let max = self.options.batch_docs.max(1);
-        let rows =
+        // A cluster snapshot is read at each range's leaseholder (PD-303, ADR-048).
+        let rows = if self.db.cluster_snapshot_check(&self.snapshot)? {
+            self.db.export_rows(&self.snapshot, start, &self.end, max)?
+        } else {
             self.db
                 .replica
                 .reader()
-                .scan_committed(start, &self.end, self.snapshot.ts(), max)?;
+                .scan_committed(start, &self.end, self.snapshot.ts(), max)?
+        };
         let mut docs = Vec::with_capacity(rows.len());
         let mut bytes = 0usize;
         let mut resume = (rows.len() == max).then(|| rows.last().map(|(k, _)| next_logical_key(k)));
@@ -295,10 +299,20 @@ impl Iterator for SnapshotScan {
 pub(super) struct SnapshotCatalog<'a> {
     pub(super) db: &'a EmbeddedDb,
     pub(super) ts: Timestamp,
+    /// A cluster snapshot: reads go to each range's leaseholder ([`EmbeddedDb::export_rows`]).
+    pub(super) cluster: Option<&'a PinnedSnapshot>,
 }
 
 impl CatalogRead for SnapshotCatalog<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        if let Some(snapshot) = self.cluster {
+            let end = next_logical_key(key);
+            let rows = self.db.export_rows(snapshot, key, &end, 1)?;
+            return Ok(rows
+                .into_iter()
+                .find(|(k, _)| k.as_slice() == key)
+                .map(|(_, v)| v.to_vec()));
+        }
         Ok(self
             .db
             .replica
@@ -311,14 +325,15 @@ impl CatalogRead for SnapshotCatalog<'_> {
         let Some(end) = prefix_end(prefix) else {
             return Err(Error::new(ErrorCode::Internal, "unbounded catalog scan"));
         };
-        Ok(self
-            .db
-            .replica
-            .reader()
-            .scan_committed(prefix, &end, self.ts, usize::MAX)?
-            .into_iter()
-            .map(|(k, v)| (k, v.to_vec()))
-            .collect())
+        let rows = match self.cluster {
+            Some(snapshot) => self.db.export_rows(snapshot, prefix, &end, usize::MAX)?,
+            None => self
+                .db
+                .replica
+                .reader()
+                .scan_committed(prefix, &end, self.ts, usize::MAX)?,
+        };
+        Ok(rows.into_iter().map(|(k, v)| (k, v.to_vec())).collect())
     }
 }
 
@@ -442,9 +457,18 @@ impl EmbeddedDb {
         options: ScanOptions,
         kind: ScanKind,
     ) -> Result<SnapshotScan, Error> {
+        // In cluster mode a plain snapshot's GC pin protects only this node and this node's
+        // engine may lack ranges: only a cluster snapshot (protected timestamp, reads at each
+        // range's leaseholder) is read (PD-303, ADR-048).
+        if self.is_cluster() && snapshot.protection.is_none() {
+            return Err(super::cluster::refused(
+                "a logical dump without a cluster snapshot",
+            ));
+        }
         let reader = SnapshotCatalog {
             db: self,
             ts: snapshot.ts(),
+            cluster: snapshot.protection.is_some().then_some(snapshot),
         };
         let db = get_database(&reader, database)?.ok_or_else(|| missing("database", database))?;
         let coll = get_collection(&reader, db.id, collection)?
@@ -516,6 +540,7 @@ impl EmbeddedDb {
         let reader = SnapshotCatalog {
             db: self,
             ts: snapshot.ts(),
+            cluster: snapshot.protection.is_some().then_some(snapshot),
         };
         let mut out = Vec::new();
         for (_, id) in list_names(&reader, ROOT_PARENT_ID)? {
@@ -541,6 +566,7 @@ impl EmbeddedDb {
         let reader = SnapshotCatalog {
             db: self,
             ts: snapshot.ts(),
+            cluster: snapshot.protection.is_some().then_some(snapshot),
         };
         let db = get_database(&reader, database)?.ok_or_else(|| missing("database", database))?;
         let mut out = Vec::new();
@@ -569,6 +595,7 @@ impl EmbeddedDb {
         let reader = SnapshotCatalog {
             db: self,
             ts: snapshot.ts(),
+            cluster: snapshot.protection.is_some().then_some(snapshot),
         };
         let db = get_database(&reader, database)?.ok_or_else(|| missing("database", database))?;
         let coll = get_collection(&reader, db.id, collection)?

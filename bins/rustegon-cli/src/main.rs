@@ -19,15 +19,18 @@
 
 mod admin;
 mod backup;
+mod backup_cluster;
 mod cert;
 mod client;
 mod health;
 mod import;
 mod init;
+mod key;
 mod node;
 mod output;
 mod secrets;
 mod shell;
+mod xdc;
 
 use std::process::ExitCode;
 
@@ -77,6 +80,10 @@ enum Command {
     Health(health::HealthArgs),
     /// Cluster nodes: drain, undrain, decommission.
     Node(node::NodeArgs),
+    /// Key-encryption key: kms-wrap, kms-check, rotate.
+    Key(key::KeyArgs),
+    /// Cross-cluster streams on their target cluster: status, failover.
+    Xdc(xdc::XdcArgs),
 }
 
 fn main() -> ExitCode {
@@ -95,6 +102,8 @@ fn main() -> ExitCode {
         Command::Import(args) => import::run_import(&args),
         Command::Health(args) => health::run(&args),
         Command::Node(args) => node::run(&args),
+        Command::Key(args) => key::run_key(args),
+        Command::Xdc(args) => xdc::run(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

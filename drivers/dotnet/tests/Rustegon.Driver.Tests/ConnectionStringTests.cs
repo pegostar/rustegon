@@ -8,12 +8,46 @@ using System.IO;
 using System.Linq;
 using Rustegon.Driver.Internal;
 using Xunit;
+using Rustegon.Driver.Internal.Transport;
 
 namespace Rustegon.Driver.Tests;
 
 /// <summary>TC-DRV-NET-008 (FR-DRV-001, DEC-014, dotnet-driver.md §3): connection strings and settings.</summary>
 public sealed class ConnectionStringTests
 {
+    /// <summary>TC-CON-004 (FR-CON-003, consistency.md §4, PD-769): the levels and the Cassandra aliases in the connection string and their mapping.</summary>
+    [Theory]
+    [InlineData("session", ReadConsistency.Session, "Session", null)]
+    [InlineData("snapshot", ReadConsistency.Snapshot, "Snapshot", null)]
+    [InlineData("ONE", ReadConsistency.One, "Follower", null)]
+    [InlineData("local_one", ReadConsistency.LocalOne, "Follower", null)]
+    [InlineData("QUORUM", ReadConsistency.Quorum, "Linearizable", null)]
+    [InlineData("LOCAL_QUORUM", ReadConsistency.LocalQuorum, "Linearizable", null)]
+    [InlineData("each_quorum", ReadConsistency.EachQuorum, "Linearizable", WriteConcern.All)]
+    [InlineData("ALL", ReadConsistency.All, "Linearizable", WriteConcern.All)]
+    [InlineData("serial", ReadConsistency.Serial, "Linearizable", null)]
+    [InlineData("LOCAL_SERIAL", ReadConsistency.LocalSerial, "Linearizable", null)]
+    public void tc_con_004_levels_and_aliases(string text, ReadConsistency level, string proto, WriteConcern? concern)
+    {
+        RustegonClientSettings s = RustegonClientSettings.FromConnectionString($"rustegon://h/?readConsistency={text}");
+        Assert.Equal(level, s.ReadConsistency);
+        Assert.Equal(proto, OperationExecutor.LevelOf(level).ToString());
+        Assert.Equal(concern, OperationExecutor.AliasConcern(level));
+    }
+
+    /// <summary>PD-768: the session keeps the largest causality token, not the last one received.</summary>
+    [Fact]
+    public void tc_con_003_session_keeps_the_largest_token()
+    {
+        Assert.True(ClientSession.Newer("1.5.0", null));
+        Assert.True(ClientSession.Newer("1.5.1", "1.5.0"));
+        Assert.True(ClientSession.Newer("1.10.0", "1.9.7"));
+        Assert.False(ClientSession.Newer("1.5.0", "1.5.1"));
+        Assert.False(ClientSession.Newer("1.5.0", "1.5.0"));
+        Assert.False(ClientSession.Newer("garbage", "1.5.0"));
+        Assert.True(ClientSession.Newer("1.5.0", "garbage"));
+    }
+
     [Fact]
     public void tc_drv_net_008_full_connection_string()
     {

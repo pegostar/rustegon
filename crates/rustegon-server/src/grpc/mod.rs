@@ -23,6 +23,7 @@ mod document;
 pub(crate) mod forward;
 mod gate;
 mod import;
+mod local_read;
 pub mod metadata;
 mod query;
 pub mod range_rpc;
@@ -30,6 +31,7 @@ mod schema;
 mod server;
 mod session;
 mod transaction;
+mod xdc;
 
 pub use admin::{AdminGrpc, grant_to_role_ref, role_ref_to_grant};
 pub use auth::AuthGrpc;
@@ -54,3 +56,4 @@ pub use server::{
 };
 pub use session::SessionGrpc;
 pub use transaction::TransactionGrpc;
+pub use xdc::XdcGrpc;

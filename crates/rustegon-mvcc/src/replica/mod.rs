@@ -188,6 +188,19 @@ pub trait Replica: Send + Sync {
     /// The store's MVCC GC threshold, if GC is enabled.
     fn gc_threshold(&self) -> Option<&GcThreshold>;
 
+    /// The range's replicated GC floor (ADR-048 point 1), if the replica keeps one: reads and
+    /// writes below it are refused like those below [`Self::gc_threshold`].
+    fn gc_floor(&self) -> Option<&GcThreshold> {
+        None
+    }
+
+    /// The closed timestamp this replica applied (replication.md §5): its state at or below
+    /// it is final. `None` without closed timestamps (a single node, a range that published
+    /// none yet).
+    fn applied_closed(&self) -> Option<Timestamp> {
+        None
+    }
+
     /// Proposes `cmd` and blocks until it is committed (durable in the log) and applied to the
     /// engine together with the new applied state; returns that state. `Ok` is the
     /// acknowledgement: the command then survives any crash. On `Err` the command may or may not
@@ -265,6 +278,15 @@ pub trait Replica: Send + Sync {
     fn sync_through(&self, index: u64) -> Result<(), ReplicaError> {
         let _ = index;
         Ok(())
+    }
+
+    /// Waits, at most `limit`, until every voter of the range applied at least this replica's
+    /// applied index as of the call (write concern `all`, consistency.md §3; PD-769): `true`
+    /// once they did, `false` at the limit or when it cannot be known. Blocking. The default
+    /// suits a replica that is the range's only voter.
+    fn await_voters(&self, limit: std::time::Duration) -> bool {
+        let _ = limit;
+        true
     }
 
     /// The log index of the newest command that is applied and not durable yet, among those
@@ -399,13 +421,13 @@ pub trait Replica: Send + Sync {
 
     /// A writer that evaluates a batch against the current engine state (to be proposed).
     fn writer(&self) -> MvccWriter<'_> {
-        MvccWriter::new(self.engine(), self.gc_threshold())
+        MvccWriter::new(self.engine(), self.gc_threshold()).with_floor(self.gc_floor())
     }
 
     /// A reader of the replica's data. Each read pins an engine snapshot first, so it sees
     /// every command applied before it started and no part of any later one.
     fn reader(&self) -> MvccReader<'_> {
-        MvccReader::new(self.engine(), self.gc_threshold())
+        MvccReader::new(self.engine(), self.gc_threshold()).with_floor(self.gc_floor())
     }
 
     /// The value of logical key `key` at `opts.read_ts` (see [`MvccReader::get`]).
