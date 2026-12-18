@@ -160,7 +160,6 @@ impl World {
                 node_id: "node1".into(),
                 server_version: "test".into(),
             },
-            self.kek.as_ref().map(|k| k.key_id().to_string()),
         );
         config.single_file = single_file;
         let physical = PhysicalBackups::open(

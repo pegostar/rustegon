@@ -118,7 +118,10 @@ pub fn run(args: &HealthArgs) -> CliResult<()> {
         .enable_all()
         .build()
         .map_err(|e| io_err("runtime", &e))?;
-    let status = runtime.block_on(get(&args.host, addr, ca.as_deref(), path))?;
+    let name = args.host.trim_start_matches('[').trim_end_matches(']');
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
+    let response = runtime.block_on(exchange(name, addr, ca.as_deref(), &request))?;
+    let status = response.lines().next().unwrap_or_default();
     if status.split(' ').nth(1) == Some("200") {
         out(&format!("{path}: {status}"))
     } else {
@@ -126,7 +129,7 @@ pub fn run(args: &HealthArgs) -> CliResult<()> {
     }
 }
 
-fn bracketed(host: &str) -> String {
+pub(crate) fn bracketed(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
@@ -134,13 +137,16 @@ fn bracketed(host: &str) -> String {
     }
 }
 
-/// `GET path` over HTTP/1.1, on TLS verified against `ca` when given, else plain; returns the
-/// status line.
-async fn get(host: &str, addr: SocketAddr, ca: Option<&Path>, path: &str) -> CliResult<String> {
-    let name = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
+/// Sends `request` (an HTTP/1.1 request with `Connection: close`) to `addr`, on TLS verified
+/// against `ca` for server name `name` when `ca` is given, else plain; returns the response
+/// (at most [`MAX_RESPONSE`] bytes).
+pub(crate) async fn exchange(
+    name: &str,
+    addr: SocketAddr,
+    ca: Option<&Path>,
+    request: &str,
+) -> CliResult<String> {
+    let name = name.to_owned();
     let conn: Box<dyn Connection> = TokioNetwork
         .connect(addr)
         .await
@@ -164,7 +170,6 @@ async fn get(host: &str, addr: SocketAddr, ca: Option<&Path>, path: &str) -> Cli
             )
         }
     };
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .await
@@ -177,8 +182,7 @@ async fn get(host: &str, addr: SocketAddr, ca: Option<&Path>, path: &str) -> Cli
         .read_to_end(&mut response)
         .await
         .map_err(|e| io_err(addr, &e))?;
-    let text = String::from_utf8_lossy(&response);
-    Ok(text.lines().next().unwrap_or_default().to_owned())
+    Ok(String::from_utf8_lossy(&response).into_owned())
 }
 
 #[cfg(test)]

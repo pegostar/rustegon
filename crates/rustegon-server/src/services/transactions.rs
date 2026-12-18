@@ -57,7 +57,7 @@ use super::{
     RequestContext, ServiceDeps,
     data::{
         DataPlane, DataPlaneConfig, ReadConsistency, WriteConcern, check_consistency,
-        check_write_concern, owner_of,
+        check_write_concern, commit_with, owner_of, write_concern_timeout,
     },
 };
 use crate::Completion;
@@ -75,6 +75,8 @@ pub(crate) struct TxnEntry {
     idle_expired: AtomicBool,
     /// Monotonic time at which the transaction was seen finished.
     finished_at: Mutex<Option<Duration>>,
+    /// The write concern given at `Begin`, met at `Commit` (consistency.md §3, §5).
+    concern: WriteConcern,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -179,11 +181,15 @@ pub(crate) struct TxnRegistry {
     max_global: usize,
     max_per_owner: usize,
     retention: Duration,
+    /// Cluster mode: a transaction lives on the node that held the lease when it began
+    /// ([`TxnRegistry::statement_lease`], PD-481).
+    cluster: bool,
 }
 
 impl TxnRegistry {
-    pub(crate) fn new(clock: Arc<dyn Clock>, config: &DataPlaneConfig) -> Self {
+    pub(crate) fn new(clock: Arc<dyn Clock>, config: &DataPlaneConfig, cluster: bool) -> Self {
         Self {
+            cluster,
             map: Mutex::new(HashMap::new()),
             clock,
             max_global: config.max_transactions,
@@ -197,6 +203,7 @@ impl TxnRegistry {
         txn: Transaction,
         owner: Option<String>,
         idle: Duration,
+        concern: WriteConcern,
     ) -> Result<TxnId, Error> {
         let id = txn.id();
         let now = self.clock.monotonic();
@@ -220,6 +227,7 @@ impl TxnRegistry {
                 in_use: AtomicUsize::new(0),
                 idle_expired: AtomicBool::new(false),
                 finished_at: Mutex::new(None),
+                concern,
             }),
         );
         Ok(id)
@@ -258,6 +266,33 @@ impl TxnRegistry {
             entry,
             clock: Arc::clone(&self.clock),
         })
+    }
+
+    /// [`TxnRegistry::lease`] for a statement of a transaction (document and query calls). In
+    /// cluster mode a transaction lives on the node that held the lease at its `Begin`, and
+    /// every later call reaches that node only while it keeps the lease (forwarding, PD-480):
+    /// an id this node does not hold at all belongs to a transaction begun under another lease,
+    /// which can no longer commit (its node lost the lease, PD-481). Such a statement fails
+    /// with the retryable RGN-2002 `coordinator_lost`, as after a restart, so the client runs
+    /// the transaction again; `Commit`, `Rollback` and `Status` keep their store lookup.
+    ///
+    /// # Errors
+    /// As [`TxnRegistry::lease`].
+    pub(crate) fn statement_lease(
+        &self,
+        ctx: &RequestContext,
+        txn_id: &str,
+    ) -> Result<TxnLease, Error> {
+        match self.lease(ctx, txn_id) {
+            Err(e)
+                if self.cluster
+                    && e.code() == ErrorCode::NotFound
+                    && parse_txn_id(txn_id).is_ok_and(|id| !self.holds(&id)) =>
+            {
+                Err(coordinator_lost_error())
+            }
+            other => other,
+        }
     }
 
     /// Whether the registry holds `id` at all, for any owner (an id it holds is never looked
@@ -444,17 +479,19 @@ impl TransactionService {
         self.plane.authenticated(ctx)?;
         check_consistency(input.consistency)?;
         check_write_concern(input.write_concern)?;
+        // consistency.md §5: a read-write transaction reads at the leaseholder (PD-767).
         if !input.read_only
-            && matches!(
+            && !matches!(
                 input.consistency,
-                ReadConsistency::Follower { .. } | ReadConsistency::BoundedStaleness { .. }
+                ReadConsistency::Default | ReadConsistency::Linearizable
             )
         {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                "follower and bounded-staleness reads need a read-only transaction",
+                "this read consistency needs a read-only transaction",
             ));
         }
+        let at = self.plane.read_timestamp(ctx, input.consistency)?;
         let config = self.plane.db.txn_config();
         let liveness = config.liveness_timeout;
         let heartbeat_interval = config.heartbeat_interval;
@@ -478,9 +515,18 @@ impl TransactionService {
         let txn = self
             .deps
             .executor
-            .run(ctx, Completion::Abandon, move |_| Ok(db.begin(&options)))
+            .run(ctx, Completion::Abandon, move |_| {
+                let txn = db.begin(&options);
+                if let Some(ts) = at {
+                    txn.read_at(ts)?;
+                }
+                Ok(txn)
+            })
             .await?;
-        let id = self.plane.txns.register(txn, owner_of(ctx), idle)?;
+        let id = self
+            .plane
+            .txns
+            .register(txn, owner_of(ctx), idle, input.write_concern)?;
         Ok(BeginOutput {
             txn_id: format_txn_id(&id),
             heartbeat_interval,
@@ -505,13 +551,20 @@ impl TransactionService {
             other => other?,
         };
         let txn = Arc::clone(lease.txn());
+        let concern = lease.entry().concern;
         let result = self
             .deps
             .executor
-            .run(ctx, Completion::Await, move |_| txn.commit().map(|_| ()))
+            .run(ctx, Completion::Await, move |_| commit_with(&txn, concern))
             .await;
         self.plane.txns.mark_finished_if_done(lease.entry());
-        result
+        let (info, confirmed) = result?;
+        ctx.note_timestamp(info.commit_ts);
+        if confirmed {
+            Ok(())
+        } else {
+            Err(write_concern_timeout())
+        }
     }
 
     /// Rolls back (idempotent).

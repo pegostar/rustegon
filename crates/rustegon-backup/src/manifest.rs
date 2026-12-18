@@ -183,32 +183,38 @@ impl Manifest {
 
     fn validate(&self) -> std::result::Result<(), String> {
         BackupId::parse(&self.backup_id).map_err(|e| e.to_string())?;
-        let mut seen = std::collections::BTreeSet::new();
-        for file in &self.files {
-            validate_key(&file.path).map_err(|e| e.to_string())?;
-            if matches!(
-                file.path.as_str(),
-                crate::MANIFEST_FILE | crate::COMPLETE_FILE
-            ) {
-                return Err(format!("reserved file name {:?} listed", file.path));
-            }
-            if !seen.insert(file.path.as_str()) {
-                return Err(format!("file {:?} listed twice", file.path));
-            }
-            let hex_ok = file.blake3.len() == 64
-                && file
-                    .blake3
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            if !hex_ok {
-                return Err(format!(
-                    "file {:?}: malformed blake3 {:?}",
-                    file.path, file.blake3
-                ));
-            }
-        }
-        Ok(())
+        validate_files(&self.files)
     }
+}
+
+/// The checks every manifest format makes on `files[]`: safe relative keys, no reserved name, no
+/// duplicate, 64-hex-digit hashes.
+pub(crate) fn validate_files(files: &[FileEntry]) -> std::result::Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for file in files {
+        validate_key(&file.path).map_err(|e| e.to_string())?;
+        if matches!(
+            file.path.as_str(),
+            crate::MANIFEST_FILE | crate::COMPLETE_FILE
+        ) {
+            return Err(format!("reserved file name {:?} listed", file.path));
+        }
+        if !seen.insert(file.path.as_str()) {
+            return Err(format!("file {:?} listed twice", file.path));
+        }
+        let hex_ok = file.blake3.len() == 64
+            && file
+                .blake3
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex_ok {
+            return Err(format!(
+                "file {:?}: malformed blake3 {:?}",
+                file.path, file.blake3
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

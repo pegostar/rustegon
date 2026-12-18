@@ -141,7 +141,11 @@ fn tc_bkp_006_minio_backup_round_trip_through_s3_url() {
         cfg.endpoint
     ))
     .unwrap();
-    let dest = open_destination(&url, Arc::new(StdFileSystem), &cfg.settings).unwrap();
+    let settings = rustegon_backup::BackupSettings {
+        s3: cfg.settings.clone(),
+        ..Default::default()
+    };
+    let dest = open_destination(&url, Arc::new(StdFileSystem), &settings).unwrap();
     // 12 MiB + 5 bytes with 5 MiB parts: a three-part multipart upload.
     support::round_trip(dest.as_ref(), 12 * (1 << 20) + 5, 1);
 }
@@ -300,7 +304,6 @@ fn pitr_round_trip(cfg: &MinioConfig, kek: Option<Arc<dyn KekProvider>>, tag: &s
             node_id: "node1".into(),
             server_version: "test".into(),
         },
-        kek.as_ref().map(|k| k.key_id().to_string()),
     );
     config.pitr_timeline = Some(prepared.timeline().to_owned());
     let physical = PhysicalBackups::open(

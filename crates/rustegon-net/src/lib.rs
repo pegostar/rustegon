@@ -13,7 +13,9 @@
 //!   (`rustegon_common::pki::NODE_ROLE_URI`, ADR-035), detected with [`has_node_role`] (which
 //!   also accepts the legacy EKU `NODE_ROLE_OID`);
 //! - [`ReloadableCert`]: hot-reloadable certificate/key with poll, trigger and expiry gauge;
-//! - [`transport_security`]: the `security.tls` rule (plain text only on a single node, ADR-034).
+//! - [`transport_security`]: the `security.tls` rule (plain text only on a single node, ADR-034);
+//! - [`http`]: the outbound HTTPS client and `SigV4` of the S3 destination and the KMS providers
+//!   (PD-065, PD-762).
 //!
 //! All file reads and writes go through the sim-api `FileSystem`, time through `Clock`
 //! (ADR-029).
@@ -21,6 +23,7 @@
 mod certgen;
 mod config;
 mod error;
+pub mod http;
 mod pem;
 mod provider;
 mod reload;

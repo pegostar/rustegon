@@ -60,7 +60,8 @@ pub fn read_membership(
 }
 
 /// Applies committed entry `entry` on top of `state` (module docs). Returns the new state and
-/// the engine seqno of its batch.
+/// the engine seqno of its batch. `descriptor`: for a membership change, the range's
+/// descriptor with the new replicas, written in the same batch (PD-671); ignored otherwise.
 ///
 /// # Errors
 /// [`MvccError::InvalidArgument`] if the entry does not directly follow `state` (nothing is
@@ -70,6 +71,7 @@ pub fn apply_committed(
     engine: &LsmEngine,
     state: &RangeAppliedState,
     entry: Committed,
+    descriptor: Option<&crate::range_desc::RangeDescriptor>,
 ) -> Result<(RangeAppliedState, SeqNo), ReplicaError> {
     // An entry without a command keeps the replica's time lag where it is.
     let no_command = |batch| ReplicaCommand::new(state.max_ts, batch);
@@ -87,6 +89,11 @@ pub fn apply_committed(
         } => {
             let mut batch = WriteBatch::new();
             batch.put(&membership_key(state.range_id), membership.encode());
+            // The range's descriptor follows its configuration in the same batch (PD-671):
+            // every replica applies the same change to the same replicated descriptor.
+            if let Some(descriptor) = descriptor {
+                crate::range_desc::put_descriptor(&mut batch, descriptor);
+            }
             (index, term, no_command(batch))
         }
     };

@@ -36,6 +36,11 @@ const (
 	ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS ReadConsistencyLevel = 2
 	// Nearest replica at its closed timestamp (optionally bounded by `max_staleness_ms`).
 	ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_FOLLOWER ReadConsistencyLevel = 3
+	// At least the request's causality token (read-your-writes, monotonic reads), from the
+	// nearest replica that caught up, else the leaseholder (consistency.md §2, PD-767).
+	ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_SESSION ReadConsistencyLevel = 4
+	// A consistent snapshot at `at` (a causality token), or now when absent.
+	ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_SNAPSHOT ReadConsistencyLevel = 5
 )
 
 // Enum value maps for ReadConsistencyLevel.
@@ -45,12 +50,16 @@ var (
 		1: "READ_CONSISTENCY_LEVEL_LINEARIZABLE",
 		2: "READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS",
 		3: "READ_CONSISTENCY_LEVEL_FOLLOWER",
+		4: "READ_CONSISTENCY_LEVEL_SESSION",
+		5: "READ_CONSISTENCY_LEVEL_SNAPSHOT",
 	}
 	ReadConsistencyLevel_value = map[string]int32{
 		"READ_CONSISTENCY_LEVEL_UNSPECIFIED":       0,
 		"READ_CONSISTENCY_LEVEL_LINEARIZABLE":      1,
 		"READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS": 2,
 		"READ_CONSISTENCY_LEVEL_FOLLOWER":          3,
+		"READ_CONSISTENCY_LEVEL_SESSION":           4,
+		"READ_CONSISTENCY_LEVEL_SNAPSHOT":          5,
 	}
 )
 
@@ -245,8 +254,10 @@ type ReadConsistency struct {
 	Level ReadConsistencyLevel `protobuf:"varint,1,opt,name=level,proto3,enum=rustegon.v1.ReadConsistencyLevel" json:"level,omitempty"`
 	// Staleness bound for BOUNDED_STALENESS (required) and FOLLOWER (optional).
 	MaxStalenessMs *uint32 `protobuf:"varint,2,opt,name=max_staleness_ms,json=maxStalenessMs,proto3,oneof" json:"max_staleness_ms,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The snapshot of SNAPSHOT, as a causality token (`rgn-causality-token` form).
+	At            *string `protobuf:"bytes,3,opt,name=at,proto3,oneof" json:"at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReadConsistency) Reset() {
@@ -291,6 +302,13 @@ func (x *ReadConsistency) GetMaxStalenessMs() uint32 {
 		return *x.MaxStalenessMs
 	}
 	return 0
+}
+
+func (x *ReadConsistency) GetAt() string {
+	if x != nil && x.At != nil {
+		return *x.At
+	}
+	return ""
 }
 
 // A non-fatal condition reported with a successful response (e.g. validator `warn`, large
@@ -422,11 +440,13 @@ const file_rustegon_v1_common_proto_rawDesc = "" +
 	"\x04rdoc\x18\x01 \x01(\fR\x04rdoc\"&\n" +
 	"\x05Value\x12\x1d\n" +
 	"\n" +
-	"rdoc_value\x18\x01 \x01(\fR\trdocValue\"\x8e\x01\n" +
+	"rdoc_value\x18\x01 \x01(\fR\trdocValue\"\xaa\x01\n" +
 	"\x0fReadConsistency\x127\n" +
 	"\x05level\x18\x01 \x01(\x0e2!.rustegon.v1.ReadConsistencyLevelR\x05level\x12-\n" +
-	"\x10max_staleness_ms\x18\x02 \x01(\rH\x00R\x0emaxStalenessMs\x88\x01\x01B\x13\n" +
-	"\x11_max_staleness_ms\"\xb0\x01\n" +
+	"\x10max_staleness_ms\x18\x02 \x01(\rH\x00R\x0emaxStalenessMs\x88\x01\x01\x12\x13\n" +
+	"\x02at\x18\x03 \x01(\tH\x01R\x02at\x88\x01\x01B\x13\n" +
+	"\x11_max_staleness_msB\x05\n" +
+	"\x03_at\"\xb0\x01\n" +
 	"\aWarning\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12;\n" +
@@ -436,12 +456,14 @@ const file_rustegon_v1_common_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\";\n" +
 	"\tRoleGrant\x12\x12\n" +
 	"\x04role\x18\x01 \x01(\tR\x04role\x12\x1a\n" +
-	"\bresource\x18\x02 \x01(\tR\bresource*\xba\x01\n" +
+	"\bresource\x18\x02 \x01(\tR\bresource*\x83\x02\n" +
 	"\x14ReadConsistencyLevel\x12&\n" +
 	"\"READ_CONSISTENCY_LEVEL_UNSPECIFIED\x10\x00\x12'\n" +
 	"#READ_CONSISTENCY_LEVEL_LINEARIZABLE\x10\x01\x12,\n" +
 	"(READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS\x10\x02\x12#\n" +
-	"\x1fREAD_CONSISTENCY_LEVEL_FOLLOWER\x10\x03*\xc8\x01\n" +
+	"\x1fREAD_CONSISTENCY_LEVEL_FOLLOWER\x10\x03\x12\"\n" +
+	"\x1eREAD_CONSISTENCY_LEVEL_SESSION\x10\x04\x12#\n" +
+	"\x1fREAD_CONSISTENCY_LEVEL_SNAPSHOT\x10\x05*\xc8\x01\n" +
 	"\fWriteConcern\x12\x1d\n" +
 	"\x19WRITE_CONCERN_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16WRITE_CONCERN_MAJORITY\x10\x01\x12\x15\n" +

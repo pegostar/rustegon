@@ -1235,6 +1235,8 @@ message AstAlterCollectionAction {
     AstSplitAt split_at = 2;
     // `SET REVISIONS (…)`.
     AstSetRevisions set_revisions = 3;
+    // `UNSPLIT AT …` (PD-592): the points to forget, in the form of `SPLIT AT`.
+    AstSplitAt unsplit_at = 4;
   }
 }
 

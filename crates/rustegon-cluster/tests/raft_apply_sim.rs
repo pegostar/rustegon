@@ -71,7 +71,9 @@ impl Sink for Apply<'_> {
         };
         let known = self.truth.entry(index).or_insert_with(|| payload.clone());
         assert_eq!(*known, payload, "index {index} diverged");
-        *self.state = apply_committed(self.engine, self.state, entry).unwrap().0;
+        *self.state = apply_committed(self.engine, self.state, entry, None)
+            .unwrap()
+            .0;
     }
 }
 

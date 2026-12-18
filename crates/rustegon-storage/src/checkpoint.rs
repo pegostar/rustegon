@@ -113,7 +113,7 @@ impl CheckpointSource {
 }
 
 /// What [`create_checkpoint`] produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointInfo {
     /// The image holds exactly the writes with seqno <= this value (the flushed seqno).
     pub seqno: SeqNo,
@@ -131,6 +131,10 @@ pub struct CheckpointInfo {
     /// Whether the checkpoint is encrypted; its DEK registry is then in
     /// [`checkpoint_keys_dir`]`(target)`.
     pub encrypted: bool,
+    /// The KEK that wrapped the checkpoint's DEK registry when it was written (`None`:
+    /// plaintext): the store's active KEK at that moment, which an online rotation changes
+    /// (PD-763), so a backup reads it here rather than from a value captured at start.
+    pub kek_id: Option<String>,
 }
 
 /// Creates a checkpoint of `source` (SSTs in `source_dir`) in `target`, which must not exist or
@@ -171,6 +175,7 @@ pub fn create_checkpoint(
         bytes_copied: 0,
         manifest_number: 0,
         encrypted: source.encryption.is_some(),
+        kek_id: None,
     };
     let mut max_number = 0;
     let mut numbers = Vec::new();
@@ -198,6 +203,7 @@ pub fn create_checkpoint(
         }
         None => None,
     };
+    info.kek_id = keys.as_ref().map(|k| k.kek_id().to_string());
 
     // Above every SST number so the checkpoint never reuses one when it is opened and written to.
     info.manifest_number = max_number.max(1) + 1;

@@ -170,7 +170,7 @@ fn open(
     };
     let log = LogStore::open(fs.clone(), Path::new(LOG_DIR), options)
         .map_err(|e| ReplicaError::Log(e.into()))?;
-    let descriptors = init_descriptors(&engine, &split_keys())?;
+    let descriptors = init_descriptors(&engine, &split_keys(), &Membership::voters(voters))?;
     assert_eq!(descriptors.len() as u64, RANGES);
     let store = Arc::new(
         RaftStore::new(Arc::new(engine), Arc::new(Mutex::new(log)), net.clone())
@@ -670,13 +670,16 @@ fn fr_rep_001_command_outside_its_range_is_refused_before_logging() {
 fn fr_rep_001_ranges_are_fixed_at_the_first_open() {
     let fs = Arc::new(SimFileSystem::new());
     let engine = || LsmEngine::open(fs.clone(), Path::new(LSM_DIR), engine_options()).unwrap();
-    let first = init_descriptors(&engine(), &split_keys()).unwrap();
+    let first = init_descriptors(&engine(), &split_keys(), &Membership::voters([1])).unwrap();
     assert_eq!(first.len(), 3);
     // Durable at once (the engine has no WAL: a reopen sees flushed data only).
     assert_eq!(read_descriptors(&engine()).unwrap(), first);
-    assert_eq!(init_descriptors(&engine(), &split_keys()).unwrap(), first);
+    assert_eq!(
+        init_descriptors(&engine(), &split_keys(), &Membership::voters([1])).unwrap(),
+        first
+    );
     for other in [vec![], vec![db(2)], vec![db(2), db(5)]] {
-        let refused = init_descriptors(&engine(), &other).unwrap_err();
+        let refused = init_descriptors(&engine(), &other, &Membership::voters([1])).unwrap_err();
         assert_eq!(refused.code(), ErrorCode::PreconditionFailed, "{other:?}");
     }
     assert_eq!(read_descriptors(&engine()).unwrap(), first);
@@ -713,10 +716,13 @@ fn fr_rep_001_ranges_are_fixed_at_the_first_open() {
         .unwrap();
     engine.flush().unwrap();
     assert_eq!(read_descriptors(&engine).unwrap(), Vec::new());
-    let refused = init_descriptors(&engine, &split_keys()).unwrap_err();
+    let refused = init_descriptors(&engine, &split_keys(), &Membership::voters([1])).unwrap_err();
     assert_eq!(refused.code(), ErrorCode::PreconditionFailed);
-    let whole = init_descriptors(&engine, &[]).unwrap();
-    assert_eq!(whole, [RangeDescriptor::whole(1)]);
+    let whole = init_descriptors(&engine, &[], &Membership::voters([1])).unwrap();
+    assert_eq!(
+        whole,
+        [RangeDescriptor::whole(1).with_membership(&Membership::voters([1]))]
+    );
     assert_eq!(read_descriptors(&engine).unwrap(), whole);
 }
 

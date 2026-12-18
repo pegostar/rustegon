@@ -4,17 +4,20 @@
 //! Engine side of change data capture (M8a; FR-CDC-001…004, data-model.md §9, PD-311): the
 //! [`ChangeSource`] of `rustegon-cdc` over this store.
 //!
-//! - **Resolved timestamps** come from the coordinator
-//!   (`TxnCoordinator::resolved_timestamp`): no commit at or below one can happen any more and
-//!   every one is applied and durable. In cluster mode only the replica that leads the range
-//!   with its own term applied may hand one out (its coordinator evaluates every write; a
-//!   follower answers `RGN-3001`), and the leadership must be the same before and after.
+//! - **Resolved timestamps**: no commit at or below one can happen any more and every one is
+//!   applied and durable. On a single node they come from the coordinator
+//!   (`TxnCoordinator::resolved_timestamp`). In cluster mode a store of one range serves
+//!   streams on the replica that leads it with its own term applied (a follower answers
+//!   `RGN-3001`; the leadership must be the same before and after); a split store on any node.
 //!   The lag ([`EmbeddedDb::cdc_lag`], `closed_ts.target_duration_ms`, PD-335) is the
 //!   closed-timestamp target of replication.md §5, 3 s by default. In cluster mode the
-//!   resolved timestamp is the range's closed timestamp
-//!   (`TxnCoordinator::publish_closed_timestamp`): published through the range's log under
-//!   the lease, so no later leaseholder ever writes at or below it (TC-REP-006), whatever
-//!   the leader that resolved it believes about its leadership. Each resolved timestamp
+//!   resolved timestamp is the smallest closed timestamp this node applied over every range
+//!   of the store (`TxnCoordinator::publish_closed_timestamps`, per range, PD-578 (a)): each
+//!   is published through its range's log under the lease and bounded by the range's own
+//!   intents, so no later leaseholder ever writes at or below it (TC-REP-006), whatever the
+//!   leader that resolved it believes about its leadership and whichever gateway coordinates
+//!   the transactions. A store of one range serves streams on its leader; a store of several
+//!   ranges on any node (PD-583). Each resolved timestamp
 //!   raises the timestamp cache's low-water mark to `now − lag`, so a serializable transaction
 //!   older than the lag that writes afterwards is pushed (a read refresh, or a restart when
 //!   what it read changed): with lag 0 every open stream did that to every transaction older
@@ -126,17 +129,42 @@ impl EmbeddedDb {
     /// A resolved timestamp `lag` behind the clock (module docs, FR-CDC-004).
     ///
     /// # Errors
-    /// `RGN-3001` on a node that does not lead the range (or lost the leadership meanwhile);
+    /// `RGN-3001` on a node that does not lead the store's one range (or lost the leadership
+    /// meanwhile), and on a split store while a range has no closed timestamp yet (PD-583);
     /// errors making the applied commands durable.
     pub fn cdc_resolved(&self, lag: Duration) -> Result<Timestamp, Error> {
-        let term = self.cdc_leader_term()?;
-        // In cluster mode the closed timestamp of the range (replication.md §5): a deposed
-        // leader that still believes it leads never resolves past a write of the new
-        // leaseholder. On a single node the resolved timestamp itself.
-        let ts = self.coord.publish_closed_timestamp(lag)?;
-        if self.cdc_leader_term()? != term {
-            return Err(not_leader());
-        }
+        let ts = match &self.raft {
+            None => self.coord.resolved_timestamp(lag)?,
+            Some(store) => {
+                // One range: served by its leader (TC-CDC-011), which publishes at each poll;
+                // the leadership must be the same before and after. Several ranges (PD-583):
+                // any node, at what it applied.
+                let term = if self.is_split() {
+                    None
+                } else {
+                    self.cdc_leader_term()?
+                };
+                // The freshest closed timestamps of the ranges this node leads; the other
+                // ranges' leaseholders publish theirs (`rustegond`'s publisher). A refusal
+                // leaves the applied ones, which stay valid.
+                for (range_id, published) in self
+                    .coord
+                    .publish_closed_timestamps(lag, &|id| store.serves(id))
+                {
+                    if let Err(e) = published {
+                        tracing::debug!(range_id, error = %e, "closed timestamp not published");
+                    }
+                }
+                // The closed timestamp of every range (replication.md §5): no write at or
+                // below it is ever applied after it, whatever the leader that resolved it
+                // believes about its leadership, and this node applied every one below it.
+                let ts = super::cluster::applied_closed_timestamp(store)?;
+                if term.is_some() && self.cdc_leader_term()? != term {
+                    return Err(not_leader());
+                }
+                ts
+            }
+        };
         // Statistics only; resolved timestamps never go backwards, `fetch_max` keeps that
         // under concurrent callers.
         self.cdc_last_resolved_ns
@@ -317,10 +345,13 @@ impl EmbeddedDb {
     /// # Errors
     /// `RGN-1032` below the GC threshold; filter errors; storage errors.
     pub fn change_window(&self, req: &WindowRequest<'_>) -> Result<Vec<ChangeEvent>, Error> {
+        // Change windows read this node's engine at a resolved timestamp this node applied
+        // for every range ([`EmbeddedDb::cdc_resolved`]): complete, on any node (PD-583).
         let filter = req.filter.map(bind_partial).transpose()?;
         let catalog = SnapshotCatalog {
             db: self,
             ts: req.upto,
+            cluster: None,
         };
         // A scope that does not exist at the window's end has no changes in it (yet): the
         // stream checked it exists when it opened ([`EmbeddedDb::check_change_scope`]).

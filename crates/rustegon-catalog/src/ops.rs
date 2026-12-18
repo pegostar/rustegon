@@ -158,7 +158,8 @@ fn resolve_name(
 pub fn get_database(r: &impl CatalogRead, name: &str) -> CatalogResult<Option<DatabaseDescriptor>> {
     match resolve_name(r, keys::ROOT_PARENT_ID, name)? {
         None => Ok(None),
-        Some(Descriptor::Database(d)) => Ok(Some(d)),
+        // An offline database (a restore in progress, PD-758) holds its name but is not there.
+        Some(Descriptor::Database(d)) => Ok((d.state == DescriptorState::Public).then_some(d)),
         Some(Descriptor::Collection(c)) => Err(CatalogError::corrupt(format!(
             "database name {name:?} points to collection {}",
             c.id
@@ -177,7 +178,8 @@ pub fn get_collection(
 ) -> CatalogResult<Option<CollectionDescriptor>> {
     match resolve_name(r, database_id, name)? {
         None => Ok(None),
-        Some(Descriptor::Collection(c)) => Ok(Some(c)),
+        // As for databases: an offline collection holds its name only (PD-758).
+        Some(Descriptor::Collection(c)) => Ok((c.state == DescriptorState::Public).then_some(c)),
         Some(Descriptor::Database(d)) => Err(CatalogError::corrupt(format!(
             "collection name {name:?} points to database {}",
             d.id
@@ -379,7 +381,7 @@ fn ensure_public_database(database: &DatabaseDescriptor) -> CatalogResult<()> {
 /// Mutations marking one descriptor dropped: name entry removed (the name is free again),
 /// descriptor rewritten as [`DescriptorState::Dropping`] with `version + 1` (the id is never
 /// reused; the data span is reclaimed by a GC job in a later milestone).
-fn drop_mutations(mut desc: Descriptor) -> CatalogResult<Vec<Mutation>> {
+pub(crate) fn drop_mutations(mut desc: Descriptor) -> CatalogResult<Vec<Mutation>> {
     let name_key = keys::name_key(desc.parent_id(), desc.name());
     match &mut desc {
         Descriptor::Database(d) => {

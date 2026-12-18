@@ -101,8 +101,8 @@ use rustegon_doc::{
 use rustegon_engine::{
     EmbeddedDb, FastImport, FastImportOptions,
     embedded::{
-        COUNTER_NAME, COUNTER_VALUE, DumpedCounter, FenceOptions, ImportOptions, ImportTarget,
-        PinnedSnapshot, ScanOptions, SnapshotScan,
+        COUNTER_NAME, COUNTER_VALUE, DEFAULT_PROTECTION_LEASE, DumpedCounter, FenceOptions,
+        ImportOptions, ImportTarget, PinnedSnapshot, ScanOptions, SnapshotScan,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -744,7 +744,13 @@ pub fn dump_with(
     cancel.check()?;
     // One snapshot for the whole dump: every collection at the same T, and its versions pinned
     // against GC until the last file is written (PD-067).
-    let snapshot = Arc::new(db.pin_snapshot(&options.fence)?);
+    // In cluster mode a cluster snapshot (ADR-048 point 7, PD-303): T from the closed
+    // timestamps applied here, protected on every node, read from this node's engine.
+    let snapshot = Arc::new(if db.is_cluster() {
+        db.pin_cluster_snapshot("dump", "", DEFAULT_PROTECTION_LEASE)?
+    } else {
+        db.pin_snapshot(&options.fence)?
+    });
     let plan = plan_dump(db, &snapshot, scope)?;
     let ts = snapshot.ts();
     let timestamp = HlcTimestamp {
@@ -1765,6 +1771,8 @@ impl Restorer<'_> {
         };
         let options = DatabaseOptions {
             implicit_collection_creation: file.options.implicit_collection_creation,
+            // shortcut: the dump carries no survival goal; only `zone` exists until M10b (PD-770).
+            ..DatabaseOptions::default()
         };
         self.db.create_database(name, &options)?;
         self.created_databases.push(name.to_owned());

@@ -100,6 +100,9 @@ pub struct KeyManager {
     /// `plaintext_manifest`, which only changes in a rewrite.
     write: Mutex<Option<u64>>,
     entries: RwLock<Arc<BTreeMap<u64, Arc<Entry>>>>,
+    /// The KEK the registry file's header was last written under (PD-763); updated by every
+    /// rewrite, under `write`.
+    header_kek: RwLock<Option<KekId>>,
 }
 
 /// Decoded registry body (`Debug` redacts ciphers through `Entry`).
@@ -108,6 +111,8 @@ struct Contents {
     entries: BTreeMap<u64, Arc<Entry>>,
     /// The plaintext MANIFEST admitted while switching to encryption (module docs).
     plaintext_manifest: Option<u64>,
+    /// The KEK of the registry file's header (`None` for a registry being created).
+    header_kek: Option<KekId>,
 }
 
 impl KeyManager {
@@ -133,6 +138,7 @@ impl KeyManager {
         let empty = Contents {
             entries: BTreeMap::new(),
             plaintext_manifest: None,
+            header_kek: None,
         };
         let manager = Self::with_contents(fs, dir, provider, rng, empty);
         manager.persist(&BTreeMap::new(), None)?;
@@ -223,6 +229,7 @@ impl KeyManager {
         contents: Contents,
     ) -> Self {
         Self {
+            header_kek: RwLock::new(contents.header_kek),
             fs,
             dir: dir.to_path_buf(),
             provider,
@@ -270,6 +277,7 @@ impl KeyManager {
             Contents {
                 entries: BTreeMap::new(),
                 plaintext_manifest: None,
+                header_kek: None,
             },
         );
         exported.persist(&entries, None)?;
@@ -460,6 +468,59 @@ impl KeyManager {
         self.write.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether the registry still names a KEK other than the provider's active one (an
+    /// interrupted or pending rotation, PD-763).
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        let active = self.provider.key_id();
+        let header = self
+            .header_kek
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        header.is_some_and(|h| &h != active)
+            || self
+                .snapshot()
+                .values()
+                .any(|e| &e.wrapped.kek_id != active)
+    }
+
+    /// Rewrites the registry under the provider's active KEK (security.md §6.2, PD-763): every
+    /// DEK wrapped under another KEK is unwrapped and rewrapped, the header gets a fresh
+    /// registry key wrapped by the active KEK, and the file is replaced atomically. DEKs and
+    /// the ciphers already in use do not change, so no data file is rewritten and readers and
+    /// writers continue. Returns whether anything was rewritten.
+    ///
+    /// # Errors
+    /// [`StorageError::KeyUnavailable`] if a DEK's KEK is not held by the provider; I/O errors
+    /// (the old registry is then still in place).
+    pub fn rotate(&self) -> Result<bool> {
+        let admission = self.lock_write();
+        let current = self.snapshot();
+        let active = self.provider.key_id().clone();
+        if !self.is_stale() {
+            return Ok(false);
+        }
+        let mut next = BTreeMap::new();
+        for (&number, entry) in current.iter() {
+            let wrapped = if entry.wrapped.kek_id == active {
+                entry.wrapped.clone()
+            } else {
+                let dek = self.provider.unwrap(&entry.wrapped)?;
+                self.provider.wrap(&dek, self.rng.as_ref())?
+            };
+            let cipher = OnceLock::new();
+            if let Some(c) = entry.cipher.get() {
+                let _ = cipher.set(Arc::clone(c));
+            }
+            next.insert(number, Arc::new(Entry { wrapped, cipher }));
+        }
+        self.persist(&next, *admission)?;
+        *self.entries.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+
+        Ok(true)
+    }
+
     /// Atomically replaces the registry file with `entries` and `admission` (module docs).
     fn persist(&self, entries: &BTreeMap<u64, Arc<Entry>>, admission: Option<u64>) -> Result<()> {
         let data = encode(
@@ -476,6 +537,10 @@ impl KeyManager {
         drop(file);
         self.fs.rename(&tmp, &self.dir.join(REGISTRY_FILE_NAME))?;
         self.fs.sync_dir(&self.dir)?;
+        *self
+            .header_kek
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(self.provider.key_id().clone());
         Ok(())
     }
 }
@@ -592,16 +657,19 @@ fn decode(data: &[u8], provider: &dyn KekProvider) -> Result<Contents> {
         .ok_or_else(|| corrupt("truncated"))?
         .to_vec();
     let header_len = body_end - r.remaining();
-    if &kek_id != provider.key_id() {
-        return Err(StorageError::key_unavailable(format!(
-            "DEK registry was written under KEK {kek_id}, but the configured KEK is {}",
-            provider.key_id()
-        )));
-    }
-    let registry_key = provider.unwrap(&WrappedKey {
-        kek_id,
-        bytes: wrapped,
-    })?;
+    // The provider unwraps what it holds: the configured KEK, or (a `KeyRing`, PD-763) an older
+    // one from the chain, so a rotation interrupted by a crash can complete.
+    let registry_key = provider
+        .unwrap(&WrappedKey {
+            kek_id: kek_id.clone(),
+            bytes: wrapped,
+        })
+        .map_err(|_| {
+            StorageError::key_unavailable(format!(
+                "DEK registry was written under KEK {kek_id}, but the configured KEK is {}",
+                provider.key_id()
+            ))
+        })?;
     let sealed_len = r.u32().ok_or_else(|| corrupt("truncated"))?;
     let mut body = r
         .bytes(sealed_len as usize)
@@ -617,7 +685,12 @@ fn decode(data: &[u8], provider: &dyn KekProvider) -> Result<Contents> {
         &mut body,
     )
     .map_err(|()| corrupt("authentication failed"))?;
-    let contents = decode_body(&body, version).ok_or_else(|| corrupt("malformed body"));
+    let contents = decode_body(&body, version)
+        .map(|c| Contents {
+            header_kek: Some(kek_id),
+            ..c
+        })
+        .ok_or_else(|| corrupt("malformed body"));
     body.zeroize();
     contents
 }
@@ -654,6 +727,7 @@ fn decode_body(body: &[u8], version: u32) -> Option<Contents> {
     r.is_empty().then_some(Contents {
         entries,
         plaintext_manifest,
+        header_kek: None,
     })
 }
 
@@ -860,5 +934,106 @@ mod tests {
         assert_eq!(v2(&[2, 5, 0]), None);
         // A v1 body read as v2 (or the reverse) does not parse as the other version's layout.
         assert!(decode_body(&[0], FORMAT_VERSION).is_none());
+    }
+
+    /// PD-763: a rotation rewraps every DEK under the new KEK without changing any DEK; a
+    /// rotation cut short (ring switched, registry not rewritten) reopens with the new KEK and
+    /// the chain, completes, and then opens with the new KEK alone; without the chain the old
+    /// registry is refused with RGN-4006.
+    #[test]
+    fn pd_763_rotation_rewraps_dek_registry_and_completes_after_a_crash() {
+        use crate::encryption::ring::{KeyRing, read_chain, write_chain};
+
+        let file_kek = |b: u8| Arc::new(FileKekProvider::from_key(SecretKey::from_bytes([b; 32])));
+        let fs: Arc<dyn FileSystem> = Arc::new(StdFileSystem);
+        let random: Arc<dyn Rng> = Arc::new(TestRng::default());
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Arc::new(KeyRing::new(file_kek(1)));
+        let km = KeyManager::create(
+            Arc::clone(&fs),
+            dir.path(),
+            ring.clone(),
+            Arc::clone(&random),
+        )
+        .unwrap();
+        for n in [3, 5, 8] {
+            km.new_file_cipher(n).unwrap();
+        }
+        let deks = |km: &KeyManager, ring: &KeyRing| -> Vec<[u8; 32]> {
+            [3u64, 5, 8]
+                .iter()
+                .map(|&n| *ring.unwrap(&km.wrapped_key(n).unwrap()).unwrap().expose())
+                .collect()
+        };
+        let before = deks(&km, &ring);
+        assert!(!km.is_stale());
+
+        // Crash between the switch and the registry rewrite: chain written, registry not.
+        ring.activate(file_kek(2)).unwrap();
+        write_chain(fs.as_ref(), dir.path(), &ring, random.as_ref()).unwrap();
+        drop(km);
+        // Only the new KEK and no chain: refused.
+        let err = manager(dir.path(), 2).unwrap_err();
+        assert!(matches!(err, StorageError::KeyUnavailable(_)), "{err}");
+        // The new KEK and the chain: opened, stale, completed by `rotate`.
+        let restarted = Arc::new(KeyRing::new(file_kek(2)));
+        assert!(read_chain(fs.as_ref(), dir.path(), &restarted).unwrap());
+        let km = KeyManager::open(
+            Arc::clone(&fs),
+            dir.path(),
+            restarted.clone(),
+            Arc::clone(&random),
+        )
+        .unwrap();
+        assert!(km.is_stale());
+        assert!(km.rotate().unwrap());
+        assert!(!km.is_stale());
+        assert!(!km.rotate().unwrap(), "nothing left to rewrite");
+        assert_eq!(
+            deks(&km, &restarted),
+            before,
+            "the DEKs themselves never change"
+        );
+        for n in [3, 5, 8] {
+            assert_eq!(&km.wrapped_key(n).unwrap().kek_id, file_kek(2).key_id());
+        }
+        drop(km);
+        // Now the new KEK alone opens it.
+        let km = manager(dir.path(), 2).unwrap();
+        assert!(!km.is_stale());
+        assert_eq!(km.file_numbers(), vec![3, 5, 8]);
+        // And the old one no longer does.
+        assert!(matches!(
+            manager(dir.path(), 1),
+            Err(StorageError::KeyUnavailable(_))
+        ));
+    }
+
+    /// PD-763, found by the engine test: a registry without any DEK (only its header names the
+    /// KEK) is rotated too.
+    #[test]
+    fn pd_763_rotation_rewrites_an_empty_registry_header() {
+        use crate::encryption::ring::KeyRing;
+
+        let file_kek = |b: u8| Arc::new(FileKekProvider::from_key(SecretKey::from_bytes([b; 32])));
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Arc::new(KeyRing::new(file_kek(1)));
+        let km = KeyManager::create(
+            Arc::new(StdFileSystem),
+            dir.path(),
+            ring.clone(),
+            Arc::new(TestRng::default()),
+        )
+        .unwrap();
+        assert!(!km.is_stale());
+        ring.activate(file_kek(2)).unwrap();
+        assert!(km.is_stale(), "the header still names KEK 1");
+        assert!(km.rotate().unwrap());
+        assert!(!km.is_stale());
+        drop(km);
+        assert_eq!(
+            manager(dir.path(), 2).unwrap().file_numbers(),
+            Vec::<u64>::new()
+        );
     }
 }

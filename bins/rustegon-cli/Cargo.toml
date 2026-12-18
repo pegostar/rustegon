@@ -30,6 +30,8 @@ rustegon-security.workspace = true
 rustegon-sim-api.workspace = true
 # KEK providers of an encrypted backup's offline restore (M13a lane BE).
 rustegon-storage.workspace = true
+# The KMS-wrapped KEK file of `rustegon key kms-wrap` (PD-762).
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "io-util"] }
 toml.workspace = true
 tonic.workspace = true
@@ -37,6 +39,4 @@ tower = { workspace = true, features = ["util"] }
 zeroize.workspace = true
 
 [dev-dependencies]
-# REST and /metrics checks of the end-to-end backup suite.
-serde_json.workspace = true
 tempfile.workspace = true

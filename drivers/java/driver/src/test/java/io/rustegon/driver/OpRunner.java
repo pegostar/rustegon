@@ -686,6 +686,18 @@ final class OpRunner {
         return out;
     }
 
+    /** DEC-050 (1): the operation's read consistency, a level or an alias, and its bound. */
+    private static RustegonCollection<RDocument> withConsistency(RustegonCollection<RDocument> c,
+            Map<String, Object> args) {
+        if (!(args.get("readConsistency") instanceof String rc)) {
+            return c;
+        }
+        java.time.Duration bound = args.get("maxStalenessMs") instanceof Number n
+                ? java.time.Duration.ofMillis(n.longValue()) : null;
+        return c.withReadConsistency(
+                ReadConsistency.valueOf(rc.toUpperCase(java.util.Locale.ROOT)), bound);
+    }
+
     @SuppressWarnings("unchecked")
     private Object collectionOp(RustegonCollection<RDocument> c, String name,
             Map<String, Object> args, Map<String, Object> op) {
@@ -702,7 +714,7 @@ final class OpRunner {
                 }
                 yield doc("insertedIds", c.insertMany(docs).insertedIds());
             }
-            case "findById" -> c.findById(v(args.get("id"))).orElse(null);
+            case "findById" -> withConsistency(c, args).findById(v(args.get("id"))).orElse(null);
             case "find" -> find(c, args, (String) op.getOrDefault("then", "toList"));
             case "updateOne" -> updateResult(c.updateOne(Dsl.filter(args.get("filter"), this::v),
                     Dsl.update(args.get("update"), this::v), new UpdateOptions(ifRev)));

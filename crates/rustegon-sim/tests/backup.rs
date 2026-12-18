@@ -707,6 +707,122 @@ fn tc_bkp_013_gc_pin_protects_versions_until_released() {
     }
 }
 
+/// ADR-048 / PD-754 (1): the GC floor is persisted with the deletions, so a reopened store
+/// keeps refusing reads below what its GC deleted. Before, the in-memory threshold started at
+/// the beginning of time again and a read below it found a history with versions missing.
+#[test]
+fn adr_048_reopened_store_keeps_its_gc_floor() {
+    let fs = Arc::new(SimFileSystem::new());
+    let latest = {
+        let db = open_with(&fs, SOURCE, clock_at(T0), 6).unwrap();
+        populate(&db, 10);
+        for id in 0..10 {
+            db.replace(DB, COLL, &Value::Int64(id), &doc(id, 101))
+                .unwrap();
+        }
+        let now = pin(&db);
+        let latest = now.ts();
+        drop(now);
+        let gc = db.collect_garbage(latest).unwrap();
+        assert!(gc.versions_removed >= 10, "{gc:?}");
+        assert_eq!(db.gc_threshold(), latest);
+        latest
+    };
+    // Reopened with the clock past the floor: reads at the current time stay above it.
+    let db = open_with(&fs, SOURCE, clock_at(T0 + Duration::from_secs(1)), 6).unwrap();
+    assert_eq!(db.gc_threshold(), latest, "the floor survives the reopen");
+    for id in 0..10 {
+        let d = db.get(DB, COLL, &Value::Int64(id)).unwrap().unwrap();
+        assert_eq!(bal(&d), 101);
+    }
+}
+
+/// ADR-048 points 4 and 6: an unexpired protected timestamp holds the GC pass at its
+/// timestamp; once released, or once expired, the pass moves past it and collects.
+#[test]
+fn adr_048_protected_timestamp_holds_gc_until_released_or_expired() {
+    use rustegon_engine::embedded::DEFAULT_PROTECTION_LEASE;
+
+    let fs = Arc::new(SimFileSystem::new());
+    let db = open_with(&fs, SOURCE, clock_at(T0), 6).unwrap();
+    populate(&db, 10);
+    let t = db.consistent_timestamp().unwrap();
+    let record = db
+        .protect_timestamp(t, "backup_job", "job-1", DEFAULT_PROTECTION_LEASE)
+        .unwrap();
+    assert_eq!(db.protection_records().unwrap(), vec![record.clone()]);
+    for id in 0..10 {
+        db.replace(DB, COLL, &Value::Int64(id), &doc(id, 101))
+            .unwrap();
+        db.replace(DB, COLL, &Value::Int64(id), &doc(id, 102))
+            .unwrap();
+    }
+    // A zero TTL (test only): without the record the pass would collect up to now.
+    let held = db
+        .collect_garbage_protected(Duration::ZERO, Duration::ZERO)
+        .unwrap();
+    assert_eq!(held.threshold, t, "held at the protected timestamp");
+
+    assert!(db.release_protection(&record.id).unwrap());
+    assert!(!db.release_protection(&record.id).unwrap(), "already gone");
+    let free = db
+        .collect_garbage_protected(Duration::ZERO, Duration::ZERO)
+        .unwrap();
+    assert!(free.threshold > t);
+    assert!(free.versions_removed >= 10, "{free:?}");
+
+    // Expired at once: cannot be extended, protects nothing, and the pass removes it.
+    let t2 = db.consistent_timestamp().unwrap();
+    let gone = db
+        .protect_timestamp(t2, "backup_job", "job-2", Duration::ZERO)
+        .unwrap();
+    let err = db
+        .extend_protection(&gone.id, DEFAULT_PROTECTION_LEASE)
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ReadTimestampTooOld);
+    let pass = db
+        .collect_garbage_protected(Duration::ZERO, Duration::ZERO)
+        .unwrap();
+    assert!(pass.threshold > t2, "an expired record holds nothing");
+    assert_eq!(
+        db.protection_records().unwrap(),
+        vec![],
+        "removed by the pass"
+    );
+}
+
+/// ADR-048 point 5 (creation rule): a record more than `GC_MIN_TTL` older than its commit is
+/// refused, because a GC pass that read before it may already have collected past it; one
+/// just inside the margin is accepted, and so is extending its lease.
+#[test]
+fn adr_048_creation_rule_refuses_a_timestamp_older_than_the_smallest_ttl() {
+    use rustegon_engine::embedded::{DEFAULT_PROTECTION_LEASE, GC_MIN_TTL};
+    use rustegon_mvcc::Timestamp;
+
+    let fs = Arc::new(SimFileSystem::new());
+    let db = open_with(&fs, SOURCE, clock_at(T0), 6).unwrap();
+    populate(&db, 1);
+    let now = db.consistent_timestamp().unwrap();
+    let margin = u64::try_from(GC_MIN_TTL.as_nanos()).unwrap();
+    let second = 1_000_000_000;
+    // The node's own threshold is still at the beginning of time: only the rule refuses.
+    assert_eq!(db.gc_threshold(), Timestamp::MIN);
+    let old = Timestamp::new(now.wall - margin - second, 0);
+    let err = db
+        .protect_timestamp(old, "backup_job", "old", DEFAULT_PROTECTION_LEASE)
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::ReadTimestampTooOld, "{err}");
+    assert_eq!(db.protection_records().unwrap(), vec![]);
+
+    let recent = Timestamp::new(now.wall - margin + 5 * second, 0);
+    let ok = db
+        .protect_timestamp(recent, "backup_job", "recent", DEFAULT_PROTECTION_LEASE)
+        .unwrap();
+    db.extend_protection(&ok.id, DEFAULT_PROTECTION_LEASE)
+        .unwrap();
+    assert_eq!(db.protection_records().unwrap().len(), 1);
+}
+
 /// Import keeps `_id`, `_createdAt`, `_updatedAt`, regenerates `_rev`, skips validators, keeps
 /// indexes consistent, is batched, and refuses a non-empty target unless asked to drop it.
 #[test]

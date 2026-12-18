@@ -45,7 +45,7 @@ use rustegon_txn::{AccessMode, Txn, TxnError, TxnOptions};
 use super::{
     EmbeddedDb, MAX_ATTEMPTS, ddl,
     interactive::{CancelHandle, Shared},
-    query::{QueryInput, QueryTxn, parse},
+    query::{Pushed, QueryInput, QueryTxn, parse, pushdown},
 };
 
 /// Options of [`EmbeddedDb::open_cursor`].
@@ -57,6 +57,9 @@ pub struct CursorOptions {
     pub exec: ExecOptions,
     /// Resume after the position of this continuation token.
     pub resume_token: Option<Vec<u8>>,
+    /// Read at this timestamp instead of a fresh one (consistency levels, PD-767;
+    /// [`super::Transaction::read_at`]). Ignored by a cursor opened in a transaction.
+    pub read_at: Option<rustegon_mvcc::Timestamp>,
 }
 
 /// An open cursor borrowing the store (module docs).
@@ -91,6 +94,8 @@ struct CursorCore {
     cancel: CancelHandle,
     /// Exhausted, closed or failed: further batches are empty and exhausted.
     done: bool,
+    /// The statement's filter pushed to range fragments (PD-750), for every batch.
+    pushed: Option<Pushed>,
 }
 
 impl std::fmt::Debug for CursorCore {
@@ -194,8 +199,13 @@ impl OwnedCursor {
             .interrupt
             .with_cancel(cancel.flag())
             .with_cancel(shared.cancel_flag());
+        let pushed = pushdown(&db, stmt, database, params);
         let inner = {
-            let mut store = QueryTxn { db: &db, txn };
+            let mut store = QueryTxn {
+                db: &db,
+                txn,
+                pushed: pushed.as_ref(),
+            };
             open_cursor(
                 &mut store,
                 database,
@@ -212,6 +222,7 @@ impl OwnedCursor {
             limits: options.limits,
             cancel,
             done: false,
+            pushed,
         };
         Ok(Self { db, core })
     }
@@ -257,6 +268,16 @@ impl OwnedCursor {
     #[must_use]
     pub fn cancel_handle(&self) -> CancelHandle {
         self.core.cancel.clone()
+    }
+
+    /// The read timestamp of the cursor's own snapshot, fixed once opened (the response's
+    /// causality token covers it, PD-768); `None` in a transaction or once closed.
+    #[must_use]
+    pub fn read_ts(&self) -> Option<rustegon_mvcc::Timestamp> {
+        match &self.core.snapshot {
+            Snapshot::Own(Some(txn)) => Some(txn.read_ts()),
+            Snapshot::Own(None) | Snapshot::Shared(_) => None,
+        }
     }
 
     /// Closes the cursor (`killCursors`): commits its own read-only transaction; a cursor in
@@ -327,11 +348,19 @@ impl CursorCore {
             access: AccessMode::ReadOnly,
             ..TxnOptions::default()
         };
+        let pushed = pushdown(db, stmt, database, params);
         let mut attempt = 1;
         loop {
             let mut txn = db.coord.begin(txn_options.clone());
+            if let Some(ts) = options.read_at {
+                txn.read_at(ts).map_err(txn_error)?;
+            }
             let opened = {
-                let mut store = QueryTxn { db, txn: &mut txn };
+                let mut store = QueryTxn {
+                    db,
+                    txn: &mut txn,
+                    pushed: pushed.as_ref(),
+                };
                 open_cursor(
                     &mut store,
                     database,
@@ -350,6 +379,7 @@ impl CursorCore {
                         limits: options.limits,
                         cancel,
                         done: false,
+                        pushed,
                     });
                 }
                 Err(e) => {
@@ -377,7 +407,11 @@ impl CursorCore {
         }
         let result = match &mut self.snapshot {
             Snapshot::Own(Some(txn)) => {
-                let mut store = QueryTxn { db, txn };
+                let mut store = QueryTxn {
+                    db,
+                    txn,
+                    pushed: self.pushed.as_ref(),
+                };
                 self.inner
                     .next_batch(&mut store, &self.exec, &self.limits)
                     .map_err(|e| match e {
@@ -391,8 +425,9 @@ impl CursorCore {
             }),
             Snapshot::Shared(shared) => {
                 let (inner, exec, limits) = (&mut self.inner, &self.exec, &self.limits);
+                let pushed = self.pushed.as_ref();
                 shared.read(|txn| {
-                    let mut store = QueryTxn { db, txn };
+                    let mut store = QueryTxn { db, txn, pushed };
                     inner.next_batch(&mut store, exec, limits)
                 })
             }

@@ -73,10 +73,27 @@ pub enum ReplicaError {
         range_id: u64,
     },
     /// The replica does not lead its Raft group, or lost the leadership before the command
-    /// committed: the command was not applied here under this proposal (replication.md §2).
-    /// Retryable on the leader.
+    /// committed (replication.md §2). Returned by a read fence or a refusal nothing was
+    /// evaluated for, it is retryable on the leader. Returned by [`Replica::propose`] it means
+    /// a leader change dropped or replaced a command that **was** logged: its outcome is
+    /// unknown to the proposer (PD-611), a proposal refused before its log append is
+    /// [`ReplicaError::Unproposed`] instead.
     #[error("range {range_id}: replica is not the leader (known leader: {leader:?})")]
     NotLeader {
+        /// Range of the replica.
+        range_id: u64,
+        /// The leader's replica id, if this replica knows one.
+        leader: Option<u64>,
+    },
+    /// [`Replica::propose`] refused the command **before anything was appended to the log**
+    /// because the replica does not lead with its own term applied (yet), or no longer in the
+    /// term it evaluated under (PD-610): the command provably never happened, so it is the
+    /// retryable `RGN-3001` of [`ReplicaError::NotLeader`], never an unknown outcome. The
+    /// transaction layer turns it into `NotLeader` before it leaves the evaluator.
+    #[error(
+        "range {range_id}: replica is not the leader (known leader: {leader:?}); nothing was proposed"
+    )]
+    Unproposed {
         /// Range of the replica.
         range_id: u64,
         /// The leader's replica id, if this replica knows one.
@@ -92,9 +109,38 @@ impl ReplicaError {
             Self::Mvcc(e) => e.code(),
             Self::Log(e) => e.code(),
             Self::Poisoned { .. } => ErrorCode::Internal,
-            Self::NotLeader { .. } => ErrorCode::NotLeaseholder,
+            Self::NotLeader { .. } | Self::Unproposed { .. } => ErrorCode::NotLeaseholder,
         }
     }
+
+    /// Whether the replica refused a proposal before anything was logged
+    /// ([`ReplicaError::Unproposed`]), and the [`ReplicaError::NotLeader`] it stands for.
+    #[must_use]
+    pub fn unproposed(&self) -> Option<Self> {
+        match *self {
+            Self::Unproposed { range_id, leader } => Some(Self::NotLeader { range_id, leader }),
+            _ => None,
+        }
+    }
+
+    /// Whether this is `RGN-3003`: the request named keys the range does not hold (any more),
+    /// refused before anything was logged; retried after refreshing the routing (PD-545).
+    #[must_use]
+    pub fn is_range_mismatch(&self) -> bool {
+        self.code() == ErrorCode::RangeKeyMismatch
+    }
+}
+
+/// `RGN-3003` (retryable): range `range_id` does not hold meta1 ([`Replica::meta_scan`]).
+#[must_use]
+pub fn no_meta(range_id: u64) -> ReplicaError {
+    ReplicaError::Log(
+        Error::new(
+            ErrorCode::RangeKeyMismatch,
+            format!("range {range_id} does not hold the meta1 entries"),
+        )
+        .with_retryable(true),
+    )
 }
 
 impl From<ReplicaError> for Error {
@@ -102,11 +148,29 @@ impl From<ReplicaError> for Error {
         match err {
             ReplicaError::Mvcc(e) => e.into(),
             ReplicaError::Log(e) => e,
-            other @ (ReplicaError::Poisoned { .. } | ReplicaError::NotLeader { .. }) => {
+            other @ (ReplicaError::Poisoned { .. }
+            | ReplicaError::NotLeader { .. }
+            | ReplicaError::Unproposed { .. }) => {
                 Error::new(other.code(), other.to_string()).with_source(other)
             }
         }
     }
+}
+
+/// What a replica that may propose for its range proposes under ([`Replica::proposer_view`]):
+/// per-range closed timestamps (replication.md §5, PD-578 (a), PD-580) keep an index of the
+/// range's intents that is exact only while nobody else proposed and the range kept its span.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProposerView {
+    /// The Raft term this replica leads in with its own term applied: within one term only
+    /// this replica proposes, so the commands it saw succeed are every command of the term.
+    pub term: u64,
+    /// The generation of the range's applied descriptor (a split or merge raises it).
+    pub generation: u64,
+    /// First key of the range.
+    pub start: Vec<u8>,
+    /// End of the range (exclusive); empty: the end of the keyspace.
+    pub end: Vec<u8>,
 }
 
 /// A range's replica as seen by the transaction layer (module docs).
@@ -124,6 +188,19 @@ pub trait Replica: Send + Sync {
     /// The store's MVCC GC threshold, if GC is enabled.
     fn gc_threshold(&self) -> Option<&GcThreshold>;
 
+    /// The range's replicated GC floor (ADR-048 point 1), if the replica keeps one: reads and
+    /// writes below it are refused like those below [`Self::gc_threshold`].
+    fn gc_floor(&self) -> Option<&GcThreshold> {
+        None
+    }
+
+    /// The closed timestamp this replica applied (replication.md §5): its state at or below
+    /// it is final. `None` without closed timestamps (a single node, a range that published
+    /// none yet).
+    fn applied_closed(&self) -> Option<Timestamp> {
+        None
+    }
+
     /// Proposes `cmd` and blocks until it is committed (durable in the log) and applied to the
     /// engine together with the new applied state; returns that state. `Ok` is the
     /// acknowledgement: the command then survives any crash. On `Err` the command may or may not
@@ -140,7 +217,10 @@ pub trait Replica: Send + Sync {
     /// [`MvccError::InvalidArgument`] for a command that cannot be logged (nothing happened);
     /// [`ReplicaError::Log`] for log failures (and the outcome unknown at `deadline`); storage
     /// errors; [`ReplicaError::Poisoned`] once an apply failed (every later proposal fails until
-    /// reopened).
+    /// reopened); [`ReplicaError::Unproposed`] **only** for a refusal before the command was
+    /// appended to the log (it never happened: retryable, PD-610), whereas
+    /// [`ReplicaError::NotLeader`] here means a leader change dropped a logged command (outcome
+    /// unknown, PD-611).
     fn propose(
         &self,
         cmd: ReplicaCommand,
@@ -200,6 +280,15 @@ pub trait Replica: Send + Sync {
         Ok(())
     }
 
+    /// Waits, at most `limit`, until every voter of the range applied at least this replica's
+    /// applied index as of the call (write concern `all`, consistency.md §3; PD-769): `true`
+    /// once they did, `false` at the limit or when it cannot be known. Blocking. The default
+    /// suits a replica that is the range's only voter.
+    fn await_voters(&self, limit: std::time::Duration) -> bool {
+        let _ = limit;
+        true
+    }
+
     /// The log index of the newest command that is applied and not durable yet, among those
     /// proposed with [`Replica::propose_unsynced`] or [`Replica::propose`]; `None` when there
     /// is none. Deferred commands ([`Replica::propose_deferred`]) do not count: nobody was
@@ -245,6 +334,58 @@ pub trait Replica: Send + Sync {
         Ok(Timestamp::MIN)
     }
 
+    /// Whether the range still holds the logical keys `[start, end)` (`end = None`: the key
+    /// `start` alone) now, after a split or merge may have moved them (replication.md §2
+    /// "Splits and merges", PD-545). Called by the transaction layer **after** it registered a
+    /// read in the range's timestamp cache, and before it uses the result: a read that passes
+    /// was registered before the range changed, so the cache that takes the keys over
+    /// accounts for it. The default (a range that never splits) holds every key.
+    ///
+    /// # Errors
+    /// `RGN-3003` (`RangeKeyMismatch`, retryable after refreshing the routing; detail
+    /// `generation` = the range's descriptor generation) when a key is outside the range or
+    /// the range is frozen for a merge.
+    fn check_keys(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> std::result::Result<(), ReplicaError> {
+        let _ = (start, end);
+        Ok(())
+    }
+
+    /// Range addressing (distributed-architecture.md §3; PD-540 (d), PD-620): the meta1
+    /// entries (encoded range descriptors) whose end is past `key`, at most `limit`, read from
+    /// this replica's applied state. Only the replica of the range holding meta1 answers. The
+    /// default (a store without range addressing) refuses.
+    ///
+    /// # Errors
+    /// `RGN-3003` (retryable) on a replica of any other range; storage errors.
+    fn meta_scan(
+        &self,
+        key: &[u8],
+        limit: usize,
+    ) -> std::result::Result<Vec<Vec<u8>>, ReplicaError> {
+        let _ = (key, limit);
+        Err(no_meta(self.range_id()))
+    }
+
+    /// Writes the meta1 update record `update` through this range's log (the range holding
+    /// meta1; its leaseholder only) and waits, at most until `deadline` (as for
+    /// [`Replica::propose`]), until it applied here. The default refuses.
+    ///
+    /// # Errors
+    /// As [`Replica::meta_scan`]; [`ReplicaError::Unproposed`] on a replica without the
+    /// lease (nothing logged); the errors of [`Replica::propose`].
+    fn meta_put(
+        &self,
+        update: &[u8],
+        deadline: Option<Duration>,
+    ) -> std::result::Result<(), ReplicaError> {
+        let _ = (update, deadline);
+        Err(no_meta(self.range_id()))
+    }
+
     /// Publishes `closed` as the range's closed timestamp for the other replicas
     /// (replication.md §5) and waits, at most until `deadline`, until this replica applied it.
     /// `closed` must be a timestamp at or below which the range's only proposer can commit
@@ -256,24 +397,37 @@ pub trait Replica: Send + Sync {
     /// # Errors
     /// [`ReplicaError::NotLeader`] on a replica that does not hold a lease it may publish
     /// under; the errors of [`Replica::propose`].
+    ///
+    /// `generation` is the descriptor generation of the [`Replica::proposer_view`] `closed` was
+    /// computed under: nothing is published once the range split or merged since, or while a
+    /// split or merge is in flight (a bound computed over the old span would be applied to the
+    /// new one, PD-580).
     fn publish_closed(
         &self,
         closed: Timestamp,
+        generation: u64,
         deadline: Option<Duration>,
     ) -> std::result::Result<Option<Timestamp>, ReplicaError> {
-        let _ = (closed, deadline);
+        let _ = (closed, generation, deadline);
         Ok(None)
+    }
+
+    /// The term, descriptor generation and span this replica proposes under now, `None` when
+    /// it may not propose (it does not lead with its own term applied). The default is a
+    /// single proposer over the whole keyspace that never splits (`LocalReplica`).
+    fn proposer_view(&self) -> Option<ProposerView> {
+        Some(ProposerView::default())
     }
 
     /// A writer that evaluates a batch against the current engine state (to be proposed).
     fn writer(&self) -> MvccWriter<'_> {
-        MvccWriter::new(self.engine(), self.gc_threshold())
+        MvccWriter::new(self.engine(), self.gc_threshold()).with_floor(self.gc_floor())
     }
 
     /// A reader of the replica's data. Each read pins an engine snapshot first, so it sees
     /// every command applied before it started and no part of any later one.
     fn reader(&self) -> MvccReader<'_> {
-        MvccReader::new(self.engine(), self.gc_threshold())
+        MvccReader::new(self.engine(), self.gc_threshold()).with_floor(self.gc_floor())
     }
 
     /// The value of logical key `key` at `opts.read_ts` (see [`MvccReader::get`]).

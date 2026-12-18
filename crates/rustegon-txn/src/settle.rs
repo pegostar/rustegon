@@ -25,8 +25,8 @@ use std::{
 use rustegon_mvcc::{Replica, ReplicaError};
 
 use crate::{
-    coordinator::Core,
     error::{Result, TxnError},
+    range::RangeEvaluator,
 };
 
 /// A wait a scope owes: the replica and the log index to sync it through.
@@ -122,11 +122,11 @@ fn owe(replica: &Arc<dyn Replica>, index: u64) -> bool {
     })
 }
 
-impl Core {
+impl RangeEvaluator {
     /// Waits until everything applied to the range so far is durable, whatever the scope.
     pub(crate) fn settle_now(&self) -> std::result::Result<(), ReplicaError> {
-        match self.replica.unsynced_index() {
-            Some(index) => self.replica.sync_through(index),
+        match self.replica().unsynced_index() {
+            Some(index) => self.replica().sync_through(index),
             None => Ok(()),
         }
     }
@@ -134,11 +134,22 @@ impl Core {
     /// Ends an operation that read the range (module docs): `result` leaves only once what it
     /// may have seen is durable, or the enclosing [`settled`] scope takes the wait over.
     pub(crate) fn settled<T>(&self, result: Result<T>) -> Result<T> {
-        if let Some(index) = self.replica.unsynced_index()
-            && !owe(&self.replica, index)
+        let replica = self.replica();
+        if let Some(index) = replica.unsynced_index()
+            && !owe(replica, index)
         {
-            self.replica.sync_through(index)?;
+            replica.sync_through(index)?;
         }
         result
+    }
+}
+
+/// [`RangeEvaluator::settled`] on the range's local evaluator. A range evaluated by another node
+/// has nothing to settle here: its leaseholder settled before answering
+/// (`TxnCoordinator::serve_range_request`).
+pub(crate) fn settled_on<T>(range: &crate::range::Range, result: Result<T>) -> Result<T> {
+    match range.local() {
+        Some(local) => local.settled(result),
+        None => result,
     }
 }

@@ -28,15 +28,16 @@ pub mod keys;
 pub mod lease;
 pub mod name;
 pub mod ops;
+pub mod restore;
 pub mod validator;
 
 pub use crate::{
-    alter::set_collection_options,
+    alter::{set_collection_options, set_database_options},
     codec::{CATALOG_FORMAT, decode_descriptor, encode_descriptor},
     descriptor::{
         CollectionDescriptor, CollectionKind, CollectionOptions, DatabaseDescriptor,
         DatabaseOptions, Descriptor, DescriptorState, RevisionOptions, ShardKey, ShardStrategy,
-        TtlOptions, ValidationAction, ValidationLevel,
+        SurvivalGoal, TtlOptions, ValidationAction, ValidationLevel, XdcRole,
     },
     error::{CatalogError, CatalogResult, ObjectKind},
     index::{

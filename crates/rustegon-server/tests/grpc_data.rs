@@ -1546,6 +1546,154 @@ async fn tc_api_009_idempotent_retry_returns_same_result() {
 // Schema
 // ---------------------------------------------------------------------------------------------
 
+/// TC-CON-009…011 (ADR-049 point 8) through gRPC: on a plain
+/// database every XDC concern is RGN-1001 (TC-CON-011); on the source of a stream
+/// `ASYNC_CROSS_DC` is accepted, as is no concern (its default, TC-CON-009), while
+/// `LOCAL_DC_MAJORITY` and `SYNC_CROSS_DC` stay RGN-1001 until M10b (TC-CON-010); a single
+/// node refuses to be a target.
+#[tokio::test]
+async fn tc_con_009_011_xdc_write_concerns_on_plain_and_source_databases() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    let insert = |id: i64, w: pb::WriteConcern| pb::InsertRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+        documents: vec![pdoc(&[("_id", Value::Int64(id))])],
+        options: Some(pb::WriteOptions {
+            write_concern: w as i32,
+        }),
+        ..Default::default()
+    };
+    let xdc = [
+        pb::WriteConcern::AsyncCrossDc,
+        pb::WriteConcern::LocalDcMajority,
+        pb::WriteConcern::SyncCrossDc,
+    ];
+    for w in xdc {
+        let err = c.doc.insert(insert(1, w)).await.unwrap_err();
+        assert_eq!(detail(&err).code, 1001, "{w:?} on a plain database");
+    }
+    node.h
+        .engine
+        .set_database_xdc(DB, Some(&rustegon_catalog::XdcRole::Source))
+        .unwrap();
+    c.doc
+        .insert(insert(1, pb::WriteConcern::AsyncCrossDc))
+        .await
+        .unwrap();
+    c.doc
+        .insert(insert(2, pb::WriteConcern::Unspecified))
+        .await
+        .unwrap();
+    for w in &xdc[1..] {
+        let err = c.doc.insert(insert(3, *w)).await.unwrap_err();
+        assert_eq!(detail(&err).code, 1001, "{w:?} on a source");
+    }
+    // A single node cannot be a target (no write fence there, ADR-049 point 1); the fence is
+    // tested on three in-process nodes and through `rustegond` processes.
+    let err = node
+        .h
+        .engine
+        .set_database_xdc(
+            DB,
+            Some(&rustegon_catalog::XdcRole::Target {
+                stream: "s1".into(),
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.details().get("reason").map(String::as_str),
+        Some("single_node")
+    );
+    node.stop().await;
+}
+
+/// TC-MDC-002 for M10a (FR-MDC-002, PD-770): the database option `survival_goal` through
+/// `CreateDatabase` and through `CREATE DATABASE … WITH`: `zone` (any case) is accepted and
+/// listed, a database without it lists `zone`; `region` (until M10b), another word and a
+/// non-string are `RGN-1001` naming the option, and create nothing.
+#[tokio::test]
+async fn tc_mdc_002_survival_goal_zone_accepted_region_refused() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    let create = |name: &str, goal: Value| pb::CreateDatabaseRequest {
+        name: name.into(),
+        options: [("survival_goal".to_owned(), pval(goal))]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    c.schema
+        .create_database(create("zoned", Value::String("ZONE".into())))
+        .await
+        .unwrap();
+    c.schema
+        .create_database(pb::CreateDatabaseRequest {
+            name: "plain".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for (name, goal) in [
+        ("r1", Value::String("region".into())),
+        ("r2", Value::String("planet".into())),
+        ("r3", Value::Int64(1)),
+    ] {
+        let err = c
+            .schema
+            .create_database(create(name, goal))
+            .await
+            .unwrap_err();
+        let d = detail(&err);
+        assert_eq!(d.code, 1001, "{name}: {err:?}");
+        assert_eq!(d.details["option"], "survival_goal", "{name}");
+    }
+    // The DDL form.
+    let ddl = |text: &str| pb::ExecuteRequest {
+        database: "zoned".into(),
+        query: Some(pb::execute_request::Query::Rgql(text.into())),
+        ..Default::default()
+    };
+    let run = |c: &mut Clients, text: &'static str| {
+        let req = ddl(text);
+        let mut query = c.query.clone();
+        async move {
+            let mut stream = query.execute(req).await?.into_inner();
+            while stream.message().await?.is_some() {}
+            Ok::<(), tonic::Status>(())
+        }
+    };
+    run(
+        &mut c,
+        "CREATE DATABASE ddl_zone WITH (survival_goal = 'zone')",
+    )
+    .await
+    .unwrap();
+    let err = run(
+        &mut c,
+        "CREATE DATABASE ddl_region WITH (survival_goal = 'region')",
+    )
+    .await
+    .unwrap_err();
+    let d = detail(&err);
+    assert_eq!(d.code, 1001, "{err:?}");
+    assert_eq!(d.details["option"], "survival_goal");
+    let listed = c
+        .schema
+        .list_databases(pb::ListDatabasesRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .databases;
+    let names: Vec<&str> = listed.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    for d in &listed {
+        let goal = rdoc::decode_value(&d.options["survival_goal"].rdoc_value).unwrap();
+        assert_eq!(goal, Value::String("zone".into()), "{}", d.name);
+    }
+}
+
 /// FR-SCH-001/002, FR-IDX-001/003: databases, collections, validators and background index
 /// builds through SchemaService.
 #[tokio::test]

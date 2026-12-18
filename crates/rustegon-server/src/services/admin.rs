@@ -155,6 +155,30 @@ pub trait NodeControl: Send + Sync + 'static {
     fn last_restart_error(&self) -> Option<String>;
 }
 
+/// The result of a KEK rotation (`RotateKek`, PD-763).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KekRotation {
+    /// The KEK id active before the call.
+    pub previous_kek_id: String,
+    /// The KEK id active after the call.
+    pub kek_id: String,
+    /// Whether the active KEK changed.
+    pub rotated: bool,
+}
+
+/// The process side of the online KEK rotation (security.md §6.2, PD-763), installed by
+/// `rustegond` ([`crate::services::Services::with_kek_control`]): the new key comes from the
+/// node's configuration file, which only the process knows. Blocking (a KMS call, fsyncs): the
+/// service runs it on the blocking pool.
+pub trait KekControl: Send + Sync + 'static {
+    /// Loads the KEK of the pending `[storage]` and makes it the store's active KEK.
+    ///
+    /// # Errors
+    /// RGN-1001 (plaintext store, pending `[storage]` without encryption, no configuration
+    /// file), RGN-4006 (key cannot be loaded), I/O errors.
+    fn rotate_kek(&self) -> Result<KekRotation, Error>;
+}
+
 /// The role a node has in the cluster's Raft configuration (`GET /cluster/members`, PD-380).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberRole {
@@ -184,6 +208,14 @@ pub struct ClusterMember {
     pub leader: bool,
     /// It is the node that answered.
     pub local: bool,
+    /// Its liveness record as the answering node last read it, with its status by the
+    /// answering node's clock (distributed-architecture.md §2 "Liveness", PD-633); `None`
+    /// while that node has seen no record of it.
+    pub liveness: Option<rustegon_engine::liveness::NodeStatus>,
+    /// Its locality tiers as the allocator sees them (PD-770, DEC-050 (5)): the answering
+    /// node's `cluster.localities` entry, else the node's own declared record; empty when
+    /// neither is known.
+    pub locality: Vec<(String, String)>,
 }
 
 /// The cluster's Raft configuration as the answering node applied it.
@@ -197,6 +229,43 @@ pub struct ClusterMembers {
     pub joint: bool,
     /// Every node of the configuration and of the answering node's peer list, by node id.
     pub members: Vec<ClusterMember>,
+}
+
+/// One range as `GET /cluster/ranges` reports it (FR-MM-002, PD-523): its descriptor and its
+/// lease as the answering node's replica applied them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterRange {
+    /// Range id.
+    pub range_id: u64,
+    /// Descriptor generation.
+    pub generation: u64,
+    /// First key (empty: the start of the key space).
+    pub start_key: Vec<u8>,
+    /// Exclusive end key (empty: the end of the key space).
+    pub end_key: Vec<u8>,
+    /// Voters of the configuration the answering node applied.
+    pub voters: Vec<u64>,
+    /// Raft leader as the answering node knows it.
+    pub leader_id: Option<u64>,
+    /// Holder of the lease in force, if still valid by the answering node's clock.
+    pub leaseholder_id: Option<u64>,
+    /// Sequence of the lease in force (counts holder changes).
+    pub lease_sequence: Option<u64>,
+    /// Liveness epoch of the lease in force, for an epoch lease (ADR-045).
+    pub lease_epoch: Option<u64>,
+    /// The answering node serves the range now.
+    pub local_serves: bool,
+}
+
+/// Every range of the answering node, with the lease counts per node (AC-MM-003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterRanges {
+    /// The answering node.
+    pub node_id: u64,
+    /// Ranges in id order.
+    pub ranges: Vec<ClusterRange>,
+    /// `(node id, valid leases it holds)` for every voter of any range, by node id.
+    pub lease_counts: Vec<(u64, u64)>,
 }
 
 /// The process side of the cluster membership API (PD-380), installed by `rustegond` in
@@ -223,6 +292,60 @@ pub trait ClusterControl: Send + Sync + 'static {
     /// # Errors
     /// As [`ClusterControl::set_member`]; RGN-2009 for the leader itself.
     fn remove_member(&self, node_id: u64) -> Result<ClusterMembers, Error>;
+
+    /// Every range of this node with its lease (FR-MM-002, PD-523).
+    ///
+    /// # Errors
+    /// RGN-3002 when the node's store failed.
+    fn ranges(&self) -> Result<ClusterRanges, Error>;
+
+    /// Moves the lease of `range_id`, with its leadership, to `target` (FR-MM-002, PD-521) and
+    /// waits until the move is applied; runs on the holder only.
+    ///
+    /// # Errors
+    /// RGN-3001 on another node than the holder (`details.leader`); RGN-1001 for a target that
+    /// is not another voter; RGN-1030 for an unknown range; RGN-3002 (retryable) when another
+    /// change is in flight, the target is not ready, or the move is not applied within the wait.
+    fn transfer_lease(&self, range_id: u64, target: u64) -> Result<ClusterRange, Error>;
+
+    /// Starts draining `node_id` (FR-OPS-005, PD-701): its liveness record says so, it hands
+    /// its leases over and receives none; replicas stay. Idempotent; runs on any node.
+    ///
+    /// # Errors
+    /// RGN-1030 for a node without a liveness record; RGN-2009 (`reason = decommissioned`);
+    /// RGN-3001 while range 1 has no leaseholder (retryable).
+    fn drain(&self, node_id: u64) -> Result<ClusterMembers, Error> {
+        let _ = node_id;
+        Err(not_supported("drain"))
+    }
+
+    /// Ends `node_id`'s drain (FR-OPS-005, PD-701). Idempotent; runs on any node.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::drain`]; RGN-2009 (`reason = invalid_transition`) for a
+    /// decommissioning node.
+    fn undrain(&self, node_id: u64) -> Result<ClusterMembers, Error> {
+        let _ = node_id;
+        Err(not_supported("undrain"))
+    }
+
+    /// Starts decommissioning `node_id` (FR-OPS-005, PD-701): drained, its replicas moved
+    /// away by the allocator, then marked decommissioned. Idempotent; runs on any node.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::drain`].
+    fn decommission(&self, node_id: u64) -> Result<ClusterMembers, Error> {
+        let _ = node_id;
+        Err(not_supported("decommission"))
+    }
+}
+
+fn not_supported(what: &str) -> Error {
+    Error::new(
+        ErrorCode::PreconditionFailed,
+        format!("{what} is not supported by this node's cluster control"),
+    )
+    .with_detail("reason", "not_supported")
 }
 
 /// Runs a [`ClusterControl`] call on the blocking pool: membership changes wait for Raft.
@@ -240,6 +363,7 @@ pub struct AdminService {
     security: Option<Arc<Security>>,
     control: Option<Arc<dyn NodeControl>>,
     cluster: Option<Arc<dyn ClusterControl>>,
+    kek: Option<Arc<dyn KekControl>>,
 }
 
 impl std::fmt::Debug for AdminService {
@@ -248,6 +372,7 @@ impl std::fmt::Debug for AdminService {
             .field("security", &self.security)
             .field("restartable", &self.control.is_some())
             .field("cluster", &self.cluster.is_some())
+            .field("kek_rotation", &self.kek.is_some())
             .finish()
     }
 }
@@ -383,11 +508,17 @@ impl AdminService {
             security,
             control: None,
             cluster: None,
+            kek: None,
         }
     }
 
     pub(crate) fn with_control(mut self, control: Arc<dyn NodeControl>) -> Self {
         self.control = Some(control);
+        self
+    }
+
+    pub(crate) fn with_kek(mut self, kek: Arc<dyn KekControl>) -> Self {
+        self.kek = Some(kek);
         self
     }
 
@@ -450,6 +581,105 @@ impl AdminService {
             .await
     }
 
+    /// Starts draining node `node_id` (a decimal node id, as in the REST path; FR-OPS-005,
+    /// PD-701; rule of `UpdateSettings`, `cluster_manage`). Audited as `settings_change` with
+    /// `details.op = cluster_member`, `role = draining`.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::drain`]; as [`Self::set_cluster_member`].
+    pub async fn drain_node(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+    ) -> Result<ClusterMembers, Error> {
+        self.change_cluster(ctx, node_id, "draining", ClusterControl::drain)
+            .await
+    }
+
+    /// Ends node `node_id`'s drain (as [`Self::drain_node`]). Audited with `role = active`.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::undrain`]; as [`Self::set_cluster_member`].
+    pub async fn undrain_node(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+    ) -> Result<ClusterMembers, Error> {
+        self.change_cluster(ctx, node_id, "active", ClusterControl::undrain)
+            .await
+    }
+
+    /// Starts decommissioning node `node_id` (as [`Self::drain_node`]). Audited with
+    /// `role = decommissioning`.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::decommission`]; as [`Self::set_cluster_member`].
+    pub async fn decommission_node(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+    ) -> Result<ClusterMembers, Error> {
+        self.change_cluster(
+            ctx,
+            node_id,
+            "decommissioning",
+            ClusterControl::decommission,
+        )
+        .await
+    }
+
+    /// Every range of this node with its lease and the lease counts per node (FR-MM-002,
+    /// PD-523; rule of `GetSettings`, `cluster_view`).
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003; RGN-2009 `reason = single_node` outside cluster mode.
+    pub async fn cluster_ranges(&self, ctx: &RequestContext) -> Result<ClusterRanges, Error> {
+        self.guard(ctx, "GetSettings").await?;
+        let cluster = self.cluster()?;
+        blocking(move || cluster.ranges()).await
+    }
+
+    /// Moves the lease of `range_id` (a decimal range id, as in the REST path) to node `target`
+    /// (FR-MM-002, PD-521; rule of `UpdateSettings`, `cluster_manage`). Audited as
+    /// `settings_change` with `details.op = lease_transfer`.
+    ///
+    /// # Errors
+    /// As [`ClusterControl::transfer_lease`]; RGN-4001/4002/4003; RGN-1001 for a range id that
+    /// is not a positive integer or a target of 0; RGN-2009 `single_node`.
+    pub async fn transfer_lease(
+        &self,
+        ctx: &RequestContext,
+        range_id: &str,
+        target: u64,
+    ) -> Result<ClusterRange, Error> {
+        // Authorization first: the path is looked at only for a caller allowed to change it.
+        let sec = self.guard(ctx, "UpdateSettings").await?;
+        Self::admin_op(sec, ctx)?;
+        let range_id = range_id
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| invalid("range_id must be a positive integer"))?;
+        if target == 0 {
+            return Err(invalid("targetNodeId must be a positive integer")
+                .with_detail("field", "targetNodeId"));
+        }
+        let cluster = self.cluster()?;
+        let result = blocking(move || cluster.transfer_lease(range_id, target)).await;
+        let outcome = if result.is_ok() {
+            AuditOutcome::Success
+        } else {
+            AuditOutcome::Failure
+        };
+        let event = sec
+            .event(ctx, AuditEventKind::SettingsChange, outcome)
+            .detail("op", "lease_transfer")
+            .detail("range", range_id.to_string())
+            .detail("target", target.to_string());
+        sec.audit_or_log(event).await;
+        result
+    }
+
     async fn change_cluster(
         &self,
         ctx: &RequestContext,
@@ -505,6 +735,41 @@ impl AdminService {
         let event = sec
             .event(ctx, AuditEventKind::SettingsChange, outcome)
             .detail("op", "restart");
+        sec.audit_or_log(event).await;
+        result
+    }
+
+    /// `RotateKek` (security.md §6.2, PD-763): the KEK of the node's pending `[storage]`
+    /// becomes its active KEK, online. Audited as `settings_change` with `details.op =
+    /// kek_rotate` and, on success, the KEK ids (key check values, never key material).
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003; RGN-5007 `not_implemented` without a [`KekControl`]; as
+    /// [`KekControl::rotate_kek`].
+    pub async fn rotate_kek(&self, ctx: &RequestContext) -> Result<KekRotation, Error> {
+        let sec = self.guard(ctx, "RotateKek").await?;
+        Self::admin_op(sec, ctx)?;
+        let kek = self
+            .kek
+            .clone()
+            .ok_or_else(|| super::backup::not_implemented("RotateKek"))?;
+        let result = blocking(move || kek.rotate_kek()).await;
+        let mut event = sec
+            .event(
+                ctx,
+                AuditEventKind::SettingsChange,
+                if result.is_ok() {
+                    AuditOutcome::Success
+                } else {
+                    AuditOutcome::Failure
+                },
+            )
+            .detail("op", "kek_rotate");
+        if let Ok(r) = &result {
+            event = event
+                .detail("previous_kek_id", &r.previous_kek_id)
+                .detail("kek_id", &r.kek_id);
+        }
         sec.audit_or_log(event).await;
         result
     }

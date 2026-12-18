@@ -25,11 +25,14 @@
 //! - without a KEK: a store that has either registry is encrypted, and opening it is
 //!   `RGN-4006` (refused before any file is read, so the error names the cause).
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rustegon_common::{Error, ErrorCode};
 use rustegon_sim_api::{FileSystem, Rng};
-use rustegon_storage::encryption::{KekProvider, KeyManager};
+use rustegon_storage::encryption::{FileKekProvider, KekProvider, KeyManager, ring};
 
 /// Key directory under the store root (storage-engine.md §2).
 pub(super) const KEYS_DIR: &str = "keys";
@@ -39,11 +42,17 @@ pub(super) const LOG_KEYS_DIR: &str = "raft-log";
 pub(super) const IMPORT_KEYS_DIR: &str = "import";
 
 /// The store's key managers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct StoreKeys {
     pub(super) lsm: Arc<KeyManager>,
     pub(super) log: Arc<KeyManager>,
     pub(super) import: Arc<KeyManager>,
+    /// The provider the three share (a `KeyRing` in `rustegond`).
+    pub(super) kek: Arc<dyn KekProvider>,
+    /// `keys/`, where the KEK chain lives.
+    pub(super) dir: PathBuf,
+    fs: Arc<dyn FileSystem>,
+    rng: Arc<dyn Rng>,
 }
 
 /// Opens (or creates) the store's key managers under `kek`, or checks that a store opened
@@ -72,6 +81,11 @@ pub(super) fn open_store_keys(
         }
         return Ok(None);
     };
+    // PD-763: the older KEKs a rotation sealed under the configured one, so registries still
+    // under them open (and a rotation cut by a crash completes below).
+    if let Some(ring) = kek.key_ring() {
+        ring::read_chain(fs.as_ref(), &lsm_dir, ring)?;
+    }
     let lsm =
         KeyManager::open_or_create(Arc::clone(fs), &lsm_dir, Arc::clone(&kek), Arc::clone(rng))?;
     let log =
@@ -79,14 +93,74 @@ pub(super) fn open_store_keys(
     let import = KeyManager::open_or_create(
         Arc::clone(fs),
         &lsm_dir.join(IMPORT_KEYS_DIR),
-        kek,
+        Arc::clone(&kek),
         Arc::clone(rng),
     )?;
-    Ok(Some(StoreKeys {
+    let keys = StoreKeys {
         lsm: Arc::new(lsm),
         log: Arc::new(log),
         import: Arc::new(import),
-    }))
+        kek,
+        dir: lsm_dir,
+        fs: Arc::clone(fs),
+        rng: Arc::clone(rng),
+    };
+    for km in keys.managers() {
+        if km.is_stale() {
+            tracing::warn!(kek_id = %keys.kek.key_id(), "completing an interrupted KEK rotation");
+            km.rotate()?;
+        }
+    }
+    Ok(Some(keys))
+}
+
+impl std::fmt::Debug for StoreKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreKeys")
+            .field("lsm", &self.lsm)
+            .field("log", &self.log)
+            .field("import", &self.import)
+            .field("kek", &self.kek.key_id())
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreKeys {
+    fn managers(&self) -> [&Arc<KeyManager>; 3] {
+        [&self.lsm, &self.log, &self.import]
+    }
+
+    /// Makes `next` the active KEK of the store's [`ring::KeyRing`] and rewraps every DEK
+    /// registry under it (security.md §6.2, PD-763): chain first, then the switch, then the
+    /// registries, so a crash at any point leaves a store that opens with `next` alone.
+    /// Returns whether the active KEK changed.
+    ///
+    /// # Errors
+    /// `RGN-1001` when the store's KEK is not a key ring; `RGN-4006` / I/O errors from the
+    /// chain or a registry rewrite (the store stays readable under the old or the new KEK).
+    pub(super) fn rotate(&self, next: Arc<FileKekProvider>) -> Result<bool, Error> {
+        let Some(ring) = self.kek.key_ring() else {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "this store's key-encryption key cannot be rotated online (not a key ring)",
+            ));
+        };
+        let changed = ring.key_id() != next.key_id();
+        if changed {
+            // The chain the ring will have once `next` is active, written before the switch.
+            let staged = ring::KeyRing::new(Arc::clone(&next));
+            for member in ring.members() {
+                staged.add(member)?;
+            }
+            ring::write_chain(self.fs.as_ref(), &self.dir, &staged, self.rng.as_ref())?;
+            ring.activate(next)?;
+        }
+        for km in self.managers() {
+            km.rotate()?;
+        }
+        Ok(changed)
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +367,81 @@ mod tests {
         let db = open(dir.path(), Some(kek(1))).unwrap();
         assert_eq!(secret_of(&db, 7), Some(Value::String(canary(7))));
         assert_eq!(secret_of(&db, 277), Some(Value::String(canary(277))));
+    }
+
+    /// TC-EAR-006 / AC-EAR-003 (engine part, PD-763): the KEK rotates while a writer runs;
+    /// every document reads back, no data file present before the rotation changed a byte, and
+    /// the store then opens with the new KEK alone (no ring, no chain needed) but not with the
+    /// old one.
+    #[test]
+    fn tc_ear_006_kek_rotates_online_without_rewriting_data() {
+        use rustegon_storage::encryption::{FileKekProvider, ring::KeyRing};
+
+        let local = |b: u8| Arc::new(FileKekProvider::from_key(SecretKey::from_bytes([b; 32])));
+        let dir = tempfile::tempdir().unwrap();
+        let ring = Arc::new(KeyRing::new(local(1)));
+        let db = Arc::new(open(dir.path(), Some(ring.clone())).unwrap());
+        db.create_database("shop", &DatabaseOptions::default())
+            .unwrap();
+        insert(&db, 0..300);
+        db.flush().unwrap();
+        // Data files that exist before the rotation (SSTs, log segments), with their bytes.
+        let data_files = |root: &Path| -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            files(root)
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|e| e == "rsst" || e == "rlog"))
+                .map(|p| {
+                    let bytes = std::fs::read(&p).unwrap();
+                    (p, bytes)
+                })
+                .collect()
+        };
+        let before = data_files(dir.path());
+        assert!(!before.is_empty(), "SSTs to keep unchanged");
+
+        let writer = {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || insert(&db, 300..600))
+        };
+        assert!(db.rotate_kek(local(2)).unwrap());
+        assert!(!db.rotate_kek(local(2)).unwrap(), "already active");
+        writer.join().unwrap();
+        assert_eq!(ring.key_id(), local(2).key_id());
+        for i in [0, 150, 299, 300, 599] {
+            assert_eq!(secret_of(&db, i), Some(Value::String(canary(i))), "{i}");
+        }
+        let after = data_files(dir.path());
+        for (path, bytes) in &before {
+            if let Some(now) = after.get(path) {
+                // SSTs are immutable; the active log segment only grows at its end.
+                assert!(
+                    now.starts_with(bytes),
+                    "{} was rewritten, not appended to",
+                    path.display()
+                );
+                if path.extension().is_some_and(|e| e == "rsst") {
+                    assert_eq!(now.len(), bytes.len(), "{}", path.display());
+                }
+            }
+        }
+        drop(db);
+
+        let reopened = open(dir.path(), Some(local(2))).unwrap();
+        for i in [0, 299, 599] {
+            assert_eq!(
+                secret_of(&reopened, i),
+                Some(Value::String(canary(i))),
+                "{i}"
+            );
+        }
+        drop(reopened);
+        let err = open(dir.path(), Some(local(1))).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::KeyUnavailable, "{err}");
+        // The plain provider cannot rotate online.
+        let plain = open(dir.path(), Some(local(2))).unwrap();
+        assert_eq!(
+            plain.rotate_kek(local(3)).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
     }
 }

@@ -6,8 +6,9 @@
 //!
 //! A closed timestamp `ct` of a range is the leaseholder's promise that no write at or below
 //! `ct` is ever applied after the entry that publishes it: a replica that applied that entry
-//! holds every write at or below `ct`, for good. The leaseholder computes it with
-//! `TxnCoordinator::resolved_timestamp` and publishes it as an ordinary command whose batch is
+//! holds every write at or below `ct`, for good. The leaseholder computes it per range with
+//! `RangeEvaluator::closed_bound` (bounded by the range's own intents, PD-578 (a)) and
+//! publishes it as an ordinary command whose batch is
 //! the single put of the closed-timestamp value ([`command`]), so it is replicated, applied in
 //! log order with the writes and persisted in one engine batch with the applied state, exactly
 //! as a lease is ([`crate::lease`]). The rules that make it safe across lease changes are in
@@ -167,7 +168,7 @@ mod tests {
             holder: 1,
             sequence: 1,
             start: closed,
-            expiration: Timestamp::new(20, 0),
+            term: crate::lease::LeaseTerm::Expiration(Timestamp::new(20, 0)),
         };
         let other = lease.command(7, closed).encode().unwrap();
         assert_eq!(in_command(7, &other), None);

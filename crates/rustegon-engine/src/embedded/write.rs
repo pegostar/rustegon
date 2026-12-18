@@ -29,9 +29,9 @@ use rustegon_doc::{Document, Value, rdoc};
 use rustegon_txn::Txn;
 
 use super::{
-    Body, CREATED_AT, EmbeddedDb, ID, REV, UPDATED_AT, apply, catalog, counters, doc_key,
-    encode_stored, existing_collection, not_found_doc, read_doc, require_database, revisions, ttl,
-    version_ts,
+    Body, CREATED_AT, EmbeddedDb, ID, REV, TxnReader, UPDATED_AT, apply, catalog, catalog_leased,
+    counters, doc_key, encode_stored, existing_collection_leased, not_found_doc, read_doc,
+    require_database, revisions, ttl, version_ts,
 };
 
 impl EmbeddedDb {
@@ -59,10 +59,15 @@ impl EmbeddedDb {
                 "_id cannot be an array",
             )));
         }
-        let db = req!(catalog(txn, |r| require_database(r, database))?);
-        let target = req!(catalog(txn, |r| resolve_collection_for_write(
-            r, &db, collection
+        // The data path reads its descriptors through the schema lease cache (ADR-046); an
+        // implicit creation writes the catalog, so it resolves again in the transaction (its
+        // id allocation and name check must conflict with concurrent DDL).
+        let mut target = req!(catalog_leased(txn, |r| write_target(
+            r, database, collection
         ))?);
+        if matches!(target, CollectionForWrite::Create(_)) {
+            target = req!(catalog(txn, |r| write_target(r, database, collection))?);
+        }
         let (coll, create) = match target {
             CollectionForWrite::Existing(c) => (c, Vec::new()),
             CollectionForWrite::Create(c) => (c.descriptor, c.mutations),
@@ -147,7 +152,7 @@ impl EmbeddedDb {
         id: &Value,
         doc: &Document,
     ) -> Body<Document> {
-        let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
+        let Some(coll) = req!(existing_collection_leased(txn, database, collection)?) else {
             return Ok(Err(not_found_doc(collection)));
         };
         let old = match read_doc(txn, &coll, id)? {
@@ -167,7 +172,7 @@ impl EmbeddedDb {
         collection: &str,
         id: &Value,
     ) -> Body<Option<Document>> {
-        let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
+        let Some(coll) = req!(existing_collection_leased(txn, database, collection)?) else {
             return Ok(Ok(None));
         };
         let old = match read_doc(txn, &coll, id)? {
@@ -204,4 +209,14 @@ fn strip_server_fields(doc: &Document) -> Document {
         out.remove(f);
     }
     out
+}
+
+/// The collection a write goes to, or the mutations creating it (`resolve_collection_for_write`).
+fn write_target(
+    r: &TxnReader<'_>,
+    database: &str,
+    collection: &str,
+) -> Result<CollectionForWrite, rustegon_catalog::CatalogError> {
+    let db = require_database(r, database)?;
+    resolve_collection_for_write(r, &db, collection)
 }

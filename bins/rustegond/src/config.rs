@@ -58,8 +58,10 @@ pub fn registry() -> Result<Registry> {
         .register::<ClosedTsSettings>()?
         .register::<CdcSettings>()?
         .register::<TtlSettings>()?
+        .register::<XdcSettings>()?
         .register::<ImportSettings>()?
         .register::<ClusterSettings>()?
+        .register::<RangeSettings>()?
         .register::<rustegon_raft::RaftSettings>()?
         .register::<rustegon_backup::BackupSettings>()?;
     register_security_settings(&mut registry)?;
@@ -207,6 +209,12 @@ pub const DEFAULT_GC_TTL_SECS: u64 = 4 * 3600;
 /// Smallest `gc.ttl_secs`: 10 min (storage-engine.md §11), far above `txn.max_duration` (60 s),
 /// so GC never removes a version a read-write transaction can still read.
 const MIN_GC_TTL_SECS: i64 = 600;
+// The creation rule of protected timestamps (ADR-048 point 5) relies on this minimum.
+#[allow(clippy::cast_sign_loss)]
+const _: () = assert!(
+    MIN_GC_TTL_SECS as u64 == rustegon_engine::embedded::GC_MIN_TTL.as_secs(),
+    "gc.ttl_secs minimum and the engine's GC_MIN_TTL must agree"
+);
 /// Largest `gc.ttl_secs`: 30 days.
 const MAX_GC_TTL_SECS: i64 = 30 * 86_400;
 
@@ -385,6 +393,64 @@ impl Settings for CdcSettings {
          position (0..2592000, default 86400; values up to gc.ttl_secs change nothing): a \
          subscription idle for longer fails with RGN-1032, and until then its history uses disk.",
     )];
+}
+
+/// `[xdc]`: cross-datacenter streams (ADR-049 points 6 and 11, DEC-050 (3)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct XdcSettings {
+    /// Seconds this node, as a source, keeps a stream's history without a pull.
+    pub max_retention_secs: u64,
+    /// Milliseconds a stream job on this node, as a target, waits between two steps.
+    pub poll_interval_ms: u64,
+}
+
+impl Default for XdcSettings {
+    fn default() -> Self {
+        Self {
+            max_retention_secs: 86_400,
+            poll_interval_ms: 1_000,
+        }
+    }
+}
+
+impl XdcSettings {
+    /// The source's history retention ([`rustegon_engine::EmbeddedDb::set_xdc_max_retention`]).
+    #[must_use]
+    pub fn max_retention(&self) -> Duration {
+        Duration::from_secs(self.max_retention_secs)
+    }
+
+    /// The target job's pause between two steps.
+    #[must_use]
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_millis(self.poll_interval_ms)
+    }
+}
+
+impl Settings for XdcSettings {
+    const SECTION: &'static str = "xdc";
+    const FIELDS: &'static [FieldSpec] = &[
+        spec(
+            "max_retention_secs",
+            Kind::Integer {
+                min: 60,
+                max: 2_592_000,
+            },
+            "Cluster mode, as an XDC source: seconds a stream's history is kept without a pull \
+             from its target (60..2592000, default 86400); a target away longer must re-create \
+             its stream.",
+        ),
+        spec(
+            "poll_interval_ms",
+            Kind::Integer {
+                min: 10,
+                max: 60_000,
+            },
+            "Cluster mode, as an XDC target: milliseconds a stream job waits between two steps \
+             (10..60000, default 1000).",
+        ),
+    ];
 }
 
 /// `[ttl]`: pacing of the `ttl_delete` job (FR-TTL-002, AC-TTL-001; indexing.md §5.4,
@@ -799,6 +865,246 @@ impl Settings for TlsFileSettings {
     }
 }
 
+/// `[range]`: the split and merge queue (distributed-architecture.md §4 table; FR-SHD-001,
+/// PD-570…PD-574, PD-590…PD-593): thresholds of the size and load splits and of the merges,
+/// and how often each node's queue looks at the ranges it serves. Cluster mode only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RangeSettings {
+    /// A range larger than this many bytes splits at its approximate median key.
+    pub max_bytes: u64,
+    /// A range serving more requests per second than this, for `split_qps_secs`, splits at the
+    /// load-weighted median of its sampled request keys.
+    pub split_qps: u64,
+    /// How long a range must stay above `split_qps`.
+    pub split_qps_secs: u64,
+    /// A range busier than this share of one core (percent) for `split_qps_secs` splits like
+    /// a range above `split_qps` (PD-572, PD-711); 0 = off, the default until the busy-time
+    /// accounting is validated (the §4 table's value is 50).
+    pub split_cpu_percent: u64,
+    /// Milliseconds between two passes of the split queue; 0 = no splits started by this node.
+    pub queue_interval_ms: u64,
+    /// Whether the size and load rules split ranges on their own. On by default (DEC-037,
+    /// PD-584): change streams work on a store with several ranges since PD-578 (a), the
+    /// cause of the earlier off default (DEC-036). `ALTER COLLECTION ... SPLIT AT` splits
+    /// either way.
+    pub auto_split: bool,
+    /// Whether adjacent small, cold ranges merge on their own. On by default as `auto_split`
+    /// (DEC-037, PD-593). Requested split points (`ALTER COLLECTION ... SPLIT AT`) are never
+    /// merged across.
+    pub auto_merge: bool,
+    /// Ranges below this many bytes (each) may merge.
+    pub merge_max_bytes: u64,
+    /// Two ranges may merge while their combined QPS stays below this (each below half of it
+    /// for `merge_after_secs`).
+    pub merge_qps: u64,
+    /// How long both ranges must stay small and cold before they merge.
+    pub merge_after_secs: u64,
+    /// Accepts `merge_qps` above `split_qps` with both queues on (PD-594 (b), PD-710): a range
+    /// merged below `merge_qps` could then split again by load at once. Off by default; the
+    /// process tests whose tiny `split_qps` sits below range 1's own system load set it.
+    pub allow_merge_qps_above_split_qps: bool,
+    /// Voters per range the allocator keeps (distributed-architecture.md §5; PD-673); 0 = no
+    /// replica moves started by this node. Range 1 is on every member (PD-672).
+    pub num_replicas: u64,
+    /// Constraints on the localities of every range's replicas, each `+tier=value` (required)
+    /// or `-tier=value` (prohibited) (PD-673).
+    pub constraints: Vec<String>,
+}
+
+impl Default for RangeSettings {
+    fn default() -> Self {
+        let d = rustegon_cluster::split_queue::QueueOptions::default();
+        Self {
+            max_bytes: d.max_range_bytes,
+            split_qps: d.split_qps,
+            split_qps_secs: d.split_qps_duration.as_secs(),
+            split_cpu_percent: d.split_cpu_percent,
+            queue_interval_ms: 1000,
+            auto_split: d.auto_split,
+            auto_merge: d.merge_enabled,
+            merge_max_bytes: d.merge_max_bytes,
+            merge_qps: d.merge_qps,
+            merge_after_secs: d.merge_duration.as_secs(),
+            allow_merge_qps_above_split_qps: false,
+            num_replicas: 3,
+            constraints: Vec::new(),
+        }
+    }
+}
+
+impl RangeSettings {
+    /// The queue's options.
+    #[must_use]
+    pub fn queue_options(&self) -> rustegon_cluster::split_queue::QueueOptions {
+        rustegon_cluster::split_queue::QueueOptions {
+            max_range_bytes: self.max_bytes,
+            split_qps: self.split_qps,
+            split_qps_duration: Duration::from_secs(self.split_qps_secs),
+            split_cpu_percent: self.split_cpu_percent,
+            merge_max_bytes: self.merge_max_bytes,
+            merge_qps: self.merge_qps,
+            merge_duration: Duration::from_secs(self.merge_after_secs),
+            merge_enabled: self.auto_merge,
+            auto_split: self.auto_split,
+        }
+    }
+
+    /// The allocator's options (`rustegon_cluster::allocator`; checked on load).
+    ///
+    /// # Errors
+    /// `RGN-1001` for a constraint that does not parse.
+    pub fn allocator_options(&self) -> Result<rustegon_cluster::allocator::AllocatorOptions> {
+        let constraints = self
+            .constraints
+            .iter()
+            .map(|c| {
+                rustegon_cluster::allocator::Constraint::parse(c)
+                    .map_err(|e| Error::new(ErrorCode::InvalidArgument, e))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rustegon_cluster::allocator::AllocatorOptions {
+            num_replicas: usize::try_from(self.num_replicas).unwrap_or(usize::MAX),
+            constraints,
+            ..rustegon_cluster::allocator::AllocatorOptions::default()
+        })
+    }
+
+    /// The pass interval; `None` when the queue is off.
+    #[must_use]
+    pub fn queue_interval(&self) -> Option<Duration> {
+        (self.queue_interval_ms > 0).then(|| Duration::from_millis(self.queue_interval_ms))
+    }
+}
+
+impl Settings for RangeSettings {
+    const SECTION: &'static str = "range";
+    const FIELDS: &'static [FieldSpec] = &[
+        spec(
+            "max_bytes",
+            Kind::Integer {
+                min: 1 << 20,
+                max: 1 << 40,
+            },
+            "Cluster mode: a range larger than this many bytes (approximate, from its SST \
+             files) splits at its median key (1 MiB..1 TiB, default 512 MiB).",
+        ),
+        spec(
+            "split_qps",
+            Kind::Integer {
+                min: 1,
+                max: 10_000_000,
+            },
+            "Cluster mode: a range serving more requests per second than this for \
+             split_qps_secs splits at the median of its sampled request keys (default 2500).",
+        ),
+        spec(
+            "split_qps_secs",
+            Kind::Integer { min: 1, max: 3600 },
+            "Seconds a range must stay above split_qps before it splits (default 10).",
+        ),
+        spec(
+            "split_cpu_percent",
+            Kind::Integer {
+                min: 0,
+                max: 10_000,
+            },
+            "Cluster mode: a range whose evaluation keeps this share of one core busy (percent, \
+             wall time minus waits for latches, replication and log syncs) for split_qps_secs \
+             splits like a range above split_qps (default 0 = off, PD-711).",
+        ),
+        spec(
+            "queue_interval_ms",
+            Kind::Integer {
+                min: 0,
+                max: 600_000,
+            },
+            "Milliseconds between two passes of a node's split queue over the ranges whose \
+             lease it holds (default 1000; 0 = no splits started by this node, including \
+             those asked for by ALTER COLLECTION ... SPLIT AT).",
+        ),
+        spec(
+            "auto_split",
+            Kind::Bool,
+            "Cluster mode: whether max_bytes and split_qps split ranges on their own \
+             (default true, DEC-037). ALTER COLLECTION ... SPLIT AT splits either way.",
+        ),
+        spec(
+            "auto_merge",
+            Kind::Bool,
+            "Cluster mode: whether two adjacent ranges below merge_max_bytes and merge_qps for \
+             merge_after_secs merge on their own (default true, DEC-037). Split points asked \
+             for by ALTER COLLECTION ... SPLIT AT are never merged across.",
+        ),
+        spec(
+            "merge_max_bytes",
+            Kind::Integer {
+                min: 1 << 20,
+                max: 1 << 40,
+            },
+            "Cluster mode: ranges smaller than this many bytes each (approximate, from their SST \
+             files) may merge (1 MiB..1 TiB, default 32 MiB).",
+        ),
+        spec(
+            "merge_qps",
+            Kind::Integer {
+                min: 1,
+                max: 10_000_000,
+            },
+            "Cluster mode: two ranges merge only while each serves fewer than half this many \
+             requests per second for merge_after_secs (default 1250).",
+        ),
+        spec(
+            "merge_after_secs",
+            Kind::Integer {
+                min: 1,
+                max: 86_400,
+            },
+            "Seconds two ranges must stay small and cold before they merge (default 600).",
+        ),
+        spec(
+            "allow_merge_qps_above_split_qps",
+            Kind::Bool,
+            "Cluster mode: accept merge_qps above split_qps while auto_split and auto_merge are \
+             both on (default false: refused at start, since a range merged below merge_qps \
+             could split again by load at once and the two queues would oscillate).",
+        ),
+        spec(
+            "num_replicas",
+            Kind::Integer { min: 0, max: 7 },
+            "Cluster mode: voters per range the allocator keeps, placing them on live nodes              with diverse localities and moving them off dead nodes (default 3; 0 = this node              moves no replica; range 1 stays on every member).",
+        ),
+        spec(
+            "constraints",
+            Kind::StringList,
+            "Cluster mode: constraints on where replicas go, each +tier=value (required) or              -tier=value (prohibited), matched against cluster.localities (default none).",
+        ),
+    ];
+
+    /// PD-594 (b), PD-710: a merge leaves a range below `merge_qps` (combined QPS rule of
+    /// `split_queue::merge_due`); with `merge_qps <= split_qps` that range is below the load
+    /// split threshold too, so a merge never invites the next load split. Only the automatic
+    /// pair can oscillate: with either queue off the thresholds do not meet.
+    fn validate(&self) -> std::result::Result<(), String> {
+        if self.auto_split
+            && self.auto_merge
+            && self.merge_qps > self.split_qps
+            && !self.allow_merge_qps_above_split_qps
+        {
+            return Err(format!(
+                "merge_qps ({}) above split_qps ({}): a merged range could split again by load \
+                 at once; lower merge_qps, turn auto_split or auto_merge off, or set \
+                 allow_merge_qps_above_split_qps = true",
+                self.merge_qps, self.split_qps
+            ));
+        }
+        for c in &self.constraints {
+            rustegon_cluster::allocator::Constraint::parse(c)?;
+        }
+        Ok(())
+    }
+}
+
 /// `[cluster]`: cluster mode (replication.md §2 "Raft replica", cluster-deployment.md §3;
 /// FR-REP-001). Until the join protocol (T10, PD-299) the members are a static list: every
 /// node lists the others, and a peer's node id is bound to the CN of its node certificate.
@@ -820,6 +1126,13 @@ pub struct ClusterSettings {
     pub max_clock_offset_ms: u64,
     /// How the Raft group's first configuration comes about (PD-380).
     pub bootstrap: ClusterBootstrap,
+    /// Seconds a node's liveness record must have been expired before the node counts as
+    /// dead (distributed-architecture.md §2 "Dead store", `server.time_until_store_dead`;
+    /// FR-REP-002, PD-632): its replicas are then re-created elsewhere.
+    pub time_until_store_dead_secs: u64,
+    /// The localities of the members (this node included), each `ID:tier=value;tier=value`
+    /// (PD-673): the same list on every node, as `peers`, until gossip carries them.
+    pub localities: Vec<String>,
 }
 
 /// `cluster.bootstrap` (replication.md §2 "Cluster init and join", PD-380).
@@ -847,6 +1160,9 @@ impl Default for ClusterSettings {
             peers: Vec::new(),
             max_clock_offset_ms: DEFAULT_MAX_CLOCK_OFFSET_MS,
             bootstrap: ClusterBootstrap::Static,
+            time_until_store_dead_secs: rustegon_cluster::liveness::DEFAULT_TIME_UNTIL_STORE_DEAD
+                .as_secs(),
+            localities: Vec::new(),
         }
     }
 }
@@ -923,6 +1239,36 @@ impl ClusterSettings {
             .map(|p| PeerSpec::parse(p).map_err(|e| Error::new(ErrorCode::InvalidArgument, e)))
             .collect()
     }
+
+    /// The localities of `localities` by node id.
+    ///
+    /// # Errors
+    /// A message naming an entry that does not parse or a node listed twice.
+    pub fn locality_map(
+        &self,
+    ) -> std::result::Result<std::collections::BTreeMap<u64, Vec<(String, String)>>, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for entry in &self.localities {
+            let bad = || format!("locality {entry:?}: expected ID:tier=value;tier=value");
+            let (id, tiers) = entry.split_once(':').ok_or_else(bad)?;
+            let id: u64 = id.trim().parse().map_err(|_| bad())?;
+            let tiers = rustegon_cluster::allocator::parse_locality(&tiers.replace(';', ","))?;
+            if out.insert(id, tiers).is_some() {
+                return Err(format!("locality of node {id} listed twice"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// How this node runs its liveness (`rustegon_cluster::liveness`): the spec's heartbeat
+    /// interval and expiry, `time_until_store_dead_secs`.
+    #[must_use]
+    pub fn liveness_options(&self) -> rustegon_cluster::liveness::LivenessOptions {
+        rustegon_cluster::liveness::LivenessOptions {
+            dead_after: Duration::from_secs(self.time_until_store_dead_secs),
+            ..rustegon_cluster::liveness::LivenessOptions::default()
+        }
+    }
 }
 
 impl Settings for ClusterSettings {
@@ -967,10 +1313,24 @@ impl Settings for ClusterSettings {
              node creates a new cluster as its only voter) or join (wait until the leader of a \
              cluster created by init adds this node).",
         ),
+        spec(
+            "time_until_store_dead_secs",
+            Kind::Integer {
+                min: 60,
+                max: 604_800,
+            },
+            "Cluster mode: seconds a node's liveness record must have been expired before the              node counts as dead and its replicas are re-created elsewhere (default 300).",
+        ),
+        spec(
+            "localities",
+            Kind::StringList,
+            "Cluster mode: every member's locality, each ID:tier=value;tier=value (e.g.              2:region=eu;zone=b), the same list on every node; the allocator spreads replicas              over them and range.constraints match them (default none).",
+        ),
     ];
 
     fn validate(&self) -> std::result::Result<(), String> {
         parse_addr("listen", &self.listen).map_err(|e| e.message().to_owned())?;
+        self.locality_map()?;
         if self.bootstrap == ClusterBootstrap::Join && self.peers.is_empty() {
             return Err(
                 "bootstrap = \"join\" needs the cluster's members in peers (the leader must be \
@@ -1006,6 +1366,156 @@ mod tests {
     use rustegon_common::settings::Sources;
 
     use super::*;
+
+    #[test]
+    fn pd_570_range_section_defaults_ranges_and_durations() {
+        let range: RangeSettings = load(&[]).unwrap().section().unwrap();
+        assert_eq!(range, RangeSettings::default());
+        assert_eq!(range.max_bytes, 512 << 20);
+        assert_eq!(range.split_qps, 2_500);
+        assert_eq!(range.queue_interval(), Some(Duration::from_secs(1)));
+        // DEC-037 (PD-584, PD-593): automatic splits and merges on by default.
+        assert!(range.auto_split && range.queue_options().auto_split);
+        let o = range.queue_options();
+        assert!(range.auto_merge && o.merge_enabled);
+        assert_eq!(
+            (o.merge_max_bytes, o.merge_qps, o.merge_duration),
+            (32 << 20, 1_250, Duration::from_secs(600))
+        );
+        assert_eq!(
+            range.queue_options().split_qps_duration,
+            Duration::from_secs(10)
+        );
+        let small: RangeSettings = load(&[
+            "range.max_bytes=1048576",
+            "range.split_qps=5",
+            "range.split_qps_secs=1",
+            "range.queue_interval_ms=0",
+            "range.auto_split=false",
+            "range.auto_merge=false",
+            "range.merge_max_bytes=2097152",
+            "range.merge_qps=4",
+            "range.merge_after_secs=1",
+        ])
+        .unwrap()
+        .section()
+        .unwrap();
+        assert!(!small.queue_options().auto_split);
+        // PD-711: the CPU rule is off by default and takes a share of one core in percent.
+        assert_eq!(range.queue_options().split_cpu_percent, 0);
+        let cpu: RangeSettings = load(&["range.split_cpu_percent=50"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(cpu.queue_options().split_cpu_percent, 50);
+        assert!(load(&["range.split_cpu_percent=10001"]).is_err());
+        let o = small.queue_options();
+        assert!(!o.merge_enabled);
+        assert_eq!(
+            (o.merge_max_bytes, o.merge_qps, o.merge_duration),
+            (2 << 20, 4, Duration::from_secs(1))
+        );
+        assert_eq!(small.queue_interval(), None);
+        assert_eq!(small.queue_options().max_range_bytes, 1 << 20);
+        for bad in [
+            "range.max_bytes=1000",
+            "range.split_qps=0",
+            "range.split_qps_secs=0",
+            "range.merge_max_bytes=1000",
+            "range.merge_qps=0",
+            "range.merge_after_secs=0",
+            "cluster.experimental_split_keys=030000000065",
+        ] {
+            assert!(load(&[bad]).is_err(), "{bad}");
+        }
+    }
+
+    /// PD-594 (b), PD-710: `merge_qps` above `split_qps` with both queues on is refused at
+    /// start (a merged range could split again by load at once); equal thresholds, either
+    /// queue off, or the explicit opt-in are accepted.
+    #[test]
+    fn pd_594_merge_qps_above_split_qps_is_refused_with_both_queues_on() {
+        let section = |args: &[&str]| -> std::result::Result<RangeSettings, String> {
+            load(args)
+                .map_err(|e| e.to_string())?
+                .section::<RangeSettings>()
+                .map_err(|e| e.to_string())
+        };
+        let e = section(&["range.split_qps=5"]).unwrap_err();
+        assert!(e.contains("merge_qps (1250) above split_qps (5)"), "{e}");
+        assert!(section(&["range.split_qps=100", "range.merge_qps=101"]).is_err());
+        for ok in [
+            &["range.split_qps=100", "range.merge_qps=100"][..],
+            &["range.split_qps=5", "range.auto_merge=false"],
+            &["range.split_qps=5", "range.auto_split=false"],
+            &[
+                "range.split_qps=5",
+                "range.allow_merge_qps_above_split_qps=true",
+            ],
+        ] {
+            let range = section(ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+            assert_eq!(
+                range.split_qps,
+                if ok[0].ends_with("100") { 100 } else { 5 }
+            );
+        }
+    }
+
+    /// FR-REP-002, PD-632: `cluster.time_until_store_dead_secs` defaults to the spec's 5 min,
+    /// is bounded, and reaches the liveness options with the fixed 1.5 s / 3 s of DEC-038.
+    #[test]
+    fn fr_rep_002_time_until_store_dead_setting() {
+        let cluster: ClusterSettings = load(&[]).unwrap().section().unwrap();
+        let o = cluster.liveness_options();
+        assert_eq!(o.dead_after, Duration::from_secs(300));
+        assert_eq!(o.expiry, Duration::from_secs(3));
+        assert_eq!(o.heartbeat_interval, Duration::from_millis(1500));
+        let short: ClusterSettings = load(&["cluster.time_until_store_dead_secs=60"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(short.liveness_options().dead_after, Duration::from_secs(60));
+        for bad in [
+            "cluster.time_until_store_dead_secs=59",
+            "cluster.time_until_store_dead_secs=604801",
+        ] {
+            assert!(load(&[bad]).is_err(), "{bad}");
+        }
+    }
+
+    /// FR-SHD-003, PD-673: the allocator's settings — `range.num_replicas` (3), constraints
+    /// and localities parsed, malformed ones refused at load.
+    #[test]
+    fn fr_shd_003_allocator_settings() {
+        let range: RangeSettings = load(&[]).unwrap().section().unwrap();
+        let o = range.allocator_options().unwrap();
+        assert_eq!((o.num_replicas, o.constraints.len()), (3, 0));
+        let config = load(&[
+            "range.num_replicas=5",
+            "range.constraints=+region=eu,-zone=b",
+            "cluster.localities=1:region=eu;zone=a,2:region=eu;zone=b",
+        ])
+        .unwrap();
+        let range: RangeSettings = config.section().unwrap();
+        let o = range.allocator_options().unwrap();
+        assert_eq!((o.num_replicas, o.constraints.len()), (5, 2));
+        assert!(o.constraints[0].required && !o.constraints[1].required);
+        let cluster: ClusterSettings = config.section().unwrap();
+        let map = cluster.locality_map().unwrap();
+        assert_eq!(
+            map[&2],
+            vec![("region".into(), "eu".into()), ("zone".into(), "b".into())]
+        );
+        for bad in [
+            "range.num_replicas=8",
+            "range.constraints=zone=b",
+            "cluster.localities=x:zone=a",
+            "cluster.localities=1:zone",
+            "cluster.localities=1:zone=a,1:zone=b",
+        ] {
+            assert!(load(&[bad]).is_err(), "{bad}");
+        }
+    }
 
     fn load(flags: &[&str]) -> Result<rustegon_common::settings::Config> {
         registry()?.load(&Sources {
@@ -1138,6 +1648,33 @@ mod tests {
         assert_eq!(cdc.subscription_retention(), Duration::ZERO);
         let err = load(&["cdc.subscription_retention_secs=2592001"]).unwrap_err();
         assert!(err.message().contains("outside"), "{err}");
+    }
+
+    /// DEC-050 (3), ADR-049 points 6 and 11: `[xdc]` defaults (24 h, 1 s), overrides and
+    /// ranges.
+    #[test]
+    fn adr_049_xdc_section_defaults_overrides_and_ranges() {
+        let xdc: XdcSettings = load(&[]).unwrap().section().unwrap();
+        assert_eq!(
+            xdc.max_retention(),
+            rustegon_engine::embedded::XDC_MAX_RETENTION
+        );
+        assert_eq!(xdc.poll_interval(), rustegon_xdc::XDC_POLL_INTERVAL);
+        let set: XdcSettings = load(&["xdc.max_retention_secs=3600", "xdc.poll_interval_ms=50"])
+            .unwrap()
+            .section()
+            .unwrap();
+        assert_eq!(set.max_retention(), Duration::from_hours(1));
+        assert_eq!(set.poll_interval(), Duration::from_millis(50));
+        for flag in [
+            "xdc.max_retention_secs=59",
+            "xdc.max_retention_secs=2592001",
+            "xdc.poll_interval_ms=9",
+            "xdc.poll_interval_ms=60001",
+        ] {
+            let err = load(&[flag]).unwrap_err();
+            assert!(err.message().contains("outside"), "{flag}: {err}");
+        }
     }
 
     /// FR-TTL-002 / AC-TTL-001 (PD-390): the sweeper runs every 60 s at ≤ 10 000 docs/s and

@@ -2,7 +2,7 @@
   "format": "rustegon-dump",
   "format_version": 2,
   "timestamp": {
-    "wall": 1700000000012930000,
+    "wall": 1700000000013330000,
     "logical": 0
   },
   "databases": [
@@ -15,7 +15,7 @@
           "metadata": "m8/docs.metadata.json",
           "data": "m8/docs.ndjson",
           "documents": 11,
-          "checksum": "f0455e9e096e8c561467aaeea84f0df655d842edeebb79cae387211fd586ba81",
+          "checksum": "c4bf569effb7c2a0f2be9fa4e9c2d7f8dac339d1474485e77793f8589d88b9a9",
           "records": "m8/docs.records.jsonl",
           "counters": 7,
           "revisions": 11
@@ -25,7 +25,7 @@
           "metadata": "m8/plain.metadata.json",
           "data": "m8/plain.ndjson",
           "documents": 1,
-          "checksum": "d394896eedfbeb31f17b5a5a76e184fa929813097a8676c863dcf9f3d48018c5",
+          "checksum": "d82677488e42b1c43865ffa5aaac60398d88cd71934f55a3b1e0a23f4904da6b",
           "counters": 0,
           "revisions": 0
         },
@@ -34,7 +34,7 @@
           "metadata": "m8/sessions.metadata.json",
           "data": "m8/sessions.ndjson",
           "documents": 5,
-          "checksum": "61f1fdf7fce03b0a8b337df6ab8624be7681d5f06709642be4e3013c25b0df88",
+          "checksum": "88e5d0a2cc731123aed4ec3ababc6d7124144c494db55fbcd543cd9b3f306331",
           "records": "m8/sessions.records.jsonl",
           "counters": 1,
           "revisions": 0
@@ -80,12 +80,12 @@
     {
       "path": "m8/docs.ndjson",
       "bytes": 1643,
-      "blake3": "13cc5f429ae948adceb3439522f431c9f4be94c19e51bcce349b8927efa70535"
+      "blake3": "2dc9fa77f88c50fae3ff10f29ceef54661dada8ad0b7f883365324a0c946637a"
     },
     {
       "path": "m8/docs.records.jsonl",
       "bytes": 2147,
-      "blake3": "f076c12c2264e113620100b3dd7cdd9a67f3e0aad04de232d6798a895e0a48a5"
+      "blake3": "2fc41202547c0811a691458f9e38887900f5ae6f40524a17af891234725e40b5"
     },
     {
       "path": "m8/plain.metadata.json",
@@ -95,17 +95,17 @@
     {
       "path": "m8/plain.ndjson",
       "bytes": 143,
-      "blake3": "3992803b8d48f2be0b03eb8aec0332990eacd378d5f8453a11a6eea0cb1f3bbd"
+      "blake3": "a4dc62f6d4621b403da945106505a9ab4fdeb7e6b016963a14c09fbd35768959"
     },
     {
       "path": "m8/sessions.metadata.json",
       "bytes": 803,
-      "blake3": "0dd99a637f1c5fead5cd7142c4cc60b7cd5970ede15ada5fa39958fde3b5ad34"
+      "blake3": "cfbc3a61dcd84a6200e767b65ea2959c09eee8d290b780e911dcf4f5b556b179"
     },
     {
       "path": "m8/sessions.ndjson",
       "bytes": 926,
-      "blake3": "10061ff88b3bfcca6fd4a946fd8c609fab6de89545b4d96323c415e6c02ad8dc"
+      "blake3": "84110c12e2a34a9da39a750aa053aef96774285d8899521985b0398678e5a6eb"
     },
     {
       "path": "m8/sessions.records.jsonl",
@@ -125,7 +125,7 @@
     {
       "path": "shop/Items.ndjson",
       "bytes": 153,
-      "blake3": "a20aa6834cc5ab7c3d4c21e8905d2b0200fa65e42dcb4914a0edaac9f21765c7"
+      "blake3": "121311666d6c3213af3db0d1fc0e0bfc1641b21953a1c27539ac5804d68332de"
     },
     {
       "path": "shop/case-1/items.metadata.json",
@@ -135,7 +135,7 @@
     {
       "path": "shop/case-1/items.ndjson",
       "bytes": 552,
-      "blake3": "c984ebc0a17883f9fd954584e63c10b9505981fa068842e64fc14a66963f4298"
+      "blake3": "542e16eedd451956557d36d8a24bc3e9499dcf14820641d8a456f9eb6ffca88d"
     }
   ]
 }

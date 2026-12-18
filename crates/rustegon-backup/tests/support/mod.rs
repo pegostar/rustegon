@@ -39,7 +39,7 @@ pub fn pattern(len: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-fn write_file(fs: &dyn FileSystem, path: &Path, data: &[u8]) {
+pub fn write_file(fs: &dyn FileSystem, path: &Path, data: &[u8]) {
     fs.create_dir_all(path.parent().unwrap()).unwrap();
     let mut f = fs.open(path, OpenMode::Truncate).unwrap();
     f.append(data).unwrap();
@@ -55,7 +55,7 @@ fn read_file(fs: &dyn FileSystem, path: &Path) -> Vec<u8> {
 
 /// Staged checkpoint: one file larger than `big` bytes (multipart with a 5 MiB part size), a few
 /// small ones, an empty one and the DEK registry.
-fn staged(big: usize) -> Vec<(&'static str, Vec<u8>)> {
+pub fn staged(big: usize) -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("lsm/000005.rsst", pattern(big, 7)),
         ("lsm/000009.rsst", b"small sst".to_vec()),
@@ -66,7 +66,7 @@ fn staged(big: usize) -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-fn new_backup(secs: u64, seed: u8) -> NewBackup {
+pub fn new_backup(secs: u64, seed: u8) -> NewBackup {
     let created_at = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
     NewBackup {
         id: BackupId::generate(created_at, &SeqRng(AtomicU8::new(seed))).unwrap(),

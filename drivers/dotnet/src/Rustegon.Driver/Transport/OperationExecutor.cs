@@ -351,7 +351,7 @@ internal sealed class OperationExecutor
     }
 
     /// <summary>The proto read consistency of an operation (null = server default; never inside a transaction).</summary>
-    internal V1.ReadConsistency? Consistency(ReadConsistency? level, TimeSpan? maxStaleness)
+    internal V1.ReadConsistency? Consistency(ReadConsistency? level, TimeSpan? maxStaleness, string? sessionToken = null)
     {
         ReadConsistency? effective = level ?? _settings.ReadConsistency;
         if (effective is null)
@@ -370,25 +370,38 @@ internal sealed class OperationExecutor
             throw new ArgumentException("MaxStaleness must be positive.");
         }
 
-        var c = new V1.ReadConsistency
-        {
-            Level = effective switch
-            {
-                ReadConsistency.Linearizable => V1.ReadConsistencyLevel.Linearizable,
-                ReadConsistency.BoundedStaleness => V1.ReadConsistencyLevel.BoundedStaleness,
-                _ => V1.ReadConsistencyLevel.Follower,
-            },
-        };
-        if (effective != ReadConsistency.Linearizable && staleness is { } s)
+        V1.ReadConsistencyLevel proto = LevelOf(effective.Value);
+        var c = new V1.ReadConsistency { Level = proto };
+        bool bounded = proto is V1.ReadConsistencyLevel.BoundedStaleness or V1.ReadConsistencyLevel.Follower;
+        if (bounded && staleness is { } s)
         {
             c.MaxStalenessMs = (uint)Math.Min(uint.MaxValue, Math.Ceiling(s.TotalMilliseconds));
+        }
+
+        if (proto == V1.ReadConsistencyLevel.Snapshot && sessionToken is not null)
+        {
+            c.At = sessionToken;
         }
 
         return c;
     }
 
+    /// <summary>The proto level of a read consistency; the aliases are read levels of §2 (consistency.md §4).</summary>
+    internal static V1.ReadConsistencyLevel LevelOf(ReadConsistency level) => level switch
+    {
+        ReadConsistency.BoundedStaleness => V1.ReadConsistencyLevel.BoundedStaleness,
+        ReadConsistency.Follower or ReadConsistency.One or ReadConsistency.LocalOne => V1.ReadConsistencyLevel.Follower,
+        ReadConsistency.Session => V1.ReadConsistencyLevel.Session,
+        ReadConsistency.Snapshot => V1.ReadConsistencyLevel.Snapshot,
+        _ => V1.ReadConsistencyLevel.Linearizable,
+    };
+
+    /// <summary>The write concern a client-wide alias selects (consistency.md §4): <c>All</c> for <c>EachQuorum</c>/<c>All</c>.</summary>
+    internal static WriteConcern? AliasConcern(ReadConsistency? level) =>
+        level is ReadConsistency.EachQuorum or ReadConsistency.All ? WriteConcern.All : null;
+
     /// <summary>The proto write concern of an operation (unspecified = server default).</summary>
-    internal V1.WriteConcern Concern(WriteConcern? concern) => (concern ?? _settings.WriteConcern) switch
+    internal V1.WriteConcern Concern(WriteConcern? concern) => (concern ?? _settings.WriteConcern ?? AliasConcern(_settings.ReadConsistency)) switch
     {
         null => V1.WriteConcern.Unspecified,
         WriteConcern.Majority => V1.WriteConcern.Majority,

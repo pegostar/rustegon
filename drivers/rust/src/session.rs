@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Causal-consistency sessions (rust-driver.md §6, consistency.md): a session remembers the last
+//! Causal-consistency sessions (rust-driver.md §6, consistency.md): a session remembers the largest
 //! `rgn-causality-token` returned by the server and sends it with every operation run in it, so a
 //! read observes the session's earlier writes even on another node.
 
@@ -41,7 +41,7 @@ impl Session {
         }
     }
 
-    /// The last causality token seen, if any.
+    /// The largest causality token seen, if any (PD-768).
     #[must_use]
     pub fn causality_token(&self) -> Option<String> {
         self.inner.token.lock().map_or(None, |t| t.clone())
@@ -73,8 +73,34 @@ impl Session {
         if let Some(v) = md.get(CAUSALITY_TOKEN_HEADER).and_then(|v| v.to_str().ok())
             && !v.is_empty()
             && let Ok(mut t) = self.inner.token.lock()
+            && newer_token(v, t.as_deref())
         {
             *t = Some(v.to_owned());
         }
+    }
+}
+
+/// A causality token `1.<wall_ns>.<logical>` as `(wall, logical)`.
+fn parse_token(token: &str) -> Option<(u64, u64)> {
+    let mut parts = token.split('.');
+    let (Some("1"), Some(wall), Some(logical), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some((wall.parse().ok()?, logical.parse().ok()?))
+}
+
+/// Whether `token` is above `current` (PD-768): a session keeps the largest token it saw, so an
+/// older answer arriving last does not move it back. A token that does not parse replaces only
+/// another that does not.
+pub(crate) fn newer_token(token: &str, current: Option<&str>) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    match (parse_token(token), parse_token(current)) {
+        (_, None) => true,
+        (Some(a), Some(b)) => a > b,
+        (None, Some(_)) => false,
     }
 }

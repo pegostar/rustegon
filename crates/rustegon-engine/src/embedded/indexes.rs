@@ -47,8 +47,8 @@ use rustegon_index::{
 use rustegon_txn::{Txn, TxnError};
 
 use super::{
-    Body, EmbeddedDb, NANOS_PER_MILLI, apply, catalog, existing_collection, require_database,
-    version_ts,
+    Body, EmbeddedDb, NANOS_PER_MILLI, apply, catalog, catalog_leased, existing_collection,
+    require_database, version_ts,
 };
 
 /// Index entries as `(key, value)` pairs ([`EmbeddedDb::index_entry_pairs`]).
@@ -114,7 +114,7 @@ impl EmbeddedDb {
         old: Option<&Document>,
         new: Option<&Document>,
     ) -> Body<()> {
-        let indexes = match catalog(txn, |r| write_indexes(r, coll.id))? {
+        let indexes = match catalog_leased(txn, |r| write_indexes(r, coll.id))? {
             Ok(i) => i,
             Err(e) => return Ok(Err(e)),
         };
@@ -136,6 +136,34 @@ impl EmbeddedDb {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
+        if !changes.newly_multikey.is_empty() && super::wrote_schema(txn) {
+            // The flag cannot be set in its own transaction (it would wait for this one's
+            // schema writes), and set here it would land together with the array entries, read
+            // by other nodes under their cached non-multikey descriptor until the drain reached
+            // them (ADR-046 point 5): refused, the write succeeds in a transaction of its own.
+            return Ok(Err(Error::new(
+                ErrorCode::SchemaChangeInProgress,
+                "this write makes an index multikey in a transaction that also changes the \
+                 schema: run it in a transaction of its own",
+            )));
+        }
+        if !changes.newly_multikey.is_empty() {
+            // ADR-046 point 5: readers on other nodes may plan with a cached non-multikey
+            // descriptor (exact predicates, sort elimination), so no array entry may exist
+            // before every node dropped it. The flag is set in its own transaction, whose
+            // commit drains the cluster; this transaction restarts under the new descriptor.
+            // An error of that transaction (the index dropped meanwhile) is left to the restart,
+            // which reads the index list again.
+            let marked =
+                self.run(|t| mark_newly_multikey(t, coll, &indexes, &changes.newly_multikey));
+            if let Err(e) = marked {
+                tracing::debug!(error = %e, "marking an index multikey before a restart");
+            }
+            return Err(TxnError::Conflict(
+                "an index became multikey: the transaction restarts under its new descriptor"
+                    .into(),
+            ));
+        }
         if let Err(e) = split(apply_changes(txn, &changes))? {
             return Ok(Err(e));
         }

@@ -649,6 +649,92 @@ fn tc_bkp_001_cli_backup_snapshot_dump_and_restore_against_rustegond() {
     daemon.stop();
 }
 
+/// TC-BKP-011 / FR-BKP-006 (PD-765): `backup schedule create|list|delete` against a real
+/// `rustegond`. The stored schedule comes back with its next full time; an incremental cron on
+/// a single node is refused (RGN-1001), a second schedule on the same destination too
+/// (RGN-1031), a destination outside the allowlist (RGN-4002); deleting an unknown name is
+/// RGN-1030.
+#[test]
+fn tc_bkp_011_cli_backup_schedule_create_list_delete_against_rustegond() {
+    let env = Env::new();
+    let pw = env.write("admin.pw", &format!("{ADMIN_PASSWORD}\n"));
+    env.init(&["--admin-password-file", &pw]).ok();
+    let daemon = env.start(&["--admin-password-file", &pw]);
+    let ca = env.ca();
+    let base = conn(&env, &daemon, &ca);
+    let login = [("RUSTEGON_PASSWORD", ADMIN_PASSWORD)];
+    let online = |args: &[&str]| {
+        let mut v: Vec<&str> = args.to_vec();
+        v.extend(base.iter().copied());
+        v.extend(["--user", "admin"]);
+        env.cli(&v, &login)
+    };
+    let dest = env.data_dir().join("backups").display().to_string();
+    let create = |name: &str, dest: &str, extra: &[&str]| {
+        let mut v = vec![
+            "backup",
+            "schedule",
+            "create",
+            "--name",
+            name,
+            "--dest",
+            dest,
+            "--full",
+            "0 2 * * SUN",
+            "--retention-days",
+            "7",
+        ];
+        v.extend(extra.iter().copied());
+        online(&v)
+    };
+
+    let created = create("weekly", &dest, &[]).ok();
+    assert!(
+        created.stdout.starts_with("created weekly\t"),
+        "{}",
+        created.stdout
+    );
+    assert!(
+        created.stdout.contains("retention_days=7"),
+        "{}",
+        created.stdout
+    );
+    assert!(
+        !created.stdout.contains("next_full=-"),
+        "{}",
+        created.stdout
+    );
+
+    let inc = create(
+        "inc",
+        &format!("{dest}/other"),
+        &["--incremental", "0 * * * *"],
+    )
+    .failed();
+    assert!(inc.stderr.contains("1001"), "{}", inc.stderr);
+    let same_dest = create("again", &dest, &[]).failed();
+    assert!(same_dest.stderr.contains("1031"), "{}", same_dest.stderr);
+    let outside = env.path("outside").display().to_string();
+    let refused = create("outside", &outside, &[]).failed();
+    assert!(refused.stderr.contains("4002"), "{}", refused.stderr);
+
+    let listed = online(&["backup", "schedule", "list"]).ok();
+    assert_eq!(listed.stdout.lines().count(), 1, "{}", listed.stdout);
+    assert!(listed.stdout.starts_with("weekly\t"), "{}", listed.stdout);
+    assert!(
+        listed.stdout.contains("full=0 2 * * SUN"),
+        "{}",
+        listed.stdout
+    );
+
+    let deleted = online(&["backup", "schedule", "delete", "--name", "weekly"]).ok();
+    assert_eq!(deleted.stdout.trim(), "deleted weekly");
+    let unknown = online(&["backup", "schedule", "delete", "--name", "weekly"]).failed();
+    assert!(unknown.stderr.contains("1030"), "{}", unknown.stderr);
+    assert_eq!(online(&["backup", "schedule", "list"]).ok().stdout, "");
+    daemon.stop();
+}
+
 /// TC-BKP-004 / AC-BKP-002 end to end (M13a lane BF; FR-BKP-002, FR-BKP-004, PD-066, PD-088):
 /// a real `rustegond` with `[backup.pitr]` archiving its log to `<data_dir>/backups`; a backup,
 /// writes before and after a point in time T; the node stops (its final archiver pass seals and

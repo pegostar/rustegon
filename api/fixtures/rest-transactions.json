@@ -229,6 +229,7 @@
         "headers": {
           "cache-control": "no-store",
           "content-type": "application/json",
+          "rgn-causality-token": "<causality-token>",
           "rgn-node-id": "7",
           "rgn-server-time": "<unix-ms>",
           "x-content-type-options": "nosniff"
@@ -257,6 +258,7 @@
           "cache-control": "no-store",
           "content-type": "application/json",
           "etag": "<etag>",
+          "rgn-causality-token": "<causality-token>",
           "rgn-node-id": "7",
           "rgn-server-time": "<unix-ms>",
           "x-content-type-options": "nosniff"

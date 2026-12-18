@@ -694,6 +694,29 @@
     },
     {
       "expect": {
+        "error": {
+          "detail": {
+            "code": 5007,
+            "details": {
+              "operation": "RotateKek",
+              "reason": "not_implemented"
+            },
+            "name": "VersionIncompatible",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "FailedPrecondition",
+          "message": "RotateKek is not available in this server build yet"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "rotate the KEK (no key-rotation backend in this harness)",
+      "request": {},
+      "rpc": "rustegon.v1.AdminService/RotateKek"
+    },
+    {
+      "expect": {
         "ok": {
           "user": {
             "createdAtUnixMs": "<unix-ms>",

@@ -34,10 +34,13 @@
 //! it, or, when `--out` ends in `.dbck`, one compressed database backup file (the format of the
 //! GUI's database backups, PD-227/PD-228); `restore` sends a dump directory or a `.dbck` back,
 //! every file in path order and `dump.json` last.
+//! `backup schedule create|list|delete` manages the server's backup schedules (PD-765; the
+//! nodes fire them, so the CLI only stores and shows them).
 //! Secrets never come from argv (connection options as everywhere in the CLI).
 
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -50,17 +53,19 @@ use rustegon_backup::{
     validate_key,
 };
 use rustegon_proto::v1::{
-    BackupEncryptionMode, BackupInfo, CreateBackupRequest, CreateSnapshotRequest,
+    BackupEncryptionMode, BackupInfo, BackupSchedule, CreateBackupRequest,
+    CreateBackupScheduleRequest, CreateSnapshotRequest, DeleteBackupScheduleRequest,
     DeleteSnapshotRequest, DumpRequest, GetBackupRequest, GetRestoreStatusRequest,
-    ListBackupsRequest, ListSnapshotsRequest, LogicalRestoreOptions, LogicalRestoreRequest,
-    RestoreBackupRequest, RestoreState, SnapshotInfo, backup_service_client::BackupServiceClient,
-    dump_response, logical_restore_request,
+    ListBackupSchedulesRequest, ListBackupsRequest, ListSnapshotsRequest, LogicalRestoreOptions,
+    LogicalRestoreRequest, RestoreBackupRequest, RestoreState, SnapshotInfo,
+    backup_service_client::BackupServiceClient, dump_response, logical_restore_request,
 };
 use rustegon_sim_api::{Clock, FileSystem, OpenMode, OsRng, StdFileSystem, SystemClock};
 use rustegon_storage::encryption::{FileKekProvider, KekProvider};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
+    backup_cluster,
     client::{Client, ConnArgs},
     output::{CliError, CliResult, err, fail, io_err, out},
 };
@@ -84,7 +89,8 @@ enum BackupCommand {
     Create {
         #[command(flatten)]
         conn: ConnArgs,
-        /// Destination as seen by the server: absolute path, `file://…` or `s3://…`.
+        /// Destination as seen by the server: absolute path, `file://…`, `s3://…`, `azure://…`
+        /// or `gs://…`.
         #[arg(long, value_name = "DEST")]
         to: String,
     },
@@ -109,7 +115,10 @@ enum BackupCommand {
     },
     /// Verify a backup against its manifest (offline: reads the destination directly).
     Verify {
-        /// Destination: path, `s3://bucket/prefix[?region=…&endpoint=…]` or `file://…` URL.
+        /// Destination: path, `file://…`, `s3://bucket/prefix[?region=…&endpoint=…]`,
+        /// `azure://account/container/prefix` or `gs://bucket/prefix` URL (Azure and GCS
+        /// credentials from `AZURE_STORAGE_KEY` / `AZURE_STORAGE_SAS_TOKEN` /
+        /// `GOOGLE_APPLICATION_CREDENTIALS`).
         #[arg(long, value_name = "DEST")]
         dest: String,
         /// Backup id.
@@ -154,6 +163,117 @@ enum BackupCommand {
     RestoreStatus {
         #[command(flatten)]
         conn: ConnArgs,
+    },
+    /// Start a backup of the cluster's databases (cluster mode, M13b): a durable job that any
+    /// node finishes. Prints the job and backup ids; `--wait` follows the job to its end.
+    ClusterCreate {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Destination as seen by the server; a local path must be the same shared mount on
+        /// every node (else use `s3://…`).
+        #[arg(long, value_name = "DEST")]
+        to: String,
+        /// A whole database (repeatable). Without `--database` and `--collection`: every user
+        /// database.
+        #[arg(long = "database", value_name = "DB")]
+        databases: Vec<String>,
+        /// A single collection, `DB.COLLECTION` (repeatable).
+        #[arg(long = "collection", value_name = "DB.COLL")]
+        collections: Vec<String>,
+        /// Back up only what changed since this backup of the same scope (an incremental; it
+        /// must be younger than `gc.ttl`, 4 h by default).
+        #[arg(long, value_name = "ID")]
+        incremental_from: Option<String>,
+        /// Keep the directory form instead of one `<id>.cbck` file.
+        #[arg(long)]
+        directory: bool,
+        /// Wait for the job to end (exit status 1 if it fails).
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Restore a cluster backup (and the chain it ends) into this cluster under new ids
+    /// (M13b): a durable job; what it restores appears only once all of it is in.
+    ClusterRestore {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Destination holding the backups, as seen by the server.
+        #[arg(long, value_name = "DEST")]
+        from: String,
+        /// The newest backup of the chain to restore.
+        #[arg(long)]
+        id: String,
+        /// Restore only this database (repeatable).
+        #[arg(long = "database", value_name = "DB")]
+        databases: Vec<String>,
+        /// Restore only this collection, `DB.COLLECTION` (repeatable).
+        #[arg(long = "collection", value_name = "DB.COLL")]
+        collections: Vec<String>,
+        /// Restore database OLD under the name NEW (repeatable); an existing NEW receives the
+        /// collections, whose names must be free there.
+        #[arg(long = "as", value_name = "OLD=NEW")]
+        rename: Vec<String>,
+        /// Restore the one database of the scope under this name (shorthand for `--as`).
+        #[arg(long, value_name = "NAME")]
+        into_database: Option<String>,
+        /// Wait for the job to end (exit status 1 if it fails).
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Show a cluster backup or restore job (through the node).
+    Job {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// The job id (32 hex digits).
+        #[arg(long)]
+        id: String,
+        /// Wait for the job to end (exit status 1 if it fails).
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Backup schedules with retention (PD-765, FR-BKP-006): create, list, delete.
+    Schedule {
+        #[command(subcommand)]
+        command: ScheduleCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleCommand {
+    /// Create a schedule: the nodes fire it at its cron times (UTC) and apply retention first.
+    Create {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Schedule name (1-64 of `[A-Za-z0-9._-]`).
+        #[arg(long)]
+        name: String,
+        /// Destination as seen by the server; one schedule per destination.
+        #[arg(long, value_name = "DEST")]
+        dest: String,
+        /// Five-field cron (UTC) of full backups, e.g. `0 2 * * SUN`.
+        #[arg(long, value_name = "CRON")]
+        full: String,
+        /// Five-field cron (UTC) of incremental backups (cluster mode only).
+        #[arg(long, value_name = "CRON")]
+        incremental: Option<String>,
+        /// A database of a cluster backup (repeatable); none = the whole cluster.
+        #[arg(long = "database", value_name = "DB")]
+        databases: Vec<String>,
+        /// Backup chains older than this many days are deleted at each run.
+        #[arg(long, value_name = "N")]
+        retention_days: u32,
+    },
+    /// List the schedules with their next times and last outcome.
+    List {
+        #[command(flatten)]
+        conn: ConnArgs,
+    },
+    /// Delete a schedule (the backups it took stay).
+    Delete {
+        #[command(flatten)]
+        conn: ConnArgs,
+        /// Schedule name.
+        #[arg(long)]
+        name: String,
     },
 }
 
@@ -305,7 +425,7 @@ fn backup_line(b: &BackupInfo) -> String {
         Ok(BackupEncryptionMode::Plaintext) => "plaintext".to_owned(),
         _ => "unknown".to_owned(),
     };
-    format!(
+    let mut line = format!(
         "{}\tcreated={}\tT={}\tfiles={}\tbytes={}\tencryption={}",
         b.backup_id,
         crate::cert::utc_text(b.created_at_unix_ms.div_euclid(1000)),
@@ -313,6 +433,51 @@ fn backup_line(b: &BackupInfo) -> String {
         b.file_count,
         b.total_bytes,
         encryption
+    );
+    // PD-761: node backup lines stay as they were; a cluster backup says what it is.
+    if b.kind == "cluster" {
+        let _ = write!(
+            line,
+            "\tkind=cluster\tchain={}\tdatabases={}",
+            b.previous_backup_id
+                .as_ref()
+                .map_or_else(|| b.chain.clone(), |p| format!("{}:{p}", b.chain)),
+            b.databases.join(",")
+        );
+    }
+    line
+}
+
+/// `0` (no time) prints as `-`.
+fn ms_text(ms: i64) -> String {
+    if ms == 0 {
+        "-".to_owned()
+    } else {
+        crate::cert::utc_text(ms.div_euclid(1000))
+    }
+}
+
+fn schedule_line(s: &BackupSchedule) -> String {
+    format!(
+        "{}\tdest={}\tfull={}\tincremental={}\tdatabases={}\tretention_days={}\tnext_full={}\tnext_incremental={}\tlast_fire={}\tlast_outcome={}",
+        s.name,
+        s.destination,
+        s.full_cron,
+        if s.incremental_cron.is_empty() {
+            "-"
+        } else {
+            &s.incremental_cron
+        },
+        s.databases.join(","),
+        s.retention_days,
+        ms_text(s.next_full_unix_ms),
+        ms_text(s.next_incremental_unix_ms),
+        ms_text(s.last_fire_unix_ms),
+        if s.last_outcome.is_empty() {
+            "-"
+        } else {
+            &s.last_outcome
+        },
     )
 }
 
@@ -525,6 +690,119 @@ pub fn run_backup(args: BackupArgs) -> CliResult<()> {
             &s3.settings(),
         ),
         BackupCommand::RestoreStatus { conn } => restore_status(&conn),
+        cmd @ (BackupCommand::ClusterCreate { .. }
+        | BackupCommand::ClusterRestore { .. }
+        | BackupCommand::Job { .. }) => run_cluster(cmd),
+        BackupCommand::Schedule { command } => run_schedule(command),
+    }
+}
+
+/// `rustegon backup schedule …` (PD-765): validation (cron, allowlist, one per destination)
+/// is the server's.
+fn run_schedule(cmd: ScheduleCommand) -> CliResult<()> {
+    match cmd {
+        ScheduleCommand::Create {
+            conn,
+            name,
+            dest,
+            full,
+            incremental,
+            databases,
+            retention_days,
+        } => with_client(&conn, |client| {
+            let mut svc = BackupServiceClient::new(client.channel());
+            let schedule = BackupSchedule {
+                name,
+                destination: dest,
+                full_cron: full,
+                incremental_cron: incremental.unwrap_or_default(),
+                databases,
+                retention_days,
+                ..BackupSchedule::default()
+            };
+            let r = client
+                .call(
+                    svc.create_backup_schedule(client.request(CreateBackupScheduleRequest {
+                        schedule: Some(schedule),
+                    })),
+                )?
+                .into_inner();
+            let s = r
+                .schedule
+                .ok_or_else(|| CliError("the server returned no schedule".into()))?;
+            out(&format!("created {}", schedule_line(&s)))
+        }),
+        ScheduleCommand::List { conn } => with_client(&conn, |client| {
+            let mut svc = BackupServiceClient::new(client.channel());
+            let r = client
+                .call(svc.list_backup_schedules(client.request(ListBackupSchedulesRequest {})))?
+                .into_inner();
+            for s in &r.schedules {
+                out(&schedule_line(s))?;
+            }
+            Ok(())
+        }),
+        ScheduleCommand::Delete { conn, name } => with_client(&conn, |client| {
+            let mut svc = BackupServiceClient::new(client.channel());
+            client.call(svc.delete_backup_schedule(
+                client.request(DeleteBackupScheduleRequest { name: name.clone() }),
+            ))?;
+            out(&format!("deleted {name}"))
+        }),
+    }
+}
+
+/// The cluster commands of `rustegon backup` (M13b, PD-761).
+fn run_cluster(cmd: BackupCommand) -> CliResult<()> {
+    match cmd {
+        BackupCommand::ClusterCreate {
+            conn,
+            to,
+            databases,
+            collections,
+            incremental_from,
+            directory,
+            wait,
+        } => with_client(&conn, |client| {
+            backup_cluster::create(
+                client,
+                backup_cluster::ClusterCreate {
+                    to,
+                    databases,
+                    collections,
+                    incremental_from,
+                    directory,
+                    wait,
+                },
+            )
+        }),
+        BackupCommand::ClusterRestore {
+            conn,
+            from,
+            id,
+            databases,
+            collections,
+            rename,
+            into_database,
+            wait,
+        } => with_client(&conn, |client| {
+            backup_cluster::restore(
+                client,
+                &backup_cluster::ClusterRestore {
+                    from,
+                    id,
+                    databases,
+                    collections,
+                    rename,
+                    into_database,
+                    wait,
+                },
+            )
+        }),
+        BackupCommand::Job { conn, id, wait } => {
+            with_client(&conn, |client| backup_cluster::job(client, &id, wait))
+        }
+        other => fail(format!("not a cluster command: {other:?}")),
     }
 }
 
@@ -592,7 +870,13 @@ fn open_offline_with(text: &str, s3: &S3Settings) -> CliResult<Box<dyn Destinati
     {
         return fail(format!("{}: no such destination directory", path.display()));
     }
-    open_destination(&url, Arc::new(StdFileSystem), s3).map_err(|e| backup_err(&e))
+    // Azure and GCS credentials come from the environment offline (AZURE_STORAGE_KEY,
+    // AZURE_STORAGE_SAS_TOKEN, GOOGLE_APPLICATION_CREDENTIALS; PD-764).
+    let settings = rustegon_backup::BackupSettings {
+        s3: s3.clone(),
+        ..Default::default()
+    };
+    open_destination(&url, Arc::new(StdFileSystem), &settings).map_err(|e| backup_err(&e))
 }
 
 fn verify_offline(dest: &str, id: &str, deep: bool, s3: &S3Settings) -> CliResult<()> {
@@ -604,9 +888,10 @@ fn verify_offline(dest: &str, id: &str, deep: bool, s3: &S3Settings) -> CliResul
         VerifyMode::Shallow
     };
     let report =
-        rustegon_backup::verify(destination.as_ref(), &id, mode).map_err(|e| backup_err(&e))?;
+        rustegon_backup::verify_any(destination.as_ref(), &id, mode).map_err(|e| rgn_err(&e))?;
     out(&format!(
-        "backup {id} verified ({}): {} files, {} bytes hashed",
+        "{} backup {id} verified ({}): {} files, {} bytes hashed",
+        report.manifest.kind(),
         if deep { "deep" } else { "shallow" },
         report.files_checked,
         report.bytes_hashed

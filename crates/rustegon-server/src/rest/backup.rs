@@ -21,7 +21,7 @@ use axum::{
     http::{HeaderMap, header},
 };
 use http_body::Body as _;
-use rustegon_backup::{Consistency, Encryption, HlcTimestamp, Manifest};
+use rustegon_backup::{AnyManifest, Consistency, HlcTimestamp, Manifest};
 use rustegon_common::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -45,6 +45,11 @@ pub(super) fn routes() -> OpenApiRouter<RestState> {
         .routes(routes!(verify_backup))
         .routes(routes!(restore_backup))
         .routes(routes!(restore_status))
+        .routes(routes!(start_cluster_backup))
+        .routes(routes!(get_backup_job))
+        .routes(routes!(start_cluster_restore))
+        .routes(routes!(list_backup_schedules, create_backup_schedule))
+        .routes(routes!(delete_backup_schedule))
         .routes(routes!(list_snapshots, create_snapshot))
         .routes(routes!(delete_snapshot))
         .routes(routes!(list_dumps, create_dump))
@@ -133,25 +138,48 @@ pub struct BackupJson {
     pub file_count: u64,
     /// Total size of the files (bytes).
     pub total_bytes: u64,
+    /// `node` (a whole node) or `cluster` (databases of a cluster, PD-761).
+    pub kind: String,
+    /// Cluster backups: `full` or `incremental`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
+    /// Cluster incremental backups: the backup it continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_backup_id: Option<String>,
+    /// Cluster backups: the databases it holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<String>,
 }
 
 fn backup_out(m: &Manifest) -> BackupJson {
-    let (encryption, kek_id) = match &m.encryption {
-        Encryption::Plaintext => (BackupEncryptionName::Plaintext, None),
-        Encryption::Kek { kek_id } => (BackupEncryptionName::Kek, Some(kek_id.clone())),
+    any_backup_out(&AnyManifest::Node(m.clone()))
+}
+
+fn any_backup_out(m: &AnyManifest) -> BackupJson {
+    let kek_id = m.kek_id().map(str::to_owned);
+    let encryption = if kek_id.is_some() {
+        BackupEncryptionName::Kek
+    } else {
+        BackupEncryptionName::Plaintext
     };
+    let chain = m.chain();
+    let source = m.source();
     BackupJson {
-        backup_id: m.backup_id.clone(),
-        format_version: m.format_version,
-        created_at_unix_ms: rfc3339_unix_ms(&m.created_at),
-        consistency: consistency_out(&m.consistency),
-        source_cluster_id: m.source.cluster_id.clone(),
-        source_node_id: m.source.node_id.clone(),
-        source_server_version: m.source.server_version.clone(),
+        backup_id: m.backup_id().to_owned(),
+        format_version: m.format_version(),
+        created_at_unix_ms: rfc3339_unix_ms(m.created_at()),
+        consistency: consistency_out(&m.consistency()),
+        source_cluster_id: source.cluster_id.clone(),
+        source_node_id: source.node_id.clone(),
+        source_server_version: source.server_version.clone(),
         encryption,
         kek_id,
-        file_count: m.files.len() as u64,
+        file_count: m.files().len() as u64,
         total_bytes: m.total_bytes(),
+        kind: m.kind().to_owned(),
+        chain: chain.map(|(c, _)| c.to_owned()),
+        previous_backup_id: chain.and_then(|(_, p)| p).map(str::to_owned),
+        databases: m.database_names(),
     }
 }
 
@@ -376,7 +404,7 @@ async fn list_backups(
     let trace = ctx.trace_id_hex();
     Ok(Reply::passthrough(
         BackupList {
-            backups: listing.backups.iter().map(backup_out).collect(),
+            backups: listing.backups.iter().map(any_backup_out).collect(),
             unreadable: listing
                 .unreadable
                 .iter()
@@ -444,9 +472,9 @@ async fn get_backup(
         .map_err(ApiError::on(&ctx))?;
     Ok(Reply::passthrough(
         BackupResponse {
-            backup: backup_out(&manifest),
+            backup: any_backup_out(&manifest),
             files: manifest
-                .files
+                .files()
                 .iter()
                 .map(|f| BackupFileJson {
                     path: f.path.clone(),
@@ -485,7 +513,7 @@ async fn verify_backup(
         .map_err(ApiError::on(&ctx))?;
     Ok(Reply::passthrough(
         VerifyBackupResponse {
-            backup: backup_out(&report.manifest),
+            backup: any_backup_out(&report.manifest),
             files_checked: report.files_checked as u64,
             bytes_hashed: report.bytes_hashed,
         },
@@ -524,6 +552,189 @@ async fn restore_backup(
         RestoreBackupResponse {
             backup: backup_out(&manifest),
         },
+        &ctx,
+    ))
+}
+
+/// `POST /cluster-backups` body (PD-760).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartClusterBackupRequest {
+    /// Destination: absolute path on the server, `file://…` or `s3://…` URL.
+    pub destination: String,
+    /// Whole databases; with `collections` empty too, every user database.
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// Single collections, `db.collection`.
+    #[serde(default)]
+    pub collections: Vec<String>,
+    /// The backup an incremental continues.
+    #[serde(default)]
+    pub incremental_from: Option<String>,
+    /// The directory form instead of one `<id>.cbck` file.
+    #[serde(default)]
+    pub directory: bool,
+}
+
+/// `POST /cluster-backups` response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StartClusterBackupResponse {
+    /// The job (32 hex digits).
+    pub job_id: String,
+    /// The backup's id once the job succeeded.
+    pub backup_id: String,
+}
+
+/// `GET /backup-jobs/{job_id}` response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupJobResponse {
+    /// The job (32 hex digits).
+    pub job_id: String,
+    /// Its kind, e.g. `cluster_backup`.
+    pub kind: String,
+    /// `pending`, `running`, `succeeded`, `failed` or `cancelled`.
+    pub state: String,
+    /// Progress in basis points (0–10000).
+    pub progress: u32,
+    /// Why it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The backup it writes.
+    pub backup_id: String,
+}
+
+/// Starts a backup of the cluster as a durable job (`BackupService.StartClusterBackup`;
+/// `backup`; PD-757, PD-760).
+#[utoipa::path(
+    post,
+    path = "/api/v1/cluster-backups",
+    tag = "backup",
+    operation_id = "startClusterBackup",
+    request_body = StartClusterBackupRequest,
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The started job.", body = StartClusterBackupResponse))
+)]
+async fn start_cluster_backup(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    JsonBody(body): JsonBody<StartClusterBackupRequest>,
+) -> Result<Reply<StartClusterBackupResponse>, ApiError> {
+    let started = state
+        .services
+        .backup()
+        .start_cluster_backup(
+            &ctx,
+            &body.destination,
+            body.databases,
+            body.collections,
+            body.incremental_from,
+            body.directory,
+        )
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(
+        StartClusterBackupResponse {
+            job_id: started.job_id,
+            backup_id: started.backup_id,
+        },
+        &ctx,
+    ))
+}
+
+/// A backup job's state (`BackupService.GetBackupJob`; `backup`; PD-760).
+#[utoipa::path(
+    get,
+    path = "/api/v1/backup-jobs/{job_id}",
+    tag = "backup",
+    operation_id = "getBackupJob",
+    params(("job_id" = String, Path, description = "Job id (32 hex digits).")),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The job.", body = BackupJobResponse))
+)]
+async fn get_backup_job(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(job_id): PathParams<String>,
+) -> Result<Reply<BackupJobResponse>, ApiError> {
+    let job = state
+        .services
+        .backup()
+        .get_backup_job(&ctx, &job_id)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(
+        BackupJobResponse {
+            job_id: job.job_id,
+            kind: job.kind,
+            state: job.state,
+            progress: job.progress,
+            error: job.error,
+            backup_id: job.backup_id,
+        },
+        &ctx,
+    ))
+}
+
+/// `POST /cluster-restores` body (PD-758).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartClusterRestoreRequest {
+    /// Destination holding the backups.
+    pub destination: String,
+    /// The newest backup of the chain to restore.
+    pub backup_id: String,
+    /// Databases to restore; with `collections` empty too, every database of the backup.
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// Single collections, `db.collection`.
+    #[serde(default)]
+    pub collections: Vec<String>,
+    /// Databases restored under another name: name in the backup → name here.
+    #[serde(default)]
+    pub rename: std::collections::BTreeMap<String, String>,
+}
+
+/// `POST /cluster-restores` response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StartClusterRestoreResponse {
+    /// The job (32 hex digits); `GET /backup-jobs/{job_id}` follows it.
+    pub job_id: String,
+}
+
+/// Restores a cluster backup chain into this cluster under new ids, as a durable job
+/// (`BackupService.StartClusterRestore`; `restore`; PD-758).
+#[utoipa::path(
+    post,
+    path = "/api/v1/cluster-restores",
+    tag = "backup",
+    operation_id = "startClusterRestore",
+    request_body = StartClusterRestoreRequest,
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The started job.", body = StartClusterRestoreResponse))
+)]
+async fn start_cluster_restore(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    JsonBody(body): JsonBody<StartClusterRestoreRequest>,
+) -> Result<Reply<StartClusterRestoreResponse>, ApiError> {
+    let job_id = state
+        .services
+        .backup()
+        .start_cluster_restore(
+            &ctx,
+            &body.destination,
+            &body.backup_id,
+            body.databases,
+            body.collections,
+            body.rename.into_iter().collect(),
+        )
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(
+        StartClusterRestoreResponse { job_id },
         &ctx,
     ))
 }
@@ -665,6 +876,198 @@ async fn delete_snapshot(
         .await
         .map_err(ApiError::on(&ctx))?;
     Ok(Reply::passthrough(DeleteSnapshotResponse { deleted }, &ctx))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backup schedules (PD-765)
+// ---------------------------------------------------------------------------------------------
+
+/// A backup schedule (PD-765, backup-restore.md §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupScheduleJson {
+    /// 1–64 characters of `[A-Za-z0-9._-]`.
+    pub name: String,
+    /// Destination; one schedule per destination.
+    pub destination: String,
+    /// Five-field cron (UTC) of full backups.
+    pub full_cron: String,
+    /// Five-field cron (UTC) of incremental backups (cluster mode only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_cron: Option<String>,
+    /// Databases of a cluster backup; empty = the whole cluster.
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// Backup chains older than this many days are deleted at each run.
+    pub retention_days: u32,
+    /// The principal that created it.
+    pub created_by: String,
+    /// Creation time (ms since the Unix epoch).
+    pub created_at_unix_ms: i64,
+    /// The cron time that ran last (the creation time before the first run).
+    pub last_fire_unix_ms: i64,
+    /// What the last run did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
+    /// Next full backup time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_full_unix_ms: Option<i64>,
+    /// Next incremental backup time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_incremental_unix_ms: Option<i64>,
+}
+
+fn schedule_json(i: crate::services::backup::ScheduleInfo) -> BackupScheduleJson {
+    let r = i.record;
+    BackupScheduleJson {
+        name: r.name,
+        destination: r.destination,
+        full_cron: r.full_cron,
+        incremental_cron: r.incremental_cron,
+        databases: r.databases,
+        retention_days: r.retention_days,
+        created_by: r.created_by,
+        created_at_unix_ms: r.created_at_ms,
+        last_fire_unix_ms: r.last_fire_ms,
+        last_outcome: r.last_outcome,
+        next_full_unix_ms: i.next_full_ms,
+        next_incremental_unix_ms: i.next_incremental_ms,
+    }
+}
+
+/// `POST /backup-schedules` body (PD-765).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateBackupScheduleRequest {
+    /// Name.
+    pub name: String,
+    /// Destination (absolute path, `file://`, `s3://`, `azure://` or `gs://` URL).
+    pub destination: String,
+    /// Five-field cron (UTC) of full backups.
+    pub full_cron: String,
+    /// Five-field cron (UTC) of incremental backups (cluster mode only).
+    #[serde(default)]
+    pub incremental_cron: Option<String>,
+    /// Databases of a cluster backup; empty = the whole cluster.
+    #[serde(default)]
+    pub databases: Vec<String>,
+    /// Retention in days (at least 1).
+    pub retention_days: u32,
+}
+
+/// `GET /backup-schedules` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BackupSchedulesResponse {
+    /// Every schedule, by name.
+    pub schedules: Vec<BackupScheduleJson>,
+}
+
+/// `POST /backup-schedules` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BackupScheduleResponse {
+    /// The stored schedule.
+    pub schedule: BackupScheduleJson,
+}
+
+/// `DELETE /backup-schedules/{name}` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeleteBackupScheduleResponse {
+    /// Always `true` (an unknown name is RGN-1030).
+    pub deleted: bool,
+}
+
+/// The backup schedules (`BackupService.ListBackupSchedules`; `backup`; PD-765).
+#[utoipa::path(
+    get,
+    path = "/api/v1/backup-schedules",
+    tag = "backup",
+    operation_id = "listBackupSchedules",
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The schedules.", body = BackupSchedulesResponse))
+)]
+async fn list_backup_schedules(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+) -> Result<Reply<BackupSchedulesResponse>, ApiError> {
+    let all = state
+        .services
+        .backup()
+        .list_backup_schedules(&ctx)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(
+        BackupSchedulesResponse {
+            schedules: all.into_iter().map(schedule_json).collect(),
+        },
+        &ctx,
+    ))
+}
+
+/// Creates a backup schedule (`BackupService.CreateBackupSchedule`; `backup`; PD-765).
+#[utoipa::path(
+    post,
+    path = "/api/v1/backup-schedules",
+    tag = "backup",
+    operation_id = "createBackupSchedule",
+    request_body = CreateBackupScheduleRequest,
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The stored schedule.", body = BackupScheduleResponse))
+)]
+async fn create_backup_schedule(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    JsonBody(body): JsonBody<CreateBackupScheduleRequest>,
+) -> Result<Reply<BackupScheduleResponse>, ApiError> {
+    let info = state
+        .services
+        .backup()
+        .create_backup_schedule(
+            &ctx,
+            crate::services::backup::NewSchedule {
+                name: body.name,
+                destination: body.destination,
+                full_cron: body.full_cron,
+                incremental_cron: body.incremental_cron,
+                databases: body.databases,
+                retention_days: body.retention_days,
+            },
+        )
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(
+        BackupScheduleResponse {
+            schedule: schedule_json(info),
+        },
+        &ctx,
+    ))
+}
+
+/// Deletes a backup schedule; its backups stay (`BackupService.DeleteBackupSchedule`;
+/// `backup`; PD-765).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/backup-schedules/{name}",
+    tag = "backup",
+    operation_id = "deleteBackupSchedule",
+    params(("name" = String, Path, description = "Schedule name.")),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "Deleted.", body = DeleteBackupScheduleResponse))
+)]
+async fn delete_backup_schedule(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(name): PathParams<String>,
+) -> Result<Reply<DeleteBackupScheduleResponse>, ApiError> {
+    state
+        .services
+        .backup()
+        .delete_backup_schedule(&ctx, &name)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(
+        DeleteBackupScheduleResponse { deleted: true },
+        &ctx,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------

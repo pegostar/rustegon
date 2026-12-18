@@ -799,6 +799,16 @@ func (r *run) collectionOp(c *Collection, name string, op, args *ymap) (any, err
 		sess, _ := r.saved[s].(*Session)
 		o = append(o, InSession(sess))
 	}
+	// DEC-050 (1): the operation's read consistency, a level or an alias as the connection
+	// string spells it.
+	if rc := args.str("readConsistency"); rc != "" {
+		level, ok := readConsistencyNames[strings.ToLower(rc)]
+		if !ok {
+			return nil, fmt.Errorf("unknown readConsistency %q", rc)
+		}
+		ms, _ := args.get("maxStalenessMs").(int64)
+		o = append(o, ReadConsistencyOf(level, time.Duration(ms)*time.Millisecond))
+	}
 	opts := args.mp("options")
 	if rev, ok := opts.get("ifRev").(string); ok {
 		v, _ := r.value(rev).(string)

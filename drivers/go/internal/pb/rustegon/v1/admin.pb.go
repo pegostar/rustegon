@@ -2024,6 +2024,107 @@ func (x *UpdateSettingsResponse) GetSettings() []*Setting {
 	return nil
 }
 
+// Request of AdminService.RotateKek: no fields, the new KEK comes from the node's configuration.
+type RotateKekRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RotateKekRequest) Reset() {
+	*x = RotateKekRequest{}
+	mi := &file_rustegon_v1_admin_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RotateKekRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RotateKekRequest) ProtoMessage() {}
+
+func (x *RotateKekRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_admin_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RotateKekRequest.ProtoReflect.Descriptor instead.
+func (*RotateKekRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_admin_proto_rawDescGZIP(), []int{38}
+}
+
+// Response of AdminService.RotateKek.
+type RotateKekResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The KEK id that was active before the call (`file:<kcv>`).
+	PreviousKekId string `protobuf:"bytes,1,opt,name=previous_kek_id,json=previousKekId,proto3" json:"previous_kek_id,omitempty"`
+	// The KEK id active after the call.
+	KekId string `protobuf:"bytes,2,opt,name=kek_id,json=kekId,proto3" json:"kek_id,omitempty"`
+	// Whether the active KEK changed (false: the pending key was already active).
+	Rotated       bool `protobuf:"varint,3,opt,name=rotated,proto3" json:"rotated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RotateKekResponse) Reset() {
+	*x = RotateKekResponse{}
+	mi := &file_rustegon_v1_admin_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RotateKekResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RotateKekResponse) ProtoMessage() {}
+
+func (x *RotateKekResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_admin_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RotateKekResponse.ProtoReflect.Descriptor instead.
+func (*RotateKekResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_admin_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *RotateKekResponse) GetPreviousKekId() string {
+	if x != nil {
+		return x.PreviousKekId
+	}
+	return ""
+}
+
+func (x *RotateKekResponse) GetKekId() string {
+	if x != nil {
+		return x.KekId
+	}
+	return ""
+}
+
+func (x *RotateKekResponse) GetRotated() bool {
+	if x != nil {
+		return x.Rotated
+	}
+	return false
+}
+
 var File_rustegon_v1_admin_proto protoreflect.FileDescriptor
 
 const file_rustegon_v1_admin_proto_rawDesc = "" +
@@ -2149,7 +2250,12 @@ const file_rustegon_v1_admin_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"J\n" +
 	"\x16UpdateSettingsResponse\x120\n" +
-	"\bsettings\x18\x01 \x03(\v2\x14.rustegon.v1.SettingR\bsettings2\x84\n" +
+	"\bsettings\x18\x01 \x03(\v2\x14.rustegon.v1.SettingR\bsettings\"\x12\n" +
+	"\x10RotateKekRequest\"l\n" +
+	"\x11RotateKekResponse\x12&\n" +
+	"\x0fprevious_kek_id\x18\x01 \x01(\tR\rpreviousKekId\x12\x15\n" +
+	"\x06kek_id\x18\x02 \x01(\tR\x05kekId\x12\x18\n" +
+	"\arotated\x18\x03 \x01(\bR\arotated2\xd0\n" +
 	"\n" +
 	"\fAdminService\x12M\n" +
 	"\n" +
@@ -2171,7 +2277,8 @@ const file_rustegon_v1_admin_proto_rawDesc = "" +
 	"\vListApiKeys\x12\x1f.rustegon.v1.ListApiKeysRequest\x1a .rustegon.v1.ListApiKeysResponse\x12S\n" +
 	"\fRevokeApiKey\x12 .rustegon.v1.RevokeApiKeyRequest\x1a!.rustegon.v1.RevokeApiKeyResponse\x12P\n" +
 	"\vGetSettings\x12\x1f.rustegon.v1.GetSettingsRequest\x1a .rustegon.v1.GetSettingsResponse\x12Y\n" +
-	"\x0eUpdateSettings\x12\".rustegon.v1.UpdateSettingsRequest\x1a#.rustegon.v1.UpdateSettingsResponseB\xb6\x01\n" +
+	"\x0eUpdateSettings\x12\".rustegon.v1.UpdateSettingsRequest\x1a#.rustegon.v1.UpdateSettingsResponse\x12J\n" +
+	"\tRotateKek\x12\x1d.rustegon.v1.RotateKekRequest\x1a\x1e.rustegon.v1.RotateKekResponseB\xb6\x01\n" +
 	"\x0fcom.rustegon.v1B\n" +
 	"AdminProtoP\x01ZJgithub.com/pegostar/rustegon/drivers/go/internal/pb/rustegon/v1;rustegonv1\xa2\x02\x03RXX\xaa\x02\vRustegon.V1\xca\x02\vRustegon\\V1\xe2\x02\x17Rustegon\\V1\\GPBMetadata\xea\x02\fRustegon::V1b\x06proto3"
 
@@ -2187,7 +2294,7 @@ func file_rustegon_v1_admin_proto_rawDescGZIP() []byte {
 	return file_rustegon_v1_admin_proto_rawDescData
 }
 
-var file_rustegon_v1_admin_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
+var file_rustegon_v1_admin_proto_msgTypes = make([]protoimpl.MessageInfo, 41)
 var file_rustegon_v1_admin_proto_goTypes = []any{
 	(*User)(nil),                   // 0: rustegon.v1.User
 	(*CreateUserRequest)(nil),      // 1: rustegon.v1.CreateUserRequest
@@ -2227,16 +2334,18 @@ var file_rustegon_v1_admin_proto_goTypes = []any{
 	(*GetSettingsResponse)(nil),    // 35: rustegon.v1.GetSettingsResponse
 	(*UpdateSettingsRequest)(nil),  // 36: rustegon.v1.UpdateSettingsRequest
 	(*UpdateSettingsResponse)(nil), // 37: rustegon.v1.UpdateSettingsResponse
-	nil,                            // 38: rustegon.v1.UpdateSettingsRequest.ValuesEntry
-	(*RoleGrant)(nil),              // 39: rustegon.v1.RoleGrant
+	(*RotateKekRequest)(nil),       // 38: rustegon.v1.RotateKekRequest
+	(*RotateKekResponse)(nil),      // 39: rustegon.v1.RotateKekResponse
+	nil,                            // 40: rustegon.v1.UpdateSettingsRequest.ValuesEntry
+	(*RoleGrant)(nil),              // 41: rustegon.v1.RoleGrant
 }
 var file_rustegon_v1_admin_proto_depIdxs = []int32{
-	39, // 0: rustegon.v1.User.roles:type_name -> rustegon.v1.RoleGrant
-	39, // 1: rustegon.v1.CreateUserRequest.roles:type_name -> rustegon.v1.RoleGrant
+	41, // 0: rustegon.v1.User.roles:type_name -> rustegon.v1.RoleGrant
+	41, // 1: rustegon.v1.CreateUserRequest.roles:type_name -> rustegon.v1.RoleGrant
 	0,  // 2: rustegon.v1.CreateUserResponse.user:type_name -> rustegon.v1.User
 	0,  // 3: rustegon.v1.GetUserResponse.user:type_name -> rustegon.v1.User
 	0,  // 4: rustegon.v1.ListUsersResponse.users:type_name -> rustegon.v1.User
-	39, // 5: rustegon.v1.RoleGrantList.grants:type_name -> rustegon.v1.RoleGrant
+	41, // 5: rustegon.v1.RoleGrantList.grants:type_name -> rustegon.v1.RoleGrant
 	7,  // 6: rustegon.v1.UpdateUserRequest.roles:type_name -> rustegon.v1.RoleGrantList
 	0,  // 7: rustegon.v1.UpdateUserResponse.user:type_name -> rustegon.v1.User
 	14, // 8: rustegon.v1.Role.privileges:type_name -> rustegon.v1.Privilege
@@ -2246,12 +2355,12 @@ var file_rustegon_v1_admin_proto_depIdxs = []int32{
 	15, // 12: rustegon.v1.ListRolesResponse.roles:type_name -> rustegon.v1.Role
 	15, // 13: rustegon.v1.UpdateRoleRequest.role:type_name -> rustegon.v1.Role
 	15, // 14: rustegon.v1.UpdateRoleResponse.role:type_name -> rustegon.v1.Role
-	39, // 15: rustegon.v1.ApiKey.roles:type_name -> rustegon.v1.RoleGrant
-	39, // 16: rustegon.v1.CreateApiKeyRequest.roles:type_name -> rustegon.v1.RoleGrant
+	41, // 15: rustegon.v1.ApiKey.roles:type_name -> rustegon.v1.RoleGrant
+	41, // 16: rustegon.v1.CreateApiKeyRequest.roles:type_name -> rustegon.v1.RoleGrant
 	26, // 17: rustegon.v1.CreateApiKeyResponse.key:type_name -> rustegon.v1.ApiKey
 	26, // 18: rustegon.v1.ListApiKeysResponse.keys:type_name -> rustegon.v1.ApiKey
 	33, // 19: rustegon.v1.GetSettingsResponse.settings:type_name -> rustegon.v1.Setting
-	38, // 20: rustegon.v1.UpdateSettingsRequest.values:type_name -> rustegon.v1.UpdateSettingsRequest.ValuesEntry
+	40, // 20: rustegon.v1.UpdateSettingsRequest.values:type_name -> rustegon.v1.UpdateSettingsRequest.ValuesEntry
 	33, // 21: rustegon.v1.UpdateSettingsResponse.settings:type_name -> rustegon.v1.Setting
 	1,  // 22: rustegon.v1.AdminService.CreateUser:input_type -> rustegon.v1.CreateUserRequest
 	3,  // 23: rustegon.v1.AdminService.GetUser:input_type -> rustegon.v1.GetUserRequest
@@ -2269,24 +2378,26 @@ var file_rustegon_v1_admin_proto_depIdxs = []int32{
 	31, // 35: rustegon.v1.AdminService.RevokeApiKey:input_type -> rustegon.v1.RevokeApiKeyRequest
 	34, // 36: rustegon.v1.AdminService.GetSettings:input_type -> rustegon.v1.GetSettingsRequest
 	36, // 37: rustegon.v1.AdminService.UpdateSettings:input_type -> rustegon.v1.UpdateSettingsRequest
-	2,  // 38: rustegon.v1.AdminService.CreateUser:output_type -> rustegon.v1.CreateUserResponse
-	4,  // 39: rustegon.v1.AdminService.GetUser:output_type -> rustegon.v1.GetUserResponse
-	6,  // 40: rustegon.v1.AdminService.ListUsers:output_type -> rustegon.v1.ListUsersResponse
-	9,  // 41: rustegon.v1.AdminService.UpdateUser:output_type -> rustegon.v1.UpdateUserResponse
-	11, // 42: rustegon.v1.AdminService.DropUser:output_type -> rustegon.v1.DropUserResponse
-	13, // 43: rustegon.v1.AdminService.ChangePassword:output_type -> rustegon.v1.ChangePasswordResponse
-	17, // 44: rustegon.v1.AdminService.CreateRole:output_type -> rustegon.v1.CreateRoleResponse
-	19, // 45: rustegon.v1.AdminService.GetRole:output_type -> rustegon.v1.GetRoleResponse
-	21, // 46: rustegon.v1.AdminService.ListRoles:output_type -> rustegon.v1.ListRolesResponse
-	23, // 47: rustegon.v1.AdminService.UpdateRole:output_type -> rustegon.v1.UpdateRoleResponse
-	25, // 48: rustegon.v1.AdminService.DropRole:output_type -> rustegon.v1.DropRoleResponse
-	28, // 49: rustegon.v1.AdminService.CreateApiKey:output_type -> rustegon.v1.CreateApiKeyResponse
-	30, // 50: rustegon.v1.AdminService.ListApiKeys:output_type -> rustegon.v1.ListApiKeysResponse
-	32, // 51: rustegon.v1.AdminService.RevokeApiKey:output_type -> rustegon.v1.RevokeApiKeyResponse
-	35, // 52: rustegon.v1.AdminService.GetSettings:output_type -> rustegon.v1.GetSettingsResponse
-	37, // 53: rustegon.v1.AdminService.UpdateSettings:output_type -> rustegon.v1.UpdateSettingsResponse
-	38, // [38:54] is the sub-list for method output_type
-	22, // [22:38] is the sub-list for method input_type
+	38, // 38: rustegon.v1.AdminService.RotateKek:input_type -> rustegon.v1.RotateKekRequest
+	2,  // 39: rustegon.v1.AdminService.CreateUser:output_type -> rustegon.v1.CreateUserResponse
+	4,  // 40: rustegon.v1.AdminService.GetUser:output_type -> rustegon.v1.GetUserResponse
+	6,  // 41: rustegon.v1.AdminService.ListUsers:output_type -> rustegon.v1.ListUsersResponse
+	9,  // 42: rustegon.v1.AdminService.UpdateUser:output_type -> rustegon.v1.UpdateUserResponse
+	11, // 43: rustegon.v1.AdminService.DropUser:output_type -> rustegon.v1.DropUserResponse
+	13, // 44: rustegon.v1.AdminService.ChangePassword:output_type -> rustegon.v1.ChangePasswordResponse
+	17, // 45: rustegon.v1.AdminService.CreateRole:output_type -> rustegon.v1.CreateRoleResponse
+	19, // 46: rustegon.v1.AdminService.GetRole:output_type -> rustegon.v1.GetRoleResponse
+	21, // 47: rustegon.v1.AdminService.ListRoles:output_type -> rustegon.v1.ListRolesResponse
+	23, // 48: rustegon.v1.AdminService.UpdateRole:output_type -> rustegon.v1.UpdateRoleResponse
+	25, // 49: rustegon.v1.AdminService.DropRole:output_type -> rustegon.v1.DropRoleResponse
+	28, // 50: rustegon.v1.AdminService.CreateApiKey:output_type -> rustegon.v1.CreateApiKeyResponse
+	30, // 51: rustegon.v1.AdminService.ListApiKeys:output_type -> rustegon.v1.ListApiKeysResponse
+	32, // 52: rustegon.v1.AdminService.RevokeApiKey:output_type -> rustegon.v1.RevokeApiKeyResponse
+	35, // 53: rustegon.v1.AdminService.GetSettings:output_type -> rustegon.v1.GetSettingsResponse
+	37, // 54: rustegon.v1.AdminService.UpdateSettings:output_type -> rustegon.v1.UpdateSettingsResponse
+	39, // 55: rustegon.v1.AdminService.RotateKek:output_type -> rustegon.v1.RotateKekResponse
+	39, // [39:56] is the sub-list for method output_type
+	22, // [22:39] is the sub-list for method input_type
 	22, // [22:22] is the sub-list for extension type_name
 	22, // [22:22] is the sub-list for extension extendee
 	0,  // [0:22] is the sub-list for field type_name
@@ -2310,7 +2421,7 @@ func file_rustegon_v1_admin_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rustegon_v1_admin_proto_rawDesc), len(file_rustegon_v1_admin_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   39,
+			NumMessages:   41,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

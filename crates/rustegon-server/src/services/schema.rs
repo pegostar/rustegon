@@ -6,10 +6,14 @@
 //!
 //! Every call maps onto one engine catalog operation (its own transaction). Notes
 //! (*Provisional (PD-053)*):
-//! - **Options.** Database option `implicit_collection_creation` (bool, default true,
-//!   FR-SCH-001) is the only `WITH` option in M4; collections have no options besides their
-//!   validator (its own message), so any other option name is RGN-1001 and `AlterCollection`
-//!   accepts only an empty change.
+//! - **Options.** Database options `implicit_collection_creation` (bool, default true,
+//!   FR-SCH-001) and `survival_goal` (string, `zone`; `region` refused until M10b; FR-MDC-002,
+//!   PD-770). `CreateCollection` takes one option besides
+//!   the validator (its own message): `shard_key`, a string `"hashed"` / `"range"` (or
+//!   `"hashed(_id)"` / `"range(_id)"`, the RGQL spelling; FR-SHD-002, PD-601 (b)), immutable
+//!   afterwards; a range-sharded collection is described with `shard_key = "range"` (the
+//!   default `hashed` is not listed, so collections described before keep their shape). Any
+//!   other option name is RGN-1001 and `AlterCollection` accepts only an empty change.
 //! - **Drops** free the names at once; the data is reclaimed by a later GC job
 //!   (`rustegon_engine` `schema.rs`).
 //! - **Indexes** are built by the online job in the background: `CreateIndex` runs the DDL
@@ -31,7 +35,8 @@ use std::{
 
 use rustegon_catalog::{
     CollectionDescriptor, CollectionOptions, CollectionSpec, DatabaseOptions, IndexDescriptor,
-    IndexKind, IndexOrder, IndexState, ValidationAction, ValidationLevel,
+    IndexKind, IndexOrder, IndexState, ShardKey, ShardStrategy, SurvivalGoal, ValidationAction,
+    ValidationLevel,
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::Value;
@@ -51,6 +56,10 @@ use crate::Completion;
 
 /// The database option of FR-SCH-001.
 pub const IMPLICIT_COLLECTION_CREATION: &str = "implicit_collection_creation";
+/// The database option of FR-MDC-002 (PD-770): `zone`; `region` refused until M10b.
+pub const SURVIVAL_GOAL: &str = "survival_goal";
+/// The collection option of FR-SHD-002 (PD-601 (b)).
+pub const SHARD_KEY: &str = "shard_key";
 /// Attempts of one failing build step before the build is reported failed.
 const STEP_ATTEMPTS: u32 = 16;
 
@@ -59,7 +68,7 @@ const STEP_ATTEMPTS: u32 = 16;
 pub struct DatabaseInfo {
     /// Name.
     pub name: String,
-    /// Options (`implicit_collection_creation`).
+    /// Options (`implicit_collection_creation`, `survival_goal`).
     pub options: Vec<(String, Value)>,
 }
 
@@ -79,7 +88,7 @@ pub struct ValidatorDef {
 pub struct CollectionInfo {
     /// Name.
     pub name: String,
-    /// Options (none in M4).
+    /// Options: `shard_key` when range-sharded (module docs).
     pub options: Vec<(String, Value)>,
     /// Validator.
     pub validator: Option<ValidatorDef>,
@@ -281,6 +290,18 @@ fn database_options(options: Vec<(String, Value)>) -> Result<DatabaseOptions, Er
                     format!("{IMPLICIT_COLLECTION_CREATION} must be a boolean"),
                 ));
             }
+            (SURVIVAL_GOAL, Value::String(text)) => {
+                out.survival_goal = SurvivalGoal::from_option(&text).map_err(|e| {
+                    Error::new(ErrorCode::InvalidArgument, e).with_detail("option", SURVIVAL_GOAL)
+                })?;
+            }
+            (SURVIVAL_GOAL, _) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{SURVIVAL_GOAL} must be a string"),
+                )
+                .with_detail("option", SURVIVAL_GOAL));
+            }
             (other, _) => return Err(unknown_option(other)),
         }
     }
@@ -300,10 +321,46 @@ fn validator_of(c: &CollectionDescriptor) -> Option<ValidatorDef> {
     })
 }
 
+/// The `shard_key` option of `CreateCollection` (module docs; FR-SHD-002, PD-601 (b)): the
+/// strategy as a string, `_id` the only shard field (documents are keyed by it), as the RGQL
+/// `WITH (shard_key = hashed(_id) | range(_id))`.
+fn shard_key_option(v: &Value) -> Result<ShardKey, Error> {
+    let bad = || {
+        Error::new(
+            ErrorCode::InvalidArgument,
+            "shard_key: expected \"hashed\" or \"range\" (or \"hashed(_id)\" / \"range(_id)\")",
+        )
+        .with_detail("option", SHARD_KEY)
+    };
+    let Value::String(text) = v else {
+        return Err(bad());
+    };
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let strategy = match text.as_str() {
+        "hashed" | "hashed(_id)" => ShardStrategy::Hashed,
+        "range" | "range(_id)" => ShardStrategy::Range,
+        _ => return Err(bad()),
+    };
+    Ok(ShardKey {
+        strategy,
+        ..ShardKey::default()
+    })
+}
+
 fn collection_info(c: &CollectionDescriptor) -> CollectionInfo {
+    // Only a non-default shard key is listed (module docs): hashed collections keep the shape
+    // they were described with before the option existed.
+    let options = match c.shard_key.strategy {
+        ShardStrategy::Range => vec![(SHARD_KEY.to_owned(), Value::String("range".to_owned()))],
+        ShardStrategy::Hashed => Vec::new(),
+    };
     CollectionInfo {
         name: c.name.clone(),
-        options: Vec::new(),
+        options,
         validator: validator_of(c),
     }
 }
@@ -418,10 +475,16 @@ impl SchemaService {
                 .filter(|d| plane.visible(&ctx_owned, &Resource::Database(d.name.clone())))
                 .map(|d| DatabaseInfo {
                     name: d.name,
-                    options: vec![(
-                        IMPLICIT_COLLECTION_CREATION.to_owned(),
-                        Value::Bool(d.options.implicit_collection_creation),
-                    )],
+                    options: vec![
+                        (
+                            IMPLICIT_COLLECTION_CREATION.to_owned(),
+                            Value::Bool(d.options.implicit_collection_creation),
+                        ),
+                        (
+                            SURVIVAL_GOAL.to_owned(),
+                            Value::String(d.options.survival_goal.as_str().to_owned()),
+                        ),
+                    ],
                 })
                 .collect())
         })
@@ -448,10 +511,15 @@ impl SchemaService {
             Action::CreateCollection,
         )
         .await?;
-        if let Some((n, _)) = options.first() {
-            return Err(unknown_option(n));
-        }
         let mut spec = CollectionSpec::document(name);
+        for (n, v) in &options {
+            // Option names compare as RGQL's `WITH (…)` names do: without case.
+            if n.eq_ignore_ascii_case(SHARD_KEY) {
+                spec.shard_key = shard_key_option(v)?;
+            } else {
+                return Err(unknown_option(n));
+            }
+        }
         if let Some(v) = validator {
             spec.options = CollectionOptions {
                 validator: Some(v.definition_json),
@@ -983,5 +1051,37 @@ mod tests {
             ])
         );
         assert_eq!(key_path("a.**"), Path(vec![Segment::Field("a.**".into())]));
+    }
+
+    /// PD-601 (b): the `shard_key` option of `CreateCollection` takes the strategy as a string
+    /// (the RGQL spelling too, without case or blanks), `_id` the only field; anything else is
+    /// RGN-1001 naming the option. Only a range-sharded collection lists it back.
+    #[test]
+    fn fr_shd_002_create_collection_option_shard_key() {
+        for (text, strategy) in [
+            ("hashed", ShardStrategy::Hashed),
+            ("range", ShardStrategy::Range),
+            ("RANGE", ShardStrategy::Range),
+            ("hashed(_id)", ShardStrategy::Hashed),
+            ("Range( _id )", ShardStrategy::Range),
+        ] {
+            let key = shard_key_option(&Value::String(text.to_owned())).unwrap();
+            assert_eq!(key.strategy, strategy, "{text}");
+            assert_eq!(key.fields, ["_id"], "{text}");
+        }
+        for bad in [
+            Value::String("ranged".to_owned()),
+            Value::String("range(sku)".to_owned()),
+            Value::String(String::new()),
+            Value::Bool(true),
+            Value::Int64(1),
+        ] {
+            let e = shard_key_option(&bad).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::InvalidArgument, "{bad:?}");
+            assert_eq!(
+                e.details().get("option").map(String::as_str),
+                Some(SHARD_KEY)
+            );
+        }
     }
 }

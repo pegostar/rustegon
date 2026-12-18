@@ -3304,6 +3304,41 @@ ALTER COLLECTION shop.orders SPLIT AT ('a'), ('m');
     ]
   }
 }
+=== spec_11_unsplit: alter_collection_unsplit
+alter collection shop.orders unsplit at ('a'), (hash_bucket(3));
+--- canonical
+ALTER COLLECTION shop.orders UNSPLIT AT ('a'), (hash_bucket(3));
+--- json
+{
+  "kind": "alter_collection",
+  "name": {
+    "database": "shop",
+    "name": "orders"
+  },
+  "action": {
+    "kind": "unsplit_at",
+    "points": [
+      [
+        {
+          "kind": "literal",
+          "value": "a"
+        }
+      ],
+      [
+        {
+          "kind": "call",
+          "name": "hash_bucket",
+          "args": [
+            {
+              "kind": "literal",
+              "value": 3
+            }
+          ]
+        }
+      ]
+    ]
+  }
+}
 === spec_11_change_subscription: create_change_subscription
 CREATE CHANGE SUBSCRIPTION orders_paid ON shop.orders WHERE op = 'update' AND fullDocument.status = 'paid';
 --- canonical

@@ -26,8 +26,9 @@ use rustegon_engine::{
 use super::{
     Warning,
     backup::{
-        BackupBackend, CreatedBackup, DumpScope, DumpSink, DumpSource, DumpSummary,
-        LogicalRestoreOptions, LogicalRestoreSummary, SnapshotInfo, SnapshotName, rfc3339_unix_ms,
+        BackupBackend, BackupJobStatus, CreatedBackup, DumpScope, DumpSink, DumpSource,
+        DumpSummary, LogicalRestoreOptions, LogicalRestoreSummary, SnapshotInfo, SnapshotName,
+        rfc3339_unix_ms,
     },
     backup_logical,
 };
@@ -92,7 +93,147 @@ fn snapshot_id(name: &SnapshotName) -> Result<BackupId, Error> {
     Ok(BackupId::parse(name.as_str())?)
 }
 
+fn job_status(r: &rustegon_jobs::JobRecord) -> BackupJobStatus {
+    let state = match r.state {
+        rustegon_jobs::JobState::Pending => "pending",
+        rustegon_jobs::JobState::Running => "running",
+        rustegon_jobs::JobState::Succeeded => "succeeded",
+        rustegon_jobs::JobState::Failed => "failed",
+        rustegon_jobs::JobState::Cancelled => "cancelled",
+    };
+    // Both job kinds carry the backup's id in their payload.
+    let backup_id = serde_json::from_slice::<serde_json::Value>(&r.payload)
+        .ok()
+        .and_then(|p| {
+            p.get("backup_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    BackupJobStatus {
+        job_id: rustegon_jobs::hex(&r.id),
+        kind: r.kind.clone(),
+        state: state.to_owned(),
+        progress: u32::from(r.progress),
+        error: r.error.clone(),
+        backup_id,
+    }
+}
+
+impl EngineBackupBackend {
+    /// A node backup to `dest` started by a schedule (PD-765): as `CreateBackup`, without a
+    /// request to cancel it. Returns the backup's id.
+    ///
+    /// # Errors
+    /// Engine and destination errors.
+    pub fn scheduled_backup(&self, dest: &dyn Destination) -> Result<String, Error> {
+        let never: rustegon_engine::embedded::CancelCheck = Arc::new(|| false);
+        Ok(self
+            .physical
+            .create_backup(dest, &never)?
+            .manifest
+            .backup_id)
+    }
+
+    /// Whether the store runs in cluster mode.
+    #[must_use]
+    pub fn is_cluster(&self) -> bool {
+        self.db.is_cluster()
+    }
+
+    /// The schedules of this store (PD-765).
+    #[must_use]
+    pub fn schedules(
+        &self,
+    ) -> rustegon_backup::schedule::Schedules<rustegon_backup::job_store::EngineJobStore> {
+        rustegon_backup::schedule::Schedules(rustegon_backup::job_store::EngineJobStore(
+            Arc::clone(&self.db),
+        ))
+    }
+}
+
 impl BackupBackend for EngineBackupBackend {
+    fn start_cluster_backup(
+        &self,
+        request: &rustegon_backup::cluster::ClusterBackupRequest,
+        created_by: &str,
+        now_ms: i64,
+        rng: &dyn rustegon_sim_api::Rng,
+    ) -> Result<[u8; 16], Error> {
+        if !self.db.is_cluster() {
+            return Err(Error::new(
+                rustegon_common::ErrorCode::PreconditionFailed,
+                "a cluster backup needs cluster mode; use CreateBackup on a single node",
+            )
+            .with_detail("reason", "single_node"));
+        }
+        let jobs = rustegon_jobs::Jobs::new(rustegon_backup::job_store::EngineJobStore(
+            Arc::clone(&self.db),
+        ));
+        rustegon_backup::cluster::start_cluster_backup(&jobs, request, created_by, now_ms, rng)
+    }
+
+    fn start_cluster_restore(
+        &self,
+        request: &rustegon_backup::cluster_restore::ClusterRestoreRequest,
+        created_by: &str,
+        now_ms: i64,
+        rng: &dyn rustegon_sim_api::Rng,
+    ) -> Result<[u8; 16], Error> {
+        if !self.db.is_cluster() {
+            return Err(Error::new(
+                rustegon_common::ErrorCode::PreconditionFailed,
+                "a cluster restore runs as a job of cluster mode",
+            )
+            .with_detail("reason", "single_node"));
+        }
+        let jobs = rustegon_jobs::Jobs::new(rustegon_backup::job_store::EngineJobStore(
+            Arc::clone(&self.db),
+        ));
+        rustegon_backup::cluster_restore::start_cluster_restore(
+            &jobs, request, created_by, now_ms, rng,
+        )
+    }
+
+    fn create_schedule(
+        &self,
+        record: &rustegon_backup::schedule::ScheduleRecord,
+    ) -> Result<(), Error> {
+        record.validate(self.db.is_cluster())?;
+        self.schedules().create(record)
+    }
+
+    fn list_schedules(&self) -> Result<Vec<rustegon_backup::schedule::ScheduleRecord>, Error> {
+        self.schedules().list()
+    }
+
+    fn delete_schedule(&self, name: &str) -> Result<(), Error> {
+        self.schedules().delete(name)
+    }
+
+    fn backup_job(&self, id: &[u8; 16]) -> Result<BackupJobStatus, Error> {
+        if !self.db.is_cluster() {
+            return Err(Error::new(
+                rustegon_common::ErrorCode::PreconditionFailed,
+                "backup jobs run in cluster mode only",
+            )
+            .with_detail("reason", "single_node"));
+        }
+        let jobs = rustegon_jobs::Jobs::new(rustegon_backup::job_store::EngineJobStore(
+            Arc::clone(&self.db),
+        ));
+        let record = jobs.get(id)?;
+        if record.kind != rustegon_backup::cluster::CLUSTER_BACKUP_KIND
+            && record.kind != rustegon_backup::cluster_restore::CLUSTER_RESTORE_KIND
+        {
+            return Err(Error::new(
+                rustegon_common::ErrorCode::NotFound,
+                "no backup job with this id",
+            ));
+        }
+        Ok(job_status(&record))
+    }
+
     fn create_backup(
         &self,
         dest: &dyn Destination,

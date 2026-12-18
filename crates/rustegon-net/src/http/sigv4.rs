@@ -17,7 +17,7 @@
 //! The same encoded path and query are sent on the wire, so what is signed is exactly what the
 //! server sees.
 //!
-//! Secrets: the secret key is only read inside [`signing_key`]; the returned header contains the
+//! Secrets: the secret key is only read inside `signing_key`; the returned header contains the
 //! access key id (not secret) and the signature, never the secret.
 
 use std::fmt::Write as _;
@@ -25,7 +25,14 @@ use std::fmt::Write as _;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
-use crate::id::hex;
+/// Lowercase hex of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
 
 /// Algorithm identifier in the string to sign and the `Authorization` header.
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
@@ -45,36 +52,57 @@ fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+/// The `x-amz-date` of `at`: `yyyymmddThhmmssZ` (UTC).
+#[must_use]
+pub fn amz_date(at: std::time::SystemTime) -> String {
+    let t = time::OffsetDateTime::from(at);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
 /// Hex SHA-256 of `data` (payload hash, `x-amz-content-sha256`).
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
 /// Credentials used for one signature.
-pub(crate) struct SigningCredentials<'a> {
-    pub(crate) access_key_id: &'a str,
-    pub(crate) secret_access_key: &'a str,
+pub struct SigningCredentials<'a> {
+    /// Access key id (not secret; sent in the header).
+    pub access_key_id: &'a str,
+    /// Secret access key (only read to derive the signing key).
+    pub secret_access_key: &'a str,
 }
 
 /// Everything that identifies one request to sign.
-pub(crate) struct SigningRequest<'a> {
+pub struct SigningRequest<'a> {
     /// HTTP method, upper case.
-    pub(crate) method: &'a str,
+    pub method: &'a str,
     /// Path already URI-encoded ([`uri_encode_path`]), starting with `/`.
-    pub(crate) canonical_uri: &'a str,
+    pub canonical_uri: &'a str,
     /// Query parameters, not encoded (encoded and sorted here).
-    pub(crate) query: &'a [(String, String)],
+    pub query: &'a [(String, String)],
     /// Headers to sign (name, value); names in any case. Must include `host` and `x-amz-date`.
-    pub(crate) headers: &'a [(String, String)],
+    pub headers: &'a [(String, String)],
     /// Hex SHA-256 of the payload (or `UNSIGNED-PAYLOAD`).
-    pub(crate) payload_sha256: &'a str,
+    pub payload_sha256: &'a str,
 }
 
 /// Request time `yyyymmddThhmmssZ` plus region and service: the scope of a signature.
-pub(crate) struct SigningScope<'a> {
-    pub(crate) amz_date: &'a str,
-    pub(crate) region: &'a str,
-    pub(crate) service: &'a str,
+pub struct SigningScope<'a> {
+    /// Request time, `yyyymmddThhmmssZ` (the `x-amz-date` header).
+    pub amz_date: &'a str,
+    /// Region, e.g. `us-east-1`.
+    pub region: &'a str,
+    /// Service, e.g. `s3` or `kms`.
+    pub service: &'a str,
 }
 
 impl SigningScope<'_> {
@@ -110,14 +138,23 @@ fn uri_encode(input: &str, keep_slash: bool) -> String {
     out
 }
 
+/// Encodes one path segment or query value: unreserved characters stay, `/` included in the
+/// encoding (GCS object names in a JSON API path, PD-764).
+#[must_use]
+pub fn uri_encode_component(input: &str) -> String {
+    uri_encode(input, false)
+}
+
 /// Encodes an object path (`/bucket/key`, `/key`) for the request line and the canonical URI.
-pub(crate) fn uri_encode_path(path: &str) -> String {
+#[must_use]
+pub fn uri_encode_path(path: &str) -> String {
     uri_encode(path, true)
 }
 
 /// Canonical query string: parameters encoded, sorted by name then value, joined by `&`. The
 /// same string is used as the request's query, so the wire and the signature agree.
-pub(crate) fn canonical_query(query: &[(String, String)]) -> String {
+#[must_use]
+pub fn canonical_query(query: &[(String, String)]) -> String {
     let mut pairs: Vec<(String, String)> = query
         .iter()
         .map(|(k, v)| (uri_encode(k, false), uri_encode(v, false)))
@@ -167,7 +204,8 @@ fn canonical_headers(headers: &[(String, String)]) -> (String, String) {
 }
 
 /// The canonical request (step 1) and the signed-header list.
-pub(crate) fn canonical_request(req: &SigningRequest<'_>) -> (String, String) {
+#[must_use]
+pub fn canonical_request(req: &SigningRequest<'_>) -> (String, String) {
     let (headers, signed) = canonical_headers(req.headers);
     let text = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
@@ -182,7 +220,8 @@ pub(crate) fn canonical_request(req: &SigningRequest<'_>) -> (String, String) {
 }
 
 /// The string to sign (step 2).
-pub(crate) fn string_to_sign(scope: &SigningScope<'_>, canonical_request: &str) -> String {
+#[must_use]
+pub fn string_to_sign(scope: &SigningScope<'_>, canonical_request: &str) -> String {
     format!(
         "{ALGORITHM}\n{}\n{}\n{}",
         scope.amz_date,
@@ -203,7 +242,8 @@ fn signing_key(secret: &str, scope: &SigningScope<'_>) -> zeroize::Zeroizing<[u8
 }
 
 /// The value of the `Authorization` header for `req`.
-pub(crate) fn authorization(
+#[must_use]
+pub fn authorization(
     creds: &SigningCredentials<'_>,
     scope: &SigningScope<'_>,
     req: &SigningRequest<'_>,
@@ -426,5 +466,11 @@ mod tests {
         ]));
         assert_eq!(block, "host:h\nmy-header1:a b c,d\n");
         assert_eq!(signed, "host;my-header1");
+    }
+
+    #[test]
+    fn pd_762_amz_date_is_compact_utc() {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_mins(24_015_636);
+        assert_eq!(amz_date(at), "20150830T123600Z");
     }
 }

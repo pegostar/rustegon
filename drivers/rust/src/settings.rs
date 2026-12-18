@@ -128,7 +128,10 @@ pub struct TlsSettings {
     pub key_file: Option<PathBuf>,
 }
 
-/// Read consistency level (consistency.md).
+/// Read consistency level (consistency.md §2 and §4). The Cassandra aliases map as §4: `One` and
+/// `LocalOne` read like `Follower`, the others like `Linearizable`; as the client-wide
+/// `read_consistency`, `EachQuorum` and `All` also make [`WriteConcern::All`] the default write
+/// concern (PD-769). `Snapshot` reads at the session's causality token, or now without a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadConsistency {
     /// Linearizable reads (server default).
@@ -137,6 +140,69 @@ pub enum ReadConsistency {
     BoundedStaleness,
     /// Any replica.
     Follower,
+    /// At least the session's causality token (read-your-writes within a session).
+    Session,
+    /// A consistent snapshot at the session's causality token, or now without one.
+    Snapshot,
+    /// Cassandra alias: `Follower`.
+    One,
+    /// Cassandra alias: `Follower`.
+    LocalOne,
+    /// Cassandra alias: `Linearizable`.
+    Quorum,
+    /// Cassandra alias: `Linearizable`.
+    LocalQuorum,
+    /// Cassandra alias: `Linearizable`; writes default to [`WriteConcern::All`].
+    EachQuorum,
+    /// Cassandra alias: `Linearizable`; writes default to [`WriteConcern::All`].
+    All,
+    /// Cassandra alias: `Linearizable`.
+    Serial,
+    /// Cassandra alias: `Linearizable`.
+    LocalSerial,
+}
+
+impl ReadConsistency {
+    /// The level of consistency.md §2 this level or alias reads at.
+    #[must_use]
+    pub fn level(self) -> Self {
+        match self {
+            Self::One | Self::LocalOne => Self::Follower,
+            Self::Quorum
+            | Self::LocalQuorum
+            | Self::EachQuorum
+            | Self::All
+            | Self::Serial
+            | Self::LocalSerial => Self::Linearizable,
+            other => other,
+        }
+    }
+
+    /// The write concern this alias selects when none is given.
+    #[must_use]
+    pub fn alias_concern(self) -> Option<WriteConcern> {
+        matches!(self, Self::EachQuorum | Self::All).then_some(WriteConcern::All)
+    }
+
+    /// The connection-string value (lowercase snake case).
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value.to_ascii_lowercase().as_str() {
+            "linearizable" => Self::Linearizable,
+            "bounded_staleness" => Self::BoundedStaleness,
+            "follower" => Self::Follower,
+            "session" => Self::Session,
+            "snapshot" => Self::Snapshot,
+            "one" => Self::One,
+            "local_one" => Self::LocalOne,
+            "quorum" => Self::Quorum,
+            "local_quorum" => Self::LocalQuorum,
+            "each_quorum" => Self::EachQuorum,
+            "all" => Self::All,
+            "serial" => Self::Serial,
+            "local_serial" => Self::LocalSerial,
+            _ => return None,
+        })
+    }
 }
 
 /// Write concern.
@@ -222,6 +288,15 @@ impl fmt::Debug for Settings {
 }
 
 impl Settings {
+    /// The write concern of a write without one of its own: `write_concern`, else the one the
+    /// client-wide read consistency alias selects (consistency.md §4, PD-769).
+    pub(crate) fn default_write_concern(&self) -> Option<WriteConcern> {
+        self.write_concern.or_else(|| {
+            self.read_consistency
+                .and_then(ReadConsistency::alias_concern)
+        })
+    }
+
     /// A builder starting from the defaults.
     #[must_use]
     pub fn builder() -> SettingsBuilder {
@@ -516,6 +591,47 @@ pub(crate) fn split_endpoint(e: &str) -> (&str, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TC-CON-004 (FR-CON-003, consistency.md §4, PD-769): levels and aliases.
+    #[test]
+    fn tc_con_004_levels_and_aliases_map_as_section_4() {
+        use crate::database::level_of;
+        use crate::pb::ReadConsistencyLevel as L;
+        let cases = [
+            ("session", L::Session, None),
+            ("SNAPSHOT", L::Snapshot, None),
+            ("ONE", L::Follower, None),
+            ("local_one", L::Follower, None),
+            ("QUORUM", L::Linearizable, None),
+            ("local_quorum", L::Linearizable, None),
+            ("EACH_QUORUM", L::Linearizable, Some(WriteConcern::All)),
+            ("all", L::Linearizable, Some(WriteConcern::All)),
+            ("serial", L::Linearizable, None),
+            ("LOCAL_SERIAL", L::Linearizable, None),
+        ];
+        for (text, proto, concern) in cases {
+            let s =
+                Settings::from_connection_string(&format!("rustegon://h/?readConsistency={text}"))
+                    .unwrap();
+            let level = s.read_consistency.unwrap();
+            assert_eq!(level_of(level), proto, "{text}");
+            assert_eq!(level.alias_concern(), concern, "{text}");
+            assert_eq!(s.default_write_concern(), concern, "{text}");
+        }
+    }
+
+    /// PD-768: the session keeps the largest causality token, not the last one received.
+    #[test]
+    fn tc_con_003_session_keeps_the_largest_token() {
+        use crate::session::newer_token;
+        assert!(newer_token("1.5.0", None));
+        assert!(newer_token("1.5.1", Some("1.5.0")));
+        assert!(newer_token("1.10.0", Some("1.9.7")));
+        assert!(!newer_token("1.5.0", Some("1.5.1")));
+        assert!(!newer_token("1.5.0", Some("1.5.0")));
+        assert!(!newer_token("garbage", Some("1.5.0")));
+        assert!(newer_token("1.5.0", Some("garbage")));
+    }
 
     #[test]
     fn tc_drv_rs_005_endpoint_normalization() {

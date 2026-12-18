@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     cache::{BlockCache, ENTRY_OVERHEAD, SHARD_COUNT},
-    encryption::{FileKekProvider, KekProvider},
+    encryption::FileKekProvider,
     error::Result,
     sst::{
         DEFAULT_BLOCK_SIZE, DEFAULT_BOTTOMMOST_ZSTD_LEVEL, DEFAULT_INDEX_PARTITION_SIZE,
@@ -52,6 +52,11 @@ pub const KEY_PROVIDER_FILE: &str = "file";
 /// `storage.encryption_key_provider` value: the KEK is read (base64) from the environment
 /// variable named by `encryption_key_env`.
 pub const KEY_PROVIDER_ENV: &str = "env";
+/// `storage.encryption_key_provider` values of the KMS providers (security.md §6.1, PD-762):
+/// the KEK is decrypted once at start from `encryption_key_wrapped_file`.
+pub const KMS_PROVIDERS: [&str; 5] = ["vault", "aws-kms", "azure-kv", "gcp-kms", "dpapi"];
+/// Default `storage.kms.timeout_ms`.
+pub const DEFAULT_KMS_TIMEOUT_MS: u64 = 10_000;
 /// Default `storage.encryption_key_env`. One underscore after `RUSTEGON`, so the settings
 /// loader (which reads `RUSTEGON__SECTION__KEY`) never treats the key as a setting.
 pub const DEFAULT_KEY_ENV: &str = "RUSTEGON_KEK";
@@ -87,6 +92,45 @@ pub struct StorageSettings {
     /// Name of the environment variable holding the base64 KEK of the `env` provider; the
     /// value itself never enters the configuration.
     pub encryption_key_env: String,
+    /// Path of the KMS-wrapped KEK (security.md §6.1, PD-762); required by the KMS providers
+    /// and `dpapi`, refused otherwise.
+    pub encryption_key_wrapped_file: String,
+    /// `[storage.kms]`: how the KMS provider is reached.
+    pub kms: KmsSettings,
+}
+
+/// `[storage.kms]` (security.md §6.1, PD-762). Secrets are referenced by path only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KmsSettings {
+    /// Service URL (`https://vault:8200`; an endpoint override for AWS and GCP; the vault URL
+    /// for Azure).
+    pub address: String,
+    /// The key: Vault Transit key name, AWS key id/ARN/alias, Azure `keys/<name>[/<version>]`,
+    /// GCP `projects/…/cryptoKeys/…`.
+    pub key: String,
+    /// AWS region.
+    pub region: String,
+    /// PEM CA bundle that verifies the service (else the operating-system roots).
+    pub ca_file: String,
+    /// File holding the credentials (Vault: the token; AWS: JSON keys; Azure: JSON client
+    /// secret; GCP: service-account JSON).
+    pub credentials_file: String,
+    /// Limit of one request attempt, milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for KmsSettings {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            key: String::new(),
+            region: String::new(),
+            ca_file: String::new(),
+            credentials_file: String::new(),
+            timeout_ms: DEFAULT_KMS_TIMEOUT_MS,
+        }
+    }
 }
 
 impl Default for StorageSettings {
@@ -100,6 +144,8 @@ impl Default for StorageSettings {
             encryption_key_file: String::new(),
             encryption_key_provider: KEY_PROVIDER_FILE.to_owned(),
             encryption_key_env: DEFAULT_KEY_ENV.to_owned(),
+            encryption_key_wrapped_file: String::new(),
+            kms: KmsSettings::default(),
         }
     }
 }
@@ -174,12 +220,22 @@ impl Settings for StorageSettings {
         },
         FieldSpec {
             name: "encryption_key_provider",
-            kind: Kind::Enum(&[KEY_PROVIDER_FILE, KEY_PROVIDER_ENV]),
+            kind: Kind::Enum(&[
+                KEY_PROVIDER_FILE,
+                KEY_PROVIDER_ENV,
+                KMS_PROVIDERS[0],
+                KMS_PROVIDERS[1],
+                KMS_PROVIDERS[2],
+                KMS_PROVIDERS[3],
+                KMS_PROVIDERS[4],
+            ]),
             // The KEK is obtained once at open.
             mutability: Mutability::Static,
             sensitivity: Sensitivity::Public,
-            doc: "Source of the key-encryption key: file (encryption_key_file) or env \
-                  (base64 in the variable named by encryption_key_env).",
+            doc: "Source of the key-encryption key: file (encryption_key_file), env \
+                  (base64 in the variable named by encryption_key_env), or a KMS (vault, \
+                  aws-kms, azure-kv, gcp-kms, dpapi) that decrypts encryption_key_wrapped_file \
+                  once at start.",
         },
         FieldSpec {
             name: "encryption_key_env",
@@ -191,6 +247,24 @@ impl Settings for StorageSettings {
             sensitivity: Sensitivity::Public,
             doc: "Environment variable holding the base64 key-encryption key when \
                   encryption_key_provider = env.",
+        },
+        FieldSpec {
+            name: "encryption_key_wrapped_file",
+            kind: Kind::Path,
+            // Decrypted once at open.
+            mutability: Mutability::Static,
+            // A KMS ciphertext, useless without the KMS.
+            sensitivity: Sensitivity::Public,
+            doc: "Path of the key-encryption key wrapped by the KMS provider (written by \
+                  rustegon key kms-wrap).",
+        },
+        FieldSpec {
+            name: "kms",
+            kind: Kind::Table,
+            mutability: Mutability::Static,
+            sensitivity: Sensitivity::Public,
+            doc: "[storage.kms]: address, key, region, ca_file, credentials_file (a path), \
+                  timeout_ms of the KMS provider.",
         },
     ];
 
@@ -229,6 +303,45 @@ impl Settings for StorageSettings {
                 );
             }
             _ => {}
+        }
+        let kms = KMS_PROVIDERS.contains(&self.encryption_key_provider.as_str());
+        match (kms, self.encryption_key_wrapped_file.is_empty()) {
+            (true, _) if !self.encryption_enabled() => {
+                return Err(format!(
+                    "storage.encryption_key_provider = {} but encryption = none; set \
+                     encryption = aes-256-gcm or remove the provider",
+                    self.encryption_key_provider
+                ));
+            }
+            (true, true) => {
+                return Err(format!(
+                    "storage.encryption_key_provider = {} requires \
+                     storage.encryption_key_wrapped_file (rustegon key kms-wrap writes it)",
+                    self.encryption_key_provider
+                ));
+            }
+            (true, false) if !self.encryption_key_file.is_empty() => {
+                return Err(
+                    "storage.encryption_key_file is only used by the file provider; \
+                            a KMS provider reads encryption_key_wrapped_file"
+                        .to_owned(),
+                );
+            }
+            (false, false) => {
+                return Err("storage.encryption_key_wrapped_file is only used by a KMS \
+                            provider (vault, aws-kms, azure-kv, gcp-kms, dpapi)"
+                    .to_owned());
+            }
+            _ => {}
+        }
+        if kms && self.encryption_key_provider != "dpapi" && self.kms.key.is_empty() {
+            return Err(format!(
+                "storage.encryption_key_provider = {} requires storage.kms.key",
+                self.encryption_key_provider
+            ));
+        }
+        if self.kms.timeout_ms == 0 || self.kms.timeout_ms > 600_000 {
+            return Err("storage.kms.timeout_ms must be between 1 and 600000".to_owned());
         }
         validate_env_name(&self.encryption_key_env)?;
         // Each of the cache's shards gets 1/SHARD_COUNT of the capacity and refuses entries
@@ -312,9 +425,15 @@ impl StorageSettings {
         &self,
         fs: &dyn FileSystem,
         env: &dyn Fn(&str) -> Option<Zeroizing<String>>,
-    ) -> Result<Option<Arc<dyn KekProvider>>> {
+    ) -> Result<Option<Arc<FileKekProvider>>> {
         if !self.encryption_enabled() {
             return Ok(None);
+        }
+        if self.kek_from_kms() {
+            return Err(crate::StorageError::KeyUnavailable(format!(
+                "the {} provider is loaded through the KMS module (rustegon_security::kms)",
+                self.encryption_key_provider
+            )));
         }
         let provider = if self.encryption_key_provider == KEY_PROVIDER_ENV {
             let value = env(&self.encryption_key_env);
@@ -326,6 +445,13 @@ impl StorageSettings {
             FileKekProvider::open(fs, Path::new(&self.encryption_key_file))?
         };
         Ok(Some(Arc::new(provider)))
+    }
+
+    /// Whether a KMS provider (or `dpapi`) supplies the KEK (security.md §6.1): the caller
+    /// builds it with `rustegon_security::kms`, not [`Self::kek_provider`].
+    #[must_use]
+    pub fn kek_from_kms(&self) -> bool {
+        self.encryption_enabled() && KMS_PROVIDERS.contains(&self.encryption_key_provider.as_str())
     }
 
     /// Whether the `env` provider is configured (the server then removes the variable's value
@@ -353,6 +479,7 @@ mod tests {
     use rustegon_common::settings::{Registry, Sources};
 
     use super::*;
+    use crate::encryption::KekProvider as _;
 
     #[test]
     fn storage_settings_load_with_range_check() {
@@ -408,6 +535,77 @@ mod tests {
         assert!(err.message().contains("block_cache_size"), "{err}");
         assert!(load(&["storage.block_size=4096", "storage.block_cache_size=530432"]).is_ok());
         assert!(load(&["storage.block_cache_size=0"]).is_ok());
+    }
+
+    /// PD-762: a KMS provider needs aes-256-gcm, a wrapped file and a key (not dpapi), and
+    /// refuses a plain key file; a wrapped file without a KMS provider is refused; the KMS
+    /// provider is not built by [`StorageSettings::kek_provider`].
+    #[test]
+    fn pd_762_kms_provider_settings() {
+        let mut registry = Registry::new();
+        registry.register::<StorageSettings>().unwrap();
+        // `[storage.kms]` is a nested table: set through the file, as `[backup.s3]`.
+        let load = |storage: &str, kms: &str| {
+            registry.load(&Sources {
+                file: Some(format!("[storage]\n{storage}\n[storage.kms]\n{kms}\n")),
+                ..Sources::default()
+            })
+        };
+        let enc = "encryption = \"aes-256-gcm\"";
+        let vault = "encryption_key_provider = \"vault\"";
+        let wrapped = "encryption_key_wrapped_file = \"/w.json\"";
+        let key = "key = \"rustegon\"";
+        let both = |parts: &[&str]| parts.join("\n");
+        let config = load(
+            &both(&[enc, vault, wrapped]),
+            &both(&[key, "address = \"https://v:8200\""]),
+        )
+        .unwrap();
+        let settings: StorageSettings = config.section().unwrap();
+        assert!(settings.kek_from_kms());
+        assert_eq!(settings.kms.address, "https://v:8200");
+        assert_eq!(settings.kms.timeout_ms, DEFAULT_KMS_TIMEOUT_MS);
+        let err = settings
+            .kek_provider(&rustegon_sim_api::StdFileSystem, &|_| None)
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::StorageError::KeyUnavailable(_)),
+            "{err}"
+        );
+        for (storage, kms, why) in [
+            (both(&[vault, wrapped]), key.to_owned(), "encryption = none"),
+            (
+                both(&[enc, vault]),
+                key.to_owned(),
+                "encryption_key_wrapped_file",
+            ),
+            (
+                both(&[enc, vault, wrapped]),
+                String::new(),
+                "storage.kms.key",
+            ),
+            (
+                both(&[enc, vault, wrapped, "encryption_key_file = \"/k\""]),
+                key.to_owned(),
+                "file provider",
+            ),
+            (
+                both(&[enc, wrapped, "encryption_key_file = \"/k\""]),
+                String::new(),
+                "only used by a KMS",
+            ),
+            (
+                both(&[enc, vault, wrapped]),
+                both(&[key, "timeout_ms = 0"]),
+                "timeout_ms",
+            ),
+        ] {
+            let err = load(&storage, &kms).unwrap_err();
+            assert!(err.message().contains(why), "{storage} / {kms}: {err}");
+        }
+        // DPAPI needs no key name.
+        let dpapi = "encryption_key_provider = \"dpapi\"";
+        assert!(load(&both(&[enc, dpapi, wrapped]), "").is_ok());
     }
 
     /// `storage.encryption` defaults to none; aes-256-gcm needs a key file, none refuses one,

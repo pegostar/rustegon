@@ -17,9 +17,11 @@ pub use embedded::{
     AnalyzeOutcome, CancelHandle, Cursor, CursorOptions, EmbeddedDb, FastImport, FastImportOptions,
     FastImportOutcome, ImportJobRecord, ImportMode, ImportTarget, IndexStats, OwnedCursor,
     QueryInput, QuerySession, SharedPartialFilter, SystemTxnHandle, Transaction, TransactionStatus,
-    decode_import_job, encode_import_job, format_txn_id, import_job_key, parse_txn_id,
+    decode_import_job, encode_import_job, format_txn_id, import_job_key, is_ddl, parse_txn_id,
 };
-pub use rustegon_cluster::replication_lag;
+pub use rustegon_cluster::{liveness, replication_lag};
+/// The busy-time meter of the load split's CPU rule (PD-711), installed by `rustegond`.
+pub use rustegon_txn::load::install_cpu_meter;
 pub use rustegon_txn::{
     AccessMode, CommitInfo, Isolation, OrphanStatus, Priority, TxnConfig, TxnOptions,
     in_settled_scope, request_deadline, settled, with_deadline,

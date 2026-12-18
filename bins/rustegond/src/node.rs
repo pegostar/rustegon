@@ -88,22 +88,26 @@ use rustegon_security::authn::{
 };
 use rustegon_server::{
     DEFAULT_MAX_IN_FLIGHT, Executor,
-    grpc::{GrpcServer, GrpcServerOptions},
+    grpc::{ForwardedServer, GrpcServer, GrpcServerOptions},
     rest::{RestServer, RestServerOptions},
     security::{
         BootstrapOutcome, EngineTxn, INITIAL_ADMIN_PASSWORD_FILE, Security, SecurityConfig,
         write_initial_password,
     },
     services::{
-        DataPlaneConfig, NodeIdentity, ServiceDeps, Services, admin::NodeControl,
-        backup::ScheduledRestore, backup_engine::EngineBackupBackend,
+        DataPlaneConfig, NodeIdentity, ServiceDeps, Services,
+        admin::{KekControl, KekRotation, NodeControl},
+        backup::ScheduledRestore,
+        backup_engine::EngineBackupBackend,
     },
 };
 use rustegon_sim_api::{
     Clock, FileSystem, OpenMode, OsRng, Rng, StdFileSystem, SystemClock, TokioNetwork,
 };
 use rustegon_storage::{
-    EngineOptions, compaction::default_max_subcompactions, encryption::KekProvider,
+    EngineOptions,
+    compaction::default_max_subcompactions,
+    encryption::{FileKekProvider, KekProvider, ring::KeyRing},
     settings::StorageSettings,
 };
 use tokio::sync::{Notify, oneshot, watch};
@@ -174,6 +178,8 @@ struct Node {
     engine: Arc<EmbeddedDb>,
     /// The PITR archiver, started with the maintenance loops (`None`: archiving off).
     pitr: Option<(PreparedPitr, Option<Arc<dyn KekProvider>>)>,
+    /// The backup schedule ticker, started with the maintenance loops (PD-765).
+    scheduler: crate::schedules::Scheduler,
     /// Wakes the serving loop when an online restore is accepted (ADR-037).
     restore: oneshot::Receiver<ScheduledRestore>,
     /// Wakes the serving loop when a restart is requested (PD-230).
@@ -233,6 +239,59 @@ impl NodeControl for RestartControl {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// `RotateKek` of this process (security.md §6.2, PD-763): the configuration file read again
+/// as for a restart, the KEK of its `[storage]` loaded as at start, then the engine's rotation.
+struct KekRotator {
+    registry: Arc<Registry>,
+    /// The startup layers, with the `env` provider's value already wiped.
+    sources: Sources,
+    config_file: Option<PathBuf>,
+    fs: Arc<dyn FileSystem>,
+    /// `None`: the store is not encrypted at rest.
+    ring: Option<Arc<KeyRing>>,
+    engine: Arc<EmbeddedDb>,
+}
+
+impl KekControl for KekRotator {
+    fn rotate_kek(&self) -> Result<KekRotation> {
+        let Some(ring) = &self.ring else {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "the store is not encrypted at rest: there is no key-encryption key to rotate",
+            ));
+        };
+        let Some(path) = self.config_file.as_deref() else {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "this node was started without a configuration file to read the new key from",
+            )
+            .with_detail("reason", "no_config_file"));
+        };
+        let (config, mut sources) = reload(&self.registry, &self.sources, Some(path))?;
+        let storage: StorageSettings = config.section()?;
+        let next: Arc<FileKekProvider> = encryption_key(&storage, &self.fs, &mut sources)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "the [storage] of {} turns encryption at rest off; name the new key \
+                         there and keep storage.encryption",
+                        path.display()
+                    ),
+                )
+            })?;
+        let previous_kek_id = ring.key_id().to_string();
+        let rotated = self.engine.rotate_kek(next)?;
+        let kek_id = ring.key_id().to_string();
+        tracing::info!(%previous_kek_id, %kek_id, rotated, "key-encryption key rotated");
+        Ok(KekRotation {
+            previous_kek_id,
+            kek_id,
+            rotated,
+        })
     }
 }
 
@@ -427,8 +486,11 @@ fn open(
     // or (Unix) group-readable key refuses the start with RGN-4006 and a reason naming the file
     // or variable, never the key (security.md §6, PD-057).
     let mut options = options;
-    let kek = encryption_key(&storage, fs.as_ref(), &mut options.sources)?;
-    let kek_id = kek.as_ref().map(|k| k.key_id().to_string());
+    // PD-763: one key ring shared by the engine, backups and PITR, so an online rotation
+    // (`RotateKek`) switches the KEK of all of them at once.
+    let key_ring =
+        encryption_key(&storage, &fs, &mut options.sources)?.map(|k| Arc::new(KeyRing::new(k)));
+    let kek = key_ring.clone().map(|r| r as Arc<dyn KekProvider>);
     let backup_policy = backup_policy(&backup_settings, &data_dir)?;
 
     fs.create_dir_all(&data_dir)
@@ -454,11 +516,22 @@ fn open(
         rng.as_ref(),
         &store_dir,
     )?;
+    // This node's view of the liveness records (FR-REP-002, PD-631): the epoch leases of the
+    // store rest on it (ADR-045), the membership API shows it; heartbeats start below, once
+    // range requests reach the other nodes.
+    let liveness = Arc::new(rustegon_cluster::liveness::NodeLiveness::new(
+        node_id,
+        cluster_settings.liveness_options(),
+        Arc::clone(&clock),
+    ));
+    // Refused before the store opens, like the other cluster settings (PD-770).
+    let locality = crate::cluster::declared_locality(&node.locality)?;
     let peers = if cluster_settings.enabled {
         Some(crate::cluster::replication(
             &cluster_settings,
             &raft_settings,
             &data_dir,
+            Arc::clone(&liveness),
         )?)
     } else {
         None
@@ -479,6 +552,8 @@ fn open(
     )?;
     // Before any listener serves a change stream (`closed_ts.target_duration_ms`, PD-335).
     engine.set_cdc_lag(closed_ts.target_duration());
+    let xdc_settings: crate::config::XdcSettings = config.section()?;
+    engine.set_xdc_max_retention(xdc_settings.max_retention());
     let mut cluster = match (&peer_transport, &transport.cert) {
         (Some(peer_transport), Some(cert)) => Some(ClusterRuntime::start(
             &engine,
@@ -507,12 +582,71 @@ fn open(
     let (restore_scheduler, restore) = crate::restore::scheduler(
         Arc::clone(&fs),
         data_dir.clone(),
-        kek_id.clone(),
+        kek.clone(),
         cluster_settings.enabled,
     );
-    let backup_backend = backup_backend(&engine, &fs, &clock, &rng, &data_dir, kek_id, timeline)?
-        .with_import_options(import_settings.options());
+    let backup_backend = Arc::new(
+        backup_backend(&engine, &fs, &clock, &rng, &data_dir, timeline)?
+            .with_import_options(import_settings.options()),
+    );
+    // Backup schedules (PD-765): fired on this node when it takes the cron time.
+    let scheduler = {
+        let (open_fs, stores) = (Arc::clone(&fs), backup_settings.clone());
+        crate::schedules::Scheduler {
+            backend: Arc::clone(&backup_backend),
+            open: Arc::new(move |text: &str| {
+                let url = rustegon_backup::DestinationUrl::parse(text)?;
+                Ok(rustegon_backup::open_destination(
+                    &url,
+                    Arc::clone(&open_fs),
+                    &stores,
+                )?)
+            }),
+            policy: backup_policy.clone(),
+            clock: Arc::clone(&clock),
+            rng: Arc::clone(&rng),
+            tick: Duration::from_secs(backup_settings.schedule_tick_secs),
+        }
+    };
 
+    // The cluster backup job (PD-757) opens the destinations its requests name, as the
+    // backup service would (the policy was checked when the job was started).
+    let cluster_backups = cluster.is_some().then(|| {
+        let (open_fs, stores) = (Arc::clone(&fs), backup_settings.clone());
+        let open: Arc<rustegon_backup::cluster::OpenDestination> = Arc::new(move |text: &str| {
+            let url = rustegon_backup::DestinationUrl::parse(text)?;
+            Ok(rustegon_backup::open_destination(
+                &url,
+                Arc::clone(&open_fs),
+                &stores,
+            )?)
+        });
+        let restore: Arc<dyn rustegon_jobs::JobHandler> = Arc::new(
+            rustegon_backup::cluster_restore::ClusterRestoreHandler::new(
+                Arc::clone(&engine),
+                Arc::clone(&open),
+                kek.clone(),
+            ),
+        );
+        let backup: Arc<dyn rustegon_jobs::JobHandler> = Arc::new(
+            rustegon_backup::cluster::ClusterBackupHandler::new(
+                Arc::clone(&engine),
+                open,
+                kek.clone(),
+                Arc::clone(&rng),
+                Arc::clone(&clock),
+                Arc::clone(&fs),
+                data_dir.join("backup-staging"),
+                SourceInfo {
+                    cluster_id: "cluster".to_owned(),
+                    node_id: format!("node{node_id}"),
+                    server_version: env!("CARGO_PKG_VERSION").to_owned(),
+                },
+            )
+            .with_part_bytes(backup_settings.export_part_bytes),
+        );
+        vec![backup, restore]
+    });
     let deps = ServiceDeps {
         clock: Arc::clone(&clock),
         rng,
@@ -524,10 +658,10 @@ fn open(
             Arc::clone(&fs),
             data_dir.clone(),
             format!("node{node_id}"),
-            options.registry,
-            options.sources,
+            Arc::clone(&options.registry),
+            options.sources.clone(),
         )
-        .with_config_file(options.config_file),
+        .with_config_file(options.config_file.clone()),
         &deps,
     )?;
     match &mut cluster {
@@ -535,6 +669,14 @@ fn open(
         Some(cluster) => {
             if let Some(interval) = closed_ts.publish_interval() {
                 cluster.spawn_closed_timestamps(Arc::clone(&engine), Arc::clone(&clock), interval);
+            }
+            cluster.spawn_intent_resolver(Arc::clone(&engine), Arc::clone(&clock));
+            cluster.spawn_schema_refresh(Arc::clone(&engine), Arc::clone(&clock));
+            let range: crate::config::RangeSettings = config.section()?;
+            if range.split_cpu_percent > 0 {
+                // Busy time is measured only when the CPU rule is on (PD-711): two clock
+                // readings per request and per wait.
+                rustegon_engine::install_cpu_meter(Arc::clone(&clock));
             }
             let (bootstrap_fs, bootstrap_dir) = (Arc::clone(&fs), data_dir.clone());
             let password_file = options.admin_password_file.clone();
@@ -586,23 +728,116 @@ fn open(
     .with_engine(Arc::clone(&engine), data_plane)
     .with_backup_backend(Arc::new(backup_backend))
     .with_backup_destinations(backup_policy)
-    .with_backup_s3(backup_settings.s3)
+    .with_backup_stores(backup_settings.clone())
     .with_dump_spool(data_dir.join(DUMP_SPOOL_DIR))
     .with_restore_scheduler(restore_scheduler)
-    .with_node_control(Arc::clone(control) as Arc<dyn NodeControl>);
-    let services = if cluster.is_some() {
-        services.with_cluster_control(Arc::new(crate::cluster::MembershipControl::new(
-            &engine,
-            &cluster_settings,
-            Arc::clone(&clock),
-        )?))
-    } else {
-        services
+    .with_node_control(Arc::clone(control) as Arc<dyn NodeControl>)
+    .with_kek_control(Arc::new(KekRotator {
+        registry: options.registry,
+        sources: options.sources,
+        config_file: options.config_file,
+        fs: Arc::clone(&fs),
+        ring: key_ring,
+        engine: Arc::clone(&engine),
+    }))
+    // XDC's target side dials its sources (ADR-049).
+    .with_network(Arc::new(TokioNetwork));
+    let services = match &cluster {
+        Some(runtime) => {
+            let route = runtime.route(&engine, node_id)?;
+            let services = services.with_cluster_control(Arc::new(
+                crate::cluster::MembershipControl::new(
+                    &engine,
+                    &cluster_settings,
+                    Arc::clone(&clock),
+                    Arc::clone(&liveness),
+                )?
+                .with_engine(Arc::clone(&engine)),
+            ));
+            // Calls are forwarded whole while the store has one range; once it split, every
+            // call runs on the node it reaches, whose coordinator sends each key's work to its
+            // range's leaseholder over the peer tunnels (PD-555, PD-570; `RangeRoute::target`).
+            let runtime = tokio::runtime::Handle::try_current()
+                .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
+            let client = rustegon_server::grpc::range_rpc::RangeRpcClient::new(
+                Arc::clone(&route) as Arc<dyn rustegon_server::grpc::ForwardRoute>,
+                runtime,
+            );
+            engine.set_range_sender(Arc::new(client));
+            // Schema drains reach every configured peer, replica or not (ADR-046 point 4).
+            engine.set_cluster_members(
+                cluster_settings
+                    .peer_specs()?
+                    .iter()
+                    .map(|p| p.node_id)
+                    .collect(),
+            );
+            services.with_forwarding(route)
+        }
+        None => services,
     };
-    if let Some(cluster) = &cluster {
+    if let Some(cluster) = &mut cluster {
         services
             .metrics()
             .register_clock_offsets(cluster.clock_offsets());
+        cluster.spawn_liveness(Arc::clone(&engine), Arc::clone(&liveness));
+        if let Some(handlers) = cluster_backups {
+            cluster.spawn_jobs(Arc::clone(&engine), node_id, handlers, Arc::clone(&clock));
+        }
+        // XDC streams in a loop of their own: a stream's job runs until its failover or drop
+        // (ADR-049 point 2), one stream at a time per node.
+        let lag = Arc::new(rustegon_xdc::XdcLag::default());
+        let xdc: Arc<dyn rustegon_jobs::JobHandler> =
+            Arc::new(rustegon_xdc::XdcStreamHandler::new(
+                Arc::clone(&engine),
+                tokio::runtime::Handle::current(),
+                Arc::new(TokioNetwork),
+                Arc::clone(&clock),
+                Arc::clone(&lag),
+                xdc_settings.poll_interval(),
+            ));
+        services
+            .metrics()
+            .register_xdc_lag(Arc::new(move || lag.snapshot()));
+        cluster.spawn_jobs(Arc::clone(&engine), node_id, vec![xdc], Arc::clone(&clock));
+        // Snapshots for followers are generated on the blocking pool, not inside a Raft pass
+        // holding its worker's lock (PD-753: a 34 s generation stalled every range of that
+        // worker, range 1 included).
+        if let Some(store) = engine.raft_store() {
+            let runtime = tokio::runtime::Handle::current();
+            store.set_snapshot_spawner(Arc::new(move |job| {
+                drop(runtime.spawn_blocking(job));
+            }));
+        }
+        // Lease balancing and drains (PD-520, PD-701): leases never go to draining or
+        // decommissioning nodes, which hand theirs over.
+        cluster.spawn_lease_balancer(
+            Arc::clone(&engine),
+            Arc::clone(&liveness),
+            Arc::clone(services.readiness()),
+            locality,
+        )?;
+        let range: crate::config::RangeSettings = config.section()?;
+        if let Some(interval) = range.queue_interval() {
+            let mut nodes = vec![node_id];
+            nodes.extend(cluster_settings.peer_specs()?.iter().map(|p| p.node_id));
+            let localities = cluster_settings
+                .locality_map()
+                .map_err(|e| Error::new(ErrorCode::InvalidArgument, e))?;
+            let allocator = crate::cluster::AllocatorSetup {
+                liveness,
+                node_id,
+                nodes,
+                localities,
+                options: range.allocator_options()?,
+            };
+            cluster.spawn_split_queue(
+                Arc::clone(&engine),
+                interval,
+                range.queue_options(),
+                Some(allocator),
+            );
+        }
     }
     let restart = control.arm();
     Ok(Node {
@@ -617,6 +852,7 @@ fn open(
         clock,
         engine,
         pitr: pitr.map(|p| (p, kek)),
+        scheduler,
         restore,
         restart,
         control: Arc::clone(control),
@@ -723,7 +959,7 @@ fn prepare_pitr(
             ),
         ));
     }
-    crate::pitr::prepare(&settings.pitr, policy, &settings.s3, fs, rng, store_dir)
+    crate::pitr::prepare(&settings.pitr, policy, settings, fs, rng, store_dir)
 }
 
 /// The engine backup backend (M13a lane BE): physical backups staged and snapshots kept under
@@ -735,7 +971,6 @@ fn backup_backend(
     clock: &Arc<dyn Clock>,
     rng: &Arc<dyn Rng>,
     data_dir: &Path,
-    kek_id: Option<String>,
     pitr_timeline: Option<String>,
 ) -> Result<EngineBackupBackend> {
     let mut config = PhysicalConfig::new(
@@ -745,7 +980,6 @@ fn backup_backend(
             node_id: format!("node{SINGLE_NODE_ID}"),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
         },
-        kek_id,
     );
     // A backup taken with archiving on names the archive that continues it (FR-BKP-002).
     config.pitr_timeline = pitr_timeline;
@@ -781,9 +1015,23 @@ fn backup_policy(settings: &BackupSettings, data_dir: &Path) -> Result<Destinati
 /// `file` provider (docker.md, PD-057).
 pub(crate) fn encryption_key(
     storage: &StorageSettings,
-    fs: &dyn FileSystem,
+    fs: &Arc<dyn FileSystem>,
     sources: &mut Sources,
-) -> Result<Option<Arc<dyn KekProvider>>> {
+) -> Result<Option<Arc<FileKekProvider>>> {
+    if storage.kek_from_kms() {
+        // PD-762: one KMS call decrypts the wrapped local KEK; a KMS that cannot be reached or
+        // refuses stops the start with RGN-4006 before the data directory is touched.
+        let kek = rustegon_security::kms::load_kek(
+            storage,
+            &rustegon_security::kms::KmsIo {
+                fs: Arc::clone(fs),
+                http: rustegon_net::http::HttpIo::production(),
+            },
+        )?;
+        tracing::info!(provider = %storage.encryption_key_provider, kms_key = %storage.kms.key, kek_id = %kek.key_id(), "encryption at rest enabled");
+        return Ok(Some(kek));
+    }
+    let fs = fs.as_ref();
     let lookup = |name: &str| {
         sources
             .env
@@ -1021,6 +1269,7 @@ async fn serve(
         clock,
         engine,
         pitr,
+        scheduler,
         restore,
         restart,
         control,
@@ -1030,15 +1279,20 @@ async fn serve(
     let tls = transport.listener.is_tls();
     let bind_error =
         |e: rustegon_server::ServerError| Error::new(ErrorCode::Internal, e.to_string());
+    let grpc_options = GrpcServerOptions {
+        shutdown_grace: grace,
+        ..GrpcServerOptions::default()
+    };
+    // The forwarded calls of peers (cluster mode, PD-480): the same services and limits.
+    if let Some(cluster) = &cluster {
+        cluster.serve_forwarded(ForwardedServer::new(&services, &grpc_options));
+    }
     let grpc = GrpcServer::bind(
         &TokioNetwork,
         listen.grpc_addr()?,
         transport.listener.clone(),
         &services,
-        GrpcServerOptions {
-            shutdown_grace: grace,
-            ..GrpcServerOptions::default()
-        },
+        grpc_options,
     )
     .await
     .map_err(bind_error)?;
@@ -1088,6 +1342,7 @@ async fn serve(
         },
         ttl_pacing,
     );
+    let schedules = tokio::spawn(scheduler.run());
     let pitr = pitr.map(|(prepared, kek)| {
         let (task, metrics) = PitrTask::start(prepared, &engine, &clock, kek);
         services.metrics().register_pitr(metrics);
@@ -1153,6 +1408,8 @@ async fn serve(
             Err(e) => tracing::error!(error = %e, "releasing transactions and cursors failed"),
         }
     }
+    // A backup already started on the blocking pool finishes; a job is adopted by its lease.
+    schedules.abort();
     maintenance.stop(clock.as_ref()).await;
     if let Some(pitr) = pitr {
         pitr.stop(clock.as_ref()).await;

@@ -38,11 +38,11 @@ impl<T> Reply<T> {
         self
     }
 
-    /// `body` for an operation that does not move the client's causal position: the token the
-    /// client sent (if any) is returned unchanged, as on gRPC, so a client always holds the
-    /// newest token it was given.
+    /// `body` with the response's causality token, as on gRPC: the largest of the client's
+    /// and the timestamps the operation read or committed at; the client's token unchanged
+    /// for an operation that noted none (PD-768).
     pub fn passthrough(body: T, ctx: &RequestContext) -> Self {
-        Self::new(body).with_causality_token(ctx.causality_token().map(str::to_owned))
+        Self::new(body).with_causality_token(ctx.response_token())
     }
 }
 

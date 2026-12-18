@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "bins/*", "xtask"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -19,6 +19,7 @@ rustegon-doc = { path = "crates/rustegon-doc" }
 rustegon-engine = { path = "crates/rustegon-engine" }
 rustegon-cdc = { path = "crates/rustegon-cdc" }
 rustegon-index = { path = "crates/rustegon-index" }
+rustegon-jobs = { path = "crates/rustegon-jobs" }
 rustegon-mvcc = { path = "crates/rustegon-mvcc" }
 rustegon-proto = { path = "crates/rustegon-proto" }
 rustegon-query = { path = "crates/rustegon-query" }
@@ -30,6 +31,7 @@ rustegon-sim = { path = "crates/rustegon-sim" }
 rustegon-sim-api = { path = "crates/rustegon-sim-api" }
 rustegon-storage = { path = "crates/rustegon-storage" }
 rustegon-txn = { path = "crates/rustegon-txn" }
+rustegon-xdc = { path = "crates/rustegon-xdc" }
 
 # Third-party (justified in docs/implementation/repository-structure.md).
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }

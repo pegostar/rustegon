@@ -160,7 +160,7 @@ fn conflict_update(
 /// `RGN-1001`), query-language.md §4.3.
 fn updated(cx: &ExecCtx<'_>, ops: &BoundOps, old: &Document) -> Result<Document, Error> {
     match ops {
-        BoundOps::Ops(ops) => apply_ops(cx, ops, old),
+        BoundOps::Ops(ops) => apply_ops(cx.eval, ops, old),
         BoundOps::Replace(e) => {
             let row = Value::Object(old.clone());
             let doc = as_document(eval(e, &Scope::new(Some(&row), cx.eval))?, "REPLACE WITH")?;
@@ -528,13 +528,13 @@ fn push_sort(keys: &[(Vec<Step>, bool)]) -> Result<Option<PushSort>, Error> {
 }
 
 /// Lowers bound operators against `old` and applies them atomically (data-model.md §2.3).
-pub(super) fn apply_ops(
-    cx: &ExecCtx<'_>,
+pub(crate) fn apply_ops(
+    ctx: &EvalCtx,
     ops: &[BoundUpdateOp],
     old: &Document,
 ) -> Result<Document, Error> {
     let row = Arc::new(Value::Object(old.clone()));
-    let scope = Scope::new(Some(row.as_ref()), cx.eval);
+    let scope = Scope::new(Some(row.as_ref()), ctx);
     let mut lowered = Vec::with_capacity(ops.len());
     for op in ops {
         lowered.push(match op {
@@ -579,7 +579,7 @@ pub(super) fn apply_ops(
             }),
             BoundUpdateOp::Pull { path, predicate } => UpdateOp::Pull {
                 path: upath(path, &scope)?,
-                predicate: element_predicate(predicate, &row, cx.eval.now_ms),
+                predicate: element_predicate(predicate, &row, ctx.now_ms),
             },
             BoundUpdateOp::AddToSet { path, value: v } => UpdateOp::AddToSet {
                 path: upath(path, &scope)?,
@@ -606,9 +606,7 @@ pub(super) fn apply_ops(
             },
         });
     }
-    let ctx = UpdateContext {
-        now_ms: cx.eval.now_ms,
-    };
+    let ctx = UpdateContext { now_ms: ctx.now_ms };
     apply_updates(old, &lowered, &ctx).map_err(Error::from)
 }
 

@@ -318,10 +318,15 @@ final class Operations {
         }
         Duration staleness = ctx.readConsistency() != null ? ctx.maxStaleness()
                 : settings.maxStaleness().orElse(null);
+        ReadConsistency proto = level.level();
         var b = io.rustegon.driver.internal.proto.ReadConsistency.newBuilder()
-                .setLevel(ReadConsistencyLevel.valueOf("READ_CONSISTENCY_LEVEL_" + level.name()));
-        if (staleness != null) {
+                .setLevel(ReadConsistencyLevel.valueOf("READ_CONSISTENCY_LEVEL_" + proto.name()));
+        if (staleness != null
+                && (proto == ReadConsistency.FOLLOWER || proto == ReadConsistency.BOUNDED_STALENESS)) {
             b.setMaxStalenessMs((int) Math.min(Integer.MAX_VALUE, staleness.toMillis()));
+        }
+        if (proto == ReadConsistency.SNAPSHOT && ctx.session() != null) {
+            ctx.session().causalityToken().ifPresent(b::setAt);
         }
         return b.build();
     }
@@ -329,7 +334,8 @@ final class Operations {
     /** Proto write concern of a write outside a transaction ({@code UNSPECIFIED} = default). */
     io.rustegon.driver.internal.proto.WriteConcern writeConcern(OpContext ctx) {
         WriteConcern wc = ctx.writeConcern() != null ? ctx.writeConcern()
-                : settings.writeConcern().orElse(null);
+                : settings.writeConcern().orElse(
+                        settings.readConsistency().map(ReadConsistency::aliasConcern).orElse(null));
         return wc == null || ctx.txnId() != null
                 ? io.rustegon.driver.internal.proto.WriteConcern.WRITE_CONCERN_UNSPECIFIED
                 : io.rustegon.driver.internal.proto.WriteConcern.valueOf(

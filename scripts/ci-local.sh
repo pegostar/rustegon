@@ -263,6 +263,83 @@ fi
 docker stop "$minio_id" >/dev/null || true
 if [[ "$minio_status" != 0 ]]; then exit "$minio_status"; fi
 
+# TC-BKP-007 / TC-BKP-008: the Azure Blob and GCS destinations against Azurite (blob service,
+# strict mode, its published development account) and fake-gcs-server (plain HTTP, no auth),
+# both pinned by digest (PD-764). Without these variables the tests skip themselves.
+AZURITE_IMAGE=mcr.microsoft.com/azure-storage/azurite@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
+FAKE_GCS_IMAGE=fsouza/fake-gcs-server@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
+step "TC-BKP-007/008: Azure Blob and GCS destinations against $AZURITE_IMAGE and $FAKE_GCS_IMAGE"
+az_id="$(MSYS_NO_PATHCONV=1 docker run -d --rm -p 127.0.0.1::10000 "$AZURITE_IMAGE" \
+  azurite-blob --blobHost 0.0.0.0)"
+gcs_id="$(MSYS_NO_PATHCONV=1 docker run -d --rm -p 127.0.0.1::4443 "$FAKE_GCS_IMAGE" \
+  -scheme http -port 4443)"
+az_port="$(docker port "$az_id" 10000/tcp | head -n1 | sed 's/.*://')"
+gcs_port="$(docker port "$gcs_id" 4443/tcp | head -n1 | sed 's/.*://')"
+stores_ok=""
+for _ in $(seq 1 60); do
+  if curl -s -o /dev/null "http://127.0.0.1:$az_port/" \
+    && curl -sf "http://127.0.0.1:$gcs_port/storage/v1/b" >/dev/null; then stores_ok=1; break; fi
+  sleep 1
+done
+stores_status=0
+if [[ -n "$stores_ok" ]]; then
+  RUSTEGON_TEST_AZURE_ENDPOINT="http://127.0.0.1:$az_port/devstoreaccount1" \
+    RUSTEGON_TEST_GCS_ENDPOINT="http://127.0.0.1:$gcs_port" \
+    cargo nextest run -p rustegon-backup --all-features --profile ci \
+    -E 'test(/^tc_bkp_00[78]_/)' || stores_status=$?
+else
+  echo "Azurite or fake-gcs-server did not become ready" >&2; stores_status=1
+fi
+docker stop "$az_id" "$gcs_id" >/dev/null || true
+if [[ "$stores_status" != 0 ]]; then exit "$stores_status"; fi
+
+# TC-EAR-005: the vault key provider against OpenBao (DEC-045 (4); Transit-compatible with
+# HashiCorp Vault), dev server with a throw-away root token, pinned image (OpenBao v2.7.3, PD-762).
+# Without these variables the tests skip themselves.
+OPENBAO_IMAGE=openbao/openbao@sha256:ba4b133eb9586630024e71a617e66f37f29cc3534cdd46a6233e098ceded8dc9
+step "TC-EAR-005: vault key provider against $OPENBAO_IMAGE"
+bao_token="$(head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+bao_id="$(MSYS_NO_PATHCONV=1 docker run -d --rm -p 127.0.0.1::8200 \
+  -e BAO_DEV_ROOT_TOKEN_ID="$bao_token" -e BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200 "$OPENBAO_IMAGE")"
+bao_port="$(docker port "$bao_id" 8200/tcp | head -n1 | sed 's/.*://')"
+bao_ok=""
+for _ in $(seq 1 60); do
+  if curl -sf "http://127.0.0.1:$bao_port/v1/sys/health" >/dev/null; then bao_ok=1; break; fi
+  sleep 1
+done
+bao_status=0
+if [[ -n "$bao_ok" ]]; then
+  RUSTEGON_TEST_VAULT_ADDR="http://127.0.0.1:$bao_port" RUSTEGON_TEST_VAULT_TOKEN="$bao_token" \
+    cargo nextest run -p rustegon-security -p rustegon-cli --all-features --profile ci \
+    -E 'test(/tc_ear_005/)' || bao_status=$?
+else
+  echo "OpenBao did not become ready" >&2; bao_status=1
+fi
+docker stop "$bao_id" >/dev/null || true
+if [[ "$bao_status" != 0 ]]; then exit "$bao_status"; fi
+
+# TC-EAR-005: the aws-kms key provider against the local-kms emulator (DEC-045 (1); pinned
+# image, MIT). The emulator does not check signatures (SigV4 has its own test vectors).
+LOCAL_KMS_IMAGE=nsmithuk/local-kms@sha256:360d7377b6f3687c89a622236791e4fa3f7316366267b437829edbdfa8a5fc60
+step "TC-EAR-005: aws-kms key provider against $LOCAL_KMS_IMAGE"
+lkms_id="$(MSYS_NO_PATHCONV=1 docker run -d --rm -p 127.0.0.1::8080 "$LOCAL_KMS_IMAGE")"
+lkms_port="$(docker port "$lkms_id" 8080/tcp | head -n1 | sed 's/.*://')"
+lkms_ok=""
+for _ in $(seq 1 30); do
+  if curl -s -o /dev/null "http://127.0.0.1:$lkms_port/"; then lkms_ok=1; break; fi
+  sleep 1
+done
+lkms_status=0
+if [[ -n "$lkms_ok" ]]; then
+  RUSTEGON_TEST_AWS_KMS_ENDPOINT="http://127.0.0.1:$lkms_port" \
+    cargo nextest run -p rustegon-security --all-features --profile ci -E 'test(/aws_kms/)' \
+    || lkms_status=$?
+else
+  echo "local-kms did not become ready" >&2; lkms_status=1
+fi
+docker stop "$lkms_id" >/dev/null || true
+if [[ "$lkms_status" != 0 ]]; then exit "$lkms_status"; fi
+
 # M14a image (FR-INS-003, AC-INS-003, PD-150): TC-INS-007 smoke and TC-INS-008 docker.md §4
 # compose, on the host architecture; RGN_DOCKER_PLATFORMS="linux/amd64 linux/arm64" also builds
 # and tests the arm64 image (cross-compiled, run under QEMU).

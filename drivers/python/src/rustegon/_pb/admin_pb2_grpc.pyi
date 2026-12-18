@@ -70,6 +70,10 @@ class AdminServiceStub:
     """Reads settings."""
     UpdateSettings: _grpc.UnaryUnaryMultiCallable[_admin_pb2.UpdateSettingsRequest, _admin_pb2.UpdateSettingsResponse]
     """Changes runtime-mutable settings."""
+    RotateKek: _grpc.UnaryUnaryMultiCallable[_admin_pb2.RotateKekRequest, _admin_pb2.RotateKekResponse]
+    """Rotates the answering node's key-encryption key online to the one its pending [storage]
+    names (security.md §6.2, PD-763).
+    """
 
 @_typing.type_check_only
 class AdminServiceAsyncStub(AdminServiceStub):
@@ -111,6 +115,10 @@ class AdminServiceAsyncStub(AdminServiceStub):
     """Reads settings."""
     UpdateSettings: _aio.UnaryUnaryMultiCallable[_admin_pb2.UpdateSettingsRequest, _admin_pb2.UpdateSettingsResponse]  # type: ignore[assignment]
     """Changes runtime-mutable settings."""
+    RotateKek: _aio.UnaryUnaryMultiCallable[_admin_pb2.RotateKekRequest, _admin_pb2.RotateKekResponse]  # type: ignore[assignment]
+    """Rotates the answering node's key-encryption key online to the one its pending [storage]
+    names (security.md §6.2, PD-763).
+    """
 
 class AdminServiceServicer(metaclass=_abc_1.ABCMeta):
     """Administration (protocol.md §2; security.md §2–§3). This version covers users, roles,
@@ -245,5 +253,15 @@ class AdminServiceServicer(metaclass=_abc_1.ABCMeta):
         context: _ServicerContext,
     ) -> _typing.Union[_admin_pb2.UpdateSettingsResponse, _abc.Awaitable[_admin_pb2.UpdateSettingsResponse]]:
         """Changes runtime-mutable settings."""
+
+    @_abc_1.abstractmethod
+    def RotateKek(
+        self,
+        request: _admin_pb2.RotateKekRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_admin_pb2.RotateKekResponse, _abc.Awaitable[_admin_pb2.RotateKekResponse]]:
+        """Rotates the answering node's key-encryption key online to the one its pending [storage]
+        names (security.md §6.2, PD-763).
+        """
 
 def add_AdminServiceServicer_to_server(servicer: AdminServiceServicer, server: _typing.Union[_grpc.Server, _aio.Server]) -> None: ...

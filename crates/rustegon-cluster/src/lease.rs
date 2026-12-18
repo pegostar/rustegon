@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Range leases (replication.md §4 "Expiration leases through the range's log"; ADR-026,
-//! FR-CON-001, FR-REP-004, PD-360).
+//! Range leases (replication.md §4 "Expiration leases through the range's log", "Epoch
+//! leases"; ADR-026, ADR-045, FR-CON-001, FR-REP-004, PD-360, PD-634).
 //!
-//! A lease names the one replica that serves a range's reads and evaluates its writes for the
-//! timestamps `[start, expiration)`. It is replicated as an ordinary command whose batch is the
+//! A lease names the one replica that serves a range's reads and evaluates its writes from
+//! `start` on, until a bound its [`LeaseTerm`] gives: a fixed `expiration` (v1, expiration
+//! lease) or the expiration of the holder's liveness record while it holds `epoch` (v2, epoch
+//! lease; [`crate::liveness`]). It is replicated as an ordinary command whose batch is the
 //! single put of the lease value ([`Lease::command`]), so it is applied in log order with the
 //! writes and persisted in one engine batch with the applied state; a replica recognises it
 //! among the commands it applies ([`Lease::in_command`]). The rules that make it safe (who
@@ -15,7 +17,11 @@
 //! **Lease value v1** (persisted and replicated: changes only per implementation-rules.md §6;
 //! fixture `tests/fixtures/formats/lease/1/lease.bin`), big endian, 41 bytes: `version u8 (= 1)
 //! ‖ holder u64 ‖ sequence u64 ‖ start (wall u64 ‖ logical u32) ‖ expiration (wall u64 ‖ logical
-//! u32)`, at the meta slot of the range-id-local key `0x01 'r' range_id 'l'`. Decoders refuse
+//! u32)`, at the meta slot of the range-id-local key `0x01 'r' range_id 'l'`.
+//!
+//! **Lease value v2** (ADR-045; fixture `tests/fixtures/formats/lease/2/lease.bin`), same key,
+//! big endian, also 41 bytes: `version u8 (= 2) ‖ holder u64 ‖ sequence u64 ‖ start (wall u64 ‖
+//! logical u32) ‖ epoch u64 ‖ reserved u32 (= 0)`. Both versions are decoded; decoders refuse
 //! every other shape and never panic.
 
 use std::time::Duration;
@@ -27,12 +33,16 @@ use rustegon_mvcc::{
 use rustegon_sim_api::Clock;
 use rustegon_storage::{BatchOp, LsmEngine, WriteBatch};
 
-/// Format version of a persisted lease.
+/// Format version of a persisted expiration lease (v1).
 pub const LEASE_FORMAT_VERSION: u8 = 1;
+/// Format version of a persisted epoch lease (v2, ADR-045).
+pub const EPOCH_LEASE_FORMAT_VERSION: u8 = 2;
 /// Range-id-local tag of the lease (data-model.md §3.2).
 pub const LEASE_TAG: u8 = b'l';
-/// Encoded size of a lease value v1.
+/// Encoded size of a lease value v1, and of a v2 (the same, so [`Lease::in_command`] tells a
+/// lease command by one length).
 pub const LEASE_ENCODED_LEN: usize = 1 + 8 + 8 + 2 * Timestamp::ENCODED_LEN;
+const _: () = assert!(LEASE_ENCODED_LEN == 1 + 8 + 8 + Timestamp::ENCODED_LEN + 8 + 4);
 /// Default lease duration: 3 s, so that a failover (at most the lease, the clock margin and a
 /// tick after the crash) stays within FR-REP-004's 4.5 s target (replication.md §4
 /// "Failover time", PD-363, DEC-034).
@@ -49,8 +59,39 @@ pub struct Lease {
     pub sequence: u64,
     /// First timestamp the holder serves: the low-water mark of its timestamp cache.
     pub start: Timestamp,
-    /// First timestamp the holder no longer serves.
-    pub expiration: Timestamp,
+    /// Until when the holder serves.
+    pub term: LeaseTerm,
+}
+
+/// What bounds a lease (module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseTerm {
+    /// v1: the first timestamp the holder no longer serves (range 1, and every range of a
+    /// store without liveness).
+    Expiration(Timestamp),
+    /// v2: the holder serves while it holds this liveness epoch, up to its record's
+    /// expiration (ADR-045).
+    Epoch(u64),
+}
+
+impl Lease {
+    /// The expiration of a v1 lease; `None` for an epoch lease.
+    #[must_use]
+    pub fn expiration(&self) -> Option<Timestamp> {
+        match self.term {
+            LeaseTerm::Expiration(ts) => Some(ts),
+            LeaseTerm::Epoch(_) => None,
+        }
+    }
+
+    /// The liveness epoch of a v2 lease; `None` for an expiration lease.
+    #[must_use]
+    pub fn epoch(&self) -> Option<u64> {
+        match self.term {
+            LeaseTerm::Epoch(e) => Some(e),
+            LeaseTerm::Expiration(_) => None,
+        }
+    }
 }
 
 /// How a store runs its leases ([`crate::raft_replica::RaftStore::with_leases`]).
@@ -98,22 +139,32 @@ pub fn lease_key(range_id: u64) -> Vec<u8> {
 }
 
 impl Lease {
-    /// Encodes the lease (module docs).
+    /// Encodes the lease (module docs): v1 for an expiration lease, v2 for an epoch lease.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(LEASE_ENCODED_LEN);
-        out.push(LEASE_FORMAT_VERSION);
+        out.push(match self.term {
+            LeaseTerm::Expiration(_) => LEASE_FORMAT_VERSION,
+            LeaseTerm::Epoch(_) => EPOCH_LEASE_FORMAT_VERSION,
+        });
         out.extend(self.holder.to_be_bytes());
         out.extend(self.sequence.to_be_bytes());
         out.extend(self.start.to_be_bytes());
-        out.extend(self.expiration.to_be_bytes());
+        match self.term {
+            LeaseTerm::Expiration(expiration) => out.extend(expiration.to_be_bytes()),
+            LeaseTerm::Epoch(epoch) => {
+                out.extend(epoch.to_be_bytes());
+                out.extend(0u32.to_be_bytes());
+            }
+        }
         out
     }
 
-    /// Decodes a v1 lease.
+    /// Decodes a v1 or a v2 lease.
     ///
     /// # Errors
-    /// [`MvccError::Corruption`] for anything but a well-formed v1 lease (never panics).
+    /// [`MvccError::Corruption`] for anything but a well-formed v1 or v2 lease (never panics):
+    /// v1 with `start >= expiration`, v2 with epoch 0 or a reserved field other than 0.
     pub fn decode(bytes: &[u8]) -> Result<Self, ReplicaError> {
         let (&version, rest) = bytes.split_first().ok_or_else(corrupt)?;
         let (holder, rest) = rest.split_first_chunk::<8>().ok_or_else(corrupt)?;
@@ -121,18 +172,35 @@ impl Lease {
         let (start, rest) = rest
             .split_first_chunk::<{ Timestamp::ENCODED_LEN }>()
             .ok_or_else(corrupt)?;
-        let expiration: [u8; Timestamp::ENCODED_LEN] = rest.try_into().map_err(|_| corrupt())?;
+        let start = Timestamp::from_be_bytes(*start);
+        let term = match version {
+            LEASE_FORMAT_VERSION => {
+                let expiration: [u8; Timestamp::ENCODED_LEN] =
+                    rest.try_into().map_err(|_| corrupt())?;
+                let expiration = Timestamp::from_be_bytes(expiration);
+                if start >= expiration {
+                    return Err(corrupt());
+                }
+                LeaseTerm::Expiration(expiration)
+            }
+            EPOCH_LEASE_FORMAT_VERSION => {
+                let (epoch, rest) = rest.split_first_chunk::<8>().ok_or_else(corrupt)?;
+                let reserved: [u8; 4] = rest.try_into().map_err(|_| corrupt())?;
+                let epoch = u64::from_be_bytes(*epoch);
+                if epoch == 0 || reserved != [0; 4] {
+                    return Err(corrupt());
+                }
+                LeaseTerm::Epoch(epoch)
+            }
+            _ => return Err(corrupt()),
+        };
         let lease = Self {
             holder: u64::from_be_bytes(*holder),
             sequence: u64::from_be_bytes(*sequence),
-            start: Timestamp::from_be_bytes(*start),
-            expiration: Timestamp::from_be_bytes(expiration),
+            start,
+            term,
         };
-        if version != LEASE_FORMAT_VERSION
-            || lease.holder == 0
-            || lease.sequence == 0
-            || lease.start >= lease.expiration
-        {
+        if lease.holder == 0 || lease.sequence == 0 {
             return Err(corrupt());
         }
         Ok(lease)
@@ -190,7 +258,14 @@ mod tests {
             holder: 2,
             sequence: 7,
             start: Timestamp::new(1_000_000_000, 3),
-            expiration: Timestamp::new(10_000_000_000, 0),
+            term: LeaseTerm::Expiration(Timestamp::new(10_000_000_000, 0)),
+        }
+    }
+
+    fn epoch_lease() -> Lease {
+        Lease {
+            term: LeaseTerm::Epoch(5),
+            ..lease()
         }
     }
 
@@ -207,7 +282,7 @@ mod tests {
         }
         assert!(Lease::decode(&[fixture, &[0][..]].concat()).is_err());
         let mut other = fixture.to_vec();
-        other[0] = 2;
+        other[0] = 3;
         assert!(Lease::decode(&other).is_err(), "unknown version");
         for bad in [
             Lease { holder: 0, ..lease },
@@ -216,12 +291,55 @@ mod tests {
                 ..lease
             },
             Lease {
-                expiration: lease.start,
+                term: LeaseTerm::Expiration(lease.start),
                 ..lease
             },
         ] {
             assert!(Lease::decode(&bad.encode()).is_err(), "{bad:?}");
         }
+    }
+
+    /// ADR-045: the epoch lease v2 round trips against its fixture, v1 still decodes beside
+    /// it, and every damage is refused.
+    #[test]
+    fn fr_rep_004_lease_v2_round_trips_and_refuses_damage() {
+        let lease = epoch_lease();
+        // Persisted and replicated: a fixture, never changed (implementation-rules.md §6).
+        let fixture: &[u8] = include_bytes!("../tests/fixtures/formats/lease/2/lease.bin");
+        assert_eq!(lease.encode(), fixture);
+        assert_eq!(fixture.len(), LEASE_ENCODED_LEN);
+        assert_eq!(fixture[0], EPOCH_LEASE_FORMAT_VERSION);
+        assert_eq!(Lease::decode(fixture).unwrap(), lease);
+        assert_eq!((lease.epoch(), lease.expiration()), (Some(5), None));
+        for cut in 0..fixture.len() {
+            assert!(Lease::decode(&fixture[..cut]).is_err(), "cut {cut}");
+        }
+        assert!(Lease::decode(&[fixture, &[0][..]].concat()).is_err());
+        for at in 37..41 {
+            let mut reserved = fixture.to_vec();
+            reserved[at] = 1;
+            assert!(Lease::decode(&reserved).is_err(), "reserved byte {at}");
+        }
+        for bad in [
+            Lease { holder: 0, ..lease },
+            Lease {
+                sequence: 0,
+                ..lease
+            },
+            Lease {
+                term: LeaseTerm::Epoch(0),
+                ..lease
+            },
+        ] {
+            assert!(Lease::decode(&bad.encode()).is_err(), "{bad:?}");
+        }
+        // v1 is still decoded (a range converts at its next extension, ADR-045 "Upgrade").
+        let v1: &[u8] = include_bytes!("../tests/fixtures/formats/lease/1/lease.bin");
+        let v1 = Lease::decode(v1).unwrap();
+        assert_eq!(v1.expiration(), Some(Timestamp::new(10_000_000_000, 0)));
+        // The same command length: a v2 lease command is recognised as one.
+        let payload = lease.command(7, Timestamp::new(5, 0)).encode().unwrap();
+        assert_eq!(Lease::in_command(7, &payload), Some(lease));
     }
 
     #[test]

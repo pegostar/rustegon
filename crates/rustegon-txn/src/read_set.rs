@@ -23,7 +23,7 @@ pub struct KeySpan {
 }
 
 /// The read spans of a transaction (module docs).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReadSet {
     points: BTreeSet<Vec<u8>>,
     spans: Vec<KeySpan>,

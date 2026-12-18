@@ -25,8 +25,9 @@ use rustegon_proto::v1::{
     GetRoleRequest, GetRoleResponse, GetSettingsRequest, GetSettingsResponse, GetUserRequest,
     GetUserResponse, ListApiKeysRequest, ListApiKeysResponse, ListRolesRequest, ListRolesResponse,
     ListUsersRequest, ListUsersResponse, Privilege, RevokeApiKeyRequest, RevokeApiKeyResponse,
-    Role, RoleGrant, Setting, UpdateRoleRequest, UpdateRoleResponse, UpdateSettingsRequest,
-    UpdateSettingsResponse, UpdateUserRequest, UpdateUserResponse, User, admin_service_server,
+    Role, RoleGrant, RotateKekRequest, RotateKekResponse, Setting, UpdateRoleRequest,
+    UpdateRoleResponse, UpdateSettingsRequest, UpdateSettingsResponse, UpdateUserRequest,
+    UpdateUserResponse, User, admin_service_server,
 };
 use rustegon_security::{
     authn::secret,
@@ -442,6 +443,22 @@ impl admin_service_server::AdminService for AdminGrpc {
             &ctx,
             result.map(|settings| GetSettingsResponse {
                 settings: settings.into_iter().map(setting_msg).collect(),
+            }),
+        )
+    }
+
+    async fn rotate_kek(
+        &self,
+        request: Request<RotateKekRequest>,
+    ) -> Result<Response<RotateKekResponse>, Status> {
+        let ctx = self.ctx(&request)?;
+        let result = self.services.admin().rotate_kek(&ctx).await;
+        reply(
+            &ctx,
+            result.map(|r| RotateKekResponse {
+                previous_kek_id: r.previous_kek_id,
+                kek_id: r.kek_id,
+                rotated: r.rotated,
             }),
         )
     }

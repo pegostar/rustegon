@@ -53,7 +53,7 @@ pub(super) fn routes() -> OpenApiRouter<RestState> {
 pub struct DatabaseJson {
     /// Name.
     pub name: String,
-    /// Options (`implicit_collection_creation`) as extended-JSON values.
+    /// Options (`implicit_collection_creation`, `survival_goal`) as extended-JSON values.
     #[schema(value_type = Object)]
     pub options: BTreeMap<String, Box<RawValue>>,
 }
@@ -145,7 +145,8 @@ pub struct ValidatorJson {
 pub struct CollectionJson {
     /// Name.
     pub name: String,
-    /// Options as extended-JSON values.
+    /// Options as extended-JSON values: `shard_key = "range"` for a range-sharded collection
+    /// (the default `hashed` is not listed).
     #[schema(value_type = Object)]
     pub options: BTreeMap<String, Box<RawValue>>,
     /// Validator.
@@ -166,7 +167,9 @@ pub struct CollectionList {
 pub struct CreateCollectionRequest {
     /// Name.
     pub name: String,
-    /// Options.
+    /// Options: `shard_key`, `"hashed"` (the default) or `"range"` (`"hashed(_id)"` /
+    /// `"range(_id)"` too), immutable afterwards (FR-SHD-002, PD-601 (b)); any other name is
+    /// RGN-1001.
     #[serde(default)]
     #[schema(value_type = Object)]
     pub options: BTreeMap<String, Box<RawValue>>,

@@ -8200,6 +8200,7 @@ type AstAlterCollectionAction struct {
 	//	*AstAlterCollectionAction_SetOptions
 	//	*AstAlterCollectionAction_SplitAt
 	//	*AstAlterCollectionAction_SetRevisions
+	//	*AstAlterCollectionAction_UnsplitAt
 	Kind          isAstAlterCollectionAction_Kind `protobuf_oneof:"kind"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -8269,6 +8270,15 @@ func (x *AstAlterCollectionAction) GetSetRevisions() *AstSetRevisions {
 	return nil
 }
 
+func (x *AstAlterCollectionAction) GetUnsplitAt() *AstSplitAt {
+	if x != nil {
+		if x, ok := x.Kind.(*AstAlterCollectionAction_UnsplitAt); ok {
+			return x.UnsplitAt
+		}
+	}
+	return nil
+}
+
 type isAstAlterCollectionAction_Kind interface {
 	isAstAlterCollectionAction_Kind()
 }
@@ -8288,11 +8298,18 @@ type AstAlterCollectionAction_SetRevisions struct {
 	SetRevisions *AstSetRevisions `protobuf:"bytes,3,opt,name=set_revisions,json=setRevisions,proto3,oneof"`
 }
 
+type AstAlterCollectionAction_UnsplitAt struct {
+	// `UNSPLIT AT …` (PD-592): the points to forget, in the form of `SPLIT AT`.
+	UnsplitAt *AstSplitAt `protobuf:"bytes,4,opt,name=unsplit_at,json=unsplitAt,proto3,oneof"`
+}
+
 func (*AstAlterCollectionAction_SetOptions) isAstAlterCollectionAction_Kind() {}
 
 func (*AstAlterCollectionAction_SplitAt) isAstAlterCollectionAction_Kind() {}
 
 func (*AstAlterCollectionAction_SetRevisions) isAstAlterCollectionAction_Kind() {}
+
+func (*AstAlterCollectionAction_UnsplitAt) isAstAlterCollectionAction_Kind() {}
 
 // `ALTER COLLECTION`.
 type AstAlterCollection struct {
@@ -10571,12 +10588,14 @@ const file_rustegon_v1_query_ast_proto_rawDesc = "" +
 	"\bdisabled\x18\x01 \x01(\bR\bdisabled\x12&\n" +
 	"\x03max\x18\x02 \x01(\v2\x14.rustegon.v1.AstExprR\x03max\x121\n" +
 	"\amax_age\x18\x03 \x01(\v2\x18.rustegon.v1.AstDurationR\x06maxAge\x12<\n" +
-	"\x0fpurge_on_delete\x18\x04 \x01(\v2\x14.rustegon.v1.AstExprR\rpurgeOnDelete\"\xdc\x01\n" +
+	"\x0fpurge_on_delete\x18\x04 \x01(\v2\x14.rustegon.v1.AstExprR\rpurgeOnDelete\"\x96\x02\n" +
 	"\x18AstAlterCollectionAction\x12=\n" +
 	"\vset_options\x18\x01 \x01(\v2\x1a.rustegon.v1.AstSetOptionsH\x00R\n" +
 	"setOptions\x124\n" +
 	"\bsplit_at\x18\x02 \x01(\v2\x17.rustegon.v1.AstSplitAtH\x00R\asplitAt\x12C\n" +
-	"\rset_revisions\x18\x03 \x01(\v2\x1c.rustegon.v1.AstSetRevisionsH\x00R\fsetRevisionsB\x06\n" +
+	"\rset_revisions\x18\x03 \x01(\v2\x1c.rustegon.v1.AstSetRevisionsH\x00R\fsetRevisions\x128\n" +
+	"\n" +
+	"unsplit_at\x18\x04 \x01(\v2\x17.rustegon.v1.AstSplitAtH\x00R\tunsplitAtB\x06\n" +
 	"\x04kind\"\x86\x01\n" +
 	"\x12AstAlterCollection\x121\n" +
 	"\x04name\x18\x01 \x01(\v2\x1d.rustegon.v1.AstQualifiedNameR\x04name\x12=\n" +
@@ -11183,79 +11202,80 @@ var file_rustegon_v1_query_ast_proto_depIdxs = []int32{
 	113, // 254: rustegon.v1.AstAlterCollectionAction.set_options:type_name -> rustegon.v1.AstSetOptions
 	114, // 255: rustegon.v1.AstAlterCollectionAction.split_at:type_name -> rustegon.v1.AstSplitAt
 	115, // 256: rustegon.v1.AstAlterCollectionAction.set_revisions:type_name -> rustegon.v1.AstSetRevisions
-	35,  // 257: rustegon.v1.AstAlterCollection.name:type_name -> rustegon.v1.AstQualifiedName
-	116, // 258: rustegon.v1.AstAlterCollection.action:type_name -> rustegon.v1.AstAlterCollectionAction
-	36,  // 259: rustegon.v1.AstAlterIndex.name:type_name -> rustegon.v1.AstIndexName
-	35,  // 260: rustegon.v1.AstDropCollection.name:type_name -> rustegon.v1.AstQualifiedName
-	36,  // 261: rustegon.v1.AstDropIndex.name:type_name -> rustegon.v1.AstIndexName
-	35,  // 262: rustegon.v1.AstShowIndexes.on:type_name -> rustegon.v1.AstQualifiedName
-	35,  // 263: rustegon.v1.AstShowRanges.collection:type_name -> rustegon.v1.AstQualifiedName
-	122, // 264: rustegon.v1.AstShowTarget.collections:type_name -> rustegon.v1.AstEmpty
-	123, // 265: rustegon.v1.AstShowTarget.indexes:type_name -> rustegon.v1.AstShowIndexes
-	124, // 266: rustegon.v1.AstShowTarget.ranges:type_name -> rustegon.v1.AstShowRanges
-	122, // 267: rustegon.v1.AstShowTarget.transactions:type_name -> rustegon.v1.AstEmpty
-	125, // 268: rustegon.v1.AstShow.target:type_name -> rustegon.v1.AstShowTarget
-	8,   // 269: rustegon.v1.AstKill.target:type_name -> rustegon.v1.AstKillTarget
-	11,  // 270: rustegon.v1.AstKill.id:type_name -> rustegon.v1.AstExpr
-	9,   // 271: rustegon.v1.AstBegin.isolation:type_name -> rustegon.v1.AstIsolation
-	10,  // 272: rustegon.v1.AstBegin.priority:type_name -> rustegon.v1.AstPriority
-	11,  // 273: rustegon.v1.AstBegin.as_of:type_name -> rustegon.v1.AstExpr
-	55,  // 274: rustegon.v1.AstStatement.query:type_name -> rustegon.v1.AstQuery
-	97,  // 275: rustegon.v1.AstStatement.insert:type_name -> rustegon.v1.AstInsert
-	98,  // 276: rustegon.v1.AstStatement.update:type_name -> rustegon.v1.AstUpdate
-	99,  // 277: rustegon.v1.AstStatement.upsert:type_name -> rustegon.v1.AstUpsert
-	100, // 278: rustegon.v1.AstStatement.delete:type_name -> rustegon.v1.AstDelete
-	101, // 279: rustegon.v1.AstStatement.explain:type_name -> rustegon.v1.AstExplain
-	102, // 280: rustegon.v1.AstStatement.create_database:type_name -> rustegon.v1.AstCreateDatabase
-	103, // 281: rustegon.v1.AstStatement.create_collection:type_name -> rustegon.v1.AstCreateCollection
-	105, // 282: rustegon.v1.AstStatement.create_table:type_name -> rustegon.v1.AstCreateTable
-	107, // 283: rustegon.v1.AstStatement.create_timeseries:type_name -> rustegon.v1.AstCreateTimeseries
-	109, // 284: rustegon.v1.AstStatement.create_index:type_name -> rustegon.v1.AstCreateIndex
-	110, // 285: rustegon.v1.AstStatement.create_mapreduce_index:type_name -> rustegon.v1.AstCreateMapreduceIndex
-	111, // 286: rustegon.v1.AstStatement.create_continuous_aggregate:type_name -> rustegon.v1.AstCreateContinuousAggregate
-	112, // 287: rustegon.v1.AstStatement.create_change_subscription:type_name -> rustegon.v1.AstCreateChangeSubscription
-	117, // 288: rustegon.v1.AstStatement.alter_collection:type_name -> rustegon.v1.AstAlterCollection
-	118, // 289: rustegon.v1.AstStatement.alter_index:type_name -> rustegon.v1.AstAlterIndex
-	119, // 290: rustegon.v1.AstStatement.drop_database:type_name -> rustegon.v1.AstDropDatabase
-	120, // 291: rustegon.v1.AstStatement.drop_collection:type_name -> rustegon.v1.AstDropCollection
-	121, // 292: rustegon.v1.AstStatement.drop_index:type_name -> rustegon.v1.AstDropIndex
-	126, // 293: rustegon.v1.AstStatement.show:type_name -> rustegon.v1.AstShow
-	127, // 294: rustegon.v1.AstStatement.kill:type_name -> rustegon.v1.AstKill
-	128, // 295: rustegon.v1.AstStatement.begin:type_name -> rustegon.v1.AstBegin
-	129, // 296: rustegon.v1.AstStatement.savepoint:type_name -> rustegon.v1.AstSavepointName
-	129, // 297: rustegon.v1.AstStatement.rollback_to_savepoint:type_name -> rustegon.v1.AstSavepointName
-	129, // 298: rustegon.v1.AstStatement.release_savepoint:type_name -> rustegon.v1.AstSavepointName
-	122, // 299: rustegon.v1.AstStatement.commit:type_name -> rustegon.v1.AstEmpty
-	122, // 300: rustegon.v1.AstStatement.rollback:type_name -> rustegon.v1.AstEmpty
-	131, // 301: rustegon.v1.AstStatement.increment_counter:type_name -> rustegon.v1.AstIncrementCounter
-	132, // 302: rustegon.v1.AstStatement.get_counters:type_name -> rustegon.v1.AstGetCounters
-	133, // 303: rustegon.v1.AstStatement.get_revisions:type_name -> rustegon.v1.AstGetRevisions
-	134, // 304: rustegon.v1.AstStatement.get_revision:type_name -> rustegon.v1.AstGetRevision
-	135, // 305: rustegon.v1.AstStatement.revert:type_name -> rustegon.v1.AstRevert
-	136, // 306: rustegon.v1.AstStatement.list_deleted_revisions:type_name -> rustegon.v1.AstListDeletedRevisions
-	137, // 307: rustegon.v1.AstStatement.delete_counter:type_name -> rustegon.v1.AstDeleteCounter
-	35,  // 308: rustegon.v1.AstIncrementCounter.collection:type_name -> rustegon.v1.AstQualifiedName
-	11,  // 309: rustegon.v1.AstIncrementCounter.id:type_name -> rustegon.v1.AstExpr
-	11,  // 310: rustegon.v1.AstIncrementCounter.by:type_name -> rustegon.v1.AstExpr
-	35,  // 311: rustegon.v1.AstGetCounters.collection:type_name -> rustegon.v1.AstQualifiedName
-	11,  // 312: rustegon.v1.AstGetCounters.id:type_name -> rustegon.v1.AstExpr
-	35,  // 313: rustegon.v1.AstGetRevisions.collection:type_name -> rustegon.v1.AstQualifiedName
-	11,  // 314: rustegon.v1.AstGetRevisions.id:type_name -> rustegon.v1.AstExpr
-	11,  // 315: rustegon.v1.AstGetRevisions.limit:type_name -> rustegon.v1.AstExpr
-	35,  // 316: rustegon.v1.AstGetRevision.collection:type_name -> rustegon.v1.AstQualifiedName
-	11,  // 317: rustegon.v1.AstGetRevision.id:type_name -> rustegon.v1.AstExpr
-	11,  // 318: rustegon.v1.AstGetRevision.at:type_name -> rustegon.v1.AstExpr
-	35,  // 319: rustegon.v1.AstRevert.collection:type_name -> rustegon.v1.AstQualifiedName
-	11,  // 320: rustegon.v1.AstRevert.id:type_name -> rustegon.v1.AstExpr
-	11,  // 321: rustegon.v1.AstRevert.to:type_name -> rustegon.v1.AstExpr
-	35,  // 322: rustegon.v1.AstListDeletedRevisions.collection:type_name -> rustegon.v1.AstQualifiedName
-	35,  // 323: rustegon.v1.AstDeleteCounter.collection:type_name -> rustegon.v1.AstQualifiedName
-	11,  // 324: rustegon.v1.AstDeleteCounter.id:type_name -> rustegon.v1.AstExpr
-	325, // [325:325] is the sub-list for method output_type
-	325, // [325:325] is the sub-list for method input_type
-	325, // [325:325] is the sub-list for extension type_name
-	325, // [325:325] is the sub-list for extension extendee
-	0,   // [0:325] is the sub-list for field type_name
+	114, // 257: rustegon.v1.AstAlterCollectionAction.unsplit_at:type_name -> rustegon.v1.AstSplitAt
+	35,  // 258: rustegon.v1.AstAlterCollection.name:type_name -> rustegon.v1.AstQualifiedName
+	116, // 259: rustegon.v1.AstAlterCollection.action:type_name -> rustegon.v1.AstAlterCollectionAction
+	36,  // 260: rustegon.v1.AstAlterIndex.name:type_name -> rustegon.v1.AstIndexName
+	35,  // 261: rustegon.v1.AstDropCollection.name:type_name -> rustegon.v1.AstQualifiedName
+	36,  // 262: rustegon.v1.AstDropIndex.name:type_name -> rustegon.v1.AstIndexName
+	35,  // 263: rustegon.v1.AstShowIndexes.on:type_name -> rustegon.v1.AstQualifiedName
+	35,  // 264: rustegon.v1.AstShowRanges.collection:type_name -> rustegon.v1.AstQualifiedName
+	122, // 265: rustegon.v1.AstShowTarget.collections:type_name -> rustegon.v1.AstEmpty
+	123, // 266: rustegon.v1.AstShowTarget.indexes:type_name -> rustegon.v1.AstShowIndexes
+	124, // 267: rustegon.v1.AstShowTarget.ranges:type_name -> rustegon.v1.AstShowRanges
+	122, // 268: rustegon.v1.AstShowTarget.transactions:type_name -> rustegon.v1.AstEmpty
+	125, // 269: rustegon.v1.AstShow.target:type_name -> rustegon.v1.AstShowTarget
+	8,   // 270: rustegon.v1.AstKill.target:type_name -> rustegon.v1.AstKillTarget
+	11,  // 271: rustegon.v1.AstKill.id:type_name -> rustegon.v1.AstExpr
+	9,   // 272: rustegon.v1.AstBegin.isolation:type_name -> rustegon.v1.AstIsolation
+	10,  // 273: rustegon.v1.AstBegin.priority:type_name -> rustegon.v1.AstPriority
+	11,  // 274: rustegon.v1.AstBegin.as_of:type_name -> rustegon.v1.AstExpr
+	55,  // 275: rustegon.v1.AstStatement.query:type_name -> rustegon.v1.AstQuery
+	97,  // 276: rustegon.v1.AstStatement.insert:type_name -> rustegon.v1.AstInsert
+	98,  // 277: rustegon.v1.AstStatement.update:type_name -> rustegon.v1.AstUpdate
+	99,  // 278: rustegon.v1.AstStatement.upsert:type_name -> rustegon.v1.AstUpsert
+	100, // 279: rustegon.v1.AstStatement.delete:type_name -> rustegon.v1.AstDelete
+	101, // 280: rustegon.v1.AstStatement.explain:type_name -> rustegon.v1.AstExplain
+	102, // 281: rustegon.v1.AstStatement.create_database:type_name -> rustegon.v1.AstCreateDatabase
+	103, // 282: rustegon.v1.AstStatement.create_collection:type_name -> rustegon.v1.AstCreateCollection
+	105, // 283: rustegon.v1.AstStatement.create_table:type_name -> rustegon.v1.AstCreateTable
+	107, // 284: rustegon.v1.AstStatement.create_timeseries:type_name -> rustegon.v1.AstCreateTimeseries
+	109, // 285: rustegon.v1.AstStatement.create_index:type_name -> rustegon.v1.AstCreateIndex
+	110, // 286: rustegon.v1.AstStatement.create_mapreduce_index:type_name -> rustegon.v1.AstCreateMapreduceIndex
+	111, // 287: rustegon.v1.AstStatement.create_continuous_aggregate:type_name -> rustegon.v1.AstCreateContinuousAggregate
+	112, // 288: rustegon.v1.AstStatement.create_change_subscription:type_name -> rustegon.v1.AstCreateChangeSubscription
+	117, // 289: rustegon.v1.AstStatement.alter_collection:type_name -> rustegon.v1.AstAlterCollection
+	118, // 290: rustegon.v1.AstStatement.alter_index:type_name -> rustegon.v1.AstAlterIndex
+	119, // 291: rustegon.v1.AstStatement.drop_database:type_name -> rustegon.v1.AstDropDatabase
+	120, // 292: rustegon.v1.AstStatement.drop_collection:type_name -> rustegon.v1.AstDropCollection
+	121, // 293: rustegon.v1.AstStatement.drop_index:type_name -> rustegon.v1.AstDropIndex
+	126, // 294: rustegon.v1.AstStatement.show:type_name -> rustegon.v1.AstShow
+	127, // 295: rustegon.v1.AstStatement.kill:type_name -> rustegon.v1.AstKill
+	128, // 296: rustegon.v1.AstStatement.begin:type_name -> rustegon.v1.AstBegin
+	129, // 297: rustegon.v1.AstStatement.savepoint:type_name -> rustegon.v1.AstSavepointName
+	129, // 298: rustegon.v1.AstStatement.rollback_to_savepoint:type_name -> rustegon.v1.AstSavepointName
+	129, // 299: rustegon.v1.AstStatement.release_savepoint:type_name -> rustegon.v1.AstSavepointName
+	122, // 300: rustegon.v1.AstStatement.commit:type_name -> rustegon.v1.AstEmpty
+	122, // 301: rustegon.v1.AstStatement.rollback:type_name -> rustegon.v1.AstEmpty
+	131, // 302: rustegon.v1.AstStatement.increment_counter:type_name -> rustegon.v1.AstIncrementCounter
+	132, // 303: rustegon.v1.AstStatement.get_counters:type_name -> rustegon.v1.AstGetCounters
+	133, // 304: rustegon.v1.AstStatement.get_revisions:type_name -> rustegon.v1.AstGetRevisions
+	134, // 305: rustegon.v1.AstStatement.get_revision:type_name -> rustegon.v1.AstGetRevision
+	135, // 306: rustegon.v1.AstStatement.revert:type_name -> rustegon.v1.AstRevert
+	136, // 307: rustegon.v1.AstStatement.list_deleted_revisions:type_name -> rustegon.v1.AstListDeletedRevisions
+	137, // 308: rustegon.v1.AstStatement.delete_counter:type_name -> rustegon.v1.AstDeleteCounter
+	35,  // 309: rustegon.v1.AstIncrementCounter.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 310: rustegon.v1.AstIncrementCounter.id:type_name -> rustegon.v1.AstExpr
+	11,  // 311: rustegon.v1.AstIncrementCounter.by:type_name -> rustegon.v1.AstExpr
+	35,  // 312: rustegon.v1.AstGetCounters.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 313: rustegon.v1.AstGetCounters.id:type_name -> rustegon.v1.AstExpr
+	35,  // 314: rustegon.v1.AstGetRevisions.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 315: rustegon.v1.AstGetRevisions.id:type_name -> rustegon.v1.AstExpr
+	11,  // 316: rustegon.v1.AstGetRevisions.limit:type_name -> rustegon.v1.AstExpr
+	35,  // 317: rustegon.v1.AstGetRevision.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 318: rustegon.v1.AstGetRevision.id:type_name -> rustegon.v1.AstExpr
+	11,  // 319: rustegon.v1.AstGetRevision.at:type_name -> rustegon.v1.AstExpr
+	35,  // 320: rustegon.v1.AstRevert.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 321: rustegon.v1.AstRevert.id:type_name -> rustegon.v1.AstExpr
+	11,  // 322: rustegon.v1.AstRevert.to:type_name -> rustegon.v1.AstExpr
+	35,  // 323: rustegon.v1.AstListDeletedRevisions.collection:type_name -> rustegon.v1.AstQualifiedName
+	35,  // 324: rustegon.v1.AstDeleteCounter.collection:type_name -> rustegon.v1.AstQualifiedName
+	11,  // 325: rustegon.v1.AstDeleteCounter.id:type_name -> rustegon.v1.AstExpr
+	326, // [326:326] is the sub-list for method output_type
+	326, // [326:326] is the sub-list for method input_type
+	326, // [326:326] is the sub-list for extension type_name
+	326, // [326:326] is the sub-list for extension extendee
+	0,   // [0:326] is the sub-list for field type_name
 }
 
 func init() { file_rustegon_v1_query_ast_proto_init() }
@@ -11380,6 +11400,7 @@ func file_rustegon_v1_query_ast_proto_init() {
 		(*AstAlterCollectionAction_SetOptions)(nil),
 		(*AstAlterCollectionAction_SplitAt)(nil),
 		(*AstAlterCollectionAction_SetRevisions)(nil),
+		(*AstAlterCollectionAction_UnsplitAt)(nil),
 	}
 	file_rustegon_v1_query_ast_proto_msgTypes[114].OneofWrappers = []any{
 		(*AstShowTarget_Collections)(nil),

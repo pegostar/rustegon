@@ -11,9 +11,14 @@
 //! and lenient for `traceparent`, which W3C Trace Context requires receivers to ignore when it
 //! is invalid (a fresh trace is started instead).
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use rustegon_common::{Error, ErrorCode, Redacted};
+use rustegon_mvcc::Timestamp;
 use rustegon_sim_api::{Clock, Rng};
 
 pub use super::identity::Principal;
@@ -361,6 +366,9 @@ pub struct RequestContext {
     credentials: Option<Redacted<String>>,
     principal: Option<Principal>,
     peer: Option<ConnectionInfo>,
+    /// The largest timestamp the operation read or committed at, shared by the clones the
+    /// services hand to blocking work: the response's causality token (PD-768).
+    issued: Arc<Mutex<Option<Timestamp>>>,
 }
 
 impl RequestContext {
@@ -407,6 +415,7 @@ impl RequestContext {
             credentials,
             principal: None,
             peer: None,
+            issued: Arc::default(),
         })
     }
 
@@ -423,6 +432,7 @@ impl RequestContext {
             credentials: None,
             principal: None,
             peer: None,
+            issued: Arc::default(),
         }
     }
 
@@ -488,6 +498,39 @@ impl RequestContext {
     #[must_use]
     pub fn causality_token(&self) -> Option<&str> {
         self.causality_token.as_deref()
+    }
+
+    /// The timestamp named by the `rgn-causality-token` header, if any (PD-768).
+    ///
+    /// # Errors
+    /// RGN-1001 for a token that is not a version-1 token.
+    pub(crate) fn causality_timestamp(&self) -> Result<Option<Timestamp>, Error> {
+        self.causality_token
+            .as_deref()
+            .map(super::causality::parse)
+            .transpose()
+    }
+
+    /// Records a timestamp the operation read or committed at (the response token covers it).
+    pub(crate) fn note_timestamp(&self, ts: Timestamp) {
+        // Every update completes under the lock: poison carries no information.
+        let mut issued = self.issued.lock().unwrap_or_else(PoisonError::into_inner);
+        *issued = (*issued).max(Some(ts));
+    }
+
+    /// The `rgn-causality-token` of the response: the largest of the request's token and the
+    /// timestamps the operation noted; the request's token as sent when it noted none
+    /// (non-data calls echo it, protocol.md §2).
+    #[must_use]
+    pub fn response_token(&self) -> Option<String> {
+        let issued = *self.issued.lock().unwrap_or_else(PoisonError::into_inner);
+        match issued {
+            Some(ts) => {
+                let sent = self.causality_timestamp().ok().flatten();
+                Some(super::causality::format(ts.max(sent.unwrap_or(ts))))
+            }
+            None => self.causality_token.clone(),
+        }
     }
 
     /// The raw `authorization` value for the authentication layer (wave 2b).

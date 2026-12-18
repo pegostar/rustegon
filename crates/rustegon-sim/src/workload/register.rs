@@ -226,6 +226,10 @@ pub struct RegisterConfig {
     /// coordinator (module docs, "Deposed leader probe"; TC-REP-016). With several replicas,
     /// faults and `failover`; not with the bank variant (the probe writes blindly).
     pub leases: bool,
+    /// With `leases`: epoch leases (ADR-045) over liveness records heartbeated into a
+    /// linearizable table standing for range 1 (PD-682); the probe's take-over then needs the
+    /// holder's epoch incremented first.
+    pub epoch_leases: bool,
 }
 
 /// The balance of an account that was never written (bank variant).
@@ -258,6 +262,7 @@ impl RegisterConfig {
             disk_loss: false,
             wgl: true,
             leases: false,
+            epoch_leases: false,
         }
     }
 
@@ -383,6 +388,8 @@ pub struct RunStats {
     pub deposed_reads_refused: u64,
     /// Those reads it served (the checkers judge them).
     pub deposed_reads_served: u64,
+    /// Liveness epochs incremented to take an epoch lease over (`epoch_leases`, ADR-045).
+    pub epoch_increments: u64,
     /// Closed timestamps the home replica published and applied (leases only, TC-REP-006).
     pub closed_published: u64,
 }
@@ -425,6 +432,7 @@ impl RunStats {
         self.deposed_probes += other.deposed_probes;
         self.deposed_reads_refused += other.deposed_reads_refused;
         self.deposed_reads_served += other.deposed_reads_served;
+        self.epoch_increments += other.epoch_increments;
         self.closed_published += other.closed_published;
     }
 }
@@ -632,6 +640,7 @@ pub fn run_rw_register(config: &RegisterConfig) -> Result<RunReport, Failure> {
     } = driver;
     stats.partitions = peers.as_ref().map_or(0, |p| p.partitions());
     stats.leader_moves = peers.as_ref().map_or(0, |p| p.leader_moves());
+    stats.epoch_increments = peers.as_ref().map_or(0, |p| p.epoch_increments());
     stats.outages = peers.as_ref().map_or(0, |p| p.outages());
     stats.snapshots = peers.as_ref().map_or(0, |p| p.snapshots());
     stats.staged_snapshots = peers.as_ref().map_or(0, |p| p.staged_snapshots());
@@ -802,6 +811,7 @@ impl Driver {
                 ),
                 &fs,
                 config.leases.then_some(&clock),
+                config.leases && config.epoch_leases,
             )
             .map_err(|e| FailureKind::Recovery(format!("opening the replicas: {e}")))?;
             Some(peers)
@@ -976,7 +986,12 @@ impl Driver {
         if self.armed.is_none() && self.stats.steps.is_multiple_of(CLOSE_EVERY) {
             // Refusals (no lease, a partition, a leader change) are expected; a broken store
             // fails the next client action.
-            if let Ok(ct) = self.store()?.co.publish_closed_timestamp(CLOSED_TS_TARGET) {
+            let published = self
+                .store()?
+                .co
+                .publish_closed_timestamps(CLOSED_TS_TARGET, &|_| true);
+            // One range: its bound comes from its intents (PD-578 (a)), not the registry.
+            if let Some((_, Ok(Some(ct)))) = published.into_iter().next() {
                 match self.last_closed {
                     Some(last) if ct < last => {
                         return Err(FailureKind::Unexpected(format!(

@@ -21,11 +21,20 @@
 //! crash.
 
 mod commit;
+mod deadline;
+pub(crate) use ops::unexpected;
 mod ops;
+pub(crate) mod parallel;
 mod wait;
 
-use std::{collections::BTreeSet, fmt, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
+use bytes::Bytes;
 use rustegon_mvcc::{
     IntentResolution, SeqRange, Timestamp, TxnContext, TxnId, TxnRecord, TxnStatus as RecordStatus,
 };
@@ -34,9 +43,14 @@ use crate::{
     config::{AccessMode, Isolation, TxnOptions},
     coordinator::Core,
     error::{AbortReason, Result, TxnError},
+    eval::{RangeRequest, RangeResponse},
+    range::Range,
     read_set::ReadSet,
     registry::{Status, TxnShared},
+    uncertainty::Uncertainty,
 };
+
+pub use deadline::CommitDeadline;
 
 /// Bit position of the restart count in a bumped priority (§5.3: `restart_count << 24`).
 const RESTART_SHIFT: u32 = 24;
@@ -44,6 +58,9 @@ const RESTART_SHIFT: u32 = 24;
 const MAX_RESTART_BUMP: u32 = 63;
 /// Random low bits of a bumped priority (§5.3 `random_bits`).
 const RANDOM_MASK: u32 = (1 << RESTART_SHIFT) - 1;
+
+/// Keys of one range.
+type RangeKeys = (Range, Vec<Vec<u8>>);
 
 /// Where the handle is in its lifecycle (module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,8 +72,23 @@ enum Phase {
     Unknown,
 }
 
-/// An interactive transaction on one range (crate docs). Not `Sync`: one thread drives it.
+/// A node-wide check run before each write of a transaction (ADR-049 point 7): it may read
+/// through the transaction (e.g. [`Txn::leased_get`], which bounds the commit by the lease
+/// of what it read) and refuse the write with [`TxnError::Refused`].
+pub trait WriteFence: Send + Sync {
+    /// `Ok` when `txn` may write `key`.
+    ///
+    /// # Errors
+    /// The refusal, or the error of a read it made.
+    fn check(&self, txn: &mut Txn, key: &[u8]) -> Result<()>;
+}
+
+/// An interactive transaction (crate docs): reads, scans and writes may span the coordinator's
+/// ranges (writes in more than one range commit with parallel commit). Not `Sync`: one thread
+/// drives it.
 /// Dropping an unfinished transaction rolls it back.
+// Independent per-transaction switches, each set by its own call: not a state machine.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Txn {
     core: Arc<Core>,
     shared: Arc<TxnShared>,
@@ -70,9 +102,10 @@ pub struct Txn {
     /// Sequence ranges rolled back by savepoints (sorted, disjoint).
     ignored: Vec<SeqRange>,
     savepoints: Vec<(String, u32)>,
-    /// First written key: the transaction record lives there (§3).
+    /// First written key: the transaction record lives there (§3), in the anchor's range.
     anchor: Option<Vec<u8>>,
-    /// Every key holding (or possibly holding) one of its intents, any epoch.
+    /// Every key holding (or possibly holding) one of its intents, any epoch. Its participants
+    /// (ranges) are found by routing these keys at use ([`Txn::writes_by_range`], PD-460).
     writes: BTreeSet<Vec<u8>>,
     write_bytes: u64,
     /// Refresh spans (SERIALIZABLE only).
@@ -85,9 +118,20 @@ pub struct Txn {
     /// Reads may come from this replica's applied state when it holds no lease
     /// ([`Txn::allow_local_reads`]).
     local_reads: bool,
+    /// The node's write fence does not apply ([`Txn::bypass_write_fence`]).
+    bypass_fence: bool,
     /// A read was served without a lease: the transaction saw a possibly stale state and must
     /// not commit writes (replication.md §4 "Local reads").
     unfenced: bool,
+    /// Reads at a timestamp chosen by the caller ([`Txn::read_at`], PD-767): each range is
+    /// served by this node's replica when its applied closed timestamp covers the read, else
+    /// by the leaseholder at the same timestamp.
+    stale_reads: bool,
+    /// The uncertainty interval of its reads (`crate::uncertainty`), from its start; kept
+    /// across restarts (READ COMMITTED statements take their own).
+    uncertainty: Uncertainty,
+    /// Commit deadlines of the schema leases it acts under (ADR-046; [`Txn::add_commit_deadline`]).
+    deadlines: Vec<Arc<CommitDeadline>>,
 }
 
 impl fmt::Debug for Txn {
@@ -113,6 +157,7 @@ impl Txn {
         let limit = options.timeout.map_or(core.config.max_duration, |t| {
             t.min(core.config.max_duration)
         });
+        let uncertainty = Uncertainty::new(shared.start_ts, core.config.max_clock_offset);
         Self {
             read_ts: shared.start_ts,
             core,
@@ -132,7 +177,11 @@ impl Txn {
             restarts,
             phase: Phase::Active,
             local_reads: false,
+            bypass_fence: false,
             unfenced: false,
+            stale_reads: false,
+            uncertainty,
+            deadlines: Vec::new(),
         }
     }
 
@@ -144,6 +193,117 @@ impl Txn {
     /// based on (replication.md §4 "Local reads", PD-362).
     pub fn allow_local_reads(&mut self) {
         self.local_reads = true;
+    }
+
+    /// Makes this read-only transaction read at `ts` instead of its start, before its first
+    /// read: the `follower`, `bounded_staleness`, `session` and `snapshot` levels
+    /// (consistency.md §2, §5; PD-767). A range whose replica on this node applied a closed
+    /// timestamp at or above `ts` is read there (its state at `ts` is final, replication.md §5),
+    /// with or without a lease; any other range is read by its leaseholder at `ts`, which
+    /// registers the read in its timestamp cache, so the reads of all ranges form one snapshot.
+    /// No uncertainty interval: the caller chose a past timestamp, so a version above it is not
+    /// one the read must see.
+    ///
+    /// # Errors
+    /// `RGN-1001` for a read-write transaction (consistency.md §5: they read at the leaseholder).
+    pub fn read_at(&mut self, ts: Timestamp) -> Result<()> {
+        if self.options.access != AccessMode::ReadOnly {
+            return Err(TxnError::InvalidArgument(
+                "only a read-only transaction may read at a chosen timestamp".into(),
+            ));
+        }
+        self.read_ts = ts;
+        // Read-only: it commits (is serialized) at what it read, not at its start.
+        self.shared.lock().write_ts = ts;
+        self.uncertainty = Uncertainty::new(ts, std::time::Duration::ZERO);
+        self.stale_reads = true;
+        Ok(())
+    }
+
+    /// Bounds this transaction's commit timestamp by `cell` (ADR-046 point 2): a read-write
+    /// commit at or above the cell's value when the commit timestamp is fixed is refused as a
+    /// restartable conflict, before anything is proposed.
+    pub fn add_commit_deadline(&mut self, cell: Arc<CommitDeadline>) {
+        if !self.deadlines.iter().any(|d| Arc::ptr_eq(d, &cell)) {
+            self.deadlines.push(cell);
+        }
+    }
+
+    /// The schema lease cache, when this transaction may use it for `key` (ADR-046 point 2 (a)):
+    /// installed, covering `key`, and nothing written under its prefixes by this transaction.
+    fn leases_for(&self, key: &[u8]) -> Option<Arc<crate::schema_lease::SchemaLeaseCache>> {
+        let cache = self.core.schema.get()?;
+        (cache.covers(key) && !cache.prefixes().iter().any(|p| self.wrote_under(p)))
+            .then(|| Arc::clone(cache))
+    }
+
+    /// Reads `key` through the schema lease cache when allowed (module docs of
+    /// [`crate::schema_lease`]): a usable cached value bounds this transaction's commit by its
+    /// cell and is not added to the read set; otherwise a read in the transaction, which fills
+    /// the cache at the read timestamp.
+    ///
+    /// # Errors
+    /// As [`Txn::get`].
+    pub fn leased_get(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
+        let Some(cache) = self.leases_for(key) else {
+            return self.get(key);
+        };
+        if let Some((value, cell)) = cache.lookup_get(key, self.read_ts) {
+            self.add_commit_deadline(cell);
+            return Ok(value);
+        }
+        let value = self.get(key)?;
+        cache.fill_get(key, value.clone(), self.read_ts);
+        Ok(value)
+    }
+
+    /// Scans every key starting with `prefix` through the schema lease cache when allowed, as
+    /// [`Txn::leased_get`]; `end` is the first key past the prefix.
+    ///
+    /// # Errors
+    /// As [`Txn::scan`].
+    pub fn leased_scan(&mut self, prefix: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        let Some(cache) = self.leases_for(prefix) else {
+            return self.scan(prefix, end, usize::MAX);
+        };
+        if let Some((rows, cell)) = cache.lookup_scan(prefix, self.read_ts) {
+            self.add_commit_deadline(cell);
+            return Ok(rows);
+        }
+        let rows = self.scan(prefix, end, usize::MAX)?;
+        cache.fill_scan(prefix, rows.clone(), self.read_ts);
+        Ok(rows)
+    }
+
+    /// Whether this transaction wrote a key starting with `prefix`.
+    #[must_use]
+    pub fn wrote_under(&self, prefix: &[u8]) -> bool {
+        self.writes
+            .range(prefix.to_vec()..)
+            .next()
+            .is_some_and(|k| k.starts_with(prefix))
+    }
+
+    /// The keys this transaction wrote under any of `prefixes`.
+    pub(crate) fn written_under(&self, prefixes: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        prefixes
+            .iter()
+            .flat_map(|p| {
+                self.writes
+                    .range(p.clone()..)
+                    .take_while(move |k| k.starts_with(p))
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// Why `commit_ts` may not be used, if a deadline forbids it (ADR-046 point 2).
+    pub(crate) fn past_deadline(&self, commit_ts: Timestamp) -> Option<String> {
+        self.deadlines
+            .iter()
+            .map(|d| d.get())
+            .find(|d| commit_ts >= *d)
+            .map(|d| format!("schema lease: commit timestamp {commit_ts:?} is not below the descriptor deadline {d:?}"))
     }
 
     /// Transaction id.
@@ -267,21 +427,30 @@ impl Txn {
         if now.saturating_sub(self.heartbeat_persisted) < self.core.config.heartbeat_interval {
             return Ok(());
         }
-        let core = Arc::clone(&self.core);
-        let _latch = core.write_latch();
-        // Under the latch, so that no pusher's ABORTED record can be overwritten: pushers of a
-        // registered transaction never write its record, and its own cleanup needs the latch.
+        let range = self.core.range_for(&anchor)?;
         if self.shared.lock().status != Status::Pending {
             return Ok(());
         }
-        let mut writer = core.replica.writer();
-        writer.put_txn_record(
-            &anchor,
-            &self.shared.id,
-            &self.record(RecordStatus::Pending),
-        );
-        // A lost heartbeat only matters after a crash, where the transaction is gone anyway.
-        core.propose_deferred(writer)?;
+        crate::fault::hit("txn.heartbeat.before_persist", self.core.config.fault_node)?;
+        // The range writes it only over the transaction's PENDING record, re-read under its
+        // latch: an ABORTED record (a pusher on another node found it expired, PD-553) is
+        // final.
+        let req = RangeRequest::PutRecord {
+            anchor,
+            txn_id: self.shared.id,
+            record: self.record(RecordStatus::Pending),
+            durable: false,
+        };
+        match self.core.eval(&range, &req)? {
+            RangeResponse::Done => {}
+            // A lost heartbeat only matters after a crash, where the transaction is gone anyway.
+            RangeResponse::ProposeFailed(e) => return Err(TxnError::Replica(e)),
+            RangeResponse::RecordGone(_) => {
+                self.aborted_by_record();
+                return self.check_active();
+            }
+            other => return Err(ops::unexpected(&other)),
+        }
         self.heartbeat_persisted = now;
         Ok(())
     }
@@ -376,6 +545,8 @@ impl Txn {
         self.epoch = epoch;
         self.restarts = restarts;
         self.reads.clear();
+        // The new epoch runs its statements again and takes their leases again.
+        self.deadlines.clear();
         self.savepoints.clear();
         self.ignored.clear();
         self.write_bytes = self.writes.iter().map(|k| k.len() as u64).sum();
@@ -446,6 +617,23 @@ impl Txn {
         }
     }
 
+    /// Lets this transaction write where the node's write fence refuses user writes: only for
+    /// the system writers it fences others out for (the XDC applier, ADR-049 point 7).
+    pub fn bypass_write_fence(&mut self) {
+        self.bypass_fence = true;
+    }
+
+    /// Runs the node's write fence for `key` (ADR-049 point 7).
+    pub(crate) fn check_fence(&mut self, key: &[u8]) -> Result<()> {
+        if self.bypass_fence {
+            return Ok(());
+        }
+        let Some(fence) = self.core.fence.get().cloned() else {
+            return Ok(());
+        };
+        fence.check(self, key)
+    }
+
     fn check_writable(&self) -> Result<()> {
         match self.options.access {
             AccessMode::ReadWrite => Ok(()),
@@ -490,25 +678,121 @@ impl Txn {
         reason
     }
 
+    /// Removes the intents, one command per range, and the record with the anchor range's
+    /// command, which goes last. Any order is safe — an intent without a record, or a `PENDING`
+    /// record left alone, both end as aborted (`conflict.rs`) — but the record outliving every
+    /// other intent is the order parallel commit keeps too (`parallel.rs`).
     fn remove_own_intents(&mut self) -> Result<()> {
         if self.writes.is_empty() {
             return Ok(());
         }
-        let core = Arc::clone(&self.core);
-        let _latch = core.write_latch();
-        let mut writer = core.replica.writer();
+        let anchor_range = match &self.anchor {
+            Some(anchor) => Some(self.core.range_for(anchor)?.range_id()),
+            None => None,
+        };
+        let mut groups = self.writes_by_range()?;
+        groups.sort_by_key(|(range, _)| Some(range.range_id()) == anchor_range);
         let abort = IntentResolution::Abort {
             txn_id: self.shared.id,
         };
-        for key in &self.writes {
-            writer.resolve_intent(key, &abort)?;
+        let node = self.core.config.fault_node;
+        for (range, keys) in groups {
+            crate::fault::hit("txn.rollback.before_range", node)?;
+            let delete_record = if Some(range.range_id()) == anchor_range {
+                self.anchor.clone()
+            } else {
+                None
+            };
+            let req = RangeRequest::Resolve {
+                keys: keys.clone(),
+                resolution: abort.clone(),
+                delete_record,
+            };
+            match self.core.eval(&range, &req)? {
+                RangeResponse::Done => {}
+                other => return Err(ops::unexpected(&other)),
+            }
+            for key in &keys {
+                self.writes.remove(key);
+            }
+            crate::fault::hit("txn.rollback.after_range", node)?;
         }
-        if let Some(anchor) = &self.anchor {
-            writer.delete_txn_record(anchor, &self.shared.id);
-        }
-        core.propose(writer)?;
-        self.writes.clear();
         Ok(())
+    }
+
+    /// Write concern `all` (consistency.md §3 "Write concern `all` as implemented", PD-769):
+    /// after a commit, waits until every voter of every range the transaction wrote applied its
+    /// entries there, `limit` in all (one `AwaitVoters` per range, each with what is left).
+    /// `true` once they did; `false` past the limit, on any error (an older leaseholder refuses
+    /// the request), or before a commit. A read-only transaction has nothing to wait for.
+    #[must_use]
+    pub fn await_voters(&self, limit: Duration) -> bool {
+        if !matches!(self.phase, Phase::Committed(_)) {
+            return false;
+        }
+        let deadline = self.core.now().saturating_add(limit);
+        let Ok(groups) = self.writes_by_range() else {
+            return false;
+        };
+        groups.iter().all(|(range, _)| {
+            let left = deadline.saturating_sub(self.core.now());
+            let limit_ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+            matches!(
+                self.core
+                    .eval(range, &RangeRequest::AwaitVoters { limit_ms }),
+                Ok(RangeResponse::Present(true))
+            )
+        })
+    }
+
+    /// The write set grouped by the range holding each key now (the transaction's write
+    /// participants), in range id order.
+    fn writes_by_range(&self) -> Result<Vec<RangeKeys>> {
+        let mut groups: BTreeMap<u64, RangeKeys> = BTreeMap::new();
+        for key in &self.writes {
+            let range = self.core.range_for(key)?;
+            groups
+                .entry(range.range_id())
+                .or_insert_with(|| (range, Vec::new()))
+                .1
+                .push(key.clone());
+        }
+        Ok(groups.into_values().collect())
+    }
+
+    /// On a coordinator that routes ranges to other nodes, persists the heartbeat before an
+    /// operation (at most every `txn.heartbeat_interval`, [`Txn::heartbeat`]): pushers on other
+    /// nodes judge this transaction by its record, which would otherwise look expired after
+    /// `txn.liveness_timeout` however busy it is (PD-563). A failed write of it only matters
+    /// after a crash; an abort it reports is returned.
+    fn keep_record_fresh(&mut self) -> Result<()> {
+        if !self.core.remote_capable {
+            return Ok(());
+        }
+        match self.heartbeat() {
+            Err(
+                e @ (TxnError::Deadlock
+                | TxnError::Aborted { .. }
+                | TxnError::Timeout { .. }
+                | TxnError::Conflict(_)
+                | TxnError::InvalidArgument(_)),
+            ) => Err(e),
+            Err(e) => {
+                tracing::debug!(txn = ?self.shared.id, error = %e, "record heartbeat");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// Its record says it is no longer running (`ABORTED` by a pusher on another node that
+    /// found it expired, PD-553): the registry follows, so the next check aborts and cleans up.
+    fn aborted_by_record(&self) {
+        let mut st = self.shared.lock();
+        if !matches!(st.status, Status::Aborted(_)) {
+            self.shared
+                .set_status(&mut st, Status::Aborted(AbortReason::TimeoutPushed));
+        }
     }
 
     fn finish_committed(&mut self, commit_ts: Timestamp) {
@@ -541,6 +825,8 @@ impl Txn {
             heartbeat_ts: self.core.hlc.now(),
             in_flight_writes: Vec::new(),
             lock_spans: Vec::new(),
+            epoch: 0,
+            ignored_seq_ranges: Vec::new(),
         }
     }
 }

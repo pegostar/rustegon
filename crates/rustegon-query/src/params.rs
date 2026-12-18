@@ -72,6 +72,29 @@ impl Params {
         d
     }
 
+    /// The parameters [`Params::to_document`] wrote; `None` for any other shape.
+    #[must_use]
+    pub(crate) fn from_document(d: &Document) -> Option<Self> {
+        let mut out = Self::new();
+        let Some(Value::Array(named)) = d.get("named") else {
+            return None;
+        };
+        for pair in named {
+            let Value::Array(pair) = pair else {
+                return None;
+            };
+            let [Value::String(name), value] = pair.as_slice() else {
+                return None;
+            };
+            out.named.insert(name.clone(), value.clone());
+        }
+        let Some(Value::Array(positional)) = d.get("positional") else {
+            return None;
+        };
+        out.positional.clone_from(positional);
+        Some(out)
+    }
+
     /// The value of the parameter written `$name` in the statement (`name` is the AST's
     /// parameter name: an identifier or a 1-based decimal position).
     ///

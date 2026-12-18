@@ -26,6 +26,7 @@ from rustegon import (
     ClientSession,
     IndexKey,
     IsolationLevel,
+    ReadConsistency,
     SubscriptionOptions,
     TransactionOptions,
     UpdateResult,
@@ -284,6 +285,13 @@ class OpRunner:
             coll = target.get_database(self.database).get_collection(op.get("collection", self.default_collection))
             if "session" in op:
                 coll = coll.with_options(session=self.saved[op["session"]])
+            if "readConsistency" in args:
+                # DEC-050 (1): the operation's read consistency, a level or an alias.
+                ms = args.get("maxStalenessMs")
+                coll = coll.with_options(
+                    read_consistency=ReadConsistency(str(args["readConsistency"]).lower()),
+                    max_staleness=ms / 1000 if ms is not None else None,
+                )
             return await self._collection_op(coll, name, args, op)
         if isinstance(target, AsyncChangeStream):
             return await self._stream_op(target, name)

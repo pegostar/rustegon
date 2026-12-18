@@ -182,16 +182,11 @@ func applyOptions(s *Settings, options string, hasOptions bool, user, password *
 			}
 			s.MaxRetries = n
 		case "readconsistency":
-			switch strings.ToLower(value) {
-			case "linearizable":
-				s.ReadConsistency = Linearizable
-			case "bounded_staleness":
-				s.ReadConsistency = BoundedStaleness
-			case "follower":
-				s.ReadConsistency = Follower
-			default:
+			level, ok := readConsistencyNames[strings.ToLower(value)]
+			if !ok {
 				return connErr("unknown value of option '" + key + "'")
 			}
+			s.ReadConsistency = level
 		case "writeconcern":
 			switch strings.ToLower(value) {
 			case "majority":

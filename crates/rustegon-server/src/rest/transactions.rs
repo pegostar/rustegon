@@ -20,8 +20,8 @@ use super::{
     extract::PathParams,
     gate,
     wire::{
-        Consistency, IsolationName, PriorityName, WriteConcernName, consistency_in, isolation_in,
-        millis, priority_in, write_concern_in,
+        Consistency, IsolationName, PriorityName, WriteConcernName, alias_write_concern,
+        consistency_in, isolation_in, millis, priority_in,
     },
 };
 use crate::services::{BeginInput, TxnState};
@@ -123,15 +123,16 @@ async fn begin(
     JsonBody(body): JsonBody<BeginRequest>,
 ) -> Result<Reply<BeginResponse>, ApiError> {
     let data = gate::data(&state, &ctx)?;
+    let write_concern = alias_write_concern(body.consistency.as_ref(), body.write_concern);
     let input = BeginInput {
         isolation: isolation_in(body.isolation),
         read_only: body.read_only,
         priority: priority_in(body.priority),
-        consistency: consistency_in(body.consistency),
+        consistency: consistency_in(body.consistency).map_err(ApiError::on(&ctx))?,
         idle_timeout: body
             .idle_timeout_ms
             .map(|ms| std::time::Duration::from_millis(u64::from(ms))),
-        write_concern: write_concern_in(body.write_concern),
+        write_concern,
     };
     let out = data
         .transaction

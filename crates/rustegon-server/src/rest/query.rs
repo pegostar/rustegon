@@ -28,8 +28,8 @@ use super::{
     extract::{PathParams, QueryParams},
     gate,
     wire::{
-        Consistency, WarningJson, WriteConcernName, consistency_in, params_in, token_in, token_out,
-        value_out, warnings_out, write_concern_in,
+        Consistency, WarningJson, WriteConcernName, alias_write_concern, consistency_in, params_in,
+        token_in, token_out, value_out, warnings_out,
     },
 };
 use crate::{
@@ -217,11 +217,11 @@ fn options_in(o: &ExecOptionsJson) -> Result<QueryOptions, Error> {
     Ok(QueryOptions {
         batch_size: o.batch_size,
         max_time: o.max_time_ms.map(std::time::Duration::from_millis),
-        consistency: consistency_in(o.consistency),
+        consistency: consistency_in(o.consistency.clone())?,
         allow_disk_use: o.allow_disk_use,
         max_batches: Some(1),
         continuation_token: o.continuation_token.as_deref().map(token_in).transpose()?,
-        write_concern: write_concern_in(o.write_concern),
+        write_concern: alias_write_concern(o.consistency.as_ref(), o.write_concern),
     })
 }
 

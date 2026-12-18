@@ -23,8 +23,10 @@ pub mod auth;
 pub mod backup;
 pub mod backup_engine;
 pub mod backup_logical;
+mod causality;
 pub mod change_stream;
 pub mod context;
+pub(crate) use causality::parse as parse_causality_token;
 mod cursors;
 mod data;
 mod document;
@@ -66,7 +68,7 @@ use rustegon_engine::EmbeddedDb;
 use rustegon_sim_api::{Clock, Rng};
 pub use schema::{
     CollectionInfo, DatabaseInfo, IMPLICIT_COLLECTION_CREATION, IndexInfo, IndexProgress,
-    IndexStatus, SchemaService, ValidatorDef,
+    IndexStatus, SURVIVAL_GOAL, SchemaService, ValidatorDef,
 };
 pub use session::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ServerInfo, SessionService};
 pub use transactions::{BeginInput, BeginOutput, TransactionService, TxnState};
@@ -110,6 +112,16 @@ pub struct NodeIdentity {
     pub client_addresses: Vec<String>,
 }
 
+/// A network in [`Services`] (the trait object has no `Debug`).
+#[derive(Clone)]
+struct NetworkHandle(Arc<dyn rustegon_sim_api::Network>);
+
+impl std::fmt::Debug for NetworkHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Network")
+    }
+}
+
 /// All services of a node, shared by the gRPC and REST front ends.
 #[derive(Debug, Clone)]
 pub struct Services {
@@ -122,8 +134,12 @@ pub struct Services {
     admin: AdminService,
     backup: BackupService,
     data: Option<DataServices>,
+    /// XDC's network to sources ([`Self::with_network`]).
+    network: Option<NetworkHandle>,
     metrics: Arc<ServerMetrics>,
     readiness: Arc<Readiness>,
+    /// Cluster mode: forwards data-plane calls to the leaseholder (PD-480).
+    forwarder: Option<Arc<crate::grpc::forward::Forwarder>>,
 }
 
 /// The data-plane services over one engine (M4 wave 2b lane G, PD-053). They share the
@@ -146,6 +162,12 @@ pub struct DataServices {
 }
 
 impl DataServices {
+    /// Whether the open cursor `id` lives on this node (calls on it are served here,
+    /// `grpc::local_read`).
+    pub(crate) fn holds_cursor(&self, id: &str) -> bool {
+        self.plane.cursors.contains(id)
+    }
+
     /// The engine the services run on.
     #[must_use]
     pub fn engine(&self) -> &Arc<EmbeddedDb> {
@@ -202,8 +224,10 @@ impl Services {
             auth: AuthService::new(None),
             admin: AdminService::new(None),
             data: None,
+            network: None,
             metrics: Arc::new(ServerMetrics::default()),
             readiness: Arc::new(Readiness::default()),
+            forwarder: None,
         }
     }
 
@@ -329,11 +353,11 @@ impl Services {
         self
     }
 
-    /// Installs the `[backup.s3]` settings `BackupService` opens `s3://` destinations with
-    /// (lane BS3, PD-065); default: `S3Settings::default()` (environment credentials).
+    /// Installs the `[backup]` settings `BackupService` opens `s3://`, `azure://` and `gs://`
+    /// destinations with (PD-065, PD-764); default: environment credentials.
     #[must_use]
-    pub fn with_backup_s3(mut self, s3: rustegon_backup::S3Settings) -> Self {
-        self.backup = self.backup.clone().with_s3(s3);
+    pub fn with_backup_stores(mut self, settings: rustegon_backup::BackupSettings) -> Self {
+        self.backup = self.backup.clone().with_stores(settings);
         self
     }
 
@@ -352,6 +376,40 @@ impl Services {
     pub fn with_node_control(mut self, control: Arc<dyn admin::NodeControl>) -> Self {
         self.admin = self.admin.clone().with_control(control);
         self
+    }
+
+    /// The network the target side of XDC dials sources through (`DropStream` releases the
+    /// source's hold, ADR-049 point 6).
+    #[must_use]
+    pub fn with_network(mut self, network: Arc<dyn rustegon_sim_api::Network>) -> Self {
+        self.network = Some(NetworkHandle(network));
+        self
+    }
+
+    /// The network installed by [`Self::with_network`].
+    #[must_use]
+    pub fn network(&self) -> Option<&Arc<dyn rustegon_sim_api::Network>> {
+        self.network.as_ref().map(|n| &n.0)
+    }
+
+    /// Installs the online KEK rotation of the process (`rustegond`, PD-763): without one
+    /// `RotateKek` fails with RGN-5007 `not_implemented`. Call it after [`Self::with_security`].
+    #[must_use]
+    pub fn with_kek_control(mut self, kek: Arc<dyn admin::KekControl>) -> Self {
+        self.admin = self.admin.clone().with_kek(kek);
+        self
+    }
+
+    /// Installs request forwarding (cluster mode, PD-480; `crate::grpc::ForwardRoute`): the
+    /// gRPC listener forwards the data-plane calls to the node `route` names.
+    #[must_use]
+    pub fn with_forwarding(mut self, route: Arc<dyn crate::grpc::ForwardRoute>) -> Self {
+        self.forwarder = Some(Arc::new(crate::grpc::forward::Forwarder::new(route)));
+        self
+    }
+
+    pub(crate) fn forwarder(&self) -> Option<&Arc<crate::grpc::forward::Forwarder>> {
+        self.forwarder.as_ref()
     }
 
     /// Installs the cluster membership API of the process (`rustegond` in cluster mode,

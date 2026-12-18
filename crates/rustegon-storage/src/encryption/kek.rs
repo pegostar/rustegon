@@ -98,6 +98,12 @@ pub trait KekProvider: Send + Sync + fmt::Debug {
     /// [`StorageError::KeyUnavailable`] if `wrapped` names another KEK or does not
     /// authenticate under this one.
     fn unwrap(&self, wrapped: &WrappedKey) -> Result<SecretKey>;
+
+    /// The node's [`super::ring::KeyRing`] when this provider is one (KEK rotation, PD-763):
+    /// lets the engine load the KEK chain and rotate without a downcast.
+    fn key_ring(&self) -> Option<&super::ring::KeyRing> {
+        None
+    }
 }
 
 /// Associated data of a DEK wrap: binds the ciphertext to its purpose and scheme version.
@@ -235,6 +241,12 @@ impl FileKekProvider {
     pub fn from_key(kek: SecretKey) -> Self {
         let id = KekId(format!("file:{}", hex(&key_check_value(&kek))));
         Self { kek, id }
+    }
+
+    /// The local KEK itself: only to wrap it with a KMS (`rustegon key kms-wrap`, PD-762).
+    #[must_use]
+    pub fn local_key(&self) -> &SecretKey {
+        &self.kek
     }
 }
 

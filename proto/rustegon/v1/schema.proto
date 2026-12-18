@@ -130,7 +130,9 @@ message CreateCollectionRequest {
   string database = 1;
   // Name.
   string name = 2;
-  // Options (`WITH` option names).
+  // Options (`WITH` option names): `shard_key`, a string `"hashed"` (the default) or
+  // `"range"` (`"hashed(_id)"` / `"range(_id)"` too), immutable afterwards (FR-SHD-002,
+  // PD-601 (b)); any other name is RGN-1001.
   map<string, Value> options = 3;
   // Optional validator.
   optional Validator validator = 4;
@@ -179,7 +181,8 @@ message AlterCollectionResponse {}
 message CollectionInfo {
   // Name.
   string name = 1;
-  // Options.
+  // Options: `shard_key = "range"` for a range-sharded collection (the default `hashed` is
+  // not listed).
   map<string, Value> options = 2;
   // Validator, if any.
   optional Validator validator = 3;

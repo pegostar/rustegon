@@ -98,6 +98,36 @@ class BackupServiceStub:
                 request_serializer=rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusRequest.SerializeToString,
                 response_deserializer=rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusResponse.FromString,
                 _registered_method=True)
+        self.StartClusterBackup = channel.unary_unary(
+                '/rustegon.v1.BackupService/StartClusterBackup',
+                request_serializer=rustegon_dot_v1_dot_backup__pb2.StartClusterBackupRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_backup__pb2.StartClusterBackupResponse.FromString,
+                _registered_method=True)
+        self.GetBackupJob = channel.unary_unary(
+                '/rustegon.v1.BackupService/GetBackupJob',
+                request_serializer=rustegon_dot_v1_dot_backup__pb2.GetBackupJobRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_backup__pb2.GetBackupJobResponse.FromString,
+                _registered_method=True)
+        self.StartClusterRestore = channel.unary_unary(
+                '/rustegon.v1.BackupService/StartClusterRestore',
+                request_serializer=rustegon_dot_v1_dot_backup__pb2.StartClusterRestoreRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_backup__pb2.StartClusterRestoreResponse.FromString,
+                _registered_method=True)
+        self.CreateBackupSchedule = channel.unary_unary(
+                '/rustegon.v1.BackupService/CreateBackupSchedule',
+                request_serializer=rustegon_dot_v1_dot_backup__pb2.CreateBackupScheduleRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_backup__pb2.CreateBackupScheduleResponse.FromString,
+                _registered_method=True)
+        self.ListBackupSchedules = channel.unary_unary(
+                '/rustegon.v1.BackupService/ListBackupSchedules',
+                request_serializer=rustegon_dot_v1_dot_backup__pb2.ListBackupSchedulesRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_backup__pb2.ListBackupSchedulesResponse.FromString,
+                _registered_method=True)
+        self.DeleteBackupSchedule = channel.unary_unary(
+                '/rustegon.v1.BackupService/DeleteBackupSchedule',
+                request_serializer=rustegon_dot_v1_dot_backup__pb2.DeleteBackupScheduleRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_backup__pb2.DeleteBackupScheduleResponse.FromString,
+                _registered_method=True)
 
 
 class BackupServiceServicer:
@@ -121,21 +151,23 @@ class BackupServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def ListBackups(self, request, context):
-        """Lists the complete backups at a destination, oldest first.
+        """Lists the complete backups at a destination, oldest first: node and cluster backups
+        (`BackupInfo.kind`; PD-761).
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def GetBackup(self, request, context):
-        """Describes one complete backup (its manifest).
+        """Describes one complete backup (its manifest), node or cluster.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def VerifyBackup(self, request, context):
-        """Verifies a backup against its manifest (shallow: presence and sizes; deep: checksums).
+        """Verifies a backup, node or cluster, against its manifest (shallow: presence and sizes;
+        deep: checksums).
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -191,6 +223,53 @@ class BackupServiceServicer:
 
     def GetRestoreStatus(self, request, context):
         """The outcome of the last online restore of this node (ADR-037).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def StartClusterBackup(self, request, context):
+        """Starts a backup of the cluster (M13b, PD-757, PD-760): a durable job that exports the scope
+        at one cluster snapshot to a destination (cluster backup format v2), resumed by another
+        node if the one running it fails. Returns once the job exists; `GetBackupJob` follows it.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetBackupJob(self, request, context):
+        """A backup job's state and progress (PD-760); restore jobs too.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def StartClusterRestore(self, request, context):
+        """Restores a cluster backup chain into this cluster under new ids (M13b, PD-758): a durable
+        job; the restored databases and collections stay invisible until all of their data is in,
+        then appear at once. Returns once the job exists; `GetBackupJob` follows it.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CreateBackupSchedule(self, request, context):
+        """Creates a backup schedule (M13b, PD-765): full (and, in cluster mode, incremental) backups
+        at cron times (UTC) to one destination, with retention by chain at each run.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListBackupSchedules(self, request, context):
+        """The backup schedules, with their next run times (PD-765).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DeleteBackupSchedule(self, request, context):
+        """Deletes a backup schedule; its backups stay (PD-765).
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -253,6 +332,36 @@ def add_BackupServiceServicer_to_server(servicer, server):
                     servicer.GetRestoreStatus,
                     request_deserializer=rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusRequest.FromString,
                     response_serializer=rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusResponse.SerializeToString,
+            ),
+            'StartClusterBackup': grpc.unary_unary_rpc_method_handler(
+                    servicer.StartClusterBackup,
+                    request_deserializer=rustegon_dot_v1_dot_backup__pb2.StartClusterBackupRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_backup__pb2.StartClusterBackupResponse.SerializeToString,
+            ),
+            'GetBackupJob': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetBackupJob,
+                    request_deserializer=rustegon_dot_v1_dot_backup__pb2.GetBackupJobRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_backup__pb2.GetBackupJobResponse.SerializeToString,
+            ),
+            'StartClusterRestore': grpc.unary_unary_rpc_method_handler(
+                    servicer.StartClusterRestore,
+                    request_deserializer=rustegon_dot_v1_dot_backup__pb2.StartClusterRestoreRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_backup__pb2.StartClusterRestoreResponse.SerializeToString,
+            ),
+            'CreateBackupSchedule': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateBackupSchedule,
+                    request_deserializer=rustegon_dot_v1_dot_backup__pb2.CreateBackupScheduleRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_backup__pb2.CreateBackupScheduleResponse.SerializeToString,
+            ),
+            'ListBackupSchedules': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListBackupSchedules,
+                    request_deserializer=rustegon_dot_v1_dot_backup__pb2.ListBackupSchedulesRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_backup__pb2.ListBackupSchedulesResponse.SerializeToString,
+            ),
+            'DeleteBackupSchedule': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteBackupSchedule,
+                    request_deserializer=rustegon_dot_v1_dot_backup__pb2.DeleteBackupScheduleRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_backup__pb2.DeleteBackupScheduleResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -561,6 +670,168 @@ class BackupService:
             '/rustegon.v1.BackupService/GetRestoreStatus',
             rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusRequest.SerializeToString,
             rustegon_dot_v1_dot_backup__pb2.GetRestoreStatusResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StartClusterBackup(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.BackupService/StartClusterBackup',
+            rustegon_dot_v1_dot_backup__pb2.StartClusterBackupRequest.SerializeToString,
+            rustegon_dot_v1_dot_backup__pb2.StartClusterBackupResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetBackupJob(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.BackupService/GetBackupJob',
+            rustegon_dot_v1_dot_backup__pb2.GetBackupJobRequest.SerializeToString,
+            rustegon_dot_v1_dot_backup__pb2.GetBackupJobResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StartClusterRestore(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.BackupService/StartClusterRestore',
+            rustegon_dot_v1_dot_backup__pb2.StartClusterRestoreRequest.SerializeToString,
+            rustegon_dot_v1_dot_backup__pb2.StartClusterRestoreResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CreateBackupSchedule(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.BackupService/CreateBackupSchedule',
+            rustegon_dot_v1_dot_backup__pb2.CreateBackupScheduleRequest.SerializeToString,
+            rustegon_dot_v1_dot_backup__pb2.CreateBackupScheduleResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListBackupSchedules(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.BackupService/ListBackupSchedules',
+            rustegon_dot_v1_dot_backup__pb2.ListBackupSchedulesRequest.SerializeToString,
+            rustegon_dot_v1_dot_backup__pb2.ListBackupSchedulesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteBackupSchedule(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.BackupService/DeleteBackupSchedule',
+            rustegon_dot_v1_dot_backup__pb2.DeleteBackupScheduleRequest.SerializeToString,
+            rustegon_dot_v1_dot_backup__pb2.DeleteBackupScheduleResponse.FromString,
             options,
             channel_credentials,
             insecure,

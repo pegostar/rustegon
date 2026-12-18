@@ -467,7 +467,10 @@ export class RestorePage implements OnInit {
   protected readonly backups = resource({
     params: () => this.listed(),
     loader: async ({ params: destination }) =>
-      (await this.api.get('/api/v1/backups', { query: { destination } })).backups,
+      // A cluster backup is restored from the Cluster backups page (PD-761).
+      (await this.api.get('/api/v1/backups', { query: { destination } })).backups.filter(
+        (b) => b.kind !== 'cluster',
+      ),
   });
 
   /** `<data_dir>/backups` first; prefills (and lists) an empty destination. */

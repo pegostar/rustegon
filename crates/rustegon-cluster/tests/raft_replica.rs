@@ -388,9 +388,10 @@ fn fr_con_004_proposal_refused_when_the_term_changed_since_evaluation() {
         stores[&first].leads_applied(RANGE)
     });
     assert!(stores[&first].fence_term(RANGE).unwrap() > term_before);
+    // Refused before the append (PD-610): `Unproposed`, never logged.
     let refused = replica.propose(command(&[Op::Put(2, vec![2])], 2), None);
     assert!(
-        matches!(refused, Err(ReplicaError::NotLeader { .. })),
+        matches!(refused, Err(ReplicaError::Unproposed { .. })),
         "{refused:?}"
     );
 
@@ -534,4 +535,42 @@ fn fr_con_004_propose_deadline_bounds_the_wait_on_a_cut_off_leader() {
         );
         assert_eq!(err.code(), ErrorCode::Unavailable, "{err}");
     }
+}
+
+/// PD-611, the other side of the boundary: a proposal `RaftReplica::propose` appended to the
+/// leader's log, then lost to a leader change (another term's entry applied at its index),
+/// answers `NotLeader`, never `Unproposed`: the transaction layer must treat it as possibly
+/// applied (`RGN-2006`).
+#[test]
+fn fr_con_004_a_proposal_dropped_after_its_append_is_not_unproposed() {
+    let net = Arc::new(Net::default());
+    let stores: BTreeMap<u64, Arc<RaftStore>> = (1..=3)
+        .map(|id| {
+            (
+                id,
+                open(&Arc::new(SimFileSystem::new()), &net, id, &[1, 2, 3]),
+            )
+        })
+        .collect();
+    run_until(&stores, &net, "a leader", || {
+        leader(&stores, None).is_some()
+    });
+    let first = leader(&stores, None).unwrap();
+    // Cut off, the leader appends the proposal but cannot commit it; once another node leads,
+    // the network heals and the new leader's entries replace it.
+    *net.cut.lock().unwrap() = Some(first);
+    let (pump_stores, pump_net) = (stores.clone(), Arc::clone(&net));
+    let replica =
+        RaftReplica::new(Arc::clone(&stores[&first]), RANGE, None).with_idle(Arc::new(move || {
+            step(&pump_stores, &pump_net);
+            if leader(&pump_stores, Some(first)).is_some() {
+                *pump_net.cut.lock().unwrap() = None;
+            }
+        }));
+    replica.fence();
+    let dropped = replica.propose(command(&[Op::Put(97, vec![1])], 80), None);
+    assert!(
+        matches!(dropped, Err(ReplicaError::NotLeader { .. })),
+        "{dropped:?}"
+    );
 }

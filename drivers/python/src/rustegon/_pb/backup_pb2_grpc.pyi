@@ -49,11 +49,15 @@ class BackupServiceStub:
     it to a destination (backup format v1, PD-064). Returns once `COMPLETE` is written.
     """
     ListBackups: _grpc.UnaryUnaryMultiCallable[_backup_pb2.ListBackupsRequest, _backup_pb2.ListBackupsResponse]
-    """Lists the complete backups at a destination, oldest first."""
+    """Lists the complete backups at a destination, oldest first: node and cluster backups
+    (`BackupInfo.kind`; PD-761).
+    """
     GetBackup: _grpc.UnaryUnaryMultiCallable[_backup_pb2.GetBackupRequest, _backup_pb2.GetBackupResponse]
-    """Describes one complete backup (its manifest)."""
+    """Describes one complete backup (its manifest), node or cluster."""
     VerifyBackup: _grpc.UnaryUnaryMultiCallable[_backup_pb2.VerifyBackupRequest, _backup_pb2.VerifyBackupResponse]
-    """Verifies a backup against its manifest (shallow: presence and sizes; deep: checksums)."""
+    """Verifies a backup, node or cluster, against its manifest (shallow: presence and sizes;
+    deep: checksums).
+    """
     CreateSnapshot: _grpc.UnaryUnaryMultiCallable[_backup_pb2.CreateSnapshotRequest, _backup_pb2.CreateSnapshotResponse]
     """Creates a local snapshot (hard-link checkpoint) of the node's store (FR-BKP-003)."""
     ListSnapshots: _grpc.UnaryUnaryMultiCallable[_backup_pb2.ListSnapshotsRequest, _backup_pb2.ListSnapshotsResponse]
@@ -76,6 +80,26 @@ class BackupServiceStub:
     """
     GetRestoreStatus: _grpc.UnaryUnaryMultiCallable[_backup_pb2.GetRestoreStatusRequest, _backup_pb2.GetRestoreStatusResponse]
     """The outcome of the last online restore of this node (ADR-037)."""
+    StartClusterBackup: _grpc.UnaryUnaryMultiCallable[_backup_pb2.StartClusterBackupRequest, _backup_pb2.StartClusterBackupResponse]
+    """Starts a backup of the cluster (M13b, PD-757, PD-760): a durable job that exports the scope
+    at one cluster snapshot to a destination (cluster backup format v2), resumed by another
+    node if the one running it fails. Returns once the job exists; `GetBackupJob` follows it.
+    """
+    GetBackupJob: _grpc.UnaryUnaryMultiCallable[_backup_pb2.GetBackupJobRequest, _backup_pb2.GetBackupJobResponse]
+    """A backup job's state and progress (PD-760); restore jobs too."""
+    StartClusterRestore: _grpc.UnaryUnaryMultiCallable[_backup_pb2.StartClusterRestoreRequest, _backup_pb2.StartClusterRestoreResponse]
+    """Restores a cluster backup chain into this cluster under new ids (M13b, PD-758): a durable
+    job; the restored databases and collections stay invisible until all of their data is in,
+    then appear at once. Returns once the job exists; `GetBackupJob` follows it.
+    """
+    CreateBackupSchedule: _grpc.UnaryUnaryMultiCallable[_backup_pb2.CreateBackupScheduleRequest, _backup_pb2.CreateBackupScheduleResponse]
+    """Creates a backup schedule (M13b, PD-765): full (and, in cluster mode, incremental) backups
+    at cron times (UTC) to one destination, with retention by chain at each run.
+    """
+    ListBackupSchedules: _grpc.UnaryUnaryMultiCallable[_backup_pb2.ListBackupSchedulesRequest, _backup_pb2.ListBackupSchedulesResponse]
+    """The backup schedules, with their next run times (PD-765)."""
+    DeleteBackupSchedule: _grpc.UnaryUnaryMultiCallable[_backup_pb2.DeleteBackupScheduleRequest, _backup_pb2.DeleteBackupScheduleResponse]
+    """Deletes a backup schedule; its backups stay (PD-765)."""
 
 @_typing.type_check_only
 class BackupServiceAsyncStub(BackupServiceStub):
@@ -96,11 +120,15 @@ class BackupServiceAsyncStub(BackupServiceStub):
     it to a destination (backup format v1, PD-064). Returns once `COMPLETE` is written.
     """
     ListBackups: _aio.UnaryUnaryMultiCallable[_backup_pb2.ListBackupsRequest, _backup_pb2.ListBackupsResponse]  # type: ignore[assignment]
-    """Lists the complete backups at a destination, oldest first."""
+    """Lists the complete backups at a destination, oldest first: node and cluster backups
+    (`BackupInfo.kind`; PD-761).
+    """
     GetBackup: _aio.UnaryUnaryMultiCallable[_backup_pb2.GetBackupRequest, _backup_pb2.GetBackupResponse]  # type: ignore[assignment]
-    """Describes one complete backup (its manifest)."""
+    """Describes one complete backup (its manifest), node or cluster."""
     VerifyBackup: _aio.UnaryUnaryMultiCallable[_backup_pb2.VerifyBackupRequest, _backup_pb2.VerifyBackupResponse]  # type: ignore[assignment]
-    """Verifies a backup against its manifest (shallow: presence and sizes; deep: checksums)."""
+    """Verifies a backup, node or cluster, against its manifest (shallow: presence and sizes;
+    deep: checksums).
+    """
     CreateSnapshot: _aio.UnaryUnaryMultiCallable[_backup_pb2.CreateSnapshotRequest, _backup_pb2.CreateSnapshotResponse]  # type: ignore[assignment]
     """Creates a local snapshot (hard-link checkpoint) of the node's store (FR-BKP-003)."""
     ListSnapshots: _aio.UnaryUnaryMultiCallable[_backup_pb2.ListSnapshotsRequest, _backup_pb2.ListSnapshotsResponse]  # type: ignore[assignment]
@@ -123,6 +151,26 @@ class BackupServiceAsyncStub(BackupServiceStub):
     """
     GetRestoreStatus: _aio.UnaryUnaryMultiCallable[_backup_pb2.GetRestoreStatusRequest, _backup_pb2.GetRestoreStatusResponse]  # type: ignore[assignment]
     """The outcome of the last online restore of this node (ADR-037)."""
+    StartClusterBackup: _aio.UnaryUnaryMultiCallable[_backup_pb2.StartClusterBackupRequest, _backup_pb2.StartClusterBackupResponse]  # type: ignore[assignment]
+    """Starts a backup of the cluster (M13b, PD-757, PD-760): a durable job that exports the scope
+    at one cluster snapshot to a destination (cluster backup format v2), resumed by another
+    node if the one running it fails. Returns once the job exists; `GetBackupJob` follows it.
+    """
+    GetBackupJob: _aio.UnaryUnaryMultiCallable[_backup_pb2.GetBackupJobRequest, _backup_pb2.GetBackupJobResponse]  # type: ignore[assignment]
+    """A backup job's state and progress (PD-760); restore jobs too."""
+    StartClusterRestore: _aio.UnaryUnaryMultiCallable[_backup_pb2.StartClusterRestoreRequest, _backup_pb2.StartClusterRestoreResponse]  # type: ignore[assignment]
+    """Restores a cluster backup chain into this cluster under new ids (M13b, PD-758): a durable
+    job; the restored databases and collections stay invisible until all of their data is in,
+    then appear at once. Returns once the job exists; `GetBackupJob` follows it.
+    """
+    CreateBackupSchedule: _aio.UnaryUnaryMultiCallable[_backup_pb2.CreateBackupScheduleRequest, _backup_pb2.CreateBackupScheduleResponse]  # type: ignore[assignment]
+    """Creates a backup schedule (M13b, PD-765): full (and, in cluster mode, incremental) backups
+    at cron times (UTC) to one destination, with retention by chain at each run.
+    """
+    ListBackupSchedules: _aio.UnaryUnaryMultiCallable[_backup_pb2.ListBackupSchedulesRequest, _backup_pb2.ListBackupSchedulesResponse]  # type: ignore[assignment]
+    """The backup schedules, with their next run times (PD-765)."""
+    DeleteBackupSchedule: _aio.UnaryUnaryMultiCallable[_backup_pb2.DeleteBackupScheduleRequest, _backup_pb2.DeleteBackupScheduleResponse]  # type: ignore[assignment]
+    """Deletes a backup schedule; its backups stay (PD-765)."""
 
 class BackupServiceServicer(metaclass=_abc_1.ABCMeta):
     """Single-node backup, snapshots and logical dump/restore (protocol.md §2, backup-restore.md
@@ -152,7 +200,9 @@ class BackupServiceServicer(metaclass=_abc_1.ABCMeta):
         request: _backup_pb2.ListBackupsRequest,
         context: _ServicerContext,
     ) -> _typing.Union[_backup_pb2.ListBackupsResponse, _abc.Awaitable[_backup_pb2.ListBackupsResponse]]:
-        """Lists the complete backups at a destination, oldest first."""
+        """Lists the complete backups at a destination, oldest first: node and cluster backups
+        (`BackupInfo.kind`; PD-761).
+        """
 
     @_abc_1.abstractmethod
     def GetBackup(
@@ -160,7 +210,7 @@ class BackupServiceServicer(metaclass=_abc_1.ABCMeta):
         request: _backup_pb2.GetBackupRequest,
         context: _ServicerContext,
     ) -> _typing.Union[_backup_pb2.GetBackupResponse, _abc.Awaitable[_backup_pb2.GetBackupResponse]]:
-        """Describes one complete backup (its manifest)."""
+        """Describes one complete backup (its manifest), node or cluster."""
 
     @_abc_1.abstractmethod
     def VerifyBackup(
@@ -168,7 +218,9 @@ class BackupServiceServicer(metaclass=_abc_1.ABCMeta):
         request: _backup_pb2.VerifyBackupRequest,
         context: _ServicerContext,
     ) -> _typing.Union[_backup_pb2.VerifyBackupResponse, _abc.Awaitable[_backup_pb2.VerifyBackupResponse]]:
-        """Verifies a backup against its manifest (shallow: presence and sizes; deep: checksums)."""
+        """Verifies a backup, node or cluster, against its manifest (shallow: presence and sizes;
+        deep: checksums).
+        """
 
     @_abc_1.abstractmethod
     def CreateSnapshot(
@@ -233,5 +285,61 @@ class BackupServiceServicer(metaclass=_abc_1.ABCMeta):
         context: _ServicerContext,
     ) -> _typing.Union[_backup_pb2.GetRestoreStatusResponse, _abc.Awaitable[_backup_pb2.GetRestoreStatusResponse]]:
         """The outcome of the last online restore of this node (ADR-037)."""
+
+    @_abc_1.abstractmethod
+    def StartClusterBackup(
+        self,
+        request: _backup_pb2.StartClusterBackupRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_backup_pb2.StartClusterBackupResponse, _abc.Awaitable[_backup_pb2.StartClusterBackupResponse]]:
+        """Starts a backup of the cluster (M13b, PD-757, PD-760): a durable job that exports the scope
+        at one cluster snapshot to a destination (cluster backup format v2), resumed by another
+        node if the one running it fails. Returns once the job exists; `GetBackupJob` follows it.
+        """
+
+    @_abc_1.abstractmethod
+    def GetBackupJob(
+        self,
+        request: _backup_pb2.GetBackupJobRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_backup_pb2.GetBackupJobResponse, _abc.Awaitable[_backup_pb2.GetBackupJobResponse]]:
+        """A backup job's state and progress (PD-760); restore jobs too."""
+
+    @_abc_1.abstractmethod
+    def StartClusterRestore(
+        self,
+        request: _backup_pb2.StartClusterRestoreRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_backup_pb2.StartClusterRestoreResponse, _abc.Awaitable[_backup_pb2.StartClusterRestoreResponse]]:
+        """Restores a cluster backup chain into this cluster under new ids (M13b, PD-758): a durable
+        job; the restored databases and collections stay invisible until all of their data is in,
+        then appear at once. Returns once the job exists; `GetBackupJob` follows it.
+        """
+
+    @_abc_1.abstractmethod
+    def CreateBackupSchedule(
+        self,
+        request: _backup_pb2.CreateBackupScheduleRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_backup_pb2.CreateBackupScheduleResponse, _abc.Awaitable[_backup_pb2.CreateBackupScheduleResponse]]:
+        """Creates a backup schedule (M13b, PD-765): full (and, in cluster mode, incremental) backups
+        at cron times (UTC) to one destination, with retention by chain at each run.
+        """
+
+    @_abc_1.abstractmethod
+    def ListBackupSchedules(
+        self,
+        request: _backup_pb2.ListBackupSchedulesRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_backup_pb2.ListBackupSchedulesResponse, _abc.Awaitable[_backup_pb2.ListBackupSchedulesResponse]]:
+        """The backup schedules, with their next run times (PD-765)."""
+
+    @_abc_1.abstractmethod
+    def DeleteBackupSchedule(
+        self,
+        request: _backup_pb2.DeleteBackupScheduleRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_backup_pb2.DeleteBackupScheduleResponse, _abc.Awaitable[_backup_pb2.DeleteBackupScheduleResponse]]:
+        """Deletes a backup schedule; its backups stay (PD-765)."""
 
 def add_BackupServiceServicer_to_server(servicer: BackupServiceServicer, server: _typing.Union[_grpc.Server, _aio.Server]) -> None: ...

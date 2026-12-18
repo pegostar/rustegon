@@ -210,6 +210,7 @@ const PRODUCTIONS: &[&str] = &[
     "create_change_subscription",
     "alter_collection_set",
     "alter_collection_split",
+    "alter_collection_unsplit",
     "alter_collection_set_revisions",
     "alter_index",
     "index_name",

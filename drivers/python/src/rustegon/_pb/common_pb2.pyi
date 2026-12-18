@@ -35,6 +35,12 @@ class _ReadConsistencyLevelEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_
     """Nearest replica whose closed timestamp is no older than `max_staleness_ms`."""
     READ_CONSISTENCY_LEVEL_FOLLOWER: _ReadConsistencyLevel.ValueType  # 3
     """Nearest replica at its closed timestamp (optionally bounded by `max_staleness_ms`)."""
+    READ_CONSISTENCY_LEVEL_SESSION: _ReadConsistencyLevel.ValueType  # 4
+    """At least the request's causality token (read-your-writes, monotonic reads), from the
+    nearest replica that caught up, else the leaseholder (consistency.md §2, PD-767).
+    """
+    READ_CONSISTENCY_LEVEL_SNAPSHOT: _ReadConsistencyLevel.ValueType  # 5
+    """A consistent snapshot at `at` (a causality token), or now when absent."""
 
 class ReadConsistencyLevel(_ReadConsistencyLevel, metaclass=_ReadConsistencyLevelEnumTypeWrapper):
     """Read consistency level (consistency.md §2)."""
@@ -47,6 +53,12 @@ READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS: ReadConsistencyLevel.ValueType  # 2
 """Nearest replica whose closed timestamp is no older than `max_staleness_ms`."""
 READ_CONSISTENCY_LEVEL_FOLLOWER: ReadConsistencyLevel.ValueType  # 3
 """Nearest replica at its closed timestamp (optionally bounded by `max_staleness_ms`)."""
+READ_CONSISTENCY_LEVEL_SESSION: ReadConsistencyLevel.ValueType  # 4
+"""At least the request's causality token (read-your-writes, monotonic reads), from the
+nearest replica that caught up, else the leaseholder (consistency.md §2, PD-767).
+"""
+READ_CONSISTENCY_LEVEL_SNAPSHOT: ReadConsistencyLevel.ValueType  # 5
+"""A consistent snapshot at `at` (a causality token), or now when absent."""
 Global___ReadConsistencyLevel: _TypeAlias = ReadConsistencyLevel  # noqa: Y015
 
 class _WriteConcern:
@@ -142,22 +154,31 @@ class ReadConsistency(_message.Message):
 
     LEVEL_FIELD_NUMBER: _builtins.int
     MAX_STALENESS_MS_FIELD_NUMBER: _builtins.int
+    AT_FIELD_NUMBER: _builtins.int
     level: Global___ReadConsistencyLevel.ValueType
     """Level."""
     max_staleness_ms: _builtins.int
     """Staleness bound for BOUNDED_STALENESS (required) and FOLLOWER (optional)."""
+    at: _builtins.str
+    """The snapshot of SNAPSHOT, as a causality token (`rgn-causality-token` form)."""
     def __init__(
         self,
         *,
         level: Global___ReadConsistencyLevel.ValueType = ...,
         max_staleness_ms: _builtins.int | None = ...,
+        at: _builtins.str | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_max_staleness_ms", b"_max_staleness_ms", "max_staleness_ms", b"max_staleness_ms"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_at", b"_at", "_max_staleness_ms", b"_max_staleness_ms", "at", b"at", "max_staleness_ms", b"max_staleness_ms"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_max_staleness_ms", b"_max_staleness_ms", "level", b"level", "max_staleness_ms", b"max_staleness_ms"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_at", b"_at", "_max_staleness_ms", b"_max_staleness_ms", "at", b"at", "level", b"level", "max_staleness_ms", b"max_staleness_ms"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__at: _TypeAlias = _typing.Literal["at"]  # noqa: Y015
+    _WhichOneofArgType__at: _TypeAlias = _typing.Literal["_at", b"_at"]  # noqa: Y015
     _WhichOneofReturnType__max_staleness_ms: _TypeAlias = _typing.Literal["max_staleness_ms"]  # noqa: Y015
     _WhichOneofArgType__max_staleness_ms: _TypeAlias = _typing.Literal["_max_staleness_ms", b"_max_staleness_ms"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__at) -> _WhichOneofReturnType__at | None: ...
+    @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__max_staleness_ms) -> _WhichOneofReturnType__max_staleness_ms | None: ...
 
 Global___ReadConsistency: _TypeAlias = ReadConsistency  # noqa: Y015

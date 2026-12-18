@@ -235,12 +235,10 @@ fn apply_option(
         }
         "maxretries" => s.max_retries = u32::try_from(int_opt(key, &value, 0, 10)?).unwrap_or(0),
         "readconsistency" => {
-            s.read_consistency = Some(match value.to_ascii_lowercase().as_str() {
-                "linearizable" => ReadConsistency::Linearizable,
-                "bounded_staleness" => ReadConsistency::BoundedStaleness,
-                "follower" => ReadConsistency::Follower,
-                _ => return Err(err(&format!("unknown value of option '{key}'"))),
-            });
+            s.read_consistency = Some(
+                ReadConsistency::parse(&value)
+                    .ok_or_else(|| err(&format!("unknown value of option '{key}'")))?,
+            );
         }
         "writeconcern" => {
             s.write_concern = Some(match value.to_ascii_lowercase().as_str() {

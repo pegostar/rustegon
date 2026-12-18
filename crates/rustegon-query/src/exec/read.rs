@@ -190,7 +190,13 @@ fn row_id(row: &Value) -> Val {
 
 /// Stream order of two rows: keys (each in its direction), then `_id` ascending (planner docs:
 /// ties are ordered by `_id` both by `Sort` and by index order).
-fn order_by(a_keys: &[Val], a_id: &Val, b_keys: &[Val], b_id: &Val, desc: &[bool]) -> Ordering {
+pub(super) fn order_by(
+    a_keys: &[Val],
+    a_id: &Val,
+    b_keys: &[Val],
+    b_id: &Val,
+    desc: &[bool],
+) -> Ordering {
     for ((a, b), d) in a_keys.iter().zip(b_keys).zip(desc) {
         let o = compare(a.as_ref(), b.as_ref());
         if o != Ordering::Equal {
@@ -224,6 +230,7 @@ impl RowStream {
     pub(crate) fn new(plan: &Arc<PhysicalPlan>, with_projection: bool, cfg: StreamConfig) -> Self {
         let mut resume = cfg.resume;
         let stages = stages(plan, with_projection, resume.is_some());
+        let fragments = resume.is_none() && stages.contains(&Stage::TopK);
         // A sort reads its whole input whatever the limit; otherwise the limit bounds what
         // the source has to read (PD-233).
         let sorted = stages
@@ -233,7 +240,7 @@ impl RowStream {
             .limit
             .filter(|_| !sorted)
             .map(|l| usize::try_from(plan.offset.saturating_add(l)).unwrap_or(usize::MAX));
-        let mut op: Box<dyn Operator> = Box::new(Source::new(Arc::clone(plan), cap));
+        let mut op: Box<dyn Operator> = Box::new(Source::new(Arc::clone(plan), cap, fragments));
         for (slot, stage) in stages.into_iter().enumerate() {
             op = match stage {
                 Stage::Source => op,
@@ -392,6 +399,8 @@ fn is_full_key_point(index: &IndexDescriptor, r: &KeyRange) -> bool {
 
 enum SourceState {
     Start,
+    /// The documents range fragments selected for a `TopK` (PD-750 increment 3).
+    Fetched(VecDeque<Document>),
     Ids(VecDeque<Value>),
     Keys {
         next: Vec<u8>,
@@ -416,15 +425,31 @@ struct Source {
     /// Rows of the next batch when a `LIMIT` bounds the read (`RowStream::new`): what the
     /// limit still needs if no row is dropped downstream. `None`: full batches.
     cap: Option<usize>,
+    /// The rows of a `TopK` may come from range fragments (no resume point to apply first).
+    fragments: bool,
 }
 
 impl Source {
-    fn new(plan: Arc<PhysicalPlan>, cap: Option<usize>) -> Self {
+    fn new(plan: Arc<PhysicalPlan>, cap: Option<usize>, fragments: bool) -> Self {
         Self {
             plan,
             state: SourceState::Start,
             cap,
+            fragments,
         }
+    }
+
+    /// The first state: the documents range fragments selected (PD-750 increment 3), else
+    /// [`Source::start`].
+    fn begin(&self, cx: &mut ExecCtx<'_>) -> ExecResult<SourceState> {
+        if self.fragments
+            && let Some(rows) = super::partials::pushed_top_rows(cx, &self.plan)?
+        {
+            return Ok(SourceState::Fetched(
+                rows.into_iter().map(|(_, d)| d).collect(),
+            ));
+        }
+        self.start()
     }
 
     fn start(&self) -> ExecResult<SourceState> {
@@ -542,7 +567,7 @@ impl Operator for Source {
     fn next_batch(&mut self, cx: &mut ExecCtx<'_>) -> ExecResult<Option<Vec<Row>>> {
         cx.interrupt.check()?;
         if matches!(self.state, SourceState::Start) {
-            self.state = self.start()?;
+            self.state = self.begin(cx)?;
         }
         let (batch_rows, max_bytes) = (cx.opts.batch_rows.max(1), cx.opts.batch_bytes.max(1));
         let max_rows = self.cap.map_or(batch_rows, |c| c.clamp(1, batch_rows));
@@ -555,6 +580,14 @@ impl Operator for Source {
         let mut bytes = 0usize;
         match &mut self.state {
             SourceState::Start | SourceState::Done => return Ok(None),
+            // Exhausted: the empty batch below ends the source.
+            SourceState::Fetched(docs) => {
+                let n = max_rows.min(docs.len());
+                out.extend(docs.drain(..n).map(|d| Row {
+                    value: Value::Object(d),
+                    recheck: false,
+                }));
+            }
             SourceState::Ids(ids) => {
                 while out.len() < max_rows
                     && let Some(id) = ids.pop_front()
@@ -572,7 +605,7 @@ impl Operator for Source {
                     self.state = SourceState::Done;
                     return Ok(None);
                 }
-                let rows = cx.store.scan(coll, next, end, max_rows)?;
+                let (rows, resume) = cx.store.scan(coll, next, end, max_rows)?;
                 let (read, mut consumed) = (rows.len(), 0);
                 for (key, d) in rows {
                     // Resume after the last key consumed (rows beyond the byte budget are read
@@ -592,8 +625,10 @@ impl Operator for Source {
                         break;
                     }
                 }
-                if read < max_rows && consumed == read {
-                    *next = end.clone();
+                // Every row consumed: continue where the store stopped (it may stop before
+                // `max_rows` rows when range fragments pause, so that the interrupt is checked).
+                if consumed == read {
+                    *next = resume.unwrap_or_else(|| end.clone());
                 }
             }
             SourceState::Hits {

@@ -319,6 +319,18 @@ impl Transaction {
         self.statement(|db, txn| db.insert_in(txn, database, collection, doc, &id))
     }
 
+    /// Makes this read-only transaction read at `ts` instead of its start, before its first
+    /// read (consistency.md §2, §5; PD-767; [`rustegon_txn::Txn::read_at`]): each range is
+    /// read by this node's replica when the closed timestamp it applied covers `ts`, else by
+    /// its leaseholder at `ts`.
+    ///
+    /// # Errors
+    /// `RGN-1001` for a read-write transaction (it stays usable).
+    pub fn read_at(&self, ts: Timestamp) -> Result<(), Error> {
+        self.shared
+            .with_active(|inner| inner.txn.read_at(ts).map_err(Error::from))
+    }
+
     /// The document `id` as the transaction sees it; see [`EmbeddedDb::get`].
     ///
     /// # Errors
@@ -384,6 +396,24 @@ impl Transaction {
             }
             Err(t) => Err(inner.fail(t)),
         }
+    }
+
+    /// [`Transaction::commit`] with the write concern `all` (consistency.md §3, PD-769): once
+    /// committed, waits at most [`rustegon_txn::WRITE_CONCERN_ALL_TIMEOUT`] until every voter of
+    /// every range written applied the transaction. Returns the commit and whether that was
+    /// confirmed; unconfirmed, the transaction is committed all the same (`RGN-3006` for the
+    /// caller).
+    ///
+    /// # Errors
+    /// As [`Transaction::commit`].
+    pub fn commit_all(&self) -> Result<(CommitInfo, bool), Error> {
+        let info = self.commit()?;
+        let confirmed = self
+            .shared
+            .lock()
+            .txn
+            .await_voters(rustegon_txn::WRITE_CONCERN_ALL_TIMEOUT);
+        Ok((info, confirmed))
     }
 
     /// Rolls back (idempotent; transaction-management.md §10): the intents are removed at

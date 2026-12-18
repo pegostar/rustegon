@@ -15,10 +15,10 @@
 use rustegon_common::settings::{FieldSpec, Kind, Mutability, Sensitivity, Settings};
 use serde::{Deserialize, Serialize};
 
-use crate::dest::s3::S3Settings;
+use crate::dest::{remote::ObjectStoreSettings, s3::S3Settings};
 
 /// `[backup]` (module docs).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BackupSettings {
     /// Destinations the server may use besides its default `<data_dir>/backups`: absolute local
@@ -27,8 +27,34 @@ pub struct BackupSettings {
     pub allowed_destinations: Vec<String>,
     /// `[backup.s3]`: S3-compatible destinations.
     pub s3: S3Settings,
+    /// `[backup.azure]`: Azure Blob destinations (PD-764).
+    pub azure: ObjectStoreSettings,
+    /// `[backup.gcs]`: Google Cloud Storage destinations (PD-764).
+    pub gcs: ObjectStoreSettings,
     /// `[backup.pitr]`: continuous archiving of the Raft log for point-in-time recovery.
     pub pitr: PitrSettings,
+    /// How often the node looks for due backup schedules (seconds, 1–3600; PD-765).
+    pub schedule_tick_secs: u64,
+    /// Bytes of entries per part of a cluster backup export (backup-restore.md "Cluster
+    /// backup format v2" §8; hidden: tests use small parts to make a job last).
+    pub export_part_bytes: u64,
+}
+
+/// Default `backup.schedule_tick_secs`.
+pub const DEFAULT_SCHEDULE_TICK_SECS: u64 = 30;
+
+impl Default for BackupSettings {
+    fn default() -> Self {
+        Self {
+            allowed_destinations: Vec::new(),
+            s3: S3Settings::default(),
+            azure: ObjectStoreSettings::default(),
+            gcs: ObjectStoreSettings::default(),
+            pitr: PitrSettings::default(),
+            schedule_tick_secs: DEFAULT_SCHEDULE_TICK_SECS,
+            export_part_bytes: crate::cluster::DEFAULT_PART_BYTES,
+        }
+    }
 }
 
 const fn spec(name: &'static str, kind: Kind, doc: &'static str) -> FieldSpec {
@@ -48,14 +74,43 @@ impl Settings for BackupSettings {
             "allowed_destinations",
             Kind::StringList,
             "Backup destinations the server may read and write besides <data_dir>/backups: \
-             absolute directories or file:// URLs, s3://bucket[/prefix] URLs (a destination \
+             absolute directories or file:// URLs, s3://bucket[/prefix], \
+             azure://account/container[/prefix] and gs://bucket[/prefix] URLs (a destination \
              below one of them is allowed too). Empty: only <data_dir>/backups.",
+        ),
+        spec(
+            "azure",
+            Kind::Table,
+            "[backup.azure]: Azure Blob destinations (credentials_file, endpoint, ca_file, \
+             part_size_mib, max_attempts, connect_timeout_secs, request_timeout_secs); \
+             configuration file only.",
+        ),
+        spec(
+            "export_part_bytes",
+            Kind::Integer {
+                min: 1,
+                max: 1 << 40,
+            },
+            "Bytes of entries per part of a cluster backup export. Default 64 MiB; leave it \
+             unless told otherwise.",
+        ),
+        spec(
+            "gcs",
+            Kind::Table,
+            "[backup.gcs]: Google Cloud Storage destinations (credentials_file, endpoint, \
+             ca_file, part_size_mib, max_attempts, connect_timeout_secs, \
+             request_timeout_secs); configuration file only.",
         ),
         spec(
             "pitr",
             Kind::Table,
             "[backup.pitr]: point-in-time recovery log archiving (enabled, destination, \
              segment_interval_secs, max_unarchived_bytes); configuration file only.",
+        ),
+        spec(
+            "schedule_tick_secs",
+            Kind::Integer { min: 1, max: 3600 },
+            "How often the node looks for due backup schedules (seconds). Default 30.",
         ),
         spec(
             "s3",
@@ -71,6 +126,10 @@ impl Settings for BackupSettings {
             crate::policy::AllowedDestination::parse(entry).map_err(|e| e.message().to_owned())?;
         }
         self.s3.validate().map_err(|e| e.to_string())?;
+        self.azure
+            .validate("backup.azure")
+            .map_err(|e| e.to_string())?;
+        self.gcs.validate("backup.gcs").map_err(|e| e.to_string())?;
         self.pitr.validate()
     }
 }
@@ -201,7 +260,7 @@ mod tests {
                 .allowed_destinations
                 .is_empty()
         );
-        for bad in ["relative/dir", "azure://c/p", "s3://"] {
+        for bad in ["relative/dir", "azure://c/p", "s3://", "gs://B"] {
             let flag = format!("backup.allowed_destinations={bad}");
             assert!(load(None, &[], &[&flag]).is_err(), "{bad}");
         }

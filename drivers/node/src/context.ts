@@ -43,7 +43,9 @@ export class Context {
 
   /** The read consistency of a non-transactional read (settings, overridden per operation). */
   consistency(options?: ReadOptions): PbReadConsistency | undefined {
-    return this.transaction === undefined ? consistencyOf(this.executor, options?.readConsistency, options?.maxStalenessMs) : undefined;
+    return this.transaction === undefined
+      ? consistencyOf(this.executor, options?.readConsistency, options?.maxStalenessMs, options?.session?.causalityToken ?? undefined)
+      : undefined;
   }
 
   /** The write concern of a non-transactional write (inside a transaction `Begin` carries it). */
@@ -68,7 +70,35 @@ export class Context {
   }
 }
 
-export function consistencyOf(executor: OperationExecutor, level: ReadConsistency | undefined, maxStalenessMs: number | undefined): PbReadConsistency | undefined {
+/** The proto level of a read consistency; the aliases are levels of consistency.md §2 (§4). */
+export function levelOf(level: ReadConsistency): ReadConsistencyLevel {
+  switch (level) {
+    case 'bounded_staleness':
+      return ReadConsistencyLevel.BOUNDED_STALENESS;
+    case 'follower':
+    case 'one':
+    case 'local_one':
+      return ReadConsistencyLevel.FOLLOWER;
+    case 'session':
+      return ReadConsistencyLevel.SESSION;
+    case 'snapshot':
+      return ReadConsistencyLevel.SNAPSHOT;
+    default:
+      return ReadConsistencyLevel.LINEARIZABLE;
+  }
+}
+
+/** The write concern a client-wide alias selects (consistency.md §4): `all` for `each_quorum`/`all`. */
+export function aliasConcern(level: ReadConsistency | null | undefined): WriteConcern | undefined {
+  return level === 'each_quorum' || level === 'all' ? 'all' : undefined;
+}
+
+export function consistencyOf(
+  executor: OperationExecutor,
+  level: ReadConsistency | undefined,
+  maxStalenessMs: number | undefined,
+  sessionToken?: string,
+): PbReadConsistency | undefined {
   const effective = level ?? executor.settings.readConsistency ?? undefined;
   if (effective === undefined) {
     return undefined;
@@ -80,22 +110,20 @@ export function consistencyOf(executor: OperationExecutor, level: ReadConsistenc
   if (staleness !== undefined && (!Number.isFinite(staleness) || staleness <= 0)) {
     throw new InvalidArgumentError('maxStalenessMs must be positive.');
   }
-  const c = create(ReadConsistencySchema, {
-    level:
-      effective === 'linearizable'
-        ? ReadConsistencyLevel.LINEARIZABLE
-        : effective === 'bounded_staleness'
-          ? ReadConsistencyLevel.BOUNDED_STALENESS
-          : ReadConsistencyLevel.FOLLOWER,
-  });
-  if (effective !== 'linearizable' && staleness !== undefined) {
+  const proto = levelOf(effective);
+  const c = create(ReadConsistencySchema, { level: proto });
+  const bounded = proto === ReadConsistencyLevel.BOUNDED_STALENESS || proto === ReadConsistencyLevel.FOLLOWER;
+  if (bounded && staleness !== undefined) {
     c.maxStalenessMs = Math.min(0xffff_ffff, Math.ceil(staleness));
+  }
+  if (proto === ReadConsistencyLevel.SNAPSHOT && sessionToken !== undefined) {
+    c.at = sessionToken;
   }
   return c;
 }
 
 export function concernOf(executor: OperationExecutor, concern: WriteConcern | undefined): PbWriteConcern {
-  switch (concern ?? executor.settings.writeConcern) {
+  switch (concern ?? executor.settings.writeConcern ?? aliasConcern(executor.settings.readConsistency)) {
     case 'majority':
       return PbWriteConcern.MAJORITY;
     case 'all':
