@@ -147,3 +147,65 @@ fn tc_blk_002_cli_imports_ndjson_json_and_csv_all_at_once() {
     assert!(people[1].get("age").is_none(), "{people:?}");
     daemon.stop();
 }
+
+/// `rustegon import --presplit N` on a single node (PD-575 (a), PD-602): one node holds one
+/// range, so the CLI prints a notice and loads without splitting — for a new (hashed)
+/// collection it creates, and for an existing empty range-sharded one (`--replace-empty`,
+/// where the server's `not_hashed` answer switches to `_id` quantiles first). An existing
+/// collection without `--replace-empty` is refused (`RGN-1031`) before any split; `--presplit
+/// 0` is a usage error.
+#[test]
+fn tc_shd_006_cli_presplit_on_a_single_node_is_a_notice() {
+    let env = Env::new();
+    let pw = init(&env);
+    let daemon = env.start(&["--admin-password-file", &pw]);
+    shell(&env, &daemon, "CREATE DATABASE shop").ok();
+    let nd = env.write(
+        "seq.ndjson",
+        &(0..20).fold(String::new(), |s, i| s + &format!("{{\"_id\": {i}}}\n")),
+    );
+    let import = |coll: &str, extra: &[&str]| {
+        let mut args = vec!["import", "--db", "shop", "--collection", coll];
+        args.extend_from_slice(extra);
+        args.push(&nd);
+        online(&env, &daemon, &args)
+    };
+    let hashed = import("h", &["--presplit", "4"]).ok();
+    assert!(
+        hashed.stdout.contains("presplit skipped: a single node"),
+        "{}",
+        hashed.stdout
+    );
+    assert!(
+        hashed.stdout.contains("imported shop.h\tdocuments=20"),
+        "{}",
+        hashed.stdout
+    );
+
+    shell(
+        &env,
+        &daemon,
+        "CREATE COLLECTION shop.r WITH (shard_key = range(_id))",
+    )
+    .ok();
+    let range = import("r", &["--presplit", "4", "--replace-empty"]).ok();
+    assert!(
+        range.stdout.contains("presplit skipped: a single node"),
+        "{}",
+        range.stdout
+    );
+    assert!(
+        range.stdout.contains("imported shop.r\tdocuments=20"),
+        "{}",
+        range.stdout
+    );
+    assert_eq!(rows(&env, &daemon, "FROM shop.r").len(), 20);
+
+    let exists = import("h", &["--presplit", "4"]).failed();
+    assert!(exists.stderr.contains("RGN-1031"), "{}", exists.stderr);
+    assert_eq!(rows(&env, &daemon, "FROM shop.h").len(), 20);
+    let zero = import("z", &["--presplit", "0"]);
+    assert_eq!(zero.code, Some(2), "usage error: {}", zero.stderr);
+    assert!(zero.stderr.contains("presplit"), "{}", zero.stderr);
+    daemon.stop();
+}

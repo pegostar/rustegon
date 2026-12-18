@@ -51,7 +51,7 @@ use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     Document, Value,
     keyenc::{Direction, decode_element, encode_element, encode_key},
-    keyspace::{delete_reason_key, index_entry_key, unique_index_key},
+    keyspace::{ShardHash, delete_reason_key, index_entry_key, unique_index_key},
     path::FieldPath,
     rdoc,
 };
@@ -70,8 +70,8 @@ use rustegon_mvcc::Timestamp;
 use rustegon_txn::Txn;
 
 use super::{
-    Body, CREATED_AT, EmbeddedDb, ID, NANOS_PER_MILLI, UPDATED_AT, catalog, doc_key, doc_rows,
-    existing_collection, indexes::split,
+    Body, CREATED_AT, EmbeddedDb, ID, NANOS_PER_MILLI, UPDATED_AT, catalog, catalog_leased,
+    doc_key, doc_rows, existing_collection, indexes::split,
 };
 
 /// `_expiresAt` field name (data-model.md §8).
@@ -146,31 +146,140 @@ pub(super) struct Expiry {
     indexes: Vec<TtlIndex>,
 }
 
+/// The expiry of `doc` (ms since the epoch) under `ttl` and the public TTL indexes `indexes`
+/// (field, seconds), `None` if it never expires.
+fn expiry_at<'a>(
+    ttl: &TtlOptions,
+    indexes: impl Iterator<Item = (&'a FieldPath, u64)>,
+    doc: &Document,
+) -> Option<i64> {
+    let mut at = expiry_ms(ttl, doc);
+    for (path, secs) in indexes {
+        // The earliest datetime the index holds (indexing.md §5.4: "array of datetimes:
+        // min used"); other values are ignored.
+        let min = path_values(doc, path)
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::DateTime(ms) => Some(ms),
+                _ => None,
+            })
+            .min();
+        at = earliest(at, min.map(|ms| ms.saturating_add(secs_to_ms(secs))));
+    }
+    at
+}
+
 impl Expiry {
     /// The expiry of `doc` (ms since the epoch), `None` if it never expires.
     fn expiry_ms(&self, doc: &Document) -> Option<i64> {
-        let mut at = expiry_ms(&self.ttl, doc);
-        for t in &self.indexes {
-            // The earliest datetime the index holds (indexing.md §5.4: "array of datetimes:
-            // min used"); other values are ignored.
-            let min = path_values(doc, &t.path)
-                .into_iter()
-                .filter_map(|v| match v {
-                    Value::DateTime(ms) => Some(ms),
-                    _ => None,
-                })
-                .min();
-            at = earliest(
-                at,
-                min.map(|ms| ms.saturating_add(secs_to_ms(t.expire_after_secs))),
-            );
-        }
-        at
+        let indexes = self.indexes.iter().map(|t| (&t.path, t.expire_after_secs));
+        expiry_at(&self.ttl, indexes, doc)
     }
 
     /// Whether `doc` is expired for a read at `ts`.
     pub(super) fn expired(&self, doc: &Document, ts: Timestamp) -> bool {
         self.expiry_ms(doc).is_some_and(|ms| reached(ms, ts))
+    }
+}
+
+/// What a reader of `coll` sees of its stored rows, as a range fragment applies it (PD-750):
+/// its documents — not the counter keys nested under them (data-model.md §3.2) — not expired at
+/// the read timestamp (FR-TTL-002), the rule `doc_rows` applies with `hide_expired`. The gateway
+/// sends it: it read the expiry policy at its read timestamp through the schema lease cache
+/// (ADR-046), so the leaseholder reads no catalog of its own.
+///
+/// As a value: `{hashed: bool, ttl: null | {after: int64 | null, reset: bool, indexes:
+/// [[path, seconds], …]}}`.
+pub(super) struct Visibility {
+    shard: ShardHash,
+    ttl: Option<(TtlOptions, Vec<(FieldPath, u64)>)>,
+}
+
+impl Visibility {
+    /// The rule of `coll` with the expiry policy `policy` ([`policy`]), as a value.
+    pub(super) fn value(coll: &CollectionDescriptor, policy: Option<&Expiry>) -> Value {
+        let mut d = Document::new();
+        d.insert(
+            "hashed",
+            Value::Bool(coll.shard_key.shard_hash() == ShardHash::Hashed),
+        );
+        let ttl = policy.map_or(Value::Null, |p| {
+            let mut t = Document::new();
+            t.insert(
+                "after",
+                p.ttl.expire_after_secs.map_or(Value::Null, |s| {
+                    Value::Int64(i64::try_from(s).unwrap_or(i64::MAX))
+                }),
+            );
+            t.insert("reset", Value::Bool(p.ttl.reset_on_update));
+            let indexes = p.indexes.iter().filter_map(|i| {
+                let path = i.index.fields.first()?.path.clone();
+                let secs = i64::try_from(i.expire_after_secs).unwrap_or(i64::MAX);
+                Some(Value::Array(vec![Value::String(path), Value::Int64(secs)]))
+            });
+            t.insert("indexes", Value::Array(indexes.collect()));
+            Value::Object(t)
+        });
+        d.insert("ttl", ttl);
+        Value::Object(d)
+    }
+
+    /// The rule of a value of [`Visibility::value`], `None` if it is not one.
+    pub(super) fn from_value(v: &Value) -> Option<Self> {
+        let Value::Object(d) = v else {
+            return None;
+        };
+        let shard = match d.get("hashed")? {
+            Value::Bool(true) => ShardHash::Hashed,
+            Value::Bool(false) => ShardHash::Unhashed,
+            _ => return None,
+        };
+        let ttl = match d.get("ttl")? {
+            Value::Null => None,
+            Value::Object(t) => {
+                let after = match t.get("after")? {
+                    Value::Null => None,
+                    Value::Int64(s) => Some(u64::try_from(*s).ok()?),
+                    _ => return None,
+                };
+                let Value::Bool(reset) = t.get("reset")? else {
+                    return None;
+                };
+                let Value::Array(items) = t.get("indexes")? else {
+                    return None;
+                };
+                let mut indexes = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::Array(pair) = item else {
+                        return None;
+                    };
+                    let [Value::String(path), Value::Int64(secs)] = pair.as_slice() else {
+                        return None;
+                    };
+                    indexes.push((FieldPath::parse(path).ok()?, u64::try_from(*secs).ok()?));
+                }
+                let options = TtlOptions {
+                    expire_after_secs: after,
+                    reset_on_update: *reset,
+                };
+                Some((options, indexes))
+            }
+            _ => return None,
+        };
+        Some(Self { shard, ttl })
+    }
+
+    /// Whether the stored row at `key` is a document's own key.
+    pub(super) fn is_document(&self, key: &[u8]) -> bool {
+        rustegon_doc::keyspace::is_document_key(key, self.shard)
+    }
+
+    /// Whether `doc` is expired for a read at `ts`.
+    pub(super) fn expired(&self, doc: &Document, ts: Timestamp) -> bool {
+        self.ttl.as_ref().is_some_and(|(ttl, indexes)| {
+            let indexes = indexes.iter().map(|(p, s)| (p, *s));
+            expiry_at(ttl, indexes, doc).is_some_and(|ms| reached(ms, ts))
+        })
     }
 }
 
@@ -181,7 +290,7 @@ pub(super) fn policy(txn: &mut Txn, coll: &CollectionDescriptor) -> Body<Option<
         return Ok(Ok(None));
     };
     let mut indexes = Vec::new();
-    for index in req!(catalog(txn, |r| list_indexes(r, coll.id))?) {
+    for index in req!(catalog_leased(txn, |r| list_indexes(r, coll.id))?) {
         if let (IndexKind::Ttl { expire_after_secs }, IndexState::Public, Some(f)) =
             (index.kind, index.state, index.fields.first())
         {
@@ -372,8 +481,8 @@ impl EmbeddedDb {
 
     /// One pass of the `ttl_delete` job (FR-TTL-002; module docs): first resumes the expiry
     /// re-indexes a crash interrupted, then deletes the documents of every collection with TTL
-    /// on that are expired at the pass's read timestamps, at most `max_docs` in all, in
-    /// transactions of at most [`SWEEP_BATCH`] documents.
+    /// on (XDC target databases aside) that are expired at the pass's read timestamps, at most
+    /// `max_docs` in all, in transactions of at most [`SWEEP_BATCH`] documents.
     ///
     /// # Errors
     /// Transaction and storage errors; documents deleted by the batches committed before the
@@ -383,6 +492,14 @@ impl EmbeddedDb {
         let mut outcome = TtlSweepOutcome::default();
         let mut left = max_docs;
         for database in self.list_databases()? {
+            // An XDC target's documents follow its source, whose deletes arrive by the stream;
+            // the fence would refuse these deletes anyway (ADR-049 point 7, DEC-050 (3)).
+            if matches!(
+                database.options.xdc,
+                Some(rustegon_catalog::XdcRole::Target { .. })
+            ) {
+                continue;
+            }
             for coll in self.list_collections(&database.name)? {
                 if coll.options.ttl.is_none() {
                     continue;
@@ -539,8 +656,15 @@ impl EmbeddedDb {
                 };
                 let (start, end) = req!(super::document_span(&coll));
                 let start = record.cursor.clone().unwrap_or(start);
-                let (rows, resume) =
-                    req!(doc_rows(txn, &coll, &start, &end, REINDEX_BATCH, false)?);
+                let (rows, resume) = req!(doc_rows(
+                    txn,
+                    &coll,
+                    &start,
+                    &end,
+                    REINDEX_BATCH,
+                    false,
+                    None
+                )?);
                 record.docs_scanned += rows.len() as u64;
                 for (_, doc) in &rows {
                     let Some(id) = doc.get(ID) else {

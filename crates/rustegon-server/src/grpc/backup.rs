@@ -14,17 +14,21 @@ use std::{
     task::{Context, Poll},
 };
 
-use rustegon_backup::{Consistency, Encryption, HlcTimestamp, Manifest};
+use rustegon_backup::{AnyManifest, Consistency, HlcTimestamp, Manifest};
 use rustegon_common::{Error, ErrorCode};
 use rustegon_proto::v1::{
-    self as pb, BackupConsistency, BackupEncryptionMode, BackupFile, BackupInfo,
-    CreateBackupRequest, CreateBackupResponse, CreateSnapshotRequest, CreateSnapshotResponse,
-    DeleteSnapshotRequest, DeleteSnapshotResponse, DumpRequest, DumpResponse, GetBackupRequest,
-    GetBackupResponse, GetRestoreStatusRequest, GetRestoreStatusResponse, ListBackupsRequest,
+    self as pb, BackupConsistency, BackupEncryptionMode, BackupFile, BackupInfo, BackupSchedule,
+    CreateBackupRequest, CreateBackupResponse, CreateBackupScheduleRequest,
+    CreateBackupScheduleResponse, CreateSnapshotRequest, CreateSnapshotResponse,
+    DeleteBackupScheduleRequest, DeleteBackupScheduleResponse, DeleteSnapshotRequest,
+    DeleteSnapshotResponse, DumpRequest, DumpResponse, GetBackupJobRequest, GetBackupJobResponse,
+    GetBackupRequest, GetBackupResponse, GetRestoreStatusRequest, GetRestoreStatusResponse,
+    ListBackupSchedulesRequest, ListBackupSchedulesResponse, ListBackupsRequest,
     ListBackupsResponse, ListSnapshotsRequest, ListSnapshotsResponse, LogicalRestoreRequest,
     LogicalRestoreResponse, RestoreBackupRequest, RestoreBackupResponse, RestoreState,
-    RestoredCollection, UnreadableBackup, VerifyBackupRequest, VerifyBackupResponse,
-    backup_service_server, dump_response, logical_restore_request,
+    RestoredCollection, StartClusterBackupRequest, StartClusterBackupResponse,
+    StartClusterRestoreRequest, StartClusterRestoreResponse, UnreadableBackup, VerifyBackupRequest,
+    VerifyBackupResponse, backup_service_server, dump_response, logical_restore_request,
 };
 use tonic::{Request, Response, Status, Streaming, codegen::tokio_stream::Stream};
 
@@ -36,8 +40,8 @@ use super::{
 use crate::services::{
     RequestContext, Services,
     backup::{
-        DumpChunk, DumpItem, DumpScope, DumpStream, LogicalRestoreOptions, RestoreOutcome,
-        SnapshotInfo, restore_channel, rfc3339_unix_ms,
+        DumpChunk, DumpItem, DumpScope, DumpStream, LogicalRestoreOptions, NewSchedule,
+        RestoreOutcome, ScheduleInfo, SnapshotInfo, restore_channel, rfc3339_unix_ms,
     },
 };
 
@@ -92,25 +96,39 @@ fn consistency_to_proto(c: &Consistency) -> BackupConsistency {
     }
 }
 
-/// The wire summary of a manifest.
+/// The wire summary of a node backup's manifest.
 #[must_use]
 pub fn backup_info(m: &Manifest) -> BackupInfo {
-    let (encryption, kek_id) = match &m.encryption {
-        Encryption::Plaintext => (BackupEncryptionMode::Plaintext, None),
-        Encryption::Kek { kek_id } => (BackupEncryptionMode::Kek, Some(kek_id.clone())),
+    any_backup_info(&AnyManifest::Node(m.clone()))
+}
+
+/// The wire summary of a manifest of either kind (PD-761).
+#[must_use]
+pub fn any_backup_info(m: &AnyManifest) -> BackupInfo {
+    let kek_id = m.kek_id().map(str::to_owned);
+    let encryption = if kek_id.is_some() {
+        BackupEncryptionMode::Kek
+    } else {
+        BackupEncryptionMode::Plaintext
     };
+    let (chain, previous) = m.chain().unwrap_or(("", None));
+    let source = m.source();
     BackupInfo {
-        backup_id: m.backup_id.clone(),
-        format_version: m.format_version,
-        created_at_unix_ms: rfc3339_unix_ms(&m.created_at),
-        consistency: Some(consistency_to_proto(&m.consistency)),
-        source_cluster_id: m.source.cluster_id.clone(),
-        source_node_id: m.source.node_id.clone(),
-        source_server_version: m.source.server_version.clone(),
+        backup_id: m.backup_id().to_owned(),
+        format_version: m.format_version(),
+        created_at_unix_ms: rfc3339_unix_ms(m.created_at()),
+        consistency: Some(consistency_to_proto(&m.consistency())),
+        source_cluster_id: source.cluster_id.clone(),
+        source_node_id: source.node_id.clone(),
+        source_server_version: source.server_version.clone(),
         encryption: encryption as i32,
         kek_id,
-        file_count: m.files.len() as u64,
+        file_count: m.files().len() as u64,
         total_bytes: m.total_bytes(),
+        kind: m.kind().to_owned(),
+        chain: chain.to_owned(),
+        previous_backup_id: previous.map(str::to_owned),
+        databases: m.database_names(),
     }
 }
 
@@ -204,7 +222,7 @@ impl backup_service_server::BackupService for BackupGrpc {
             .list_backups(&ctx, &r.destination)
             .await
             .map(|l| ListBackupsResponse {
-                backups: l.backups.iter().map(backup_info).collect(),
+                backups: l.backups.iter().map(any_backup_info).collect(),
                 unreadable: l
                     .unreadable
                     .iter()
@@ -229,9 +247,9 @@ impl backup_service_server::BackupService for BackupGrpc {
             .get_backup(&ctx, &r.destination, &r.backup_id)
             .await
             .map(|m| GetBackupResponse {
-                backup: Some(backup_info(&m)),
+                backup: Some(any_backup_info(&m)),
                 files: m
-                    .files
+                    .files()
                     .iter()
                     .map(|f| BackupFile {
                         path: f.path.clone(),
@@ -255,7 +273,7 @@ impl backup_service_server::BackupService for BackupGrpc {
             .verify_backup(&ctx, &r.destination, &r.backup_id, r.deep)
             .await
             .map(|v| VerifyBackupResponse {
-                backup: Some(backup_info(&v.manifest)),
+                backup: Some(any_backup_info(&v.manifest)),
                 files_checked: v.files_checked as u64,
                 bytes_hashed: v.bytes_hashed,
             });
@@ -318,6 +336,136 @@ impl backup_service_server::BackupService for BackupGrpc {
                         previous_store: String::new(),
                     },
                 });
+        reply(&ctx, result)
+    }
+
+    async fn start_cluster_backup(
+        &self,
+        request: Request<StartClusterBackupRequest>,
+    ) -> Result<Response<StartClusterBackupResponse>, Status> {
+        let ctx = self.ctx(&request)?;
+        let r = request.into_inner();
+        let incremental_from = (!r.incremental_from.is_empty()).then_some(r.incremental_from);
+        let result = self
+            .services
+            .backup()
+            .start_cluster_backup(
+                &ctx,
+                &r.destination,
+                r.databases,
+                r.collections,
+                incremental_from,
+                r.directory,
+            )
+            .await
+            .map(|s| StartClusterBackupResponse {
+                job_id: s.job_id,
+                backup_id: s.backup_id,
+            });
+        reply(&ctx, result)
+    }
+
+    async fn start_cluster_restore(
+        &self,
+        request: Request<StartClusterRestoreRequest>,
+    ) -> Result<Response<StartClusterRestoreResponse>, Status> {
+        let ctx = self.ctx(&request)?;
+        let r = request.into_inner();
+        let mut rename: Vec<(String, String)> = r.rename.into_iter().collect();
+        rename.sort();
+        let result = self
+            .services
+            .backup()
+            .start_cluster_restore(
+                &ctx,
+                &r.destination,
+                &r.backup_id,
+                r.databases,
+                r.collections,
+                rename,
+            )
+            .await
+            .map(|job_id| StartClusterRestoreResponse { job_id });
+        reply(&ctx, result)
+    }
+
+    async fn create_backup_schedule(
+        &self,
+        request: Request<CreateBackupScheduleRequest>,
+    ) -> Result<Response<CreateBackupScheduleResponse>, Status> {
+        let ctx = self.ctx(&request)?;
+        let s = request.into_inner().schedule.unwrap_or_default();
+        let result = self
+            .services
+            .backup()
+            .create_backup_schedule(
+                &ctx,
+                NewSchedule {
+                    name: s.name,
+                    destination: s.destination,
+                    full_cron: s.full_cron,
+                    incremental_cron: Some(s.incremental_cron).filter(|c| !c.is_empty()),
+                    databases: s.databases,
+                    retention_days: s.retention_days,
+                },
+            )
+            .await
+            .map(|i| CreateBackupScheduleResponse {
+                schedule: Some(schedule_to_proto(i)),
+            });
+        reply(&ctx, result)
+    }
+
+    async fn list_backup_schedules(
+        &self,
+        request: Request<ListBackupSchedulesRequest>,
+    ) -> Result<Response<ListBackupSchedulesResponse>, Status> {
+        let ctx = self.ctx(&request)?;
+        let result = self
+            .services
+            .backup()
+            .list_backup_schedules(&ctx)
+            .await
+            .map(|all| ListBackupSchedulesResponse {
+                schedules: all.into_iter().map(schedule_to_proto).collect(),
+            });
+        reply(&ctx, result)
+    }
+
+    async fn delete_backup_schedule(
+        &self,
+        request: Request<DeleteBackupScheduleRequest>,
+    ) -> Result<Response<DeleteBackupScheduleResponse>, Status> {
+        let ctx = self.ctx(&request)?;
+        let name = request.into_inner().name;
+        let result = self
+            .services
+            .backup()
+            .delete_backup_schedule(&ctx, &name)
+            .await
+            .map(|()| DeleteBackupScheduleResponse { deleted: true });
+        reply(&ctx, result)
+    }
+
+    async fn get_backup_job(
+        &self,
+        request: Request<GetBackupJobRequest>,
+    ) -> Result<Response<GetBackupJobResponse>, Status> {
+        let ctx = self.ctx(&request)?;
+        let r = request.into_inner();
+        let result = self
+            .services
+            .backup()
+            .get_backup_job(&ctx, &r.job_id)
+            .await
+            .map(|j| GetBackupJobResponse {
+                job_id: j.job_id,
+                kind: j.kind,
+                state: j.state,
+                progress: j.progress,
+                error: j.error.unwrap_or_default(),
+                backup_id: j.backup_id,
+            });
         reply(&ctx, result)
     }
 
@@ -458,5 +606,24 @@ impl backup_service_server::BackupService for BackupGrpc {
                     .collect(),
             }),
         )
+    }
+}
+
+/// The API shape of a schedule (PD-765).
+fn schedule_to_proto(i: ScheduleInfo) -> BackupSchedule {
+    let r = i.record;
+    BackupSchedule {
+        name: r.name,
+        destination: r.destination,
+        full_cron: r.full_cron,
+        incremental_cron: r.incremental_cron.unwrap_or_default(),
+        databases: r.databases,
+        retention_days: r.retention_days,
+        created_by: r.created_by,
+        created_at_unix_ms: r.created_at_ms,
+        last_fire_unix_ms: r.last_fire_ms,
+        last_outcome: r.last_outcome.unwrap_or_default(),
+        next_full_unix_ms: i.next_full_ms.unwrap_or(0),
+        next_incremental_unix_ms: i.next_incremental_ms.unwrap_or(0),
     }
 }

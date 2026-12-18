@@ -84,6 +84,17 @@ fn sample_record() -> TxnRecord {
                 end: Vec::new(),
             },
         ],
+        epoch: 0,
+        ignored_seq_ranges: Vec::new(),
+    }
+}
+
+/// The v2 sample (PD-500): a committing record with its epoch and final savepoint rollbacks.
+fn sample_record_v2() -> TxnRecord {
+    TxnRecord {
+        epoch: 2,
+        ignored_seq_ranges: vec![SeqRange { start: 4, end: 6 }],
+        ..sample_record()
     }
 }
 
@@ -175,6 +186,32 @@ fn mvcc_v1_fixtures_are_stable_and_readable() {
         assert_eq!(fixture, case.bytes, "{}: encoder output changed", case.name);
         assert!((case.decodes)(&fixture), "{}: decoder mismatch", case.name);
     }
+}
+
+/// `TxnRecord` v2 (PD-500): stable fixture, read back, v1 records still encode as v1, the
+/// non-canonical v2 form of a v1 record and every truncation are rejected.
+#[test]
+fn mvcc_txn_record_v2_fixture_is_stable_and_readable() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats/mvcc/2");
+    let path = dir.join("txn_record.bin");
+    let bytes = sample_record_v2().encode();
+    if !path.exists() && std::env::var_os("RUSTEGON_WRITE_FIXTURES").is_some() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    let fixture =
+        std::fs::read(&path).unwrap_or_else(|e| panic!("fixture {} missing ({e})", path.display()));
+    assert_eq!(fixture, bytes, "txn_record v2: encoder output changed");
+    assert_eq!(fixture[0], rustegon_mvcc::value::TXN_RECORD_V2);
+    assert_eq!(TxnRecord::decode(&fixture).unwrap(), sample_record_v2());
+    assert_eq!(sample_record().encode()[0], 1);
+    for cut in 0..fixture.len() {
+        assert!(TxnRecord::decode(&fixture[..cut]).is_err(), "cut at {cut}");
+    }
+    let mut v2_of_v1 = sample_record().encode();
+    v2_of_v1[0] = rustegon_mvcc::value::TXN_RECORD_V2;
+    v2_of_v1.extend_from_slice(&[0; 8]);
+    assert!(TxnRecord::decode(&v2_of_v1).is_err());
 }
 
 #[test]

@@ -90,3 +90,36 @@ pub fn set_collection_options(
         descriptor: current,
     })
 }
+
+/// Replaces the options of a public database (ADR-049 point 7: the XDC role). The returned
+/// [`Created`] carries the updated descriptor (version + 1) and its single mutation.
+///
+/// # Errors
+/// [`CatalogError::NotFound`] if the database is gone or being dropped; read and encoding
+/// errors.
+pub fn set_database_options(
+    r: &impl CatalogRead,
+    database: &crate::descriptor::DatabaseDescriptor,
+    options: crate::descriptor::DatabaseOptions,
+) -> CatalogResult<Created<crate::descriptor::DatabaseDescriptor>> {
+    let mut current = match get_descriptor(r, database.id)? {
+        Some(Descriptor::Database(d)) if d.state == DescriptorState::Public => d,
+        _ => {
+            return Err(CatalogError::NotFound {
+                kind: ObjectKind::Database,
+                name: database.name.clone(),
+                hint: None,
+            });
+        }
+    };
+    current.options = options;
+    current.version += 1;
+    let value = encode_descriptor(&Descriptor::Database(current.clone()))?;
+    Ok(Created {
+        mutations: vec![Mutation::Put {
+            key: keys::descriptor_key(current.id),
+            value,
+        }],
+        descriptor: current,
+    })
+}

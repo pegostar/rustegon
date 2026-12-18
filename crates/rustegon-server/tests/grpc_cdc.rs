@@ -424,6 +424,7 @@ async fn tc_cdc_014_statement_ttl_reason_and_metrics_over_grpc() {
     for absent in [
         "rustegon_cdc_resolved_lag_seconds",
         "rustegon_cdc_protected_timestamp_age_seconds",
+        "rustegon_gc_protected_timestamp_age_seconds",
     ] {
         assert!(
             before.contains(&format!("# TYPE {absent} gauge")),
@@ -431,6 +432,21 @@ async fn tc_cdc_014_statement_ttl_reason_and_metrics_over_grpc() {
         );
         assert_eq!(sample(&before, absent), None, "{absent}");
     }
+    // ADR-048: an unexpired protected timestamp shows its age; released, no sample.
+    let t = h.engine.consistent_timestamp().unwrap();
+    let held = h
+        .engine
+        .protect_timestamp(t, "backup_job", "metrics", Duration::from_secs(3600))
+        .unwrap();
+    let protected = metrics::render(&h.services).await;
+    let age = sample(&protected, "rustegon_gc_protected_timestamp_age_seconds").unwrap();
+    assert!((0.0..60.0).contains(&age), "{age}");
+    assert!(h.engine.release_protection(&held.id).unwrap());
+    let released = metrics::render(&h.services).await;
+    assert_eq!(
+        sample(&released, "rustegon_gc_protected_timestamp_age_seconds"),
+        None
+    );
 
     execute(
         &mut c,

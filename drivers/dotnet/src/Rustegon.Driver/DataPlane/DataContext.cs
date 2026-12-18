@@ -63,7 +63,9 @@ internal sealed class DataContext
         : new CallSpec(OperationKind.NoRetry, options?.Timeout);
 
     internal V1.ReadConsistency? Consistency(ReadOperationOptions? options) =>
-        Transaction is null ? Executor.Consistency(options?.ReadConsistency, options?.MaxStaleness) : null;
+        Transaction is null
+            ? Executor.Consistency(options?.ReadConsistency, options?.MaxStaleness, ClientSession.Of(options?.Session)?.CausalityToken)
+            : null;
 
     internal V1.WriteOptions? WriteOptions(WriteOperationOptions? options) =>
         Transaction is null ? new V1.WriteOptions { WriteConcern = Executor.Concern(options?.WriteConcern) } : null;

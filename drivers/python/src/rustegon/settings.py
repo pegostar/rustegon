@@ -26,11 +26,53 @@ DEFAULT_PORT: Final = 7700
 
 
 class ReadConsistency(enum.Enum):
-    """Read consistency level (protocol.md §2); the server default is ``LINEARIZABLE``."""
+    """Read consistency level (consistency.md §2 and §4); the server default is ``LINEARIZABLE``.
+
+    The Cassandra aliases map as §4: ``ONE``/``LOCAL_ONE`` read like ``FOLLOWER``, the others like
+    ``LINEARIZABLE``; as the client-wide ``read_consistency``, ``EACH_QUORUM``/``ALL`` also make
+    ``ALL`` the default write concern (PD-769). ``SNAPSHOT`` reads at the session's causality token,
+    or now without a session.
+    """
 
     LINEARIZABLE = "linearizable"
     BOUNDED_STALENESS = "bounded_staleness"
     FOLLOWER = "follower"
+    SESSION = "session"
+    SNAPSHOT = "snapshot"
+    ONE = "one"
+    LOCAL_ONE = "local_one"
+    QUORUM = "quorum"
+    LOCAL_QUORUM = "local_quorum"
+    EACH_QUORUM = "each_quorum"
+    ALL = "all"
+    SERIAL = "serial"
+    LOCAL_SERIAL = "local_serial"
+
+    @property
+    def level(self) -> ReadConsistency:
+        """The level of consistency.md §2 this level or alias reads at."""
+        if self in (ReadConsistency.ONE, ReadConsistency.LOCAL_ONE):
+            return ReadConsistency.FOLLOWER
+        if self in _LINEARIZABLE_ALIASES:
+            return ReadConsistency.LINEARIZABLE
+        return self
+
+    @property
+    def alias_concern(self) -> WriteConcern | None:
+        """The write concern this alias selects when none is given."""
+        return WriteConcern.ALL if self in (ReadConsistency.EACH_QUORUM, ReadConsistency.ALL) else None
+
+
+_LINEARIZABLE_ALIASES: Final = frozenset(
+    {
+        ReadConsistency.QUORUM,
+        ReadConsistency.LOCAL_QUORUM,
+        ReadConsistency.EACH_QUORUM,
+        ReadConsistency.ALL,
+        ReadConsistency.SERIAL,
+        ReadConsistency.LOCAL_SERIAL,
+    }
+)
 
 
 class WriteConcern(enum.Enum):
@@ -350,7 +392,11 @@ def _settings(
         try:
             kw["read_consistency"] = ReadConsistency(o["readConsistency"].lower())
         except ValueError as e:
-            raise ValueError("readConsistency is linearizable, bounded_staleness or follower") from e
+            raise ValueError(
+                "readConsistency is linearizable, bounded_staleness, follower, session, snapshot "
+                "or a Cassandra alias (one, local_one, quorum, local_quorum, each_quorum, all, "
+                "serial, local_serial)"
+            ) from e
     if "maxStalenessMs" in o:
         kw["max_staleness"] = _int("maxStalenessMs", o["maxStalenessMs"], 1, 2**31) / 1000
     if "writeConcern" in o:

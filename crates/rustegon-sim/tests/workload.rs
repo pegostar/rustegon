@@ -56,7 +56,17 @@ fn sweep_with(
     faults: bool,
     configure: impl Fn(&mut RegisterConfig),
 ) -> RunStats {
-    let start = env("RUSTEGON_SIM_SEED", 1);
+    sweep_from(1, isolation, faults, configure)
+}
+
+/// [`sweep_with`] from seed `first` unless `RUSTEGON_SIM_SEED` says otherwise.
+fn sweep_from(
+    first: u64,
+    isolation: Isolation,
+    faults: bool,
+    configure: impl Fn(&mut RegisterConfig),
+) -> RunStats {
+    let start = env("RUSTEGON_SIM_SEED", first);
     let seeds = env("RUSTEGON_SIM_SEEDS", 10);
     let mut total = RunStats::default();
     for seed in start..start + seeds {
@@ -580,6 +590,33 @@ fn tc_rep_016_deposed_leaseholder_refuses_reads_while_a_second_coordinator_write
     assert!(stats.wgl_operations > stats.committed, "{stats:?}");
     assert_eq!(stats.wgl_undecided, 0, "{stats:?}");
     assert!(stats.leader_moves > 0, "{stats:?}");
+}
+
+/// TC-REP-016 under epoch leases (ADR-045, DEC-038; FR-REP-004): as above, with the data
+/// range under leases tied to liveness epochs heartbeated into a table standing for range 1
+/// (PD-682). The cut-off holder cannot heartbeat; the majority side increments its epoch once
+/// its record expired and only then takes the lease over; the deposed holder refuses every
+/// probe read, and the histories pass Elle and WGL.
+#[test]
+fn tc_rep_016_epoch_leases_deposed_holder_refuses_reads_after_the_increment() {
+    // Seeds 11..=20 probe three times (the default 1..=10 never stalls a cut-off holder long
+    // enough for a probe under epoch leases).
+    let stats = sweep_from(11, Isolation::Serializable, true, |config| {
+        config.raft = true;
+        config.replicas = 3;
+        config.failover = true;
+        config.leases = true;
+        config.epoch_leases = true;
+    });
+    assert_faults_exercised(&stats);
+    assert!(stats.deposed_probes > 0, "no probe: {stats:?}");
+    assert!(stats.epoch_increments >= stats.deposed_probes, "{stats:?}");
+    assert_eq!(stats.deposed_reads_served, 0, "{stats:?}");
+    assert_eq!(
+        stats.deposed_reads_refused, stats.deposed_probes,
+        "{stats:?}"
+    );
+    assert_eq!(stats.wgl_undecided, 0, "{stats:?}");
 }
 
 /// TC-REP-008 under leases (replication.md §4 "Transfer with a leader transfer"): the lease

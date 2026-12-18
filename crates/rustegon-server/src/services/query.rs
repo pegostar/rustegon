@@ -47,8 +47,8 @@ use super::{
     RequestContext, ServiceDeps,
     cursors::close_off_thread,
     data::{
-        DataPlane, ReadConsistency, WriteConcern, check_consistency, check_write_concern, owner_of,
-        txn_id_of,
+        DataPlane, ReadConsistency, WriteConcern, check_consistency, level_error, owner_of,
+        run_implicit, txn_id_of,
     },
     privileges::statement_privileges,
 };
@@ -340,7 +340,9 @@ impl QueryService {
         ctx.check_deadline(self.deps.clock.as_ref())?;
         self.plane.authenticated(ctx)?;
         check_consistency(input.options.consistency)?;
-        check_write_concern(input.options.write_concern)?;
+        self.plane
+            .check_write_concern_on(&input.database, input.options.write_concern)
+            .await?;
         if input.options.max_batches == Some(0) {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
@@ -377,17 +379,17 @@ impl QueryService {
         let service = self.clone();
         let run_ctx = ctx.clone();
         let started = self.deps.clock.monotonic();
+        // Boxed: the statement's future is large (the write-concern `all` path among others).
         let run = async move {
-            service
-                .run_statement(
-                    &run_ctx,
-                    input.database,
-                    stmt,
-                    input.params,
-                    &input.options,
-                    txn_id.as_deref(),
-                )
-                .await
+            Box::pin(service.run_statement(
+                &run_ctx,
+                input.database,
+                stmt,
+                input.params,
+                &input.options,
+                txn_id.as_deref(),
+            ))
+            .await
         };
         // protocol.md §5.1: non-transactional writes are deduplicated by `rgn-request-id`.
         let result = if write && !in_txn {
@@ -438,7 +440,7 @@ impl QueryService {
             Completion::Abandon
         };
         let result = if let Some(id) = txn_id {
-            let lease = self.plane.txns.lease(ctx, id)?;
+            let lease = self.plane.txns.statement_lease(ctx, id)?;
             let txn = Arc::clone(lease.txn());
             let r = self
                 .deps
@@ -449,6 +451,29 @@ impl QueryService {
                 .await;
             self.plane.txns.mark_finished_if_done(lease.entry());
             r
+        } else if write
+            && request.write_concern == WriteConcern::All
+            && !rustegon_engine::is_ddl(&stmt)
+        {
+            // `all` waits at the commit (consistency.md §3): an implicit transaction of our own
+            // instead of the engine's, whose commit the service does not see. DDL runs its own
+            // transactions (not waited for: schema writes are not data writes).
+            let db = Arc::clone(&self.plane.db);
+            let note = ctx.clone();
+            self.deps
+                .executor
+                .run(ctx, completion, move |token| {
+                    run_implicit(
+                        &db,
+                        &note,
+                        &rustegon_engine::TxnOptions::default(),
+                        None,
+                        WriteConcern::All,
+                        token,
+                        |txn| txn.query_with(&database, &stmt, &params, &options),
+                    )
+                })
+                .await
         } else {
             let db = Arc::clone(&self.plane.db);
             self.deps
@@ -491,9 +516,13 @@ impl QueryService {
                 ..ExecOptions::default()
             },
             resume_token,
+            read_at: match txn_id {
+                Some(_) => None,
+                None => self.plane.read_timestamp(ctx, options.consistency)?,
+            },
         };
         let cursor = if let Some(id) = txn_id.as_deref() {
-            let lease = self.plane.txns.lease(ctx, id)?;
+            let lease = self.plane.txns.statement_lease(ctx, id)?;
             let txn = Arc::clone(lease.txn());
             let r = self
                 .deps
@@ -511,8 +540,12 @@ impl QueryService {
                 .run(ctx, Completion::Abandon, move |_| {
                     db.open_owned_cursor(&database, &stmt, &params, &cursor_options)
                 })
-                .await?
+                .await
+                .map_err(|e| level_error(options.consistency, e))?
         };
+        if let Some(ts) = cursor.read_ts() {
+            ctx.note_timestamp(ts);
+        }
         let shared = Arc::new(StreamShared {
             detached: AtomicBool::new(false),
             cancel: Some(cursor.cancel_handle()),
@@ -583,7 +616,7 @@ impl QueryService {
         let _lease = match entry
             .txn
             .as_deref()
-            .map(|t| self.plane.txns.lease(ctx, t))
+            .map(|t| self.plane.txns.statement_lease(ctx, t))
             .transpose()
         {
             Ok(lease) => lease,

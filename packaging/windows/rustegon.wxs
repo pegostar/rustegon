@@ -6,7 +6,7 @@
   dotnet-tools.json and the WixToolset.UI.wixext and WixToolset.Util.wixext extensions of the
   same version. Preprocessor
   variables:
-    Version     the dev version (`<semver>-dev.<commits>+g<sha>`, PD-154), display only
+    Version     the dev version (`<semver>-dev.<commits>+g<sha>`) or the release `<semver>` (PD-154), display only
     MsiVersion  its numeric `major.minor.patch.commits` mapping (PD-202)
     StageDir    directory holding the built executables, generated text files and License.rtf
 

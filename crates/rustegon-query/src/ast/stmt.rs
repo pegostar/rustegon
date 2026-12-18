@@ -91,7 +91,7 @@ pub enum Statement {
         #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
         filter: Option<Expr>,
     },
-    /// `ALTER COLLECTION coll (SET (…) | SPLIT AT (…), …)`.
+    /// `ALTER COLLECTION coll (SET (…) | SPLIT AT (…), … | UNSPLIT AT (…), …)`.
     AlterCollection {
         /// Collection.
         name: QualifiedName,
@@ -619,6 +619,12 @@ pub enum AlterCollectionAction {
     },
     /// `SPLIT AT (k1, …), (…)`: manual range split points (shard-key tuples).
     SplitAt {
+        /// Split points.
+        points: Vec<Vec<Expr>>,
+    },
+    /// `UNSPLIT AT (k1, …), (…)`: forgets requested split points, so the merge queue may
+    /// merge across them again (PD-592).
+    UnsplitAt {
         /// Split points.
         points: Vec<Vec<Expr>>,
     },

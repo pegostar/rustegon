@@ -119,7 +119,7 @@ const REPLAY_CHUNK: u64 = 256;
 pub const CHECKPOINT_FLUSH_ATTEMPTS: u32 = 4;
 
 /// A checkpoint of a local replica's engine and the applied state inside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaCheckpoint {
     /// What the storage checkpoint holds (seqno, files, encryption).
     pub info: rustegon_storage::CheckpointInfo,

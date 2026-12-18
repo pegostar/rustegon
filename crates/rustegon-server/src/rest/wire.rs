@@ -221,10 +221,52 @@ pub enum ConsistencyLevel {
     BoundedStaleness,
     /// Follower read.
     Follower,
+    /// Session read: at least the request's causality token.
+    Session,
+    /// Snapshot at `at` (a causality token), now when absent.
+    Snapshot,
+    /// Cassandra alias (consistency.md §4, FR-CON-003): a follower read.
+    #[serde(alias = "ONE")]
+    One,
+    /// Cassandra alias: a follower read.
+    #[serde(alias = "LOCAL_ONE")]
+    LocalOne,
+    /// Cassandra alias: a linearizable read.
+    #[serde(alias = "QUORUM")]
+    Quorum,
+    /// Cassandra alias: a linearizable read.
+    #[serde(alias = "LOCAL_QUORUM")]
+    LocalQuorum,
+    /// Cassandra alias: a linearizable read; the write concern `all` when none is given.
+    #[serde(alias = "EACH_QUORUM")]
+    EachQuorum,
+    /// Cassandra alias: a linearizable read; the write concern `all` when none is given.
+    #[serde(alias = "ALL")]
+    All,
+    /// Cassandra alias: a linearizable read (transactions are SERIALIZABLE by default).
+    #[serde(alias = "SERIAL")]
+    Serial,
+    /// Cassandra alias: a linearizable read.
+    #[serde(alias = "LOCAL_SERIAL")]
+    LocalSerial,
+}
+
+/// The write concern of an operation that also names a read consistency: an explicit
+/// `writeConcern` wins; otherwise the aliases `each_quorum` and `all` select `all`
+/// (consistency.md §4 "Aliases as implemented", PD-769).
+#[must_use]
+pub(crate) fn alias_write_concern(
+    consistency: Option<&Consistency>,
+    write_concern: Option<WriteConcernName>,
+) -> WriteConcern {
+    match (write_concern, consistency.map(|c| c.level)) {
+        (None, Some(ConsistencyLevel::EachQuorum | ConsistencyLevel::All)) => WriteConcern::All,
+        (w, _) => write_concern_in(w),
+    }
 }
 
 /// Read consistency of a read outside transactions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Consistency {
     /// Level.
@@ -232,10 +274,13 @@ pub struct Consistency {
     /// Staleness bound in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_staleness_ms: Option<u32>,
+    /// The snapshot of `snapshot`, as a causality token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 /// Query parameters selecting the read consistency of a `GET`.
-#[derive(Debug, Clone, Copy, Default, Deserialize, IntoParams)]
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct ConsistencyQuery {
@@ -243,35 +288,58 @@ pub struct ConsistencyQuery {
     pub consistency: Option<ConsistencyLevel>,
     /// Staleness bound in milliseconds for `bounded_staleness` / `follower`.
     pub max_staleness_ms: Option<u32>,
+    /// The snapshot of `snapshot`, as a causality token.
+    pub at: Option<String>,
 }
 
 /// The service form of an optional consistency.
-#[must_use]
-pub(crate) fn consistency_in(c: Option<Consistency>) -> ReadConsistency {
+///
+/// # Errors
+/// RGN-1001 for a malformed `at`.
+pub(crate) fn consistency_in(c: Option<Consistency>) -> Result<ReadConsistency, Error> {
     let Some(c) = c else {
-        return ReadConsistency::Default;
+        return Ok(ReadConsistency::Default);
     };
     let staleness = c
         .max_staleness_ms
         .map(|ms| Duration::from_millis(u64::from(ms)));
-    match c.level {
-        ConsistencyLevel::Linearizable => ReadConsistency::Linearizable,
+    Ok(match c.level {
+        ConsistencyLevel::Linearizable
+        | ConsistencyLevel::Quorum
+        | ConsistencyLevel::LocalQuorum
+        | ConsistencyLevel::EachQuorum
+        | ConsistencyLevel::All
+        | ConsistencyLevel::Serial
+        | ConsistencyLevel::LocalSerial => ReadConsistency::Linearizable,
         ConsistencyLevel::BoundedStaleness => ReadConsistency::BoundedStaleness {
             max_staleness: staleness.unwrap_or(Duration::ZERO),
         },
-        ConsistencyLevel::Follower => ReadConsistency::Follower {
-            max_staleness: staleness,
+        ConsistencyLevel::Follower | ConsistencyLevel::One | ConsistencyLevel::LocalOne => {
+            ReadConsistency::Follower {
+                max_staleness: staleness,
+            }
+        }
+        ConsistencyLevel::Session => ReadConsistency::Session,
+        ConsistencyLevel::Snapshot => ReadConsistency::Snapshot {
+            at: c
+                .at
+                .as_deref()
+                .map(crate::services::parse_causality_token)
+                .transpose()?,
         },
-    }
+    })
 }
 
 impl ConsistencyQuery {
     /// The service form.
-    #[must_use]
-    pub(crate) fn read_consistency(self) -> ReadConsistency {
+    ///
+    /// # Errors
+    /// RGN-1001 for a malformed `at`.
+    pub(crate) fn read_consistency(self) -> Result<ReadConsistency, Error> {
         consistency_in(self.consistency.map(|level| Consistency {
             level,
             max_staleness_ms: self.max_staleness_ms,
+            at: self.at,
         }))
     }
 }
@@ -428,6 +496,72 @@ mod tests {
     use http::HeaderValue;
 
     use super::*;
+
+    /// TC-CON-004 (AC-CON-003, FR-CON-003; consistency.md §4, PD-769): every Cassandra alias,
+    /// lowercase and uppercase, maps to its read level, and `each_quorum`/`all` select the
+    /// write concern `all` unless one is given; mixed case is refused.
+    #[test]
+    fn tc_con_004_cassandra_aliases_map_as_consistency_md_section_4() {
+        let follower = ReadConsistency::Follower {
+            max_staleness: None,
+        };
+        let cases = [
+            ("one", follower, WriteConcern::Default),
+            ("local_one", follower, WriteConcern::Default),
+            (
+                "quorum",
+                ReadConsistency::Linearizable,
+                WriteConcern::Default,
+            ),
+            (
+                "local_quorum",
+                ReadConsistency::Linearizable,
+                WriteConcern::Default,
+            ),
+            (
+                "each_quorum",
+                ReadConsistency::Linearizable,
+                WriteConcern::All,
+            ),
+            ("all", ReadConsistency::Linearizable, WriteConcern::All),
+            (
+                "serial",
+                ReadConsistency::Linearizable,
+                WriteConcern::Default,
+            ),
+            (
+                "local_serial",
+                ReadConsistency::Linearizable,
+                WriteConcern::Default,
+            ),
+        ];
+        for (name, read, write) in cases {
+            for text in [name.to_owned(), name.to_uppercase()] {
+                let c: Consistency =
+                    serde_json::from_value(serde_json::json!({ "level": text })).unwrap();
+                assert_eq!(consistency_in(Some(c.clone())).unwrap(), read, "{text}");
+                assert_eq!(alias_write_concern(Some(&c), None), write, "{text}");
+                // An explicit concern wins.
+                assert_eq!(
+                    alias_write_concern(Some(&c), Some(WriteConcernName::Majority)),
+                    WriteConcern::Majority,
+                    "{text}"
+                );
+            }
+        }
+        // The levels of §2 select no concern; mixed case is an unknown value.
+        let linear: Consistency =
+            serde_json::from_value(serde_json::json!({ "level": "linearizable" })).unwrap();
+        assert_eq!(
+            alias_write_concern(Some(&linear), None),
+            WriteConcern::Default
+        );
+        assert_eq!(alias_write_concern(None, None), WriteConcern::Default);
+        assert!(
+            serde_json::from_value::<Consistency>(serde_json::json!({ "level": "Quorum" }))
+                .is_err()
+        );
+    }
 
     fn h(v: &'static str) -> HeaderMap {
         let mut m = HeaderMap::new();

@@ -104,7 +104,7 @@ public final class RequestInterceptor implements ClientInterceptor {
                     private void observe(Metadata m) {
                         String t = m == null ? null : m.get(CAUSALITY_HEADER);
                         if (t != null) {
-                            causality.set(t);
+                            causality.accumulateAndGet(t, CausalityTokens::max);
                         }
                     }
                 }, headers);

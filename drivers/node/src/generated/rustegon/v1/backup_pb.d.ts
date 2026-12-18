@@ -166,6 +166,36 @@ export declare type BackupInfo = Message<"rustegon.v1.BackupInfo"> & {
    * @generated from field: uint64 total_bytes = 11;
    */
   totalBytes: bigint;
+
+  /**
+   * `node` (format 1, a whole node) or `cluster` (format 2, databases and collections of a
+   * cluster, M13b; PD-761). For a cluster backup `consistency` carries only the timestamp and
+   * `source_node_id` is the node that ran the job.
+   *
+   * @generated from field: string kind = 12;
+   */
+  kind: string;
+
+  /**
+   * Cluster backups: `full` or `incremental`.
+   *
+   * @generated from field: string chain = 13;
+   */
+  chain: string;
+
+  /**
+   * Cluster incremental backups: the backup it continues.
+   *
+   * @generated from field: optional string previous_backup_id = 14;
+   */
+  previousBackupId?: string | undefined;
+
+  /**
+   * Cluster backups: the databases it holds, by name.
+   *
+   * @generated from field: repeated string databases = 15;
+   */
+  databases: string[];
 };
 
 /**
@@ -963,6 +993,436 @@ export declare type GetRestoreStatusResponse = Message<"rustegon.v1.GetRestoreSt
 export declare const GetRestoreStatusResponseSchema: GenMessage<GetRestoreStatusResponse>;
 
 /**
+ * Request of BackupService.StartClusterBackup.
+ *
+ * @generated from message rustegon.v1.StartClusterBackupRequest
+ */
+export declare type StartClusterBackupRequest = Message<"rustegon.v1.StartClusterBackupRequest"> & {
+  /**
+   * Destination (as in CreateBackupRequest).
+   *
+   * @generated from field: string destination = 1;
+   */
+  destination: string;
+
+  /**
+   * Whole databases to back up; with `collections` empty too, every user database.
+   *
+   * @generated from field: repeated string databases = 2;
+   */
+  databases: string[];
+
+  /**
+   * Single collections, `db.collection`.
+   *
+   * @generated from field: repeated string collections = 3;
+   */
+  collections: string[];
+
+  /**
+   * The backup an incremental continues (empty: a full backup). Same destination, same scope.
+   *
+   * @generated from field: string incremental_from = 4;
+   */
+  incrementalFrom: string;
+
+  /**
+   * Write the directory form instead of one `<id>.cbck` file.
+   *
+   * @generated from field: bool directory = 5;
+   */
+  directory: boolean;
+};
+
+/**
+ * Describes the message rustegon.v1.StartClusterBackupRequest.
+ * Use `create(StartClusterBackupRequestSchema)` to create a new message.
+ */
+export declare const StartClusterBackupRequestSchema: GenMessage<StartClusterBackupRequest>;
+
+/**
+ * Response of BackupService.StartClusterBackup.
+ *
+ * @generated from message rustegon.v1.StartClusterBackupResponse
+ */
+export declare type StartClusterBackupResponse = Message<"rustegon.v1.StartClusterBackupResponse"> & {
+  /**
+   * The job (32 hex digits).
+   *
+   * @generated from field: string job_id = 1;
+   */
+  jobId: string;
+
+  /**
+   * The id the backup has at the destination once the job succeeded.
+   *
+   * @generated from field: string backup_id = 2;
+   */
+  backupId: string;
+};
+
+/**
+ * Describes the message rustegon.v1.StartClusterBackupResponse.
+ * Use `create(StartClusterBackupResponseSchema)` to create a new message.
+ */
+export declare const StartClusterBackupResponseSchema: GenMessage<StartClusterBackupResponse>;
+
+/**
+ * Request of BackupService.GetBackupJob.
+ *
+ * @generated from message rustegon.v1.GetBackupJobRequest
+ */
+export declare type GetBackupJobRequest = Message<"rustegon.v1.GetBackupJobRequest"> & {
+  /**
+   * The job (32 hex digits).
+   *
+   * @generated from field: string job_id = 1;
+   */
+  jobId: string;
+};
+
+/**
+ * Describes the message rustegon.v1.GetBackupJobRequest.
+ * Use `create(GetBackupJobRequestSchema)` to create a new message.
+ */
+export declare const GetBackupJobRequestSchema: GenMessage<GetBackupJobRequest>;
+
+/**
+ * Response of BackupService.GetBackupJob.
+ *
+ * @generated from message rustegon.v1.GetBackupJobResponse
+ */
+export declare type GetBackupJobResponse = Message<"rustegon.v1.GetBackupJobResponse"> & {
+  /**
+   * The job (32 hex digits).
+   *
+   * @generated from field: string job_id = 1;
+   */
+  jobId: string;
+
+  /**
+   * Its kind, e.g. `cluster_backup`.
+   *
+   * @generated from field: string kind = 2;
+   */
+  kind: string;
+
+  /**
+   * `pending`, `running`, `succeeded`, `failed` or `cancelled`.
+   *
+   * @generated from field: string state = 3;
+   */
+  state: string;
+
+  /**
+   * Progress in basis points (0-10000).
+   *
+   * @generated from field: uint32 progress = 4;
+   */
+  progress: number;
+
+  /**
+   * Why it failed (state `failed` only).
+   *
+   * @generated from field: string error = 5;
+   */
+  error: string;
+
+  /**
+   * The backup it writes.
+   *
+   * @generated from field: string backup_id = 6;
+   */
+  backupId: string;
+};
+
+/**
+ * Describes the message rustegon.v1.GetBackupJobResponse.
+ * Use `create(GetBackupJobResponseSchema)` to create a new message.
+ */
+export declare const GetBackupJobResponseSchema: GenMessage<GetBackupJobResponse>;
+
+/**
+ * Request of BackupService.StartClusterRestore.
+ *
+ * @generated from message rustegon.v1.StartClusterRestoreRequest
+ */
+export declare type StartClusterRestoreRequest = Message<"rustegon.v1.StartClusterRestoreRequest"> & {
+  /**
+   * Destination holding the backups (as in CreateBackupRequest).
+   *
+   * @generated from field: string destination = 1;
+   */
+  destination: string;
+
+  /**
+   * The newest backup of the chain to restore (its full backup and the incrementals between
+   * are found through their manifests).
+   *
+   * @generated from field: string backup_id = 2;
+   */
+  backupId: string;
+
+  /**
+   * Databases to restore; with `collections` empty too, every database of the backup.
+   *
+   * @generated from field: repeated string databases = 3;
+   */
+  databases: string[];
+
+  /**
+   * Single collections, `db.collection`.
+   *
+   * @generated from field: repeated string collections = 4;
+   */
+  collections: string[];
+
+  /**
+   * Databases restored under another name: name in the backup -> name in this cluster.
+   *
+   * @generated from field: map<string, string> rename = 5;
+   */
+  rename: { [key: string]: string };
+};
+
+/**
+ * Describes the message rustegon.v1.StartClusterRestoreRequest.
+ * Use `create(StartClusterRestoreRequestSchema)` to create a new message.
+ */
+export declare const StartClusterRestoreRequestSchema: GenMessage<StartClusterRestoreRequest>;
+
+/**
+ * Response of BackupService.StartClusterRestore.
+ *
+ * @generated from message rustegon.v1.StartClusterRestoreResponse
+ */
+export declare type StartClusterRestoreResponse = Message<"rustegon.v1.StartClusterRestoreResponse"> & {
+  /**
+   * The job (32 hex digits).
+   *
+   * @generated from field: string job_id = 1;
+   */
+  jobId: string;
+};
+
+/**
+ * Describes the message rustegon.v1.StartClusterRestoreResponse.
+ * Use `create(StartClusterRestoreResponseSchema)` to create a new message.
+ */
+export declare const StartClusterRestoreResponseSchema: GenMessage<StartClusterRestoreResponse>;
+
+/**
+ * A backup schedule (PD-765, backup-restore.md §6).
+ *
+ * @generated from message rustegon.v1.BackupSchedule
+ */
+export declare type BackupSchedule = Message<"rustegon.v1.BackupSchedule"> & {
+  /**
+   * 1-64 characters of [A-Za-z0-9._-].
+   *
+   * @generated from field: string name = 1;
+   */
+  name: string;
+
+  /**
+   * Destination (as in CreateBackupRequest); one schedule per destination.
+   *
+   * @generated from field: string destination = 2;
+   */
+  destination: string;
+
+  /**
+   * Five-field cron (UTC) of full backups.
+   *
+   * @generated from field: string full_cron = 3;
+   */
+  fullCron: string;
+
+  /**
+   * Five-field cron (UTC) of incremental backups; cluster mode only; empty = none.
+   *
+   * @generated from field: string incremental_cron = 4;
+   */
+  incrementalCron: string;
+
+  /**
+   * Databases of a cluster backup; empty = the whole cluster (cluster mode only).
+   *
+   * @generated from field: repeated string databases = 5;
+   */
+  databases: string[];
+
+  /**
+   * Backup chains older than this many days are deleted at each run (at least 1).
+   *
+   * @generated from field: uint32 retention_days = 6;
+   */
+  retentionDays: number;
+
+  /**
+   * Output only: the principal that created it.
+   *
+   * @generated from field: string created_by = 7;
+   */
+  createdBy: string;
+
+  /**
+   * Output only: creation time.
+   *
+   * @generated from field: int64 created_at_unix_ms = 8;
+   */
+  createdAtUnixMs: bigint;
+
+  /**
+   * Output only: the cron time that ran last (the creation time before the first run).
+   *
+   * @generated from field: int64 last_fire_unix_ms = 9;
+   */
+  lastFireUnixMs: bigint;
+
+  /**
+   * Output only: what the last run did (backup or job id, `missed`, or an error).
+   *
+   * @generated from field: string last_outcome = 10;
+   */
+  lastOutcome: string;
+
+  /**
+   * Output only: next full backup time (0: none).
+   *
+   * @generated from field: int64 next_full_unix_ms = 11;
+   */
+  nextFullUnixMs: bigint;
+
+  /**
+   * Output only: next incremental backup time (0: none).
+   *
+   * @generated from field: int64 next_incremental_unix_ms = 12;
+   */
+  nextIncrementalUnixMs: bigint;
+};
+
+/**
+ * Describes the message rustegon.v1.BackupSchedule.
+ * Use `create(BackupScheduleSchema)` to create a new message.
+ */
+export declare const BackupScheduleSchema: GenMessage<BackupSchedule>;
+
+/**
+ * Request of BackupService.CreateBackupSchedule.
+ *
+ * @generated from message rustegon.v1.CreateBackupScheduleRequest
+ */
+export declare type CreateBackupScheduleRequest = Message<"rustegon.v1.CreateBackupScheduleRequest"> & {
+  /**
+   * The schedule; output-only fields are ignored.
+   *
+   * @generated from field: rustegon.v1.BackupSchedule schedule = 1;
+   */
+  schedule?: BackupSchedule | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.CreateBackupScheduleRequest.
+ * Use `create(CreateBackupScheduleRequestSchema)` to create a new message.
+ */
+export declare const CreateBackupScheduleRequestSchema: GenMessage<CreateBackupScheduleRequest>;
+
+/**
+ * Response of BackupService.CreateBackupSchedule.
+ *
+ * @generated from message rustegon.v1.CreateBackupScheduleResponse
+ */
+export declare type CreateBackupScheduleResponse = Message<"rustegon.v1.CreateBackupScheduleResponse"> & {
+  /**
+   * The stored schedule.
+   *
+   * @generated from field: rustegon.v1.BackupSchedule schedule = 1;
+   */
+  schedule?: BackupSchedule | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.CreateBackupScheduleResponse.
+ * Use `create(CreateBackupScheduleResponseSchema)` to create a new message.
+ */
+export declare const CreateBackupScheduleResponseSchema: GenMessage<CreateBackupScheduleResponse>;
+
+/**
+ * Request of BackupService.ListBackupSchedules.
+ *
+ * @generated from message rustegon.v1.ListBackupSchedulesRequest
+ */
+export declare type ListBackupSchedulesRequest = Message<"rustegon.v1.ListBackupSchedulesRequest"> & {
+};
+
+/**
+ * Describes the message rustegon.v1.ListBackupSchedulesRequest.
+ * Use `create(ListBackupSchedulesRequestSchema)` to create a new message.
+ */
+export declare const ListBackupSchedulesRequestSchema: GenMessage<ListBackupSchedulesRequest>;
+
+/**
+ * Response of BackupService.ListBackupSchedules.
+ *
+ * @generated from message rustegon.v1.ListBackupSchedulesResponse
+ */
+export declare type ListBackupSchedulesResponse = Message<"rustegon.v1.ListBackupSchedulesResponse"> & {
+  /**
+   * Every schedule, by name.
+   *
+   * @generated from field: repeated rustegon.v1.BackupSchedule schedules = 1;
+   */
+  schedules: BackupSchedule[];
+};
+
+/**
+ * Describes the message rustegon.v1.ListBackupSchedulesResponse.
+ * Use `create(ListBackupSchedulesResponseSchema)` to create a new message.
+ */
+export declare const ListBackupSchedulesResponseSchema: GenMessage<ListBackupSchedulesResponse>;
+
+/**
+ * Request of BackupService.DeleteBackupSchedule.
+ *
+ * @generated from message rustegon.v1.DeleteBackupScheduleRequest
+ */
+export declare type DeleteBackupScheduleRequest = Message<"rustegon.v1.DeleteBackupScheduleRequest"> & {
+  /**
+   * The schedule.
+   *
+   * @generated from field: string name = 1;
+   */
+  name: string;
+};
+
+/**
+ * Describes the message rustegon.v1.DeleteBackupScheduleRequest.
+ * Use `create(DeleteBackupScheduleRequestSchema)` to create a new message.
+ */
+export declare const DeleteBackupScheduleRequestSchema: GenMessage<DeleteBackupScheduleRequest>;
+
+/**
+ * Response of BackupService.DeleteBackupSchedule.
+ *
+ * @generated from message rustegon.v1.DeleteBackupScheduleResponse
+ */
+export declare type DeleteBackupScheduleResponse = Message<"rustegon.v1.DeleteBackupScheduleResponse"> & {
+  /**
+   * Always true (an unknown name is RGN-1030).
+   *
+   * @generated from field: bool deleted = 1;
+   */
+  deleted: boolean;
+};
+
+/**
+ * Describes the message rustegon.v1.DeleteBackupScheduleResponse.
+ * Use `create(DeleteBackupScheduleResponseSchema)` to create a new message.
+ */
+export declare const DeleteBackupScheduleResponseSchema: GenMessage<DeleteBackupScheduleResponse>;
+
+/**
  * How the files of a backup are protected (PD-064).
  *
  * @generated from enum rustegon.v1.BackupEncryptionMode
@@ -1061,7 +1521,8 @@ export declare const BackupService: GenService<{
     output: typeof CreateBackupResponseSchema;
   },
   /**
-   * Lists the complete backups at a destination, oldest first.
+   * Lists the complete backups at a destination, oldest first: node and cluster backups
+   * (`BackupInfo.kind`; PD-761).
    *
    * @generated from rpc rustegon.v1.BackupService.ListBackups
    */
@@ -1071,7 +1532,7 @@ export declare const BackupService: GenService<{
     output: typeof ListBackupsResponseSchema;
   },
   /**
-   * Describes one complete backup (its manifest).
+   * Describes one complete backup (its manifest), node or cluster.
    *
    * @generated from rpc rustegon.v1.BackupService.GetBackup
    */
@@ -1081,7 +1542,8 @@ export declare const BackupService: GenService<{
     output: typeof GetBackupResponseSchema;
   },
   /**
-   * Verifies a backup against its manifest (shallow: presence and sizes; deep: checksums).
+   * Verifies a backup, node or cluster, against its manifest (shallow: presence and sizes;
+   * deep: checksums).
    *
    * @generated from rpc rustegon.v1.BackupService.VerifyBackup
    */
@@ -1165,6 +1627,71 @@ export declare const BackupService: GenService<{
     methodKind: "unary";
     input: typeof GetRestoreStatusRequestSchema;
     output: typeof GetRestoreStatusResponseSchema;
+  },
+  /**
+   * Starts a backup of the cluster (M13b, PD-757, PD-760): a durable job that exports the scope
+   * at one cluster snapshot to a destination (cluster backup format v2), resumed by another
+   * node if the one running it fails. Returns once the job exists; `GetBackupJob` follows it.
+   *
+   * @generated from rpc rustegon.v1.BackupService.StartClusterBackup
+   */
+  startClusterBackup: {
+    methodKind: "unary";
+    input: typeof StartClusterBackupRequestSchema;
+    output: typeof StartClusterBackupResponseSchema;
+  },
+  /**
+   * A backup job's state and progress (PD-760); restore jobs too.
+   *
+   * @generated from rpc rustegon.v1.BackupService.GetBackupJob
+   */
+  getBackupJob: {
+    methodKind: "unary";
+    input: typeof GetBackupJobRequestSchema;
+    output: typeof GetBackupJobResponseSchema;
+  },
+  /**
+   * Restores a cluster backup chain into this cluster under new ids (M13b, PD-758): a durable
+   * job; the restored databases and collections stay invisible until all of their data is in,
+   * then appear at once. Returns once the job exists; `GetBackupJob` follows it.
+   *
+   * @generated from rpc rustegon.v1.BackupService.StartClusterRestore
+   */
+  startClusterRestore: {
+    methodKind: "unary";
+    input: typeof StartClusterRestoreRequestSchema;
+    output: typeof StartClusterRestoreResponseSchema;
+  },
+  /**
+   * Creates a backup schedule (M13b, PD-765): full (and, in cluster mode, incremental) backups
+   * at cron times (UTC) to one destination, with retention by chain at each run.
+   *
+   * @generated from rpc rustegon.v1.BackupService.CreateBackupSchedule
+   */
+  createBackupSchedule: {
+    methodKind: "unary";
+    input: typeof CreateBackupScheduleRequestSchema;
+    output: typeof CreateBackupScheduleResponseSchema;
+  },
+  /**
+   * The backup schedules, with their next run times (PD-765).
+   *
+   * @generated from rpc rustegon.v1.BackupService.ListBackupSchedules
+   */
+  listBackupSchedules: {
+    methodKind: "unary";
+    input: typeof ListBackupSchedulesRequestSchema;
+    output: typeof ListBackupSchedulesResponseSchema;
+  },
+  /**
+   * Deletes a backup schedule; its backups stay (PD-765).
+   *
+   * @generated from rpc rustegon.v1.BackupService.DeleteBackupSchedule
+   */
+  deleteBackupSchedule: {
+    methodKind: "unary";
+    input: typeof DeleteBackupScheduleRequestSchema;
+    output: typeof DeleteBackupScheduleResponseSchema;
   },
 }>;
 

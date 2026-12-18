@@ -915,10 +915,37 @@ fixture_tests! {
 /// RPCs and REST endpoints whose operation needs a backend this build does not install yet
 /// (PD-077): their fixture step records the documented RGN-5007 `not_implemented` error, which
 /// counts as coverage; an entry must be removed as soon as its fixture records a success (the
-/// coverage test enforces it). Empty since M13a lanes BE and BG installed the backup backend.
-const PENDING_BACKEND: &[&str] = &[];
+/// coverage test enforces it). The KEK rotation (PD-763) needs the node's configuration file
+/// and key ring, which only `rustegond` installs: its success is TC-EAR-006
+/// (`rustegond/tests`).
+const PENDING_BACKEND: &[&str] = &[
+    "rustegon.v1.AdminService/RotateKek",
+    "POST /api/v1/node/kek/rotate",
+];
 
-/// Whether a recorded outcome is the RGN-5007 `not_implemented` of a pending backend.
+/// RPCs and REST endpoints served in cluster mode only (cluster backup jobs, PD-760): the
+/// fixtures run on a single node, so their step records the documented refusal
+/// `reason = single_node`, which counts as coverage; the success is TC-BKP-018
+/// (`rustegond/tests`).
+const CLUSTER_ONLY: &[&str] = &[
+    "rustegon.v1.BackupService/StartClusterBackup",
+    "rustegon.v1.BackupService/GetBackupJob",
+    "POST /api/v1/cluster-backups",
+    "GET /api/v1/backup-jobs/{job_id}",
+    "rustegon.v1.BackupService/StartClusterRestore",
+    "POST /api/v1/cluster-restores",
+    // XDC (ADR-049 point 1): the success is `rustegond/tests` `tc_mdc_006_*`.
+    "rustegon.v1.XdcService/CreateStream",
+    "rustegon.v1.XdcService/GetStream",
+    "rustegon.v1.XdcService/ListStreams",
+    "rustegon.v1.XdcService/DropStream",
+    "rustegon.v1.XdcService/Failover",
+    "rustegon.v1.XdcService/PullChanges",
+    "rustegon.v1.XdcService/ReleaseSource",
+];
+
+/// Whether a recorded outcome is the RGN-5007 `not_implemented` of a pending backend, or the
+/// single-node refusal of a [`CLUSTER_ONLY`] operation.
 fn pending_backend(step: &Json) -> bool {
     let e = &step["expect"];
     let detail = if step.get("rpc").is_some() {
@@ -926,7 +953,34 @@ fn pending_backend(step: &Json) -> bool {
     } else {
         &e["body"]["error"]
     };
-    detail["code"] == 5007 && detail["details"]["reason"] == "not_implemented"
+    (detail["code"] == 5007 && detail["details"]["reason"] == "not_implemented")
+        || detail["details"]["reason"] == "single_node"
+}
+
+/// A step's `maxMessages`: read at most that many responses of a stream that does not end by
+/// itself (`ChangeStreamService.Watch`), then cancel it.
+fn max_messages(step: &Json) -> Option<usize> {
+    step.get("maxMessages")
+        .and_then(Json::as_u64)
+        .map(|n| usize::try_from(n).unwrap())
+}
+
+/// The responses of a server stream, until its end, an error or `max` messages.
+async fn read_messages(
+    mut stream: tonic::codec::Streaming<DynamicMessage>,
+    max: Option<usize>,
+) -> Json {
+    let mut messages = Vec::new();
+    loop {
+        if max.is_some_and(|m| messages.len() >= m) {
+            break json!({"messages": messages});
+        }
+        match stream.message().await {
+            Ok(Some(m)) => messages.push(message_json(&m)),
+            Ok(None) => break json!({"messages": messages}),
+            Err(s) => break json!({"messages": messages, "error": status_json(&s)}),
+        }
+    }
 }
 
 /// A step's `maxMessages`: read at most that many responses of a stream that does not end by
@@ -1039,7 +1093,8 @@ fn tc_api_003_fixtures_cover_every_rpc_and_rest_endpoint() {
     let mut missing = Vec::new();
     let mut stale = Vec::new();
     let mut check = |name: String, covered: bool| {
-        let is_pending = PENDING_BACKEND.contains(&name.as_str());
+        let is_pending =
+            PENDING_BACKEND.contains(&name.as_str()) || CLUSTER_ONLY.contains(&name.as_str());
         if covered && is_pending {
             stale.push(name);
         } else if !covered && (!is_pending || !pending.contains(&name)) {
@@ -1059,7 +1114,7 @@ fn tc_api_003_fixtures_cover_every_rpc_and_rest_endpoint() {
     }
     assert!(
         stale.is_empty(),
-        "remove from PENDING_BACKEND (a fixture step now succeeds):\n{}",
+        "remove from PENDING_BACKEND or CLUSTER_ONLY (a fixture step now succeeds):\n{}",
         stale.join("\n")
     );
     assert!(

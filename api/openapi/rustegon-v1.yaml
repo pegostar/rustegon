@@ -162,12 +162,49 @@ components:
         - size
         - blake3
       type: object
+    BackupJobResponse:
+      description: "`GET /backup-jobs/{job_id}` response."
+      properties:
+        backupId:
+          description: The backup it writes.
+          type: string
+        error:
+          description: Why it failed.
+          type:
+            - string
+            - "null"
+        jobId:
+          description: The job (32 hex digits).
+          type: string
+        kind:
+          description: "Its kind, e.g. `cluster_backup`."
+          type: string
+        progress:
+          description: Progress in basis points (0–10000).
+          format: int32
+          minimum: 0
+          type: integer
+        state:
+          description: "`pending`, `running`, `succeeded`, `failed` or `cancelled`."
+          type: string
+      required:
+        - jobId
+        - kind
+        - state
+        - progress
+        - backupId
+      type: object
     BackupJson:
       description: Summary of one complete backup.
       properties:
         backupId:
           description: Backup id.
           type: string
+        chain:
+          description: "Cluster backups: `full` or `incremental`."
+          type:
+            - string
+            - "null"
         consistency:
           $ref: "#/components/schemas/ConsistencyJson"
           description: Consistency point.
@@ -175,6 +212,11 @@ components:
           description: Creation time (Unix ms).
           format: int64
           type: integer
+        databases:
+          description: "Cluster backups: the databases it holds."
+          items:
+            type: string
+          type: array
         encryption:
           $ref: "#/components/schemas/BackupEncryptionName"
           description: Encryption scope.
@@ -190,6 +232,14 @@ components:
           type: integer
         kekId:
           description: "KEK needed to restore (`kek` encryption only)."
+          type:
+            - string
+            - "null"
+        kind:
+          description: "`node` (a whole node) or `cluster` (databases of a cluster, PD-761)."
+          type: string
+        previousBackupId:
+          description: "Cluster incremental backups: the backup it continues."
           type:
             - string
             - "null"
@@ -218,6 +268,7 @@ components:
         - encryption
         - fileCount
         - totalBytes
+        - kind
       type: object
     BackupList:
       description: "`GET /backups` response."
@@ -250,6 +301,90 @@ components:
       required:
         - backup
         - files
+      type: object
+    BackupScheduleJson:
+      description: "A backup schedule (PD-765, backup-restore.md §6)."
+      properties:
+        createdAtUnixMs:
+          description: Creation time (ms since the Unix epoch).
+          format: int64
+          type: integer
+        createdBy:
+          description: The principal that created it.
+          type: string
+        databases:
+          description: Databases of a cluster backup; empty = the whole cluster.
+          items:
+            type: string
+          type: array
+        destination:
+          description: Destination; one schedule per destination.
+          type: string
+        fullCron:
+          description: Five-field cron (UTC) of full backups.
+          type: string
+        incrementalCron:
+          description: Five-field cron (UTC) of incremental backups (cluster mode only).
+          type:
+            - string
+            - "null"
+        lastFireUnixMs:
+          description: The cron time that ran last (the creation time before the first run).
+          format: int64
+          type: integer
+        lastOutcome:
+          description: What the last run did.
+          type:
+            - string
+            - "null"
+        name:
+          description: "1–64 characters of `[A-Za-z0-9._-]`."
+          type: string
+        nextFullUnixMs:
+          description: Next full backup time.
+          format: int64
+          type:
+            - integer
+            - "null"
+        nextIncrementalUnixMs:
+          description: Next incremental backup time.
+          format: int64
+          type:
+            - integer
+            - "null"
+        retentionDays:
+          description: Backup chains older than this many days are deleted at each run.
+          format: int32
+          minimum: 0
+          type: integer
+      required:
+        - name
+        - destination
+        - fullCron
+        - retentionDays
+        - createdBy
+        - createdAtUnixMs
+        - lastFireUnixMs
+      type: object
+    BackupScheduleResponse:
+      description: "`POST /backup-schedules` response."
+      properties:
+        schedule:
+          $ref: "#/components/schemas/BackupScheduleJson"
+          description: The stored schedule.
+      required:
+        - schedule
+      type: object
+    BackupSchedulesResponse:
+      description: "`GET /backup-schedules` response."
+      properties:
+        schedules:
+          description: "Every schedule, by name."
+          items:
+            $ref: "#/components/schemas/BackupScheduleJson"
+          type: array
+      required:
+        - schedules
       type: object
     BatchResponse:
       description: One batch of results.
@@ -541,9 +676,19 @@ components:
         leader:
           description: "It leads the Raft group, as the answering node knows."
           type: boolean
+        liveness:
+          oneOf:
+            - $ref: "#/components/schemas/MemberLivenessJson"
+              description: "Its liveness, as the answering node last read its record (PD-633); absent while that\nnode has seen no record of it."
+            - type: "null"
         local:
           description: It is the answering node.
           type: boolean
+        locality:
+          description: "Its locality as the allocator sees it, in the `node.locality` syntax\n(`region=eu,zone=a`): the answering node's `cluster.localities` entry, else the node's\nown declared record (PD-770); absent when neither is known."
+          type:
+            - string
+            - "null"
         name:
           description: "CN of its node certificate (from the answering node's `cluster.peers`)."
           type:
@@ -596,6 +741,94 @@ components:
         - joint
         - members
       type: object
+    ClusterRangeJson:
+      description: "One range of `GET /cluster/ranges` (FR-MM-002, PD-523), as the answering node's replica\napplied it."
+      properties:
+        endKey:
+          description: "Exclusive end key, lowercase hex (empty: the end of the key space)."
+          type: string
+        generation:
+          description: Descriptor generation (grows with splits and merges).
+          format: int64
+          minimum: 0
+          type: integer
+        leaderId:
+          description: "Raft leader, as the answering node knows it."
+          format: int64
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        leaseEpoch:
+          description: "Liveness epoch of the lease in force when it is an epoch lease (ADR-045); absent for an\nexpiration lease."
+          format: int64
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        leaseSequence:
+          description: Sequence of the lease in force (counts changes of holder).
+          format: int64
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        leaseholderId:
+          description: "Holder of the lease in force, if still valid by the answering node's clock."
+          format: int64
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        localServes:
+          description: The answering node serves the range now (reads and writes).
+          type: boolean
+        rangeId:
+          description: Range id.
+          format: int64
+          minimum: 0
+          type: integer
+        startKey:
+          description: "First key, lowercase hex (empty: the start of the key space)."
+          type: string
+        voters:
+          description: "Voters of the range's Raft configuration."
+          items:
+            format: int64
+            minimum: 0
+            type: integer
+          type: array
+      required:
+        - rangeId
+        - generation
+        - startKey
+        - endKey
+        - voters
+        - localServes
+      type: object
+    ClusterRangesResponse:
+      description: "`GET /cluster/ranges` (FR-MM-002, PD-523)."
+      properties:
+        leaseCounts:
+          description: "Valid leases per voter of any range, by node id."
+          items:
+            $ref: "#/components/schemas/LeaseCountJson"
+          type: array
+        nodeId:
+          description: The answering node.
+          format: int64
+          minimum: 0
+          type: integer
+        ranges:
+          description: "Its ranges, by range id."
+          items:
+            $ref: "#/components/schemas/ClusterRangeJson"
+          type: array
+      required:
+        - nodeId
+        - ranges
+        - leaseCounts
+      type: object
     CollectionJson:
       description: A collection.
       properties:
@@ -603,7 +836,7 @@ components:
           description: Name.
           type: string
         options:
-          description: Options as extended-JSON values.
+          description: "Options as extended-JSON values: `shard_key = \"range\"` for a range-sharded collection\n(the default `hashed` is not listed)."
           type: object
         validator:
           oneOf:
@@ -629,6 +862,11 @@ components:
       additionalProperties: false
       description: Read consistency of a read outside transactions.
       properties:
+        at:
+          description: "The snapshot of `snapshot`, as a causality token."
+          type:
+            - string
+            - "null"
         level:
           $ref: "#/components/schemas/ConsistencyLevel"
           description: Level.
@@ -675,6 +913,16 @@ components:
         - linearizable
         - bounded_staleness
         - follower
+        - session
+        - snapshot
+        - one
+        - local_one
+        - quorum
+        - local_quorum
+        - each_quorum
+        - all
+        - serial
+        - local_serial
       type: string
     CounterIncrementJson:
       additionalProperties: false
@@ -804,6 +1052,40 @@ components:
         - backup
         - warnings
       type: object
+    CreateBackupScheduleRequest:
+      additionalProperties: false
+      description: "`POST /backup-schedules` body (PD-765)."
+      properties:
+        databases:
+          description: Databases of a cluster backup; empty = the whole cluster.
+          items:
+            type: string
+          type: array
+        destination:
+          description: "Destination (absolute path, `file://`, `s3://`, `azure://` or `gs://` URL)."
+          type: string
+        fullCron:
+          description: Five-field cron (UTC) of full backups.
+          type: string
+        incrementalCron:
+          description: Five-field cron (UTC) of incremental backups (cluster mode only).
+          type:
+            - string
+            - "null"
+        name:
+          description: Name.
+          type: string
+        retentionDays:
+          description: Retention in days (at least 1).
+          format: int32
+          minimum: 0
+          type: integer
+      required:
+        - name
+        - destination
+        - fullCron
+        - retentionDays
+      type: object
     CreateCollectionRequest:
       additionalProperties: false
       description: "`POST …/collections` body."
@@ -815,7 +1097,7 @@ components:
           description: Name.
           type: string
         options:
-          description: Options.
+          description: "Options: `shard_key`, `\"hashed\"` (the default) or `\"range\"` (`\"hashed(_id)\"` /\n`\"range(_id)\"` too), immutable afterwards (FR-SHD-002, PD-601 (b)); any other name is\nRGN-1001."
           type: object
         validator:
           oneOf:
@@ -991,7 +1273,7 @@ components:
           description: Name.
           type: string
         options:
-          description: "Options (`implicit_collection_creation`) as extended-JSON values."
+          description: "Options (`implicit_collection_creation`, `survival_goal`) as extended-JSON values."
           type: object
       required:
         - name
@@ -1007,6 +1289,15 @@ components:
           type: array
       required:
         - databases
+      type: object
+    DeleteBackupScheduleResponse:
+      description: "`DELETE /backup-schedules/{name}` response."
+      properties:
+        deleted:
+          description: "Always `true` (an unknown name is RGN-1030)."
+          type: boolean
+      required:
+        - deleted
       type: object
     DeleteResponse:
       description: "`DELETE …/documents/{id}` response."
@@ -1474,6 +1765,23 @@ components:
       required:
         - killed
       type: object
+    LeaseCountJson:
+      description: Valid leases one node holds (AC-MM-003).
+      properties:
+        leases:
+          description: Leases it holds.
+          format: int64
+          minimum: 0
+          type: integer
+        nodeId:
+          description: Node id.
+          format: int64
+          minimum: 0
+          type: integer
+      required:
+        - nodeId
+        - leases
+      type: object
     LiveResponse:
       description: "`GET /api/v1/health/live` response."
       properties:
@@ -1484,6 +1792,13 @@ components:
       required:
         - status
       type: object
+    LivenessStatusJson:
+      description: "A node's liveness status by the answering node's clock (distributed-architecture.md §2)."
+      enum:
+        - live
+        - suspect
+        - dead
+      type: string
     LoginRequest:
       additionalProperties: false
       description: "`POST /auth/login` body (plain password over TLS; module docs)."
@@ -1576,6 +1891,34 @@ components:
         - x509
         - api_key
       type: string
+    MemberLivenessJson:
+      description: "A node's liveness record (PD-633; distributed-architecture.md §2 \"Liveness\")."
+      properties:
+        draining:
+          description: It is draining.
+          type: boolean
+        epoch:
+          description: "Its incarnation: grows at every start of the node and when another node ends an\nexpired incarnation."
+          format: int64
+          minimum: 0
+          type: integer
+        expiresAtUnixMs:
+          description: "When its record expires, by its own clock at its last heartbeat (Unix ms)."
+          format: int64
+          type: integer
+        membership:
+          $ref: "#/components/schemas/NodeMembershipJson"
+          description: Where it stands in the cluster.
+        status:
+          $ref: "#/components/schemas/LivenessStatusJson"
+          description: "Its status by the answering node's clock."
+      required:
+        - epoch
+        - expiresAtUnixMs
+        - status
+        - draining
+        - membership
+      type: object
     MemberRoleJson:
       description: "A node's role in the cluster's Raft configuration (PD-380)."
       enum:
@@ -1583,6 +1926,13 @@ components:
         - learner
         - outgoing
         - none
+      type: string
+    NodeMembershipJson:
+      description: Where a node stands in the cluster (set by decommission).
+      enum:
+        - active
+        - decommissioning
+        - decommissioned
       type: string
     PingResponse:
       description: "`GET /api/v1/ping` response (empty object, like gRPC `PingResponse`)."
@@ -1896,6 +2246,23 @@ components:
       required:
         - role
       type: object
+    RotateKekResponse:
+      description: "`POST /node/kek/rotate` response (PD-763)."
+      properties:
+        kekId:
+          description: The KEK id active after the call.
+          type: string
+        previousKekId:
+          description: "The KEK id active before the call (`file:<kcv>`, a key check value)."
+          type: string
+        rotated:
+          description: "Whether the active KEK changed (`false`: the pending key was already active)."
+          type: boolean
+      required:
+        - previousKekId
+        - kekId
+        - rotated
+      type: object
     ScramFinishRequest:
       additionalProperties: false
       description: "`POST /auth/scram/finish` body."
@@ -2100,6 +2467,87 @@ components:
       required:
         - snapshot
       type: object
+    StartClusterBackupRequest:
+      additionalProperties: false
+      description: "`POST /cluster-backups` body (PD-760)."
+      properties:
+        collections:
+          description: "Single collections, `db.collection`."
+          items:
+            type: string
+          type: array
+        databases:
+          description: "Whole databases; with `collections` empty too, every user database."
+          items:
+            type: string
+          type: array
+        destination:
+          description: "Destination: absolute path on the server, `file://…` or `s3://…` URL."
+          type: string
+        directory:
+          description: "The directory form instead of one `<id>.cbck` file."
+          type: boolean
+        incrementalFrom:
+          description: The backup an incremental continues.
+          type:
+            - string
+            - "null"
+      required:
+        - destination
+      type: object
+    StartClusterBackupResponse:
+      description: "`POST /cluster-backups` response."
+      properties:
+        backupId:
+          description: "The backup's id once the job succeeded."
+          type: string
+        jobId:
+          description: The job (32 hex digits).
+          type: string
+      required:
+        - jobId
+        - backupId
+      type: object
+    StartClusterRestoreRequest:
+      additionalProperties: false
+      description: "`POST /cluster-restores` body (PD-758)."
+      properties:
+        backupId:
+          description: The newest backup of the chain to restore.
+          type: string
+        collections:
+          description: "Single collections, `db.collection`."
+          items:
+            type: string
+          type: array
+        databases:
+          description: "Databases to restore; with `collections` empty too, every database of the backup."
+          items:
+            type: string
+          type: array
+        destination:
+          description: Destination holding the backups.
+          type: string
+        rename:
+          additionalProperties:
+            type: string
+          description: "Databases restored under another name: name in the backup → name here."
+          propertyNames:
+            type: string
+          type: object
+      required:
+        - destination
+        - backupId
+      type: object
+    StartClusterRestoreResponse:
+      description: "`POST /cluster-restores` response."
+      properties:
+        jobId:
+          description: "The job (32 hex digits); `GET /backup-jobs/{job_id}` follows it."
+          type: string
+      required:
+        - jobId
+      type: object
     StatusResponse:
       description: "`GET /transactions/{id}` response."
       properties:
@@ -2213,6 +2661,18 @@ components:
         - committed
         - aborted
       type: string
+    TransferLeaseRequest:
+      additionalProperties: false
+      description: "`POST /cluster/ranges/{range_id}/lease` body."
+      properties:
+        targetNodeId:
+          description: The voter of the range that takes the lease (and the Raft leadership).
+          format: int64
+          minimum: 0
+          type: integer
+      required:
+        - targetNodeId
+      type: object
     UnreadableBackupJson:
       description: A complete backup whose manifest cannot be used.
       properties:
@@ -3020,6 +3480,151 @@ paths:
       summary: "SCRAM step 1: client-first → server-first (`AuthService.Authenticate`, first message)."
       tags:
         - auth
+  "/api/v1/backup-jobs/{job_id}":
+    get:
+      operationId: getBackupJob
+      parameters:
+        - description: Job id (32 hex digits).
+          in: path
+          name: job_id
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupJobResponse"
+          description: The job.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "A backup job's state (`BackupService.GetBackupJob`; `backup`; PD-760)."
+      tags:
+        - backup
+  /api/v1/backup-schedules:
+    get:
+      operationId: listBackupSchedules
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupSchedulesResponse"
+          description: The schedules.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "The backup schedules (`BackupService.ListBackupSchedules`; `backup`; PD-765)."
+      tags:
+        - backup
+    post:
+      operationId: createBackupSchedule
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBackupScheduleRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupScheduleResponse"
+          description: The stored schedule.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Creates a backup schedule (`BackupService.CreateBackupSchedule`; `backup`; PD-765)."
+      tags:
+        - backup
+  "/api/v1/backup-schedules/{name}":
+    delete:
+      operationId: deleteBackupSchedule
+      parameters:
+        - description: Schedule name.
+          in: path
+          name: name
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteBackupScheduleResponse"
+          description: Deleted.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Deletes a backup schedule; its backups stay (`BackupService.DeleteBackupSchedule`;\n`backup`; PD-765)."
+      tags:
+        - backup
   /api/v1/backups:
     get:
       operationId: listBackups
@@ -3227,6 +3832,82 @@ paths:
       summary: "Verifies a backup (`BackupService.VerifyBackup`; `backup`). A failed verification is\nRGN-5002."
       tags:
         - backup
+  /api/v1/cluster-backups:
+    post:
+      operationId: startClusterBackup
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartClusterBackupRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StartClusterBackupResponse"
+          description: The started job.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Starts a backup of the cluster as a durable job (`BackupService.StartClusterBackup`;\n`backup`; PD-757, PD-760)."
+      tags:
+        - backup
+  /api/v1/cluster-restores:
+    post:
+      operationId: startClusterRestore
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartClusterRestoreRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StartClusterRestoreResponse"
+          description: The started job.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Restores a cluster backup chain into this cluster under new ids, as a durable job\n(`BackupService.StartClusterRestore`; `restore`; PD-758)."
+      tags:
+        - backup
   /api/v1/cluster/members:
     get:
       operationId: listClusterMembers
@@ -3342,6 +4023,204 @@ paths:
         - apiKey: []
         - sessionCookie: []
       summary: "Makes a node a voter or a learner of the cluster (PD-380; rule of `UpdateSettings`,\n`cluster_manage`). On the leader only (RGN-3001 elsewhere). A new voter is added as a\nlearner and promoted once it caught up; the call waits for that up to 30 s and answers\nRGN-3002 (retryable: call again) if the change is not in force by then. The node must be in\nthe peer list (`cluster.peers`) of every member."
+      tags:
+        - admin
+  "/api/v1/cluster/nodes/{node_id}/decommission":
+    post:
+      operationId: decommissionNode
+      parameters:
+        - description: Node id.
+          in: path
+          name: node_id
+          required: true
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterMembersResponse"
+          description: "The members, the node decommissioning."
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Starts decommissioning a node (FR-OPS-005, AC-OPS-005, PD-701; rule of `UpdateSettings`,\n`cluster_manage`), on any node: it is drained, the allocator moves its replicas to other\nnodes (never below the replication factor: with no other target the decommission waits),\nthen its liveness membership becomes `decommissioned`. Range 1 stays on every member of the\nRaft configuration: remove the node with `DELETE /cluster/members/{node_id}` afterwards."
+      tags:
+        - admin
+  "/api/v1/cluster/nodes/{node_id}/drain":
+    post:
+      operationId: drainNode
+      parameters:
+        - description: Node id.
+          in: path
+          name: node_id
+          required: true
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterMembersResponse"
+          description: "The members, the node draining."
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Starts draining a node (FR-OPS-005, AC-OPS-005, PD-701; rule of `UpdateSettings`,\n`cluster_manage`), on any node: its liveness record says draining, it hands every lease to\na voter that is not draining and receives none; its replicas stay. The drain ends with\n`POST /cluster/nodes/{node_id}/undrain` or when the node restarts. Answers at once with the members as this node sees them (the record is\ncommitted; the leases move within seconds)."
+      tags:
+        - admin
+  "/api/v1/cluster/nodes/{node_id}/undrain":
+    post:
+      operationId: undrainNode
+      parameters:
+        - description: Node id.
+          in: path
+          name: node_id
+          required: true
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterMembersResponse"
+          description: "The members, the node no longer draining."
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Ends a node's drain (FR-OPS-005, PD-701; rule of `UpdateSettings`, `cluster_manage`), on\nany node: its liveness record no longer says draining; it receives leases again and its\nreadiness turns back to ready once every node saw its next heartbeat (about a second).\nRefused for a decommissioning or decommissioned node (`RGN-2009`)."
+      tags:
+        - admin
+  /api/v1/cluster/ranges:
+    get:
+      operationId: listClusterRanges
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterRangesResponse"
+          description: The ranges and lease counts.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "The ranges of the answering node with their leases, and the valid leases per node\n(FR-MM-002, AC-MM-003, PD-523; rule of `GetSettings`, `cluster_view`). The lease is\nreplicated state: every node answers with the holders its replicas applied. RGN-2009\n`single_node` outside cluster mode."
+      tags:
+        - admin
+  "/api/v1/cluster/ranges/{range_id}/lease":
+    post:
+      operationId: transferRangeLease
+      parameters:
+        - description: Range id.
+          in: path
+          name: range_id
+          required: true
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferLeaseRequest"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterRangeJson"
+          description: The range with its new leaseholder.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Moves a range's lease, and its Raft leadership, to another voter (FR-MM-002, PD-521; rule\nof `UpdateSettings`, `cluster_manage`). On the current leaseholder only (RGN-3001 elsewhere,\n`details.leader` naming it). The holder stops serving the range before the move is\nproposed, so two nodes never serve it at once; the call waits until the move is applied\n(up to 10 s, then RGN-3002 `reason = lease_transfer_pending`). RGN-3002 `reason =\ntarget_not_ready` when the target is down or behind, `lease_change_pending` while another\nlease change of the range is in flight (both retryable); RGN-1001 for a target that is not\nanother voter of the range. Lease balancing (every node, every second) may move the lease\nagain later."
       tags:
         - admin
   "/api/v1/cursors/{cursor_id}":
@@ -3951,6 +4830,12 @@ paths:
             format: int32
             minimum: 0
             type: integer
+        - description: "The snapshot of `snapshot`, as a causality token."
+          in: query
+          name: at
+          required: false
+          schema:
+            type: string
         - $ref: "#/components/parameters/rgn-request-id"
         - $ref: "#/components/parameters/traceparent"
         - $ref: "#/components/parameters/x-rgn-timeout-ms"
@@ -4133,6 +5018,12 @@ paths:
             format: int32
             minimum: 0
             type: integer
+        - description: "The snapshot of `snapshot`, as a causality token."
+          in: query
+          name: at
+          required: false
+          schema:
+            type: string
         - $ref: "#/components/parameters/rgn-request-id"
         - $ref: "#/components/parameters/traceparent"
         - $ref: "#/components/parameters/x-rgn-timeout-ms"
@@ -5433,6 +6324,38 @@ paths:
       summary: "Readiness probe (protocol.md §4 \"no auth\"; FR-OPS-003): 200 while the node serves with a\nhealthy store, 503 while starting, draining for shutdown, or with a store that refuses\nwrites. Reads no request header and no credentials, like the liveness probe."
       tags:
         - health
+  /api/v1/node/kek/rotate:
+    post:
+      operationId: rotateKek
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RotateKekResponse"
+          description: The KEK of the pending configuration is active.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Rotates the answering node's key-encryption key online to the one its pending `[storage]`\nnames (security.md §6.2, PD-763; rule of `RotateKek`, `key_manage` on `cluster`). No data\nfile is rewritten; the node keeps serving."
+      tags:
+        - admin
   /api/v1/node/restart:
     post:
       operationId: restartNode

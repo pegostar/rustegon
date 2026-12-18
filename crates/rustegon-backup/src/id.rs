@@ -88,6 +88,8 @@ pub(crate) struct UtcTime {
     hour: u64,
     minute: u64,
     second: u64,
+    /// 0 = Sunday.
+    weekday: u64,
 }
 
 /// Seconds per day.
@@ -110,6 +112,8 @@ impl UtcTime {
             hour: rem / 3600,
             minute: rem % 3600 / 60,
             second: rem % 60,
+            // 1970-01-01 was a Thursday.
+            weekday: (secs / SECS_PER_DAY + 4) % 7,
         })
     }
 
@@ -118,6 +122,20 @@ impl UtcTime {
         format!(
             "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
             self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
+    /// `Sun, 06 Nov 1994 08:49:37 GMT` (RFC 1123, HTTP dates; Azure `x-ms-date`).
+    pub(crate) fn rfc1123(&self) -> String {
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let day = DAYS[usize::try_from(self.weekday).unwrap_or(0) % 7];
+        let month = MONTHS[usize::try_from(self.month.saturating_sub(1)).unwrap_or(0) % 12];
+        format!(
+            "{day}, {:02} {month} {:04} {:02}:{:02}:{:02} GMT",
+            self.day, self.year, self.hour, self.minute, self.second
         )
     }
 
@@ -133,7 +151,7 @@ impl UtcTime {
 /// Proleptic Gregorian date of a day count since 1970-01-01, after H. Hinnant, "chrono-Compatible
 /// Low-Level Date Algorithms", `civil_from_days`: shift the epoch to 0000-03-01 so the leap day is
 /// the last day of the (March-based) year, then split into 400-year eras of 146 097 days.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097); // day of era, [0, 146096]
@@ -163,6 +181,15 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    /// RFC 7231's example date, and the epoch (a Thursday).
+    #[test]
+    fn pd_764_rfc1123() {
+        let t = UtcTime::from_system_time(at(784_111_777)).unwrap();
+        assert_eq!(t.rfc1123(), "Sun, 06 Nov 1994 08:49:37 GMT");
+        let t = UtcTime::from_system_time(at(0)).unwrap();
+        assert_eq!(t.rfc1123(), "Thu, 01 Jan 1970 00:00:00 GMT");
     }
 
     #[test]

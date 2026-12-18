@@ -184,7 +184,6 @@ fn open_source(
             node_id: "node1".into(),
             server_version: "test".into(),
         },
-        kek.as_ref().map(|k| k.key_id().to_string()),
     );
     config_b.pitr_timeline = Some(prepared.timeline().to_owned());
     let physical = PhysicalBackups::open(

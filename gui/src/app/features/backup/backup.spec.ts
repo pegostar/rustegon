@@ -6,9 +6,11 @@ import userEvent from '@testing-library/user-event';
 import { ApiClient } from '../../api/api-client';
 import { ApiError } from '../../api/api-error';
 import { BackupsPage } from './backups.page';
+import { ClusterBackupsPage, jobRunning, restoredName } from './cluster-backups.page';
 import { DatabaseBackupsPage, dumpDocuments } from './database-backups.page';
 import { DatabaseRestorePage } from './database-restore.page';
 import { tomlStrings } from './common';
+import { cronShapeOk, databaseList, SchedulesPage } from './schedules.page';
 import { quote, RESTORE_POLL_WAIT, RestorePage, restoreCommand, RestoreSpec } from './restore.page';
 
 const unavailable = () => new ApiError(503, 3002, 'Unavailable', 'down', true, {}, 'tr-1');
@@ -564,5 +566,208 @@ describe('DatabaseRestorePage (PD-229)', () => {
     within(dialog).getByRole('button', { name: 'Cancel' }).click();
     await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(api.request).not.toHaveBeenCalled();
+  });
+});
+
+describe('cluster backups page (M13b, PD-761)', () => {
+  const cluster = {
+    ...backup,
+    backupId: 'c-20261214',
+    formatVersion: 2,
+    kind: 'cluster',
+    chain: 'full',
+    databases: ['shop'],
+  };
+  const node = { ...backup, kind: 'node' };
+  const job = (kind: string, state: string) => ({
+    jobId: 'j1',
+    kind,
+    state,
+    progress: state === 'succeeded' ? 10000 : 0,
+    backupId: kind === 'cluster_backup' ? 'c-20261214' : '',
+  });
+  const clusterApi = (jobKind: string) =>
+    mockApi({
+      '/api/v1/settings': settings,
+      '/api/v1/databases': () =>
+        Promise.resolve({ databases: [{ name: '_internal' }, { name: 'shop' }, { name: 'crm' }] }),
+      '/api/v1/backups': () => Promise.resolve({ backups: [node, cluster], unreadable: [] }),
+      '/api/v1/backup-jobs/{job_id}': () => Promise.resolve(job(jobKind, 'succeeded')),
+    });
+  const renderCluster = (api: ReturnType<typeof mockApi>) =>
+    render(ClusterBackupsPage, {
+      providers: [provideRouter([]), { provide: ApiClient, useValue: api }],
+    });
+
+  it('tc_gui_bkp_009_job_state_and_default_restore_name', () => {
+    expect(jobRunning(null)).toBe(false);
+    expect(jobRunning(job('cluster_backup', 'running'))).toBe(true);
+    expect(jobRunning(job('cluster_backup', 'failed'))).toBe(false);
+    expect(restoredName('shop')).toBe('shop_restored');
+  });
+
+  it('tc_gui_bkp_009_starts_a_backup_of_the_chosen_database_and_follows_the_job', async () => {
+    const api = clusterApi('cluster_backup');
+    api.request.mockImplementation(() => Promise.resolve({ jobId: 'j1', backupId: 'c-20261214' }));
+    await renderCluster(api);
+    const dest = screen.getByLabelText('Backup destination') as HTMLInputElement;
+    await vi.waitFor(() => expect(dest.value).toBe('/var/lib/rustegon/backups'));
+    await userEvent.click(await screen.findByRole('checkbox', { name: 'crm' }));
+    // Internal databases are never offered.
+    expect(screen.queryByRole('checkbox', { name: '_internal' })).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'Start backup' }));
+    await vi.waitFor(() =>
+      expect(api.request).toHaveBeenCalledWith('post', '/api/v1/cluster-backups', {
+        body: {
+          destination: '/var/lib/rustegon/backups',
+          databases: ['crm'],
+          incrementalFrom: undefined,
+        },
+      }),
+    );
+    expect(await screen.findByText('succeeded')).toBeTruthy();
+    // Only the cluster backup is listed; the node backup belongs to the Backups page.
+    expect(await screen.findByText('c-20261214', { selector: 'th code' })).toBeTruthy();
+    expect(screen.queryByText('b-20261113')).toBeNull();
+    // A listed cluster backup can be the base of an incremental.
+    expect(screen.getByRole('option', { name: 'Changes since c-20261214' })).toBeTruthy();
+  });
+
+  it('tc_gui_bkp_009_restores_under_new_names_and_verifies', async () => {
+    const api = clusterApi('cluster_restore');
+    api.request.mockImplementation((_m: unknown, path: unknown) =>
+      Promise.resolve(path === '/api/v1/cluster-restores' ? { jobId: 'j1' } : { filesChecked: 4 }),
+    );
+    await renderCluster(api);
+    await userEvent.click(screen.getByRole('button', { name: 'Show cluster backups' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Deep verify' }));
+    expect(await screen.findByText('c-20261214 is intact: 4 files checked.')).toBeTruthy();
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Restore cluster backup c-20261214' }),
+    );
+    const target = screen.getByLabelText('Restore shop as') as HTMLInputElement;
+    expect(target.value).toBe('shop_restored');
+    await userEvent.clear(target);
+    await userEvent.type(target, 'shop2');
+    await userEvent.click(screen.getByRole('button', { name: 'Start restore' }));
+    await vi.waitFor(() =>
+      expect(api.request).toHaveBeenCalledWith('post', '/api/v1/cluster-restores', {
+        body: {
+          destination: '/var/lib/rustegon/backups',
+          backupId: 'c-20261214',
+          rename: { shop: 'shop2' },
+        },
+      }),
+    );
+    expect(await screen.findByText('cluster_restore', { exact: false })).toBeTruthy();
+  });
+
+  it('tc_gui_bkp_009_node_backups_page_hides_cluster_backups', async () => {
+    const api = mockApi({
+      '/api/v1/settings': settings,
+      '/api/v1/snapshots': () => Promise.resolve({ snapshots: [] }),
+      '/api/v1/backups': () => Promise.resolve({ backups: [node, cluster], unreadable: [] }),
+    });
+    await renderWith(BackupsPage, api);
+    await userEvent.click(await screen.findByRole('button', { name: 'Show backups' }));
+    expect(await screen.findByText('b-20261113')).toBeTruthy();
+    expect(screen.queryByText('c-20261214')).toBeNull();
+  });
+});
+
+describe('backup schedules page (M13b, PD-765)', () => {
+  const schedule = {
+    name: 'nightly',
+    destination: '/var/lib/rustegon/backups',
+    fullCron: '0 2 * * *',
+    databases: [],
+    retentionDays: 7,
+    createdBy: 'admin',
+    createdAtUnixMs: 0,
+    lastFireUnixMs: Date.UTC(2026, 11, 15, 2, 0),
+    lastOutcome: 'backup b-20261215',
+    nextFullUnixMs: Date.UTC(2026, 11, 16, 2, 0),
+  };
+  const renderSchedules = (api: ReturnType<typeof mockApi>) =>
+    render(SchedulesPage, {
+      providers: [provideRouter([]), { provide: ApiClient, useValue: api }],
+    });
+
+  it('tc_gui_bkp_011_cron_shape_and_database_list', () => {
+    expect(cronShapeOk('0 2 * * SUN')).toBe(true);
+    expect(cronShapeOk('  */5  *  * * *  ')).toBe(true);
+    expect(cronShapeOk('0 2 * *')).toBe(false);
+    expect(cronShapeOk('0 0 2 * * *')).toBe(false);
+    expect(databaseList(' shop, crm ,,')).toEqual(['shop', 'crm']);
+    expect(databaseList('')).toEqual([]);
+  });
+
+  it('tc_gui_bkp_011_lists_schedules_with_next_time_and_last_outcome', async () => {
+    const api = mockApi({
+      '/api/v1/settings': settings,
+      '/api/v1/backup-schedules': () => Promise.resolve({ schedules: [schedule] }),
+    });
+    await renderSchedules(api);
+    const row = (await screen.findByText('nightly', { selector: 'th' })).closest(
+      'tr',
+    ) as HTMLElement;
+    expect(within(row).getByText('2026-12-16 02:00', { exact: false })).toBeTruthy();
+    expect(within(row).getByText('backup b-20261215')).toBeTruthy();
+    expect(within(row).getByText('7 days')).toBeTruthy();
+  });
+
+  it('tc_gui_bkp_011_creates_a_schedule_and_refuses_a_bad_cron', async () => {
+    const api = mockApi({
+      '/api/v1/settings': settings,
+      '/api/v1/backup-schedules': () => Promise.resolve({ schedules: [] }),
+    });
+    await renderSchedules(api);
+    expect(await screen.findByText('No backup schedules')).toBeTruthy();
+    const dest = screen.getByLabelText('Backup destination') as HTMLInputElement;
+    await vi.waitFor(() => expect(dest.value).toBe('/var/lib/rustegon/backups'));
+    await userEvent.type(screen.getByLabelText('Name'), 'weekly');
+    const full = screen.getByLabelText('Full backups (cron)');
+    await userEvent.clear(full);
+    await userEvent.type(full, '0 2 * *');
+    await userEvent.click(screen.getByRole('button', { name: 'Create schedule' }));
+    expect(api.request).not.toHaveBeenCalled();
+    await userEvent.type(full, ' SUN');
+    await userEvent.type(screen.getByLabelText('Databases (optional)'), 'shop, crm');
+    await userEvent.click(screen.getByRole('button', { name: 'Create schedule' }));
+    await vi.waitFor(() =>
+      expect(api.request).toHaveBeenCalledWith('post', '/api/v1/backup-schedules', {
+        body: {
+          name: 'weekly',
+          destination: '/var/lib/rustegon/backups',
+          fullCron: '0 2 * * SUN',
+          incrementalCron: undefined,
+          databases: ['shop', 'crm'],
+          retentionDays: 7,
+        },
+      }),
+    );
+  });
+
+  it('tc_gui_bkp_011_deletes_after_typed_confirmation', async () => {
+    const api = mockApi({
+      '/api/v1/settings': settings,
+      '/api/v1/backup-schedules': () => Promise.resolve({ schedules: [schedule] }),
+    });
+    await renderSchedules(api);
+    (await screen.findByRole('button', { name: 'Delete schedule nightly' })).click();
+    const ok = (await screen.findByRole('button', { name: 'Delete' })) as HTMLButtonElement;
+    expect(ok.disabled).toBe(true);
+    const input = screen.getByRole('textbox', {
+      name: 'Type "nightly" to confirm',
+    }) as HTMLInputElement;
+    input.value = 'nightly';
+    input.dispatchEvent(new Event('input'));
+    await TestBed.inject(ApplicationRef).whenStable();
+    ok.click();
+    await vi.waitFor(() =>
+      expect(api.request).toHaveBeenCalledWith('delete', '/api/v1/backup-schedules/{name}', {
+        path: { name: 'nightly' },
+      }),
+    );
   });
 });

@@ -63,7 +63,7 @@ use crate::{
 };
 
 /// Approximate bytes of one group besides its keys and aggregate values (map node, states).
-const GROUP_OVERHEAD: usize = 96;
+pub(super) const GROUP_OVERHEAD: usize = 96;
 
 /// The operator of stage `at` of `plan` over `input`.
 pub(super) fn operator(
@@ -140,7 +140,7 @@ impl Operator for MapOp {
         while let Some(batch) = self.input.next_batch(cx)? {
             let mut out = Vec::with_capacity(batch.len());
             for r in batch {
-                apply(stage, r.value, cx, &mut out)?;
+                apply(stage, r.value, cx.eval, &mut out)?;
             }
             if !out.is_empty() {
                 return Ok(Some(out));
@@ -150,23 +150,24 @@ impl Operator for MapOp {
     }
 }
 
-/// Applies a streaming stage to one row.
-fn apply(
+/// Applies a streaming stage to one row; also what a range fragment runs before its partial
+/// aggregates (PD-750 increment 5, `exec::partials`).
+pub(super) fn apply(
     stage: &BoundStage,
     value: Value,
-    cx: &ExecCtx<'_>,
+    ctx: &EvalCtx,
     out: &mut Vec<Row>,
 ) -> Result<(), Error> {
     match stage {
         BoundStage::Match(p) => {
-            if eval_predicate(p, &Scope::new(Some(&value), cx.eval))? == Some(true) {
+            if eval_predicate(p, &Scope::new(Some(&value), ctx))? == Some(true) {
                 out.push(row(value));
             }
         }
-        BoundStage::Project(select) => out.push(row(project(select, &value, cx.eval)?)),
+        BoundStage::Project(select) => out.push(row(project(select, &value, ctx)?)),
         BoundStage::Set(ops) => {
             out.push(row(Value::Object(apply_ops(
-                cx,
+                ctx,
                 ops,
                 &into_document(value),
             )?)));
@@ -178,7 +179,7 @@ fn apply(
             preserve_empty,
         } => {
             let doc = Value::Object(into_document(value));
-            let elements: Vec<Val> = match eval(source, &Scope::new(Some(&doc), cx.eval))? {
+            let elements: Vec<Val> = match eval(source, &Scope::new(Some(&doc), ctx))? {
                 Some(Value::Array(items)) if !items.is_empty() => {
                     items.into_iter().map(Some).collect()
                 }
@@ -216,7 +217,7 @@ fn apply(
                             path: path.clone(),
                             value: BExpr::Const(element),
                         };
-                        apply_ops(cx, std::slice::from_ref(&set), &doc)?
+                        apply_ops(ctx, std::slice::from_ref(&set), &doc)?
                     }
                     (None, _) => return Err(crate::error::internal("UNWIND of a computed value")),
                 };
@@ -273,7 +274,7 @@ impl Operator for CountOp {
 // Group
 
 /// A key tuple ordered by the §2.1 total order (`missing` first), component by component.
-struct KeyTuple(Vec<Val>);
+pub(super) struct KeyTuple(pub(super) Vec<Val>);
 
 pub(super) fn cmp_keys(a: &[Val], b: &[Val]) -> Ordering {
     a.iter()
@@ -301,10 +302,10 @@ impl PartialEq for KeyTuple {
 impl Eq for KeyTuple {}
 
 /// One group; ordered by its keys (the merge of spilled runs).
-struct Group {
+pub(super) struct Group {
     /// The key values output (see [`prefer`]).
-    keys: Vec<Val>,
-    states: Vec<AggState>,
+    pub(super) keys: Vec<Val>,
+    pub(super) states: Vec<AggState>,
 }
 
 impl Ord for Group {
@@ -326,7 +327,7 @@ impl Eq for Group {}
 
 impl Group {
     /// Keeps the representative of every key (see [`prefer`]).
-    fn prefer_keys(&mut self, other: &[Val]) {
+    pub(super) fn prefer_keys(&mut self, other: &[Val]) {
         for (kept, new) in self.keys.iter_mut().zip(other) {
             if let (Some(kept), Some(new)) = (kept, new) {
                 prefer(kept, new);
@@ -335,7 +336,12 @@ impl Group {
     }
 
     /// The output row.
-    fn finish(self, keys: &[(String, BExpr)], aggs: &[BoundAgg], ctx: &EvalCtx) -> Value {
+    pub(super) fn finish(
+        self,
+        keys: &[(String, BExpr)],
+        aggs: &[BoundAgg],
+        ctx: &EvalCtx,
+    ) -> Value {
         let mut d = Document::new();
         for ((name, _), v) in keys.iter().zip(self.keys) {
             if let Some(v) = v {
@@ -409,6 +415,16 @@ impl GroupOp {
         else {
             return Ok(Grouped::Memory(VecDeque::new()));
         };
+        // Range fragments may have grouped the documents already (PD-750): their input is then
+        // never read.
+        if let Some(groups) = super::partials::pushed_groups(cx, &self.plan, self.at)? {
+            return Ok(Grouped::Memory(
+                groups
+                    .into_values()
+                    .map(|g| g.finish(keys, aggs, cx.eval))
+                    .collect(),
+            ));
+        }
         let limit = cx.opts.memory_limit;
         let spill = cx.spill(self.plan.allow_disk_use);
         let mut bytes = 0usize;
@@ -657,6 +673,14 @@ impl SumState {
         self.n += 1;
     }
 
+    /// Adds the `int64` part of `other`, a state fed only `int64` values (a range fragment's,
+    /// `super::partials`): exact, so independent of where the values were added.
+    pub(super) fn absorb_ints(&mut self, other: &Self) {
+        self.ints += other.ints;
+        self.any_int |= other.any_int;
+        self.n += other.n;
+    }
+
     /// The sum; `None` is `null` (no numeric value, or — with a warning — not representable).
     pub(super) fn total(&self, ctx: &EvalCtx) -> Option<Value> {
         if self.n == 0 {
@@ -870,7 +894,7 @@ impl AggState {
 
     /// Folds `later` — the state of the same aggregate over the rows that follow this state's
     /// rows — into this state, with the result of having fed those rows one by one.
-    fn absorb(&mut self, agg: &BoundAgg, later: Self) -> Result<(), Error> {
+    pub(super) fn absorb(&mut self, agg: &BoundAgg, later: Self) -> Result<(), Error> {
         match (&mut *self, later) {
             (Self::Count(n), Self::Count(m)) => *n = n.saturating_add(m),
             (Self::Distinct(set), Self::Distinct(more)) => {
@@ -919,7 +943,7 @@ impl AggState {
     }
 
     /// Appends the state to a spill record (temporary format, [`super::spill`]).
-    fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+    pub(super) fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         let values = |out: &mut Vec<u8>, tag: u8, items: &[Value]| {
             out.push(tag);
             put_uint(out, items.len() as u64);
@@ -992,7 +1016,7 @@ impl AggState {
     }
 
     /// Reads a state written by [`AggState::encode`].
-    fn decode(r: &mut Reader<'_>) -> Result<Self, Error> {
+    pub(super) fn decode(r: &mut Reader<'_>) -> Result<Self, Error> {
         fn values(r: &mut Reader<'_>) -> Result<Vec<Value>, Error> {
             let n = r.len()?;
             let mut items = Vec::with_capacity(n);

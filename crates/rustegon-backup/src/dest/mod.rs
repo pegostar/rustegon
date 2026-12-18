@@ -2,7 +2,7 @@
 // Copyright The Rustegon Authors
 
 //! Backup destinations: where backup files are stored (local/NFS directory, S3-compatible object
-//! stores).
+//! stores, Azure Blob, Google Cloud Storage).
 //!
 //! # Model
 //! A destination is a flat key → object store, as S3 is: keys are `/`-separated relative paths
@@ -17,7 +17,10 @@
 //! runtime from that pool thread; streaming puts carry the size up front so such a client can
 //! pick a single PUT or a multipart upload with fixed part sizes before reading the body.
 
+pub mod azure;
+pub mod gcs;
 pub mod local;
+pub mod remote;
 pub mod s3;
 
 use std::{io, path::Path};

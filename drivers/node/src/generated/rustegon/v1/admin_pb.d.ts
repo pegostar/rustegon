@@ -977,6 +977,54 @@ export declare type UpdateSettingsResponse = Message<"rustegon.v1.UpdateSettings
 export declare const UpdateSettingsResponseSchema: GenMessage<UpdateSettingsResponse>;
 
 /**
+ * Request of AdminService.RotateKek: no fields, the new KEK comes from the node's configuration.
+ *
+ * @generated from message rustegon.v1.RotateKekRequest
+ */
+export declare type RotateKekRequest = Message<"rustegon.v1.RotateKekRequest"> & {
+};
+
+/**
+ * Describes the message rustegon.v1.RotateKekRequest.
+ * Use `create(RotateKekRequestSchema)` to create a new message.
+ */
+export declare const RotateKekRequestSchema: GenMessage<RotateKekRequest>;
+
+/**
+ * Response of AdminService.RotateKek.
+ *
+ * @generated from message rustegon.v1.RotateKekResponse
+ */
+export declare type RotateKekResponse = Message<"rustegon.v1.RotateKekResponse"> & {
+  /**
+   * The KEK id that was active before the call (`file:<kcv>`).
+   *
+   * @generated from field: string previous_kek_id = 1;
+   */
+  previousKekId: string;
+
+  /**
+   * The KEK id active after the call.
+   *
+   * @generated from field: string kek_id = 2;
+   */
+  kekId: string;
+
+  /**
+   * Whether the active KEK changed (false: the pending key was already active).
+   *
+   * @generated from field: bool rotated = 3;
+   */
+  rotated: boolean;
+};
+
+/**
+ * Describes the message rustegon.v1.RotateKekResponse.
+ * Use `create(RotateKekResponseSchema)` to create a new message.
+ */
+export declare const RotateKekResponseSchema: GenMessage<RotateKekResponse>;
+
+/**
  * Administration (protocol.md §2; security.md §2–§3). This version covers users, roles,
  * API keys and settings; zone configs, nodes, ranges, jobs, transactions, queries, audit and
  * diagnostics are added additively in later milestones (PD-045).
@@ -1143,6 +1191,17 @@ export declare const AdminService: GenService<{
     methodKind: "unary";
     input: typeof UpdateSettingsRequestSchema;
     output: typeof UpdateSettingsResponseSchema;
+  },
+  /**
+   * Rotates the answering node's key-encryption key online to the one its pending [storage]
+   * names (security.md §6.2, PD-763).
+   *
+   * @generated from rpc rustegon.v1.AdminService.RotateKek
+   */
+  rotateKek: {
+    methodKind: "unary";
+    input: typeof RotateKekRequestSchema;
+    output: typeof RotateKekResponseSchema;
   },
 }>;
 

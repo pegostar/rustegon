@@ -709,6 +709,7 @@ fn admin() -> BoxedStrategy<Statement> {
     let action = prop_oneof![
         options(1).prop_map(|options| AlterCollectionAction::SetOptions { options }),
         vec(vec(expr(), 1..3), 1..3).prop_map(|points| AlterCollectionAction::SplitAt { points }),
+        vec(vec(expr(), 1..3), 1..3).prop_map(|points| AlterCollectionAction::UnsplitAt { points }),
         (any::<bool>(), opt(expr()), opt(duration()), opt(expr())).prop_map(
             |(disabled, max, max_age, purge_on_delete)| AlterCollectionAction::SetRevisions {
                 disabled,

@@ -55,8 +55,9 @@ pub struct Pass {
     /// Whether the pass wrote (and synced) its batch; never more than one write for the groups'
     /// entries and hard states.
     pub wrote: bool,
-    /// Replicas destroyed because they applied their own removal (their log is dropped with a
-    /// write of its own).
+    /// Replicas closed because they applied their own removal. Their log is kept: the caller
+    /// drops it ([`LogBatch::remove_group`]) once its own state of the replica is durably gone
+    /// (PD-741).
     pub removed: usize,
     /// Groups closed because a snapshot failed to install ([`Sink::install_snapshot`]); the
     /// node reopens them.
@@ -114,6 +115,14 @@ impl RaftDriver {
         let group = RaftGroup::open_with(self.log.clone(), options, self.snapshots.clone())?;
         self.groups.insert(id, group);
         Ok(())
+    }
+
+    /// Closes the node's replica of `group` without touching its log (a range subsumed by a
+    /// merge, or found stale, replication.md §2 "Splits and merges"): its messages are dropped
+    /// from now on. Returns whether the node ran one. The caller drops the log itself
+    /// ([`LogBatch::remove_group`]) once nothing can need it.
+    pub fn close_group(&mut self, group: u64) -> bool {
+        self.groups.remove(&group).is_some()
     }
 
     /// The replica of `group`, if the node runs one.
@@ -208,22 +217,20 @@ impl RaftDriver {
             out.committed.into_iter().for_each(|e| sink.apply(id, e));
         }
         // A replica that applied its own removal must not be stepped again (group module docs):
-        // it is destroyed here and its log dropped. Rare, hence a write of its own.
+        // it is closed here. Its log and hard state stay: the caller drops them once what it
+        // keeps of the replica outside the log is gone for good (PD-741: a log dropped before
+        // the state machine's own deletion is durable lets a power loss revive the replica
+        // without its votes, so it could vote twice in one term).
         let removed: Vec<u64> = self
             .groups
             .values()
             .filter(|g| g.is_removed())
             .map(RaftGroup::group)
             .collect();
-        if !removed.is_empty() {
-            let mut drop_logs = LogBatch::new();
-            for id in &removed {
-                self.groups.remove(id);
-                drop_logs.remove_group(*id);
-            }
-            lock(&self.log).write(&drop_logs)?;
-            pass.removed = removed.len();
+        for id in &removed {
+            self.groups.remove(id);
         }
+        pass.removed = removed.len();
         Ok(pass)
     }
 }

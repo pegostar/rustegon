@@ -74,7 +74,11 @@ impl DataContext {
             Some((l, d)) => (Some(l), d.or(s.max_staleness)),
             None => (s.read_consistency, s.max_staleness),
         };
-        consistency_of(level, staleness)
+        let token = o
+            .session
+            .as_ref()
+            .and_then(crate::session::Session::causality_token);
+        consistency_of(level, staleness, token)
     }
 
     pub(crate) fn write_options(&self, o: &OpOptions) -> Option<pb::WriteOptions> {
@@ -82,7 +86,10 @@ impl DataContext {
             return None;
         }
         Some(pb::WriteOptions {
-            write_concern: concern_of(o.write_concern.or(self.exec.settings.write_concern)),
+            write_concern: concern_of(
+                o.write_concern
+                    .or(self.exec.settings.default_write_concern()),
+            ),
         })
     }
 
@@ -148,7 +155,10 @@ impl DataContext {
             params: sink.params,
             options: Some(ExecOptions {
                 write_concern: if self.txn.is_none() {
-                    concern_of(o.write_concern.or(self.exec.settings.write_concern))
+                    concern_of(
+                        o.write_concern
+                            .or(self.exec.settings.default_write_concern()),
+                    )
                 } else {
                     0
                 },
@@ -169,6 +179,7 @@ impl DataContext {
 pub(crate) fn consistency_of(
     level: Option<ReadConsistency>,
     staleness: Option<std::time::Duration>,
+    session_token: Option<String>,
 ) -> Result<Option<pb::ReadConsistency>> {
     use pb::ReadConsistencyLevel as L;
     let Some(level) = level else {
@@ -177,20 +188,35 @@ pub(crate) fn consistency_of(
     if level == ReadConsistency::BoundedStaleness && staleness.is_none_or(|d| d.is_zero()) {
         return Err(Error::argument("BoundedStaleness needs max_staleness"));
     }
-    let max_staleness_ms = match (level, staleness) {
-        (ReadConsistency::Linearizable, _) | (_, None) => None,
-        // Round up so a bound of 1.5 ms is not tightened to 1 ms.
-        (_, Some(d)) => Some(u32::try_from(d.as_micros().div_ceil(1000)).unwrap_or(u32::MAX)),
+    let proto = level_of(level);
+    let max_staleness_ms = match (proto, staleness) {
+        (L::BoundedStaleness | L::Follower, Some(d)) => {
+            // Round up so a bound of 1.5 ms is not tightened to 1 ms.
+            Some(u32::try_from(d.as_micros().div_ceil(1000)).unwrap_or(u32::MAX))
+        }
+        _ => None,
     };
     Ok(Some(pb::ReadConsistency {
-        level: match level {
-            ReadConsistency::Linearizable => L::Linearizable,
-            ReadConsistency::BoundedStaleness => L::BoundedStaleness,
-            ReadConsistency::Follower => L::Follower,
-        }
-        .into(),
+        level: proto.into(),
         max_staleness_ms,
+        at: if proto == L::Snapshot {
+            session_token
+        } else {
+            None
+        },
     }))
+}
+
+/// The proto level of a read consistency (consistency.md §4: the aliases are §2 levels).
+pub(crate) fn level_of(level: ReadConsistency) -> pb::ReadConsistencyLevel {
+    use pb::ReadConsistencyLevel as L;
+    match level.level() {
+        ReadConsistency::BoundedStaleness => L::BoundedStaleness,
+        ReadConsistency::Follower => L::Follower,
+        ReadConsistency::Session => L::Session,
+        ReadConsistency::Snapshot => L::Snapshot,
+        _ => L::Linearizable,
+    }
 }
 
 pub(crate) fn concern_of(wc: Option<WriteConcern>) -> i32 {
@@ -277,7 +303,10 @@ impl Database {
                     batch_size: o.batch_size,
                     consistency: self.ctx.consistency(&o)?,
                     write_concern: if self.ctx.txn.is_none() {
-                        concern_of(o.write_concern.or(self.ctx.exec.settings.write_concern))
+                        concern_of(
+                            o.write_concern
+                                .or(self.ctx.exec.settings.default_write_concern()),
+                        )
                     } else {
                         0
                     },

@@ -34,7 +34,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use rustegon_backup::{
-    DestinationPolicy, DestinationUrl, PitrSettings, S3Settings, open_destination,
+    BackupSettings, DestinationPolicy, DestinationUrl, PitrSettings, open_destination,
     pitr::{ArchiverConfig, PitrArchiver, PitrMetrics, PreparedArchiver},
 };
 use rustegon_common::Result;
@@ -78,7 +78,7 @@ impl PreparedPitr {
 pub fn prepare(
     settings: &PitrSettings,
     policy: &DestinationPolicy,
-    s3: &S3Settings,
+    stores: &BackupSettings,
     fs: &Arc<dyn FileSystem>,
     rng: &dyn Rng,
     store_dir: &Path,
@@ -91,7 +91,7 @@ pub fn prepare(
     let url = DestinationUrl::parse(text)?;
     policy.check(&url)?;
     let destination: Arc<dyn rustegon_backup::Destination> =
-        Arc::from(open_destination(&url, Arc::clone(fs), s3)?);
+        Arc::from(open_destination(&url, Arc::clone(fs), stores)?);
     let archiver = PreparedArchiver::load(Arc::clone(fs), store_dir, rng)?;
     tracing::info!(
         destination = %destination.describe(),
@@ -285,7 +285,7 @@ mod tests {
         let store = dir.path().join("store");
         let allowed = dir.path().join("backups");
         let policy = DestinationPolicy::new(vec![AllowedDestination::local(&allowed).unwrap()]);
-        let s3 = S3Settings::default();
+        let s3 = BackupSettings::default();
 
         let off = PitrSettings::default();
         assert!(
@@ -338,7 +338,7 @@ mod tests {
         let prepared = prepare(
             &settings(&archive_dir, 1),
             &policy,
-            &S3Settings::default(),
+            &BackupSettings::default(),
             &fs(),
             rng.as_ref(),
             &store,

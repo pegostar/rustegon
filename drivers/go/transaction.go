@@ -69,7 +69,7 @@ func beginTransaction(ctx context.Context, x *executor, defaultDB string, o opOp
 	// Follower and bounded-staleness reads exist only for read-only transactions (the server
 	// refuses them otherwise, consistency.md): the consistency is sent for those only.
 	if req.ReadOnly {
-		c, err := x.consistency(o.consistency, o.maxStaleness)
+		c, err := x.consistency(o.consistency, o.maxStaleness, nil)
 		if err != nil {
 			return nil, err
 		}

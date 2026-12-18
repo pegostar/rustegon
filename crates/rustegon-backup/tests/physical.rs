@@ -82,7 +82,7 @@ fn open(store: &Path, kek: Option<Arc<dyn KekProvider>>) -> Result<EmbeddedDb, E
     )
 }
 
-fn physical(db: &Arc<EmbeddedDb>, data_dir: &Path, kek_id: Option<String>) -> PhysicalBackups {
+fn physical(db: &Arc<EmbeddedDb>, data_dir: &Path) -> PhysicalBackups {
     PhysicalBackups::open(
         Arc::clone(db),
         fs(),
@@ -95,7 +95,6 @@ fn physical(db: &Arc<EmbeddedDb>, data_dir: &Path, kek_id: Option<String>) -> Ph
                 node_id: "node1".into(),
                 server_version: "test".into(),
             },
-            kek_id,
         ),
     )
     .unwrap()
@@ -276,7 +275,7 @@ fn tc_bkp_001_backup_under_concurrent_writes_restores_exactly_to_t() {
     let data_dir = dir.path().join("src");
     let db = Arc::new(open(&data_dir.join("store"), None).unwrap());
     populate(&db);
-    let backups = physical(&db, &data_dir, None);
+    let backups = physical(&db, &data_dir);
     let writers = Writers::start(&db);
     writers.wait_for(60);
     let snapshot = pin(&db);
@@ -347,7 +346,7 @@ fn tc_bkp_001_fenced_backup_under_concurrent_writes_restores_a_consistent_state(
     let data_dir = dir.path().join("src");
     let db = Arc::new(open(&data_dir.join("store"), None).unwrap());
     populate(&db);
-    let backups = physical(&db, &data_dir, None);
+    let backups = physical(&db, &data_dir);
     let writers = Writers::start(&db);
     writers.wait_for(90);
     let dest_dir = dir.path().join("dest");
@@ -404,7 +403,7 @@ fn tc_bkp_005_snapshot_create_list_delete_and_restore_keeps_the_old_store() {
     let store = data_dir.join("store");
     let db = Arc::new(open(&store, None).unwrap());
     populate(&db);
-    let backups = physical(&db, &data_dir, None);
+    let backups = physical(&db, &data_dir);
     let name = BackupId::parse("pre-upgrade").unwrap();
     let m = backups.create_snapshot(&name, &never()).unwrap();
     let at_snapshot = latest(&db);
@@ -505,7 +504,6 @@ fn fr_bkp_001_nbck_restores_over_the_store_and_keeps_it() {
             node_id: "node1".into(),
             server_version: "test".into(),
         },
-        None,
     );
     config.single_file = true;
     let backups = PhysicalBackups::open(
@@ -582,7 +580,7 @@ fn fr_bkp_001_restore_reruns_resume_from_the_journal() {
     let db = Arc::new(open(&data_dir.join("store"), None).unwrap());
     populate(&db);
     let dest_dir = dir.path().join("dest");
-    let m = physical(&db, &data_dir, None)
+    let m = physical(&db, &data_dir)
         .create_backup(&local(&dest_dir), &never())
         .unwrap()
         .manifest;
@@ -673,7 +671,7 @@ fn fr_bkp_001_backup_staging_is_removed_on_every_path() {
     std::fs::write(leftover.join("000001.rsst"), b"x").unwrap();
     let snap_leftover = snapshots_dir(&data_dir).join(".staging").join("x");
     std::fs::create_dir_all(&snap_leftover).unwrap();
-    let backups = physical(&db, &data_dir, None);
+    let backups = physical(&db, &data_dir);
     assert!(!staging.exists(), "crash leftovers removed at open");
     assert!(!snap_leftover.exists());
 
@@ -726,7 +724,7 @@ fn tc_bkp_005_encrypted_store_backup_and_snapshot_restore_only_with_the_kek() {
     let db = Arc::new(open(&data_dir.join("store"), Some(Arc::clone(&key))).unwrap());
     populate(&db);
     db.flush().unwrap();
-    let backups = physical(&db, &data_dir, Some(key.key_id().to_string()));
+    let backups = physical(&db, &data_dir);
     let dest_dir = dir.path().join("dest");
     let created = backups.create_backup(&local(&dest_dir), &never()).unwrap();
     let m = &created.manifest;

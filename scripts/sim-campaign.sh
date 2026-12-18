@@ -30,6 +30,9 @@ cd "$(dirname "$0")/.."
 # Parallel processes do not scale on that host (24 cores, Windows 11): 20 seeds of every line
 # took 80-95 s of wall time at 8, 12 and 22 jobs alike, 1.5 times faster than one process, so
 # the estimate divides by SPEEDUP, not by the jobs. Remeasure both on another host.
+# The multi-range-* costs (M6 wave 1, PD-491) were measured on a debug build (2026-12-05, 200
+# and 10 seeds, 0.42 and 0.80 s per seed): an upper bound until remeasured in release. Their
+# tests are in crates/rustegon-sim/tests/multi_range.rs.
 SPEEDUP=1.5
 # Panics printed by raft-rs on a simulated crash ("simulated crash: file system halted") are
 # part of the fault injection: only a FAIL line or a non-zero exit is a failure.
@@ -50,6 +53,8 @@ ac-rep-001-bank-disk-loss|serializable snapshot|--workload rw-register-faults --
 rep-016-leases|serializable|--workload rw-register-faults --raft --replicas 3 --failover --leases|0.21
 rep-008-transfer-leases|serializable snapshot read-committed|--workload rw-register-faults --raft --replicas 3 --failover --transfer --leases|0.18
 rep-006-bank-transfer-leases|serializable|--workload rw-register-faults --raft --replicas 3 --failover --transfer --leases --bank|0.23
+multi-range-faults|serializable snapshot|--workload multi-range-faults --cross-range|0.42
+multi-range-5-nodes-faults|serializable|--workload multi-range-faults --nodes 5 --ranges 8 --txns 160 --cross-range|0.80
 '
 
 start=1 seeds=10000 chunk=100 jobs=$(( $(nproc 2>/dev/null || echo 4) - 2 )) out="" only="" list=0

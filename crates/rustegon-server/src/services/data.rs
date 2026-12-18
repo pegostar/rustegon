@@ -15,10 +15,12 @@ use std::{
 
 use rustegon_common::{Error, ErrorCode};
 use rustegon_engine::{AccessMode, EmbeddedDb, Transaction, TxnOptions};
+use rustegon_mvcc::Timestamp;
 use rustegon_security::rbac::{Action, Resource};
+use rustegon_sim_api::Clock;
 
 use super::{
-    RequestContext, ServiceDeps, cursors::CursorRegistry, idempotency::IdempotencyStore,
+    RequestContext, ServiceDeps, causality, cursors::CursorRegistry, idempotency::IdempotencyStore,
     schema::BuildTracker, token::TokenSealer, transactions::TxnRegistry,
 };
 use crate::{CancelToken, security::Security};
@@ -117,6 +119,8 @@ pub(crate) struct DataPlane {
     pub(crate) streams: AtomicUsize,
     /// The security layer, once installed (`Services::with_security`).
     security: OnceLock<Arc<Security>>,
+    /// The node's clock: causality tokens are checked against its wall time (PD-768).
+    clock: Arc<dyn Clock>,
 }
 
 impl fmt::Debug for DataPlane {
@@ -139,13 +143,14 @@ impl DataPlane {
             key
         });
         let plane = Arc::new(Self {
-            txns: TxnRegistry::new(Arc::clone(&deps.clock), &config),
+            txns: TxnRegistry::new(Arc::clone(&deps.clock), &config, db.is_cluster()),
             cursors: CursorRegistry::new(Arc::clone(&deps.clock), &config),
             idempotency: Arc::new(IdempotencyStore::new(Arc::clone(&deps.clock), &config)),
             sealer: TokenSealer::new(&key, Arc::clone(&deps.rng)),
             builds: BuildTracker::default(),
             streams: AtomicUsize::new(0),
             security: OnceLock::new(),
+            clock: Arc::clone(&deps.clock),
             db,
             config,
         });
@@ -165,6 +170,7 @@ impl DataPlane {
     /// # Errors
     /// RGN-4001.
     pub(crate) fn authenticated(&self, ctx: &RequestContext) -> Result<(), Error> {
+        self.observe(ctx)?;
         if self.security.get().is_some() {
             ctx.require_principal()?;
         }
@@ -181,6 +187,7 @@ impl DataPlane {
         ctx: &RequestContext,
         checks: &[(Resource, Action)],
     ) -> Result<(), Error> {
+        self.observe(ctx)?;
         let Some(security) = self.security.get() else {
             return Ok(());
         };
@@ -189,6 +196,50 @@ impl DataPlane {
             security.require(ctx, resource, *action).await?;
         }
         Ok(())
+    }
+
+    /// Merges the request's causality token into the node's HLC (PD-768): whatever the request
+    /// writes then commits above it. Every data request passes here first (through
+    /// [`DataPlane::authenticated`] or [`DataPlane::authorize`]).
+    ///
+    /// # Errors
+    /// RGN-1001 for a malformed token or one beyond the clock bound.
+    fn observe(&self, ctx: &RequestContext) -> Result<(), Error> {
+        if let Some(ts) = ctx.causality_timestamp()? {
+            causality::check_bound(ts, self.clock.wall(), self.db.txn_config().max_clock_offset)?;
+            self.db.observe_timestamp(ts);
+        }
+        Ok(())
+    }
+
+    /// The timestamp a read at `consistency` takes outside a transaction or at `Begin`
+    /// (PD-767); `None` = the transaction's own start (the leaseholder's latest state).
+    ///
+    /// # Errors
+    /// RGN-1001 for a malformed causality token.
+    pub(crate) fn read_timestamp(
+        &self,
+        ctx: &RequestContext,
+        consistency: ReadConsistency,
+    ) -> Result<Option<Timestamp>, Error> {
+        if !self.db.is_cluster() {
+            // PD-053: one replica at its latest state meets every level but a chosen snapshot.
+            return Ok(match consistency {
+                ReadConsistency::Snapshot { at } => at,
+                _ => None,
+            });
+        }
+        match consistency {
+            // The common case pays nothing: `F` takes the store lock of every range.
+            ReadConsistency::Default | ReadConsistency::Linearizable => Ok(None),
+            ReadConsistency::Snapshot { at } => Ok(at),
+            _ => Ok(choose_read_ts(
+                consistency,
+                self.db.follower_read_ts(),
+                self.db.hlc_now(),
+                ctx.causality_timestamp()?,
+            )),
+        }
     }
 
     /// Whether the caller may see `resource` in a listing: it holds any action on it (or on
@@ -288,20 +339,38 @@ const IMPLICIT_ATTEMPTS: u32 = 16;
 /// The deadline is checked once more right before the commit: past it, the transaction is
 /// rolled back and RGN-5006 returned — nothing was written, so the error is the truth. Once
 /// the commit started its real outcome is returned (protocol.md §5.2).
+///
+/// `at`: a read-only transaction reads at that timestamp ([`DataPlane::read_timestamp`]). The
+/// commit timestamp (a read-only one's: what it read at) is noted in `ctx` for the response's
+/// causality token.
 pub(crate) fn run_implicit<T>(
     db: &Arc<EmbeddedDb>,
+    ctx: &RequestContext,
     options: &TxnOptions,
+    at: Option<Timestamp>,
+    concern: WriteConcern,
     token: &CancelToken,
     mut body: impl FnMut(&Transaction) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let mut attempt = 1;
     loop {
         let txn = db.begin(options);
-        let failed = match body(&txn) {
+        let ran = match at {
+            Some(ts) => txn.read_at(ts).and_then(|()| body(&txn)),
+            None => body(&txn),
+        };
+        let failed = match ran {
             Ok(value) => {
                 token.check()?; // `txn` drops here: rollback.
-                match txn.commit() {
-                    Ok(_) => return Ok(value),
+                match commit_with(&txn, concern) {
+                    Ok((info, confirmed)) => {
+                        ctx.note_timestamp(info.commit_ts);
+                        return if confirmed {
+                            Ok(value)
+                        } else {
+                            Err(write_concern_timeout())
+                        };
+                    }
                     Err(e) => e,
                 }
             }
@@ -314,6 +383,33 @@ pub(crate) fn run_implicit<T>(
         }
         return Err(failed);
     }
+}
+
+/// Commits `txn` with `concern` (consistency.md §3): `all` also waits for every voter to apply
+/// it; returns the commit and whether the concern was met.
+///
+/// # Errors
+/// As [`Transaction::commit`].
+pub(crate) fn commit_with(
+    txn: &Transaction,
+    concern: WriteConcern,
+) -> Result<(rustegon_engine::CommitInfo, bool), Error> {
+    if concern == WriteConcern::All {
+        txn.commit_all()
+    } else {
+        txn.commit().map(|info| (info, true))
+    }
+}
+
+/// `RGN-3006` (consistency.md §3, PD-769): the operation committed, but not every voter applied
+/// it within `rustegon_txn::WRITE_CONCERN_ALL_TIMEOUT`. `committed = true` comes from the
+/// code's catalog entry; not retryable (a retry would write again).
+pub(crate) fn write_concern_timeout() -> Error {
+    Error::new(
+        ErrorCode::WriteConcernTimeout,
+        "committed, but not every replica applied the write within the write concern's 5 s",
+    )
+    .with_detail("write_concern", "all")
 }
 
 /// Options of an implicit read-only transaction (one snapshot for multi-document reads).
@@ -342,6 +438,67 @@ pub enum ReadConsistency {
         /// Optional staleness bound.
         max_staleness: Option<Duration>,
     },
+    /// At least the request's causality token, locally when the replica caught up (PD-767).
+    Session,
+    /// A consistent snapshot at `at` (a causality token's timestamp), now when absent.
+    Snapshot {
+        /// The snapshot's timestamp.
+        at: Option<Timestamp>,
+    },
+}
+
+/// `RGN-3007` for a staleness-bounded read that neither this node's replicas nor the
+/// leaseholder could serve (consistency.md §2 "Failure behaviour"); `e` otherwise.
+pub(crate) fn level_error(consistency: ReadConsistency, e: Error) -> Error {
+    let bounded = matches!(
+        consistency,
+        ReadConsistency::BoundedStaleness { .. }
+            | ReadConsistency::Follower {
+                max_staleness: Some(_)
+            }
+    );
+    if bounded && e.code() == ErrorCode::NotLeaseholder {
+        return Error::new(
+            ErrorCode::StaleReadUnavailable,
+            format!("no replica here is fresh enough and the leaseholder did not answer: {e}"),
+        );
+    }
+    e
+}
+
+/// The read timestamp of `consistency` (PD-767) given `f`, the smallest closed timestamp this
+/// node applied over its replicas, the HLC reading `now` and the request's causality token:
+/// `follower` reads at `f`; a staleness bound `Δ` at `max(f, now − Δ)`; `session` at
+/// `max(f, token)`; `snapshot` at its timestamp; `None` = the leaseholder's latest state. A
+/// range whose replica here has applied a closed timestamp at or above the result is read
+/// locally, any other by its leaseholder at the result.
+pub(crate) fn choose_read_ts(
+    consistency: ReadConsistency,
+    f: Option<Timestamp>,
+    now: Timestamp,
+    token: Option<Timestamp>,
+) -> Option<Timestamp> {
+    let floor = |ts: Option<Timestamp>| f.max(ts);
+    match consistency {
+        ReadConsistency::Default | ReadConsistency::Linearizable => None,
+        ReadConsistency::Follower {
+            max_staleness: None,
+        } => f,
+        ReadConsistency::Follower {
+            max_staleness: Some(bound),
+        }
+        | ReadConsistency::BoundedStaleness {
+            max_staleness: bound,
+        } => {
+            let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
+            floor(Some(Timestamp::new(
+                now.wall.saturating_sub(bound),
+                now.logical,
+            )))
+        }
+        ReadConsistency::Session => floor(token),
+        ReadConsistency::Snapshot { at } => at,
+    }
 }
 
 /// Write concern requested by a client (consistency.md §3).
@@ -380,21 +537,126 @@ pub(crate) fn check_consistency(c: ReadConsistency) -> Result<(), Error> {
     }
 }
 
-/// Single-node rule for write concerns (PD-053): `MAJORITY` and `ALL` hold once the single
-/// voter has synced its log, which every acknowledged commit does; the XDC concerns need an
-/// XDC collection, which does not exist before M10.
+/// Which write concerns an operation without a database may ask for (`Begin`): `MAJORITY`
+/// and `ALL` (the latter waited for at the commit, [`commit_with`]; a single voter meets it at
+/// once, PD-053). `LOCAL_DC_MAJORITY` and `SYNC_CROSS_DC` arrive with M10b; `ASYNC_CROSS_DC`
+/// needs the database it applies to ([`DataPlane::check_write_concern_on`]; ADR-049 point 8).
 ///
 /// # Errors
 /// RGN-1001 for the XDC concerns.
 pub(crate) fn check_write_concern(w: WriteConcern) -> Result<(), Error> {
+    let refused = |why: &str| {
+        Err(Error::new(ErrorCode::InvalidArgument, why.to_owned())
+            .with_detail("write_concern", format!("{w:?}")))
+    };
     match w {
         WriteConcern::Default | WriteConcern::Majority | WriteConcern::All => Ok(()),
-        WriteConcern::LocalDcMajority | WriteConcern::SyncCrossDc | WriteConcern::AsyncCrossDc => {
-            Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "this write concern applies to cross-datacenter collections only",
-            )
-            .with_detail("write_concern", format!("{w:?}")))
+        WriteConcern::LocalDcMajority | WriteConcern::SyncCrossDc => {
+            refused("this write concern arrives with XDC active-active (M10b)")
         }
+        WriteConcern::AsyncCrossDc => refused(
+            "async_cross_dc applies to the operations of a database that is the source of an \
+             XDC stream",
+        ),
+    }
+}
+
+impl DataPlane {
+    /// [`check_write_concern`] for an operation on `database`: `ASYNC_CROSS_DC` is accepted on
+    /// the source of an XDC stream (TC-CON-009…011, ADR-049 point 8); it is the local commit,
+    /// as `MAJORITY`, so a role changed meanwhile changes nothing the write gets.
+    ///
+    /// # Errors
+    /// RGN-1001 as [`check_write_concern`]; the catalog read's errors.
+    pub(crate) async fn check_write_concern_on(
+        &self,
+        database: &str,
+        w: WriteConcern,
+    ) -> Result<(), Error> {
+        if w != WriteConcern::AsyncCrossDc {
+            return check_write_concern(w);
+        }
+        let (db, name) = (Arc::clone(&self.db), database.to_owned());
+        let found = tokio::task::spawn_blocking(move || db.database(&name))
+            .await
+            .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))??;
+        match found.and_then(|d| d.options.xdc) {
+            Some(rustegon_catalog::XdcRole::Source) => Ok(()),
+            _ => check_write_concern(w),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(wall: u64) -> Timestamp {
+        Timestamp::new(wall, 0)
+    }
+
+    /// PD-767: the read timestamp of each level, from `F`, the HLC and the session token.
+    #[test]
+    fn fr_con_001_read_timestamp_of_each_level() {
+        let (f, now) = (Some(at(70)), at(100));
+        let ms = |n| Duration::from_nanos(n);
+        let pick = |c, f, token| choose_read_ts(c, f, now, token);
+        assert_eq!(pick(ReadConsistency::Default, f, None), None);
+        assert_eq!(pick(ReadConsistency::Linearizable, f, None), None);
+        // `follower`: at F, or the leaseholder's latest state without one.
+        let follower = ReadConsistency::Follower {
+            max_staleness: None,
+        };
+        assert_eq!(pick(follower, f, None), f);
+        assert_eq!(pick(follower, None, None), None);
+        // A bound Δ: F when fresh enough, else now − Δ (served by the leaseholder).
+        for c in [
+            ReadConsistency::BoundedStaleness {
+                max_staleness: ms(40),
+            },
+            ReadConsistency::Follower {
+                max_staleness: Some(ms(40)),
+            },
+        ] {
+            assert_eq!(pick(c, f, None), f);
+            assert_eq!(
+                pick(
+                    ReadConsistency::BoundedStaleness {
+                        max_staleness: ms(10)
+                    },
+                    f,
+                    None
+                ),
+                Some(at(90))
+            );
+            assert_eq!(pick(c, None, None), Some(at(60)));
+        }
+        // `session`: never below the token.
+        assert_eq!(pick(ReadConsistency::Session, f, Some(at(50))), f);
+        assert_eq!(
+            pick(ReadConsistency::Session, f, Some(at(95))),
+            Some(at(95))
+        );
+        assert_eq!(pick(ReadConsistency::Session, None, None), None);
+        // `snapshot`: its own timestamp.
+        let snap = ReadConsistency::Snapshot { at: Some(at(5)) };
+        assert_eq!(pick(snap, f, Some(at(95))), Some(at(5)));
+        assert_eq!(pick(ReadConsistency::Snapshot { at: None }, f, None), None);
+    }
+
+    #[test]
+    fn fr_con_001_bounded_read_without_any_server_is_rgn_3007() {
+        let lost = || Error::new(ErrorCode::NotLeaseholder, "no leaseholder");
+        let bounded = ReadConsistency::BoundedStaleness {
+            max_staleness: Duration::from_secs(1),
+        };
+        assert_eq!(
+            level_error(bounded, lost()).code(),
+            ErrorCode::StaleReadUnavailable
+        );
+        assert_eq!(
+            level_error(ReadConsistency::Linearizable, lost()).code(),
+            ErrorCode::NotLeaseholder
+        );
     }
 }

@@ -20,7 +20,11 @@ use std::{
 use rustegon_cluster::{
     LocalReplica, LocalReplicaConfig,
     lease::LeaseOptions,
+    liveness::{
+        LivenessOptions, LivenessRecord, NodeLiveness, heartbeat_record, increment_epoch_record,
+    },
     raft_replica::{RaftReplica, RaftStore, RangeOptions, SnapshotStaging, Transport},
+    range_desc::RangeDescriptor,
 };
 use rustegon_mvcc::{Hlc, Replica, mvcc_filter_options};
 use rustegon_raft::{
@@ -41,9 +45,9 @@ mod reconfig;
 pub(super) use reconfig::Reconfig;
 
 /// Engine directory.
-const LSM_DIR: &str = "/store/lsm";
+pub(super) const LSM_DIR: &str = "/store/lsm";
 /// Log store directory.
-const LOG_DIR: &str = "/store/raft-log";
+pub(super) const LOG_DIR: &str = "/store/raft-log";
 /// The range under test.
 const RANGE: u64 = 3;
 /// The replica that holds the coordinator first. Its disk is the one the workload injects its
@@ -87,15 +91,15 @@ const INSTALL_FAULT_PER_MILLE: u64 = 300;
 const SIM_RAFT_WORKERS: usize = 2;
 
 /// Under leases, the simulated time of one pump (one tick of every node).
-const PUMP_STEP: Duration = Duration::from_millis(1);
+pub(super) const PUMP_STEP: Duration = Duration::from_millis(1);
 /// Lease duration under leases: well above what one client action can move the clock by (a
 /// wait stalls it by about the liveness timeout, a pause by twice that), so that a lease
 /// lapses by a stalled holder, not by the workload's own clock.
-const SIM_LEASE: Duration = Duration::from_millis(400);
+pub(super) const SIM_LEASE: Duration = Duration::from_millis(400);
 /// The bound on the offset between two nodes' clocks under leases (a twentieth of the lease).
-const SIM_CLOCK_OFFSET: Duration = Duration::from_millis(20);
+pub(super) const SIM_CLOCK_OFFSET: Duration = Duration::from_millis(20);
 /// Node `id` runs `(id % 3) * NODE_OFFSET_STEP` ahead: at most 16 ms apart, within the bound.
-const NODE_OFFSET_STEP: Duration = Duration::from_millis(8);
+pub(super) const NODE_OFFSET_STEP: Duration = Duration::from_millis(8);
 /// Chance, per mille, that a cut-off home replica is stalled as well (leases only).
 const STALL_PER_MILLE: u64 = 500;
 /// Pumps a partition must have left for the deposed-leader probe to start: an election (20 to
@@ -107,9 +111,9 @@ const PROBE_MARGIN_PUMPS: u64 = 10;
 /// A node's physical clock under leases: the simulated clock plus the node's constant offset,
 /// read without advancing it (the stores read their clocks on every tick; readings that
 /// advance would change the pace of the workload's clock, `clock.rs`).
-struct NodeClock {
-    sim: Arc<SimClock>,
-    offset: Duration,
+pub(super) struct NodeClock {
+    pub(super) sim: Arc<SimClock>,
+    pub(super) offset: Duration,
 }
 
 impl Clock for NodeClock {
@@ -126,7 +130,7 @@ impl Clock for NodeClock {
     }
 }
 
-fn open_engine(fs: &Arc<SimFileSystem>) -> Result<Arc<LsmEngine>, Box<dyn Error>> {
+pub(super) fn open_engine(fs: &Arc<SimFileSystem>) -> Result<Arc<LsmEngine>, Box<dyn Error>> {
     Ok(Arc::new(LsmEngine::open(
         fs.clone(),
         Path::new(LSM_DIR),
@@ -139,6 +143,78 @@ fn open_engine(fs: &Arc<SimFileSystem>) -> Result<Arc<LsmEngine>, Box<dyn Error>
     )?))
 }
 
+/// Liveness under epoch leases, sim-scaled like the lease: records expire after the lease
+/// duration, heartbeats every half of it (ADR-045, DEC-038's ratio).
+pub(super) const SIM_LIVENESS: LivenessOptions = LivenessOptions {
+    expiry: SIM_LEASE,
+    heartbeat_interval: Duration::from_millis(200),
+    dead_after: Duration::from_secs(300),
+};
+
+/// The liveness state of the epoch-lease runs ([`Peers::liveness_step`]).
+#[derive(Default)]
+pub(super) struct Epochs {
+    /// The records, as range 1 would hold them.
+    pub(super) table: BTreeMap<u64, LivenessRecord>,
+    /// The view of every node opened so far (the latest open's).
+    pub(super) views: BTreeMap<u64, Arc<NodeLiveness>>,
+    /// Simulated time of each node's next heartbeat.
+    pub(super) next: BTreeMap<u64, Duration>,
+}
+
+/// One pump of liveness traffic over the table standing for range 1 (PD-682, PD-740), shared
+/// by the register and multi-range harnesses: every node in `nodes` that `reaches` range 1
+/// heartbeats when due (by `now`), then runs the epoch increments its store asked for, each
+/// decided by the production rule functions over the table, as range 1's serializable
+/// transactions would; a heartbeat refused for a changed epoch drops the node's epoch. A node
+/// that does not reach range 1 loses the increments it asked for (its store asks again).
+/// Returns the increments committed.
+pub(super) fn liveness_step(
+    epochs: &mut Epochs,
+    now: Duration,
+    nodes: &BTreeMap<u64, Arc<RaftStore>>,
+    reaches: impl Fn(u64) -> bool,
+) -> u64 {
+    let mut increments = 0;
+    let Epochs { table, views, next } = epochs;
+    for (id, node) in nodes {
+        let wanted = node.take_epoch_increments();
+        let Some(view) = views.get(id).filter(|_| reaches(*id)) else {
+            continue;
+        };
+        if next.get(id).is_none_or(|due| now >= *due) {
+            let record = heartbeat_record(
+                table.get(id),
+                *id,
+                view.held_epoch(),
+                view.now(),
+                SIM_LIVENESS.expiry,
+            );
+            let wait = if let Ok(record) = record {
+                table.insert(*id, record);
+                view.heartbeat_committed(record);
+                view.observe(table.values().copied());
+                SIM_LIVENESS.heartbeat_interval
+            } else {
+                view.lose_epoch();
+                PUMP_STEP
+            };
+            next.insert(*id, now + wait);
+        }
+        for (target, epoch) in wanted {
+            match increment_epoch_record(table.get(&target), target, epoch, view.now()) {
+                Ok(record) => {
+                    table.insert(target, record);
+                    view.observe([record]);
+                    increments += 1;
+                }
+                Err(_) => view.observe(table.values().copied()),
+            }
+        }
+    }
+    increments
+}
+
 /// The messages in flight between the nodes.
 #[derive(Default)]
 struct Wire(Mutex<VecDeque<PeerMessage>>);
@@ -149,7 +225,7 @@ impl Transport for Wire {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -233,6 +309,11 @@ pub(super) struct Peers {
     stalled: AtomicBool,
     /// The current partition was probed ([`Peers::guest`]).
     probed: AtomicBool,
+    /// Epoch leases (ADR-045): the liveness table standing for range 1 (PD-682), every open
+    /// node's view, and when each node heartbeats next; `None` without them.
+    epochs: Option<Mutex<Epochs>>,
+    /// Epoch increments committed so far.
+    epoch_increments: AtomicU64,
     /// The replica holding the second coordinator, which does not lose power meanwhile
     /// (0 = none).
     guest: AtomicU64,
@@ -254,6 +335,8 @@ impl Drop for Guest {
 impl Peers {
     /// A group of `replicas` voters whose first home replica lives on `home_disk`; the replicas
     /// other than the home one start now. `fault_seed` turns the network and peer faults on.
+    // One flag per scenario of the register workload, as `RegisterConfig` has them.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         replicas: u64,
         fault_seed: Option<u64>,
@@ -262,6 +345,7 @@ impl Peers {
         reconfig: Reconfig,
         home_disk: &Arc<SimFileSystem>,
         leases: Option<&Arc<SimClock>>,
+        epoch_leases: bool,
     ) -> Result<Arc<Self>, Box<dyn Error>> {
         let voters: Vec<u64> = (HOME..HOME + replicas.max(1)).collect();
         let disks: BTreeMap<u64, Arc<SimFileSystem>> = voters
@@ -302,6 +386,8 @@ impl Peers {
             stalled: AtomicBool::new(false),
             probed: AtomicBool::new(false),
             guest: AtomicU64::new(0),
+            epoch_increments: AtomicU64::new(0),
+            epochs: (epoch_leases && leases.is_some()).then(|| Mutex::new(Epochs::default())),
         });
         for (id, fs) in disks.iter().filter(|(id, _)| **id != HOME) {
             peers.open_node(fs, *id, open_engine(fs)?)?;
@@ -471,12 +557,20 @@ impl Peers {
             store = store.with_leases(
                 Arc::clone(&hlc),
                 LeaseOptions {
-                    clock,
+                    clock: Arc::clone(&clock),
                     duration: SIM_LEASE,
                     max_clock_offset: SIM_CLOCK_OFFSET,
                 },
             );
             lock(&self.hlcs).insert(id, hlc);
+            if let Some(epochs) = &self.epochs {
+                // A new view at every open: a restarted node starts a new incarnation.
+                let view = Arc::new(NodeLiveness::new(id, SIM_LIVENESS, clock));
+                store = store.with_liveness(Arc::clone(&view));
+                let mut epochs = lock(epochs);
+                epochs.views.insert(id, view);
+                epochs.next.remove(&id);
+            }
         }
         let store = Arc::new(store);
         if self.snapshot {
@@ -495,20 +589,30 @@ impl Peers {
                 threshold: SNAPSHOT_STAGING_THRESHOLD,
             });
         }
-        store.open_range(&RangeOptions {
-            range_id: RANGE,
-            replica_id: id,
-            bootstrap: Membership::voters(self.voters.clone()),
-            // Constant per node and smallest at home: the home replica times out first.
-            election_ticks: 10 * usize::try_from(id)?,
-            heartbeat_ticks: 2,
-            election_jitter_ticks: 1,
-            log_retention_entries: if self.snapshot {
-                SNAPSHOT_RETENTION
-            } else {
-                DEFAULT_LOG_RETENTION_ENTRIES
+        // Under epoch leases the range must not hold the liveness records (ADR-045 "Scope"):
+        // it starts at the registers' namespace.
+        let descriptor = if self.epochs.is_some() {
+            RangeDescriptor::bounded(RANGE, vec![0x03], Vec::new())
+        } else {
+            RangeDescriptor::whole(RANGE)
+        };
+        store.open_range_with(
+            &RangeOptions {
+                range_id: RANGE,
+                replica_id: id,
+                bootstrap: Membership::voters(self.voters.clone()),
+                // Constant per node and smallest at home: the home replica times out first.
+                election_ticks: 10 * usize::try_from(id)?,
+                heartbeat_ticks: 2,
+                election_jitter_ticks: 1,
+                log_retention_entries: if self.snapshot {
+                    SNAPSHOT_RETENTION
+                } else {
+                    DEFAULT_LOG_RETENTION_ENTRIES
+                },
             },
-        })?;
+            descriptor,
+        )?;
         lock(&self.nodes).insert(id, Arc::clone(&store));
         Ok(store)
     }
@@ -549,6 +653,8 @@ impl Peers {
         }
         let nodes = lock(&self.nodes).clone();
         let stalled = isolated && self.stalled.load(Ordering::Relaxed);
+        // The majority side reaches range 1; the cut-off home replica does not.
+        self.liveness_step(&nodes, |id| !(isolated && id == home));
         for (id, node) in &nodes {
             if !(stalled && *id == home) {
                 node.tick();
@@ -591,6 +697,25 @@ impl Peers {
             }
         }
         self.check_purges(&nodes);
+    }
+
+    /// The liveness traffic of one pump under epoch leases (PD-682): every open node that
+    /// `reaches` range 1 heartbeats when due, then runs the epoch increments its store asked
+    /// for, each decided by the production rules over the table, as range 1's serializable
+    /// transactions would; a heartbeat refused for a changed epoch drops it. A node that does
+    /// not reach range 1 loses the increments it asked for (its store asks again).
+    fn liveness_step(&self, nodes: &BTreeMap<u64, Arc<RaftStore>>, reaches: impl Fn(u64) -> bool) {
+        let (Some(epochs), Some(sim)) = (&self.epochs, &self.leases) else {
+            return;
+        };
+        let increments = liveness_step(&mut lock(epochs), sim.peek(), nodes, reaches);
+        self.epoch_increments
+            .fetch_add(increments, Ordering::Relaxed);
+    }
+
+    /// Epoch increments committed so far (epoch leases).
+    pub fn epoch_increments(&self) -> u64 {
+        self.epoch_increments.load(Ordering::Relaxed)
     }
 
     /// Delivers a snapshot message to `node`, as the peer transport does: a payload its leader
@@ -867,10 +992,10 @@ impl Peers {
 }
 
 /// Keys and values.
-type KeyValues = Vec<(Vec<u8>, Vec<u8>)>;
+pub(super) type KeyValues = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The user keys and values of a node's engine.
-fn user_keys(node: &RaftStore) -> Result<KeyValues, String> {
+pub(super) fn user_keys(node: &RaftStore) -> Result<KeyValues, String> {
     let mut out = Vec::new();
     let mut it = node.engine().iterator(None).map_err(|e| e.to_string())?;
     it.seek(&[0x03]).map_err(|e| e.to_string())?;

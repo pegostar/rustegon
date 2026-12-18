@@ -43,7 +43,7 @@ use rustegon_common::{
 use rustegon_engine::embedded::StoreLock;
 use rustegon_server::services::backup::{RestoreOutcome, RestoreScheduler, ScheduledRestore};
 use rustegon_sim_api::{Clock, FileSystem, OpenMode, OsRng, Rng, StdFileSystem, SystemClock};
-use rustegon_storage::settings::StorageSettings;
+use rustegon_storage::{encryption::KekProvider, settings::StorageSettings};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -90,8 +90,9 @@ struct Status {
 pub struct Scheduler {
     fs: Arc<dyn FileSystem>,
     data_dir: PathBuf,
-    /// The node's KEK id: an encrypted backup is accepted only under the same KEK.
-    kek_id: Option<String>,
+    /// The node's KEK (its key ring): an encrypted backup is accepted only under the KEK
+    /// active when the restore is scheduled, which an online rotation changes (PD-763).
+    kek: Option<Arc<dyn KekProvider>>,
     /// Cluster mode: restores are refused (one node's image is not the cluster's; M13b).
     cluster: bool,
     wake: Mutex<Option<oneshot::Sender<ScheduledRestore>>>,
@@ -109,7 +110,7 @@ impl std::fmt::Debug for Scheduler {
 pub fn scheduler(
     fs: Arc<dyn FileSystem>,
     data_dir: PathBuf,
-    kek_id: Option<String>,
+    kek: Option<Arc<dyn KekProvider>>,
     cluster: bool,
 ) -> (Arc<Scheduler>, oneshot::Receiver<ScheduledRestore>) {
     let (tx, rx) = oneshot::channel();
@@ -117,7 +118,7 @@ pub fn scheduler(
         Arc::new(Scheduler {
             fs,
             data_dir,
-            kek_id,
+            kek,
             cluster,
             wake: Mutex::new(Some(tx)),
         }),
@@ -134,14 +135,15 @@ impl RestoreScheduler for Scheduler {
             )
             .with_detail("reason", "cluster_mode"));
         }
+        let active = self.kek.as_ref().map(|k| k.key_id().as_str());
         if let Encryption::Kek { kek_id } = &restore.manifest.encryption
-            && self.kek_id.as_deref() != Some(kek_id.as_str())
+            && active != Some(kek_id.as_str())
         {
             return Err(Error::new(
                 ErrorCode::KeyUnavailable,
                 format!(
                     "the backup is encrypted under KEK {kek_id}; this node is configured with {}",
-                    self.kek_id.as_deref().unwrap_or("no encryption key")
+                    active.unwrap_or("no encryption key")
                 ),
             ));
         }
@@ -264,11 +266,12 @@ fn restore(
     let storage: StorageSettings = config.section()?;
     let backup: rustegon_backup::BackupSettings = config.section()?;
     let mut sources = sources.clone();
-    let kek = crate::node::encryption_key(&storage, fs.as_ref(), &mut sources)?;
+    let kek =
+        crate::node::encryption_key(&storage, fs, &mut sources)?.map(|k| k as Arc<dyn KekProvider>);
     let url = DestinationUrl::parse(&pending.destination)?;
     let id = BackupId::parse(&pending.backup_id)?;
     wait_for_store(fs.as_ref(), clock.as_ref(), &data_dir.join("store"))?;
-    let source = open_destination(&url, Arc::clone(fs), &backup.s3)?;
+    let source = open_destination(&url, Arc::clone(fs), &backup)?;
     let report = restore_data_dir(
         fs,
         clock,
@@ -456,12 +459,16 @@ mod tests {
     fn fr_bkp_001_scheduler_records_one_restore_and_checks_the_kek() {
         let dir = tempfile::tempdir().unwrap();
         let fs: Arc<dyn FileSystem> = Arc::new(StdFileSystem);
-        let (s, mut rx) = scheduler(
-            Arc::clone(&fs),
-            dir.path().to_path_buf(),
-            Some("k1".into()),
-            false,
+        // A test-only key (32 bytes of 0x07).
+        let kek: Arc<dyn KekProvider> = Arc::new(
+            rustegon_storage::encryption::FileKekProvider::from_env_value(
+                "K",
+                Some("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="),
+            )
+            .unwrap(),
         );
+        let k1 = kek.key_id().to_string();
+        let (s, mut rx) = scheduler(Arc::clone(&fs), dir.path().to_path_buf(), Some(kek), false);
         let other = Encryption::Kek {
             kek_id: "k2".into(),
         };
@@ -470,10 +477,7 @@ mod tests {
             ErrorCode::KeyUnavailable
         );
         assert!(!dir.path().join(PENDING_FILE).exists());
-        s.schedule(restore(Encryption::Kek {
-            kek_id: "k1".into(),
-        }))
-        .unwrap();
+        s.schedule(restore(Encryption::Kek { kek_id: k1 })).unwrap();
         assert!(dir.path().join(PENDING_FILE).exists());
         assert_eq!(
             rx.try_recv().unwrap().backup_id.as_str(),

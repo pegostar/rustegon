@@ -244,6 +244,17 @@ impl IntentValue {
         })
     }
 
+    /// Only the [`TxnMeta`] of an encoded intent, without decoding (or copying) its values: what
+    /// the per-range intent index of closed timestamps reads from every batch it sees.
+    ///
+    /// # Errors
+    /// [`MvccError::Corruption`] when the bytes do not start with a well-formed intent header.
+    pub fn decode_meta(bytes: &[u8]) -> Result<TxnMeta> {
+        let mut r = Reader::new(bytes, "intent");
+        check_version(r.u8()?, "intent")?;
+        TxnMeta::decode(r.bytes()?)
+    }
+
     /// The newest provisional value with a sequence number `<= max_seq` that is not rolled back
     /// by `ignored`; `None` if every candidate is.
     #[must_use]
@@ -335,16 +346,29 @@ pub struct TxnRecord {
     pub in_flight_writes: Vec<InFlightWrite>,
     /// Spans holding the transaction's intents, for resolution and record GC (§7).
     pub lock_spans: Vec<Span>,
+    /// Epoch the transaction commits in (v2; `0` in v1): status recovery resolves the intents
+    /// of a `STAGING` / `COMMITTED` record with it (PD-500).
+    pub epoch: u32,
+    /// Final savepoint rollbacks of that epoch, sorted and disjoint (v2; empty in v1): an
+    /// intent written before a later rollback does not carry them (PD-500).
+    pub ignored_seq_ranges: Vec<SeqRange>,
 }
+
+/// Format version of a [`TxnRecord`] with an epoch or ignored ranges (PD-500); a record
+/// without both is encoded as v1, so every value keeps exactly one encoding.
+pub const TXN_RECORD_V2: u8 = 2;
 
 impl TxnRecord {
     /// `version ‖ status u8 (1 PENDING, 2 STAGING, 3 COMMITTED, 4 ABORTED) ‖ write_ts(12) ‖
     /// read_ts(12) ‖ priority u32 ‖ heartbeat_ts(12) ‖ count u32 ‖ count × (key (u32 len ‖ bytes)
-    /// ‖ seq u32) ‖ count u32 ‖ count × (start (u32 len ‖ bytes) ‖ end (u32 len ‖ bytes))`.
+    /// ‖ seq u32) ‖ count u32 ‖ count × (start (u32 len ‖ bytes) ‖ end (u32 len ‖ bytes))`;
+    /// v2 (`version` = [`TXN_RECORD_V2`]) appends `epoch u32 ‖ count u32 ‖ count × (start u32
+    /// ‖ end u32)` and is used iff the epoch is not 0 or ranges are ignored (PD-500).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        let v2 = self.epoch != 0 || !self.ignored_seq_ranges.is_empty();
         let mut w = Writer::with_capacity(64);
-        w.u8(FORMAT_VERSION);
+        w.u8(if v2 { TXN_RECORD_V2 } else { FORMAT_VERSION });
         w.u8(self.status.code());
         w.ts(self.write_ts);
         w.ts(self.read_ts);
@@ -360,6 +384,14 @@ impl TxnRecord {
             w.bytes(&s.start);
             w.bytes(&s.end);
         }
+        if v2 {
+            w.u32(self.epoch);
+            w.len(self.ignored_seq_ranges.len());
+            for r in &self.ignored_seq_ranges {
+                w.u32(r.start);
+                w.u32(r.end);
+            }
+        }
         w.0
     }
 
@@ -369,7 +401,11 @@ impl TxnRecord {
     /// [`MvccError::Corruption`] on malformed input.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::new(bytes, "TxnRecord");
-        check_version(r.u8()?, "TxnRecord")?;
+        let version = r.u8()?;
+        let v2 = version == TXN_RECORD_V2;
+        if !v2 {
+            check_version(version, "TxnRecord")?;
+        }
         let status = TxnStatus::from_code(r.u8()?)?;
         let write_ts = r.ts()?;
         let read_ts = r.ts()?;
@@ -391,6 +427,19 @@ impl TxnRecord {
                 end: r.bytes()?.to_vec(),
             });
         }
+        let (epoch, ignored_seq_ranges) = if v2 {
+            let epoch = r.u32()?;
+            let ranges = decode_ranges(&mut r)?;
+            if epoch == 0 && ranges.is_empty() {
+                // That value has a v1 encoding: one encoding per value.
+                return Err(MvccError::corruption(
+                    "TxnRecord: v2 encoding of a v1 record",
+                ));
+            }
+            (epoch, ranges)
+        } else {
+            (0, Vec::new())
+        };
         r.finish()?;
         Ok(Self {
             status,
@@ -400,6 +449,8 @@ impl TxnRecord {
             heartbeat_ts,
             in_flight_writes,
             lock_spans,
+            epoch,
+            ignored_seq_ranges,
         })
     }
 }

@@ -30,6 +30,7 @@ pub mod bind;
 pub mod error;
 pub mod exec;
 pub mod expr;
+pub mod fragment;
 pub mod params;
 pub mod parse;
 pub mod partial;

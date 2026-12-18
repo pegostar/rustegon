@@ -20,7 +20,7 @@ use rustegon_security::rbac::Action;
 
 use super::{
     RequestContext,
-    data::check_write_concern,
+    data::{ReadConsistency, WriteConcern},
     document::{DocumentService, ID_PARAM, Ops, Target, WriteOptions},
 };
 
@@ -120,9 +120,13 @@ impl DocumentService {
         }
         if increments.is_empty() && deletes.is_empty() {
             return self
-                .read(ctx, target, &[Action::Find], move |ops| {
-                    read_counters(ops, &id, &names)
-                })
+                .read(
+                    ctx,
+                    target,
+                    &[Action::Find],
+                    ReadConsistency::Default,
+                    move |ops| read_counters(ops, &id, &names),
+                )
                 .await;
         }
         let actions: &[Action] = if names.is_empty() {
@@ -134,6 +138,7 @@ impl DocumentService {
             ctx,
             target,
             "DocumentService/Counters",
+            WriteConcern::Default,
             actions,
             move |ops, _| {
                 for name in &deletes {
@@ -174,14 +179,20 @@ impl DocumentService {
         limit: Option<u32>,
     ) -> Result<Vec<Document>, Error> {
         ctx.check_deadline(self.deps.clock.as_ref())?;
-        self.read(ctx, target, &[Action::Find], move |ops| {
-            let stmt = Statement::GetRevisions {
-                collection: ops.target(),
-                id: id_expr(),
-                limit: limit.map(|l| Expr::Literal(Literal::Int(i64::from(l)))),
-            };
-            Ok(documents(ops.statement(&stmt, Some(&id))?.rows))
-        })
+        self.read(
+            ctx,
+            target,
+            &[Action::Find],
+            ReadConsistency::Default,
+            move |ops| {
+                let stmt = Statement::GetRevisions {
+                    collection: ops.target(),
+                    id: id_expr(),
+                    limit: limit.map(|l| Expr::Literal(Literal::Int(i64::from(l)))),
+                };
+                Ok(documents(ops.statement(&stmt, Some(&id))?.rows))
+            },
+        )
         .await
     }
 
@@ -198,16 +209,22 @@ impl DocumentService {
         rev: String,
     ) -> Result<Option<Document>, Error> {
         ctx.check_deadline(self.deps.clock.as_ref())?;
-        self.read(ctx, target, &[Action::Find], move |ops| {
-            let stmt = Statement::GetRevision {
-                collection: ops.target(),
-                id: id_expr(),
-                at: string(&rev),
-            };
-            Ok(documents(ops.statement(&stmt, Some(&id))?.rows)
-                .into_iter()
-                .next())
-        })
+        self.read(
+            ctx,
+            target,
+            &[Action::Find],
+            ReadConsistency::Default,
+            move |ops| {
+                let stmt = Statement::GetRevision {
+                    collection: ops.target(),
+                    id: id_expr(),
+                    at: string(&rev),
+                };
+                Ok(documents(ops.statement(&stmt, Some(&id))?.rows)
+                    .into_iter()
+                    .next())
+            },
+        )
         .await
     }
 
@@ -224,11 +241,14 @@ impl DocumentService {
         rev: String,
         options: WriteOptions,
     ) -> Result<(Document, bool), Error> {
-        check_write_concern(options.write_concern)?;
+        self.plane
+            .check_write_concern_on(&target.database, options.write_concern)
+            .await?;
         self.write(
             ctx,
             target,
             "DocumentService/Revert",
+            options.write_concern,
             &[Action::Update, Action::Insert],
             move |ops, _| {
                 let stmt = Statement::Revert {
@@ -257,12 +277,18 @@ impl DocumentService {
         target: &Target,
     ) -> Result<Vec<Document>, Error> {
         ctx.check_deadline(self.deps.clock.as_ref())?;
-        self.read(ctx, target, &[Action::Find], move |ops| {
-            let stmt = Statement::ListDeletedRevisions {
-                collection: ops.target(),
-            };
-            Ok(documents(ops.statement(&stmt, None)?.rows))
-        })
+        self.read(
+            ctx,
+            target,
+            &[Action::Find],
+            ReadConsistency::Default,
+            move |ops| {
+                let stmt = Statement::ListDeletedRevisions {
+                    collection: ops.target(),
+                };
+                Ok(documents(ops.statement(&stmt, None)?.rows))
+            },
+        )
         .await
     }
 }

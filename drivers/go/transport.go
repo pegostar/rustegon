@@ -332,7 +332,7 @@ func (x *executor) run(ctx context.Context, spec callSpec, call func(context.Con
 }
 
 // consistency builds the proto read consistency of an operation from its options and the settings.
-func (x *executor) consistency(level ReadConsistency, staleness time.Duration) (*pb.ReadConsistency, error) {
+func (x *executor) consistency(level ReadConsistency, staleness time.Duration, session *Session) (*pb.ReadConsistency, error) {
 	if level == ServerDefaultConsistency {
 		level = x.settings.ReadConsistency
 	}
@@ -348,25 +348,42 @@ func (x *executor) consistency(level ReadConsistency, staleness time.Duration) (
 	if staleness < 0 {
 		return nil, argumentError("MaxStaleness must be positive")
 	}
-	c := &pb.ReadConsistency{}
-	switch level {
-	case Linearizable:
-		c.Level = pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_LINEARIZABLE
-	case BoundedStaleness:
-		c.Level = pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS
-	default:
-		c.Level = pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_FOLLOWER
-	}
-	if level != Linearizable && staleness > 0 {
+	c := &pb.ReadConsistency{Level: levelOf(level)}
+	bounded := c.Level == pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS ||
+		c.Level == pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_FOLLOWER
+	if bounded && staleness > 0 {
 		ms := uint32(min(int64(^uint32(0)), int64((staleness+time.Millisecond-1)/time.Millisecond)))
 		c.MaxStalenessMs = &ms
 	}
+	if c.Level == pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_SNAPSHOT && session != nil {
+		if t := session.CausalityToken(); t != "" {
+			c.At = &t
+		}
+	}
 	return c, nil
+}
+
+// levelOf is the proto level of a read consistency (consistency.md §4: aliases are §2 levels).
+func levelOf(level ReadConsistency) pb.ReadConsistencyLevel {
+	switch level.level() {
+	case Linearizable:
+		return pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_LINEARIZABLE
+	case BoundedStaleness:
+		return pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_BOUNDED_STALENESS
+	case SessionConsistency:
+		return pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_SESSION
+	case SnapshotConsistency:
+		return pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_SNAPSHOT
+	}
+	return pb.ReadConsistencyLevel_READ_CONSISTENCY_LEVEL_FOLLOWER
 }
 
 func (x *executor) concern(wc WriteConcern) pb.WriteConcern {
 	if wc == ServerDefaultConcern {
 		wc = x.settings.WriteConcern
+	}
+	if wc == ServerDefaultConcern {
+		wc = x.settings.ReadConsistency.aliasConcern()
 	}
 	switch wc {
 	case Majority:

@@ -306,6 +306,7 @@ fn rest_body(ep: &RestEndpoint) -> Option<Json> {
         }
         ("PATCH", "/api/v1/settings") => json!({"values": {}}),
         ("PUT", "/api/v1/cluster/members/{node_id}") => json!({"role": "voter"}),
+        ("POST", "/api/v1/cluster/ranges/{range_id}/lease") => json!({"targetNodeId": 8}),
         ("POST", "/api/v1/auth/password") => {
             json!({"currentPassword": "wrong", "newPassword": OTHER_PASSWORD})
         }

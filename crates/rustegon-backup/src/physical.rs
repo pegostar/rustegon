@@ -43,6 +43,7 @@ use rustegon_engine::{
     },
 };
 use rustegon_sim_api::{Clock, FileSystem, OpenMode, Rng};
+use rustegon_storage::CheckpointInfo;
 
 use crate::{
     BACKUPS_DIR, COMPLETE_FILE, MANIFEST_FILE,
@@ -86,8 +87,6 @@ pub struct PhysicalConfig {
     pub data_dir: PathBuf,
     /// Recorded in every manifest.
     pub source: SourceInfo,
-    /// The store KEK id for an encrypted store (manifest `encryption.kek_id`, PD-064).
-    pub kek_id: Option<String>,
     /// Bound of the write fence (default 120 s).
     pub fence_timeout: Duration,
     /// The store's PITR timeline (`rustegond` with `[backup.pitr]` enabled): recorded in every
@@ -101,11 +100,10 @@ pub struct PhysicalConfig {
 impl PhysicalConfig {
     /// A configuration with the default fence timeout.
     #[must_use]
-    pub fn new(data_dir: PathBuf, source: SourceInfo, kek_id: Option<String>) -> Self {
+    pub fn new(data_dir: PathBuf, source: SourceInfo) -> Self {
         Self {
             data_dir,
             source,
-            kek_id,
             fence_timeout: DEFAULT_FENCE_TIMEOUT,
             pitr_timeline: None,
             single_file: false,
@@ -204,15 +202,17 @@ impl PhysicalBackups {
             .map(|timeline| PitrLink { timeline })
     }
 
-    fn encryption(&self, encrypted: bool) -> Result<Encryption, Error> {
-        match (encrypted, &self.config.kek_id) {
+    /// The manifest's encryption block (PD-064): the KEK that wrapped the checkpoint's DEK
+    /// registry, so a backup taken after an online rotation names the new KEK (PD-763).
+    fn encryption(info: &CheckpointInfo) -> Result<Encryption, Error> {
+        match (info.encrypted, &info.kek_id) {
             (false, _) => Ok(Encryption::Plaintext),
             (true, Some(kek_id)) => Ok(Encryption::Kek {
                 kek_id: kek_id.clone(),
             }),
             (true, None) => Err(Error::new(
                 ErrorCode::Internal,
-                "the store is encrypted but the backup service has no KEK id",
+                "the checkpoint is encrypted but names no KEK",
             )),
         }
     }
@@ -326,7 +326,7 @@ impl PhysicalBackups {
         if cancel() {
             return Err(cancelled());
         }
-        let encryption = self.encryption(cp.info.encrypted)?;
+        let encryption = Self::encryption(&cp.info)?;
         let backup = NewBackup {
             id: id.clone(),
             created_at: now,
@@ -420,7 +420,7 @@ impl PhysicalBackups {
             created_at: rfc3339_utc(now)?,
             consistency: consistency_of(&cp),
             source: self.config.source.clone(),
-            encryption: self.encryption(cp.info.encrypted)?,
+            encryption: Self::encryption(&cp.info)?,
             files: hash_tree(fs, staging)?,
             pitr: self.pitr_link(),
         };

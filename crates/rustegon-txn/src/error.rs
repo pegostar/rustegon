@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use rustegon_common::{Error, ErrorCode, Retryable};
-use rustegon_mvcc::{MvccError, ReplicaError};
+use rustegon_mvcc::{MvccError, ReplicaError, Timestamp};
 
 /// Result alias for transaction operations.
 pub type Result<T, E = TxnError> = std::result::Result<T, E>;
@@ -120,9 +120,20 @@ pub enum TxnError {
         /// Transactions still blocking it.
         blockers: usize,
     },
+    /// The transaction wrote in more than one range: refused at commit until parallel commit
+    /// (M6 wave 2) and rolled back, so none of its writes is visible (`RGN-2009`,
+    /// `reason = multi_range`, not retryable; transaction-management.md §13).
+    #[error(
+        "the transaction writes keys of more than one range; commits across ranges arrive with          parallel commit (M6)"
+    )]
+    MultiRange,
     /// The caller cancelled the operation (`RGN-5005`).
     #[error("cancelled")]
     Cancelled,
+    /// A write refused by the node's write fence (`crate::txn::WriteFence`), with the error the
+    /// fence chose; the transaction is left as it was.
+    #[error("{0}")]
+    Refused(Box<rustegon_common::Error>),
     /// An MVCC error (e.g. `RGN-2007` below the GC threshold, corruption, storage).
     #[error(transparent)]
     Mvcc(#[from] MvccError),
@@ -130,6 +141,16 @@ pub enum TxnError {
     /// with the transaction).
     #[error(transparent)]
     Replica(#[from] ReplicaError),
+    /// A read at `ts` of a cluster snapshot (`RangeRequest::ExportAt`) before the range's
+    /// applied closed timestamp reached it: its state at `ts` may still change (`RGN-3007`,
+    /// retryable once the closed timestamp moved on).
+    #[error("range not closed at {ts} yet (applied closed timestamp {closed:?})")]
+    NotClosedYet {
+        /// The read timestamp.
+        ts: Timestamp,
+        /// The range's applied closed timestamp, if any.
+        closed: Option<Timestamp>,
+    },
 }
 
 impl TxnError {
@@ -147,9 +168,12 @@ impl TxnError {
             Self::InvalidArgument(_) => ErrorCode::InvalidArgument,
             Self::Internal(_) => ErrorCode::Internal,
             Self::CloseTimedOut { .. } => ErrorCode::DeadlineExceeded,
+            Self::MultiRange => ErrorCode::PreconditionFailed,
             Self::Cancelled => ErrorCode::Cancelled,
+            Self::Refused(e) => e.code(),
             Self::Mvcc(e) => e.code(),
             Self::Replica(e) => e.code(),
+            Self::NotClosedYet { .. } => ErrorCode::StaleReadUnavailable,
         }
     }
 
@@ -159,7 +183,7 @@ impl TxnError {
         match self {
             Self::Aborted { reason } => reason.retryable(),
             // Special: resolve through TxnStatus, never re-run blindly (transactions.md §5).
-            Self::CommitOutcomeUnknown(_) => false,
+            Self::CommitOutcomeUnknown(_) | Self::MultiRange => false,
             other => matches!(other.code().retryable(), Retryable::Yes),
         }
     }
@@ -167,10 +191,14 @@ impl TxnError {
 
 impl From<TxnError> for Error {
     fn from(err: TxnError) -> Self {
+        if let TxnError::Refused(e) = err {
+            return *e;
+        }
         let retryable = err.is_retryable();
         let code = err.code();
         let reason = match &err {
             TxnError::Aborted { reason } => Some(reason.as_str()),
+            TxnError::MultiRange => Some("multi_range"),
             _ => None,
         };
         let mut out = Error::new(code, err.to_string()).with_retryable(retryable);
@@ -228,6 +256,17 @@ mod tests {
             assert_eq!(common.code().code(), code);
             assert_eq!(common.retryable(), retryable);
         }
+    }
+
+    #[test]
+    fn fr_txn_001_multi_range_maps_to_precondition_failed() {
+        let e: Error = TxnError::MultiRange.into();
+        assert_eq!(e.code().code(), 2009);
+        assert!(!e.retryable());
+        assert_eq!(
+            e.details().get("reason").map(String::as_str),
+            Some("multi_range")
+        );
     }
 
     #[test]

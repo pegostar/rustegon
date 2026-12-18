@@ -49,6 +49,7 @@
               "encryption": "plaintext",
               "fileCount": 4,
               "formatVersion": 1,
+              "kind": "node",
               "sourceClusterId": "cluster-test",
               "sourceNodeId": "7",
               "sourceServerVersion": "0.1.0",
@@ -91,6 +92,7 @@
             "encryption": "plaintext",
             "fileCount": 4,
             "formatVersion": 1,
+            "kind": "node",
             "sourceClusterId": "cluster-test",
             "sourceNodeId": "7",
             "sourceServerVersion": "0.1.0",
@@ -157,6 +159,7 @@
             "encryption": "plaintext",
             "fileCount": 4,
             "formatVersion": 1,
+            "kind": "node",
             "sourceClusterId": "cluster-test",
             "sourceNodeId": "7",
             "sourceServerVersion": "0.1.0",
@@ -223,6 +226,7 @@
             "encryption": "plaintext",
             "fileCount": 4,
             "formatVersion": 1,
+            "kind": "node",
             "sourceClusterId": "cluster-test",
             "sourceNodeId": "7",
             "sourceServerVersion": "0.1.0",
@@ -319,6 +323,7 @@
             "encryption": "plaintext",
             "fileCount": "<volatile>",
             "formatVersion": 1,
+            "kind": "node",
             "sourceClusterId": "single-node",
             "sourceNodeId": "node7",
             "sourceServerVersion": "test",
@@ -436,6 +441,7 @@
         "headers": {
           "cache-control": "no-store",
           "content-type": "application/json",
+          "rgn-causality-token": "<causality-token>",
           "rgn-node-id": "7",
           "rgn-server-time": "<unix-ms>",
           "x-content-type-options": "nosniff"
@@ -731,6 +737,234 @@
         "fileCount",
         "totalBytes"
       ]
+    },
+    {
+      "body": {
+        "destination": "${backup_dest}",
+        "fullCron": "0 3 * * *",
+        "name": "nightly",
+        "retentionDays": 7
+      },
+      "expect": {
+        "body": {
+          "schedule": {
+            "createdAtUnixMs": "<unix-ms>",
+            "createdBy": "<volatile>",
+            "databases": [],
+            "destination": "${backup_dest}",
+            "fullCron": "0 3 * * *",
+            "lastFireUnixMs": "<volatile>",
+            "name": "nightly",
+            "nextFullUnixMs": "<volatile>",
+            "retentionDays": 7
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "create a nightly backup schedule",
+      "path": "/api/v1/backup-schedules",
+      "volatile": [
+        "createdBy",
+        "lastFireUnixMs",
+        "nextFullUnixMs",
+        "nextIncrementalUnixMs"
+      ]
+    },
+    {
+      "expect": {
+        "body": {
+          "schedules": [
+            {
+              "createdAtUnixMs": "<unix-ms>",
+              "createdBy": "<volatile>",
+              "databases": [],
+              "destination": "${backup_dest}",
+              "fullCron": "0 3 * * *",
+              "lastFireUnixMs": "<volatile>",
+              "name": "nightly",
+              "nextFullUnixMs": "<volatile>",
+              "retentionDays": 7
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "list backup schedules",
+      "path": "/api/v1/backup-schedules",
+      "volatile": [
+        "createdBy",
+        "lastFireUnixMs",
+        "nextFullUnixMs",
+        "nextIncrementalUnixMs"
+      ]
+    },
+    {
+      "expect": {
+        "body": {
+          "deleted": true
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "DELETE",
+      "name": "delete the backup schedule",
+      "path": "/api/v1/backup-schedules/nightly"
+    },
+    {
+      "expect": {
+        "body": {
+          "error": {
+            "code": 1030,
+            "details": {},
+            "message": "backup schedule nightly does not exist",
+            "name": "NotFound",
+            "retryable": false,
+            "traceId": "<trace-id>"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 404
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "DELETE",
+      "name": "delete an unknown backup schedule",
+      "path": "/api/v1/backup-schedules/nightly"
+    },
+    {
+      "body": {
+        "destination": "${backup_dest}"
+      },
+      "expect": {
+        "body": {
+          "error": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "message": "a cluster backup needs cluster mode; use CreateBackup on a single node",
+            "name": "PreconditionFailed",
+            "retryable": false,
+            "traceId": "<trace-id>"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 412
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "start a cluster backup (cluster mode only: refused on a single node)",
+      "path": "/api/v1/cluster-backups"
+    },
+    {
+      "expect": {
+        "body": {
+          "error": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "message": "backup jobs run in cluster mode only",
+            "name": "PreconditionFailed",
+            "retryable": false,
+            "traceId": "<trace-id>"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 412
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "a backup job (cluster mode only: refused on a single node)",
+      "path": "/api/v1/backup-jobs/00000000000000000000000000000000"
+    },
+    {
+      "body": {
+        "backupId": "20261109T101500Z-3fa85f64",
+        "destination": "${backup_dest}"
+      },
+      "expect": {
+        "body": {
+          "error": {
+            "code": 2009,
+            "details": {
+              "reason": "single_node"
+            },
+            "message": "a cluster restore runs as a job of cluster mode",
+            "name": "PreconditionFailed",
+            "retryable": false,
+            "traceId": "<trace-id>"
+          }
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 412
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "start a cluster restore (cluster mode only: refused on a single node)",
+      "path": "/api/v1/cluster-restores"
     }
   ]
 }

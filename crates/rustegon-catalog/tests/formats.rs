@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Persisted-format fixtures of catalog formats v1 and v2 (PD-281) (implementation-rules.md §6; database-engine.md
+//! Persisted-format fixtures of catalog formats v1, v2 (PD-281) and v3 (PD-770) (implementation-rules.md §6; database-engine.md
 //! §2.5; freezes at M2 exit, DEC-018).
 //!
 //! - `catalog/1/<case>.rdoc` + `<case>.json`: the canonical descriptor `RDoc` bytes of a fixed
@@ -23,8 +23,9 @@ use std::{
 
 use rustegon_catalog::{
     CollectionDescriptor, CollectionKind, CollectionOptions, DatabaseDescriptor, DatabaseOptions,
-    Descriptor, DescriptorState, RevisionOptions, ShardKey, ShardStrategy, TtlOptions,
-    ValidationAction, ValidationLevel, decode_descriptor, encode_descriptor, keys,
+    Descriptor, DescriptorState, RevisionOptions, ShardKey, ShardStrategy, SurvivalGoal,
+    TtlOptions, ValidationAction, ValidationLevel, XdcRole, decode_descriptor, encode_descriptor,
+    keys,
 };
 use rustegon_doc::{
     json::{JsonMode, to_json},
@@ -67,6 +68,7 @@ fn cases() -> Vec<(&'static str, Descriptor)> {
                 state: DescriptorState::Dropping,
                 options: DatabaseOptions {
                     implicit_collection_creation: false,
+                    ..DatabaseOptions::default()
                 },
             }),
         ),
@@ -206,6 +208,62 @@ fn catalog_v2_descriptor_fixtures_stable_and_readable() {
             Some(&rustegon_doc::Value::Int64(1))
         );
     }
+}
+
+/// Catalog format 3 (FR-MDC-002, PD-770; ADR-049): a database with the `region` survival goal,
+/// an XDC source and an XDC target; every
+/// database without one keeps format 1 (checked by the v2 test above for every v1 case).
+#[test]
+fn tc_mdc_002_catalog_v3_descriptor_fixtures_stable_and_readable() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/formats/catalog/3");
+    check_fixtures(
+        &dir,
+        vec![
+            (
+                "database_region",
+                Descriptor::Database(DatabaseDescriptor {
+                    id: 120,
+                    name: "global".into(),
+                    version: 2,
+                    state: DescriptorState::Public,
+                    options: DatabaseOptions {
+                        implicit_collection_creation: false,
+                        survival_goal: SurvivalGoal::Region,
+                        xdc: None,
+                    },
+                }),
+            ),
+            // ADR-049 point 7.
+            (
+                "database_xdc_source",
+                Descriptor::Database(DatabaseDescriptor {
+                    id: 121,
+                    name: "orders".into(),
+                    version: 3,
+                    state: DescriptorState::Public,
+                    options: DatabaseOptions {
+                        xdc: Some(XdcRole::Source),
+                        ..DatabaseOptions::default()
+                    },
+                }),
+            ),
+            (
+                "database_xdc_target",
+                Descriptor::Database(DatabaseDescriptor {
+                    id: 122,
+                    name: "orders-dr".into(),
+                    version: 2,
+                    state: DescriptorState::Public,
+                    options: DatabaseOptions {
+                        xdc: Some(XdcRole::Target {
+                            stream: "orders-to-dr".into(),
+                        }),
+                        ..DatabaseOptions::default()
+                    },
+                }),
+            ),
+        ],
+    );
 }
 
 fn check_fixtures(dir: &Path, cases: Vec<(&'static str, Descriptor)>) {

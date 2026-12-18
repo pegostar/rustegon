@@ -93,6 +93,7 @@ pub mod rpc {
     pub const REVOKE_API_KEY: &str = "/rustegon.v1.AdminService/RevokeApiKey";
     pub const GET_SETTINGS: &str = "/rustegon.v1.AdminService/GetSettings";
     pub const UPDATE_SETTINGS: &str = "/rustegon.v1.AdminService/UpdateSettings";
+    pub const ROTATE_KEK: &str = "/rustegon.v1.AdminService/RotateKek";
 
     pub const CREATE_BACKUP: &str = "/rustegon.v1.BackupService/CreateBackup";
     pub const LIST_BACKUPS: &str = "/rustegon.v1.BackupService/ListBackups";
@@ -103,6 +104,12 @@ pub mod rpc {
     pub const DELETE_SNAPSHOT: &str = "/rustegon.v1.BackupService/DeleteSnapshot";
     pub const RESTORE_BACKUP: &str = "/rustegon.v1.BackupService/RestoreBackup";
     pub const GET_RESTORE_STATUS: &str = "/rustegon.v1.BackupService/GetRestoreStatus";
+    pub const START_CLUSTER_BACKUP: &str = "/rustegon.v1.BackupService/StartClusterBackup";
+    pub const GET_BACKUP_JOB: &str = "/rustegon.v1.BackupService/GetBackupJob";
+    pub const CREATE_BACKUP_SCHEDULE: &str = "/rustegon.v1.BackupService/CreateBackupSchedule";
+    pub const LIST_BACKUP_SCHEDULES: &str = "/rustegon.v1.BackupService/ListBackupSchedules";
+    pub const DELETE_BACKUP_SCHEDULE: &str = "/rustegon.v1.BackupService/DeleteBackupSchedule";
+    pub const START_CLUSTER_RESTORE: &str = "/rustegon.v1.BackupService/StartClusterRestore";
     pub const DUMP: &str = "/rustegon.v1.BackupService/Dump";
     pub const LOGICAL_RESTORE: &str = "/rustegon.v1.BackupService/LogicalRestore";
 
@@ -167,6 +174,7 @@ pub const REST_ENDPOINTS: &[RestEndpoint] = &[
     ep("PATCH", "/api/v1/settings", rpc::UPDATE_SETTINGS),
     // REST only (PD-230): restarting applies static settings, so it needs their rule.
     ep("POST", "/api/v1/node/restart", rpc::UPDATE_SETTINGS),
+    ep("POST", "/api/v1/node/kek/rotate", rpc::ROTATE_KEK),
     // REST only (PD-380): the cluster's Raft configuration, under the settings' rules.
     ep("GET", "/api/v1/cluster/members", rpc::GET_SETTINGS),
     ep(
@@ -177,6 +185,29 @@ pub const REST_ENDPOINTS: &[RestEndpoint] = &[
     ep(
         "DELETE",
         "/api/v1/cluster/members/{node_id}",
+        rpc::UPDATE_SETTINGS,
+    ),
+    // REST only (PD-701): drain, undrain and decommission, under the settings' rules.
+    ep(
+        "POST",
+        "/api/v1/cluster/nodes/{node_id}/drain",
+        rpc::UPDATE_SETTINGS,
+    ),
+    ep(
+        "POST",
+        "/api/v1/cluster/nodes/{node_id}/undrain",
+        rpc::UPDATE_SETTINGS,
+    ),
+    ep(
+        "POST",
+        "/api/v1/cluster/nodes/{node_id}/decommission",
+        rpc::UPDATE_SETTINGS,
+    ),
+    // REST only (PD-523): ranges and lease transfers, under the settings' rules.
+    ep("GET", "/api/v1/cluster/ranges", rpc::GET_SETTINGS),
+    ep(
+        "POST",
+        "/api/v1/cluster/ranges/{range_id}/lease",
         rpc::UPDATE_SETTINGS,
     ),
     // Backups and snapshots (PD-062, PD-077). `Dump`/`LogicalRestore` stream over gRPC only;
@@ -195,6 +226,28 @@ pub const REST_ENDPOINTS: &[RestEndpoint] = &[
         rpc::RESTORE_BACKUP,
     ),
     ep("GET", "/api/v1/restore-status", rpc::GET_RESTORE_STATUS),
+    ep("POST", "/api/v1/cluster-backups", rpc::START_CLUSTER_BACKUP),
+    ep("GET", "/api/v1/backup-jobs/{job_id}", rpc::GET_BACKUP_JOB),
+    ep(
+        "GET",
+        "/api/v1/backup-schedules",
+        rpc::LIST_BACKUP_SCHEDULES,
+    ),
+    ep(
+        "POST",
+        "/api/v1/backup-schedules",
+        rpc::CREATE_BACKUP_SCHEDULE,
+    ),
+    ep(
+        "DELETE",
+        "/api/v1/backup-schedules/{name}",
+        rpc::DELETE_BACKUP_SCHEDULE,
+    ),
+    ep(
+        "POST",
+        "/api/v1/cluster-restores",
+        rpc::START_CLUSTER_RESTORE,
+    ),
     ep("GET", "/api/v1/snapshots", rpc::LIST_SNAPSHOTS),
     ep("POST", "/api/v1/snapshots", rpc::CREATE_SNAPSHOT),
     ep("DELETE", "/api/v1/snapshots/{name}", rpc::DELETE_SNAPSHOT),

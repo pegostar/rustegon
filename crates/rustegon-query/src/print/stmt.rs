@@ -335,8 +335,13 @@ impl Printer {
                         self.kw(" SET ");
                         self.option_list(options);
                     }
-                    AlterCollectionAction::SplitAt { points } => {
-                        self.kw(" SPLIT AT ");
+                    AlterCollectionAction::SplitAt { points }
+                    | AlterCollectionAction::UnsplitAt { points } => {
+                        self.kw(if matches!(action, AlterCollectionAction::SplitAt { .. }) {
+                            " SPLIT AT "
+                        } else {
+                            " UNSPLIT AT "
+                        });
                         self.list(points, |p, point| {
                             p.out.push('(');
                             p.list(point, Self::expr);

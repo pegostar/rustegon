@@ -390,7 +390,10 @@ class CreateCollectionRequest(_message.Message):
     """Succeed without change if it exists."""
     @_builtins.property
     def options(self) -> _containers.MessageMap[_builtins.str, _common_pb2.Value]:
-        """Options (`WITH` option names)."""
+        """Options (`WITH` option names): `shard_key`, a string `"hashed"` (the default) or
+        `"range"` (`"hashed(_id)"` / `"range(_id)"` too), immutable afterwards (FR-SHD-002,
+        PD-601 (b)); any other name is RGN-1001.
+        """
 
     @_builtins.property
     def validator(self) -> Global___Validator:
@@ -599,7 +602,9 @@ class CollectionInfo(_message.Message):
     """Name."""
     @_builtins.property
     def options(self) -> _containers.MessageMap[_builtins.str, _common_pb2.Value]:
-        """Options."""
+        """Options: `shard_key = "range"` for a range-sharded collection (the default `hashed` is
+        not listed).
+        """
 
     @_builtins.property
     def validator(self) -> Global___Validator:

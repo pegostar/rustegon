@@ -21,6 +21,7 @@ mod maintenance;
 mod node;
 mod pitr;
 mod restore;
+mod schedules;
 mod service;
 mod signals;
 mod slow_io;

@@ -418,12 +418,38 @@ impl PeerMessage {
             .collect()
     }
 
+    /// The raft message type's name (e.g. `MsgTimeoutNow`), for diagnostics.
+    #[must_use]
+    pub fn kind(&self) -> String {
+        format!("{:?}", self.0.get_msg_type())
+    }
+
     /// Whether the message is a heartbeat or a heartbeat response.
     #[must_use]
     pub fn is_heartbeat(&self) -> bool {
         matches!(
             self.0.get_msg_type(),
             MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
+        )
+    }
+
+    /// Whether only a leader sends this message (an append, a heartbeat, a snapshot): a store
+    /// that holds no replica of the range creates one for it (PD-670), never for a vote or a
+    /// response, which any member sends.
+    #[must_use]
+    pub fn is_from_leader(&self) -> bool {
+        matches!(
+            self.0.get_msg_type(),
+            MessageType::MsgAppend | MessageType::MsgHeartbeat | MessageType::MsgSnapshot
+        )
+    }
+
+    /// Whether the message asks for a vote or a pre-vote.
+    #[must_use]
+    pub fn is_vote_request(&self) -> bool {
+        matches!(
+            self.0.get_msg_type(),
+            MessageType::MsgRequestVote | MessageType::MsgRequestPreVote
         )
     }
 
@@ -807,10 +833,14 @@ impl Storage for LogView {
         let Some(source) = &self.snapshots else {
             return Err(unavailable());
         };
-        let built = source.snapshot(self.group, to).map_err(|e| {
-            tracing::warn!(group = self.group, to, error = %e, "no snapshot for a follower");
-            unavailable()
-        })?;
+        let built = source
+            .snapshot(self.group, to)
+            .map_err(|e| {
+                tracing::warn!(group = self.group, to, error = %e, "no snapshot for a follower");
+                unavailable()
+            })?
+            // Being generated off the pass: raft-rs asks again after the next heartbeat.
+            .ok_or_else(unavailable)?;
         if built.index == 0 || built.index < request_index {
             return Err(unavailable());
         }
@@ -1095,6 +1125,16 @@ impl RaftGroup {
         if message.0.get_msg_type() == MessageType::MsgPropose {
             return Err(GroupError::Invalid("forwarded proposal".to_owned()));
         }
+        // A heartbeat commits up to the leader's view of this replica's log (`min(matched,
+        // committed)`). Past this log's end it comes from a leader that has not applied this
+        // replica's removal yet, to the empty replica created afresh here after it applied
+        // that removal (PD-670): raft-rs would panic on it. Dropped: it commits nothing the
+        // log holds, and a leader whose view is current sends a commit within the log.
+        if message.0.get_msg_type() == MessageType::MsgHeartbeat
+            && message.0.get_commit() > self.raw.raft.raft_log.last_index()
+        {
+            return Ok(());
+        }
         match self.raw.step(message.0) {
             Ok(()) | Err(raft::Error::StepPeerNotFound) => Ok(()),
             Err(e) => Err(e.into()),
@@ -1180,6 +1220,13 @@ impl RaftGroup {
             .map(|(_, id)| id)
     }
 
+    /// Whether a membership change is in the log but not applied yet (raft-rs proposes one at
+    /// a time): until it applies, [`RaftGroup::membership`] still shows the old configuration.
+    #[must_use]
+    pub fn conf_change_pending(&self) -> bool {
+        self.raw.raft.has_pending_conf()
+    }
+
     /// Whether this replica, as leader, is handing its leadership over (raft-rs drops
     /// proposals meanwhile, and aborts the transfer after an election timeout).
     #[must_use]
@@ -1204,6 +1251,22 @@ impl RaftGroup {
             .collect();
         matches.sort_unstable();
         matches
+    }
+
+    /// As leader, whether replica `id` was heard from recently (raft-rs's `recent_active`,
+    /// which check-quorum clears at every election timeout of the leader) and its match index:
+    /// what a lease transfer looks at before choosing a target (FR-MM-002, PD-521). `None` on a
+    /// replica that does not lead or for a replica outside the configuration.
+    #[must_use]
+    pub fn follower_progress(&self, id: u64) -> Option<(u64, bool)> {
+        if !self.is_leader() || id == self.replica {
+            return None;
+        }
+        self.raw
+            .raft
+            .prs()
+            .get(id)
+            .map(|pr| (pr.matched, pr.recent_active))
     }
 
     /// The last index of this replica's log, entries not yet durable included.
@@ -1539,6 +1602,48 @@ mod tests {
             PeerMessage::decode(&negative.encode().unwrap()).unwrap(),
             negative
         );
+    }
+
+    /// PD-670: a replica created empty for a range whose leader has not applied this
+    /// replica's earlier removal yet gets heartbeats committing past its (empty) log; raft-rs
+    /// would panic on them. They are dropped; a heartbeat within the log still steps.
+    #[test]
+    fn pd_670_heartbeat_past_the_log_end_is_dropped() {
+        let log: SharedLog = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::LogStore::open(
+                std::sync::Arc::new(rustegon_sim::SimFileSystem::new()),
+                std::path::Path::new("/raft-log"),
+                crate::LogStoreOptions::default(),
+            )
+            .unwrap(),
+        ));
+        let mut group = RaftGroup::open(
+            log,
+            GroupOptions {
+                group: 7,
+                replica: 4,
+                membership: Membership::default(),
+                applied: 0,
+                election_ticks: 10,
+                heartbeat_ticks: 2,
+                election_jitter_ticks: 1,
+                max_inflight_bytes: 0,
+            },
+        )
+        .unwrap();
+        let heartbeat = |commit: u64| {
+            let mut m = Message::default();
+            m.set_msg_type(MessageType::MsgHeartbeat);
+            m.set_from(3);
+            m.set_to(4);
+            m.set_term(5);
+            m.set_commit(commit);
+            PeerMessage(m)
+        };
+        group.step(heartbeat(59)).unwrap();
+        assert_eq!(group.term(), 0, "dropped before raft-rs saw it");
+        group.step(heartbeat(0)).unwrap();
+        assert_eq!(group.term(), 5, "a heartbeat within the log steps");
     }
 
     /// TC-REP-014 accounting: new entries must fit beside what is in flight, except one append

@@ -10,6 +10,8 @@
 //!   `file://localhost/var/backups`; `%XX` escapes are decoded.
 //! - `s3://bucket/prefix?region=eu-south-1&endpoint=https://minio:9000`: an S3-compatible bucket
 //!   ([`crate::S3Destination`]); `region=` and `endpoint=` override the `[backup.s3]` settings.
+//! - `azure://account/container/prefix?endpoint=…` ([`crate::AzureDestination`]) and
+//!   `gs://bucket/prefix?endpoint=…` ([`crate::GcsDestination`]), PD-764.
 //!
 //! Credentials are never part of a URL (PD-065: they come from a credentials file or the
 //! environment), so `user:password@` is rejected rather than silently logged with the URL.
@@ -21,10 +23,13 @@ use rustegon_sim_api::FileSystem;
 use crate::{
     dest::{
         Destination,
+        azure::{AzureDestination, AzureLocation},
+        gcs::{GcsDestination, GcsLocation},
         local::LocalDestination,
-        s3::{S3Destination, S3Io, S3Location, S3Settings, process_env},
+        s3::{S3Destination, S3Io, S3Location, process_env},
     },
     error::{BackupError, Result},
+    settings::BackupSettings,
 };
 
 /// A parsed destination.
@@ -46,6 +51,26 @@ pub enum DestinationUrl {
         /// Custom endpoint for S3-compatible stores (`endpoint=`, `http(s)://…`), if given.
         endpoint: Option<String>,
     },
+    /// An Azure Blob container (PD-764).
+    Azure {
+        /// Storage account.
+        account: String,
+        /// Container.
+        container: String,
+        /// Blob name prefix, without leading or trailing `/` (may be empty).
+        prefix: String,
+        /// Custom endpoint (`endpoint=`), if given.
+        endpoint: Option<String>,
+    },
+    /// A Google Cloud Storage bucket (PD-764).
+    Gcs {
+        /// Bucket.
+        bucket: String,
+        /// Object name prefix, without leading or trailing `/` (may be empty).
+        prefix: String,
+        /// Custom endpoint (`endpoint=`), if given.
+        endpoint: Option<String>,
+    },
 }
 
 impl fmt::Display for DestinationUrl {
@@ -54,6 +79,21 @@ impl fmt::Display for DestinationUrl {
             Self::Local { path } => write!(f, "{}", path.display()),
             Self::S3 { bucket, prefix, .. } if prefix.is_empty() => write!(f, "s3://{bucket}"),
             Self::S3 { bucket, prefix, .. } => write!(f, "s3://{bucket}/{prefix}"),
+            Self::Azure {
+                account,
+                container,
+                prefix,
+                ..
+            } => write!(
+                f,
+                "{}",
+                crate::dest::join_key(&[&format!("azure://{account}/{container}"), prefix])
+            ),
+            Self::Gcs { bucket, prefix, .. } => write!(
+                f,
+                "{}",
+                crate::dest::join_key(&[&format!("gs://{bucket}"), prefix])
+            ),
         }
     }
 }
@@ -64,7 +104,7 @@ impl DestinationUrl {
     /// # Errors
     /// [`BackupError::InvalidDestination`] for malformed input;
     /// [`BackupError::UnsupportedDestination`] for a well-formed URL of another scheme
-    /// (`azure://`, `gs://`, … follow in M13b).
+    /// (`ftp://`, …).
     pub fn parse(input: &str) -> Result<Self> {
         let invalid = |reason: &str| BackupError::InvalidDestination {
             url: redact_userinfo(input),
@@ -81,32 +121,35 @@ impl DestinationUrl {
         match scheme.to_ascii_lowercase().as_str() {
             "file" => parse_file(rest).map_err(|r| invalid(&r)),
             "s3" => parse_s3(rest).map_err(|r| invalid(&r)),
+            "azure" => parse_azure(rest).map_err(|r| invalid(&r)),
+            "gs" => parse_gs(rest).map_err(|r| invalid(&r)),
             _ => Err(BackupError::UnsupportedDestination {
                 scheme: scheme.to_owned(),
             }),
         }
     }
 
-    /// Opens the destination with default S3 settings (credentials, region and endpoint from the
-    /// `AWS_*` environment variables); see [`open_destination`].
+    /// Opens the destination with default settings (credentials, region and endpoint from the
+    /// environment); see [`open_destination`].
     ///
     /// # Errors
     /// As [`open_destination`].
     pub fn open(&self, fs: Arc<dyn FileSystem>) -> Result<Box<dyn Destination>> {
-        open_destination(self, fs, &S3Settings::default())
+        open_destination(self, fs, &BackupSettings::default())
     }
 }
 
-/// Opens a destination: local paths through `fs`; `s3://` with `s3` (the server's
-/// `[backup.s3]` settings or the CLI's defaults), production network and clock, and the process
-/// environment for credentials not given by a file (PD-065, PD-086).
+/// Opens a destination: local paths through `fs`; `s3://`, `azure://` and `gs://` with
+/// `settings.s3`, `.azure`, `.gcs` (the server's `[backup.*]` tables or the CLI's options),
+/// production network and clock, and the process environment for credentials not given by a
+/// file (PD-065, PD-086, PD-764).
 ///
 /// # Errors
 /// As [`LocalDestination::open`] or [`S3Destination::open`].
 pub fn open_destination(
     url: &DestinationUrl,
     fs: Arc<dyn FileSystem>,
-    s3: &S3Settings,
+    settings: &BackupSettings,
 ) -> Result<Box<dyn Destination>> {
     match url {
         DestinationUrl::Local { path } => Ok(Box::new(LocalDestination::open(fs, path.clone())?)),
@@ -122,8 +165,38 @@ pub fn open_destination(
                 region: region.clone(),
                 endpoint: endpoint.clone(),
             },
-            s3,
+            &settings.s3,
             S3Io::production(fs),
+            &process_env,
+        )?)),
+        DestinationUrl::Azure {
+            account,
+            container,
+            prefix,
+            endpoint,
+        } => Ok(Box::new(AzureDestination::open(
+            &AzureLocation {
+                account: account.clone(),
+                container: container.clone(),
+                prefix: prefix.clone(),
+                endpoint: endpoint.clone(),
+            },
+            &settings.azure,
+            &S3Io::production(fs),
+            &process_env,
+        )?)),
+        DestinationUrl::Gcs {
+            bucket,
+            prefix,
+            endpoint,
+        } => Ok(Box::new(GcsDestination::open(
+            &GcsLocation {
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+                endpoint: endpoint.clone(),
+            },
+            &settings.gcs,
+            &S3Io::production(fs),
             &process_env,
         )?)),
     }
@@ -201,23 +274,26 @@ fn unc_path(host: &str, path: &str) -> PathBuf {
     PathBuf::from(format!("//{host}{path}"))
 }
 
-/// The part after `s3://`: `bucket[/prefix][?query]`.
-fn parse_s3(rest: &str) -> std::result::Result<DestinationUrl, String> {
+/// The parts every object-store URL shares: `<location>[?query]` with `endpoint=` and, when
+/// `allow_region`, `region=`. Returns the location's segments split at the first `/` (the
+/// first segment and the decoded, checked rest), the region and the endpoint.
+type RemoteParts = (String, String, Option<String>, Option<String>);
+
+fn remote_parts(rest: &str, allow_region: bool) -> std::result::Result<RemoteParts, String> {
     if rest.contains('#') {
-        return Err("s3 URLs take no fragment".into());
+        return Err("object-store URLs take no fragment".into());
     }
     let (location, query) = match rest.split_once('?') {
         Some((l, q)) => (l, Some(q)),
         None => (rest, None),
     };
-    let (bucket, prefix) = match location.split_once('/') {
+    let (first, prefix) = match location.split_once('/') {
         Some((b, p)) => (b, p),
         None => (location, ""),
     };
-    if bucket.contains('@') {
+    if first.contains('@') {
         return Err("credentials are not allowed in a destination URL".into());
     }
-    validate_bucket(bucket)?;
     let prefix = percent_decode(prefix.trim_matches('/'))?;
     if prefix.split('/').any(|s| s == "." || s == "..") || prefix.contains("//") {
         return Err("prefix contains empty, `.` or `..` segments".into());
@@ -230,7 +306,7 @@ fn parse_s3(rest: &str) -> std::result::Result<DestinationUrl, String> {
             return Err(format!("empty value for {k:?}"));
         }
         let slot = match k {
-            "region" => &mut region,
+            "region" if allow_region => &mut region,
             "endpoint" => {
                 if !(v.starts_with("https://") || v.starts_with("http://")) {
                     return Err("endpoint must be an http:// or https:// URL".into());
@@ -243,10 +319,74 @@ fn parse_s3(rest: &str) -> std::result::Result<DestinationUrl, String> {
             return Err(format!("parameter {k:?} given twice"));
         }
     }
+    Ok((first.to_owned(), prefix, region, endpoint))
+}
+
+/// The part after `s3://`: `bucket[/prefix][?query]`.
+fn parse_s3(rest: &str) -> std::result::Result<DestinationUrl, String> {
+    let (bucket, prefix, region, endpoint) = remote_parts(rest, true)?;
+    validate_bucket(&bucket)?;
     Ok(DestinationUrl::S3 {
-        bucket: bucket.to_owned(),
+        bucket,
         prefix,
         region,
+        endpoint,
+    })
+}
+
+/// The part after `azure://`: `account/container[/prefix][?endpoint=…]`.
+fn parse_azure(rest: &str) -> std::result::Result<DestinationUrl, String> {
+    let (account, path, _, endpoint) = remote_parts(rest, false)?;
+    let (container, prefix) = match path.split_once('/') {
+        Some((c, p)) => (c.to_owned(), p.to_owned()),
+        None => (path, String::new()),
+    };
+    let account_ok = (3..=24).contains(&account.len())
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !account_ok {
+        return Err(format!("invalid storage account name {account:?}"));
+    }
+    let container_ok = (3..=63).contains(&container.len())
+        && container
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !container.starts_with('-')
+        && !container.ends_with('-')
+        && !container.contains("--");
+    if !container_ok {
+        return Err(format!("invalid container name {container:?}"));
+    }
+    Ok(DestinationUrl::Azure {
+        account,
+        container,
+        prefix,
+        endpoint,
+    })
+}
+
+/// The part after `gs://`: `bucket[/prefix][?endpoint=…]`.
+fn parse_gs(rest: &str) -> std::result::Result<DestinationUrl, String> {
+    let (bucket, prefix, _, endpoint) = remote_parts(rest, false)?;
+    let ok = (3..=63).contains(&bucket.len())
+        && bucket.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+        && bucket
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && bucket
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric());
+    if !ok {
+        return Err(format!("invalid bucket name {bucket:?}"));
+    }
+    Ok(DestinationUrl::Gcs {
+        bucket,
+        prefix,
         endpoint,
     })
 }
@@ -304,7 +444,7 @@ mod tests {
     fn local(input: &str) -> PathBuf {
         match DestinationUrl::parse(input).unwrap() {
             DestinationUrl::Local { path } => path,
-            other @ DestinationUrl::S3 { .. } => panic!("expected local, got {other:?}"),
+            other => panic!("expected local, got {other:?}"),
         }
     }
 
@@ -367,10 +507,8 @@ mod tests {
         f.append(br#"{"access_key_id":"A","secret_access_key":"S"}"#)
             .unwrap();
         drop(f);
-        let settings = S3Settings {
-            credentials_file: Some("/etc/s3.json".into()),
-            ..S3Settings::default()
-        };
+        let mut settings = BackupSettings::default();
+        settings.s3.credentials_file = Some("/etc/s3.json".into());
         // Opening sends no request, so no server is needed.
         let dest = open_destination(&url, fs, &settings).unwrap();
         assert_eq!(dest.describe(), "s3://bucket-x/a/b");
@@ -405,8 +543,48 @@ mod tests {
         let leaked = DestinationUrl::parse("s3://user:secret@bucket/p").unwrap_err();
         assert!(!leaked.to_string().contains("secret"), "{leaked}");
         assert!(matches!(
-            DestinationUrl::parse("azure://container/p"),
+            DestinationUrl::parse("ftp://host/p"),
             Err(BackupError::UnsupportedDestination { .. })
         ));
+    }
+
+    /// PD-764: `azure://` and `gs://` parse, print without the query, and reject bad names.
+    #[test]
+    fn pd_764_azure_and_gs_urls() {
+        let url = DestinationUrl::parse(
+            "azure://devstoreaccount1/backups/node1?endpoint=http%3A%2F%2F127.0.0.1%3A10000%2Fdevstoreaccount1",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            DestinationUrl::Azure {
+                account: "devstoreaccount1".into(),
+                container: "backups".into(),
+                prefix: "node1".into(),
+                endpoint: Some("http://127.0.0.1:10000/devstoreaccount1".into()),
+            }
+        );
+        assert_eq!(url.to_string(), "azure://devstoreaccount1/backups/node1");
+        let url = DestinationUrl::parse("gs://my_bucket/a/b").unwrap();
+        assert_eq!(url.to_string(), "gs://my_bucket/a/b");
+        assert_eq!(
+            DestinationUrl::parse("gs://bkt").unwrap().to_string(),
+            "gs://bkt"
+        );
+        for bad in [
+            "azure://acct",
+            "azure://Acct/c",
+            "azure://acct/c",
+            "azure://acct/-cc",
+            "azure://acct/a--b",
+            "azure://acct/cont?region=x",
+            "azure://user:key@acct/cont",
+            "gs://Bkt",
+            "gs://b",
+            "gs://bkt/../x",
+            "gs://bkt?endpoint=host:1",
+        ] {
+            assert!(DestinationUrl::parse(bad).is_err(), "{bad}");
+        }
     }
 }

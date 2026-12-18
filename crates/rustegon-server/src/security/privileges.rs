@@ -319,6 +319,10 @@ pub const RPC_ACCESS: &[RpcAccess] = &[
         "/rustegon.v1.AdminService/UpdateSettings",
         cluster(&[Action::ClusterManage]),
     ),
+    rule(
+        "/rustegon.v1.AdminService/RotateKek",
+        cluster(&[Action::KeyManage]),
+    ),
     // BackupService (backup.proto, PD-062): `backup` for backups, snapshots and dumps (a dump
     // reads every document, so it is the backup action, never `find`); `restore` for the
     // logical import. Physical and snapshot restores are offline CLI operations without RPC.
@@ -355,6 +359,18 @@ pub const RPC_ACCESS: &[RpcAccess] = &[
         cluster(&[Action::Backup]),
     ),
     rule(
+        "/rustegon.v1.BackupService/CreateBackupSchedule",
+        cluster(&[Action::Backup]),
+    ),
+    rule(
+        "/rustegon.v1.BackupService/ListBackupSchedules",
+        cluster(&[Action::Backup]),
+    ),
+    rule(
+        "/rustegon.v1.BackupService/DeleteBackupSchedule",
+        cluster(&[Action::Backup]),
+    ),
+    rule(
         "/rustegon.v1.BackupService/LogicalRestore",
         cluster(&[Action::Restore]),
     ),
@@ -366,12 +382,53 @@ pub const RPC_ACCESS: &[RpcAccess] = &[
         "/rustegon.v1.BackupService/GetRestoreStatus",
         cluster(&[Action::Backup]),
     ),
+    rule(
+        "/rustegon.v1.BackupService/StartClusterBackup",
+        cluster(&[Action::Backup]),
+    ),
+    rule(
+        "/rustegon.v1.BackupService/GetBackupJob",
+        cluster(&[Action::Backup]),
+    ),
+    rule(
+        "/rustegon.v1.BackupService/StartClusterRestore",
+        cluster(&[Action::Restore]),
+    ),
     // ImportService (import.proto, FR-BLK-002): `insert` plus `create_collection` (the
     // default `CREATE`; `drop_collection` instead for `REPLACE_EMPTY`), and `restore` on
     // `cluster` to skip validation; the handler checks them (it decodes the header).
     rule(
         "/rustegon.v1.ImportService/Import",
         coll(&[Action::Insert, Action::CreateCollection]),
+    ),
+    // XdcService (xdc.proto, FR-MDC-004, ADR-049): `xdc_manage` on the cluster, both sides.
+    rule(
+        "/rustegon.v1.XdcService/CreateStream",
+        cluster(&[Action::XdcManage]),
+    ),
+    rule(
+        "/rustegon.v1.XdcService/GetStream",
+        cluster(&[Action::XdcManage]),
+    ),
+    rule(
+        "/rustegon.v1.XdcService/ListStreams",
+        cluster(&[Action::XdcManage]),
+    ),
+    rule(
+        "/rustegon.v1.XdcService/DropStream",
+        cluster(&[Action::XdcManage]),
+    ),
+    rule(
+        "/rustegon.v1.XdcService/Failover",
+        cluster(&[Action::XdcManage]),
+    ),
+    rule(
+        "/rustegon.v1.XdcService/PullChanges",
+        cluster(&[Action::XdcManage]),
+    ),
+    rule(
+        "/rustegon.v1.XdcService/ReleaseSource",
+        cluster(&[Action::XdcManage]),
     ),
     // ChangeStreamService (change_stream.proto, FR-CDC-001…005): `change_stream` on the
     // watched scope (collection, database or `cluster`), plus `subscription_manage` to create

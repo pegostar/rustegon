@@ -1,0 +1,15 @@
+{
+  "schedule_format": 1,
+  "name": "nightly",
+  "destination": "s3://acme-backups/rustegon",
+  "full_cron": "0 2 * * *",
+  "incremental_cron": "0 * * * *",
+  "databases": [
+    "shop"
+  ],
+  "retention_days": 30,
+  "created_by": "admin",
+  "created_at_ms": 1797120000000,
+  "last_fire_ms": 1797120000000,
+  "last_outcome": "job 0123456789abcdef0123456789abcdef"
+}

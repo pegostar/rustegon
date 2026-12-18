@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Compressed single-file backups (PD-227, ADR-037): `.nbck` (a whole node) and `.dbck` (one or
-//! more databases, a logical dump).
+//! Compressed single-file backups (PD-227, ADR-037): `.nbck` (a whole node), `.dbck` (one or
+//! more databases, a logical dump) and `.cbck` (a cluster backup, PD-757, DEC-047).
 //!
 //! # Format (nbck v1, dbck v1)
 //! The container is the `.bak` one ([`crate::bak`]): a POSIX ustar archive, marker first, then
@@ -13,7 +13,9 @@
 //! - the marker records `"compression": "zstd"` and `entries`, the uncompressed size of every
 //!   entry by name (the tar header holds the compressed size);
 //! - `.nbck` holds `backups/<id>/…` (the v1 backup layout, `COMPLETE` last); `.dbck` holds
-//!   `dumps/<id>/…` (the PD-067 dump layout, `dump.json` last).
+//!   `dumps/<id>/…` (the PD-067 dump layout, `dump.json` last); `.cbck` holds `backups/<id>/…`
+//!   (cluster backup format v2, `COMPLETE` last) at [`CLUSTER_ZSTD_LEVEL`], because its `.rexp`
+//!   parts are already compressed (and possibly encrypted).
 //!
 //! ```text
 //! rustegon-bak.json → {"format":"rustegon-nbck","format_version":1,"backup_id":…,
@@ -50,6 +52,9 @@ pub const DUMPS_DIR: &str = "dumps";
 /// zstd level of `.nbck` and `.dbck` entries: the highest of the regular levels (the owner asked
 /// for a high compression level; levels 20–22 need far more memory for little gain).
 pub const ZSTD_LEVEL: i32 = 19;
+/// zstd level of `.cbck` entries: the export parts are zstd blocks already (encrypted ones do
+/// not compress at all), so a higher level costs CPU for nothing.
+pub const CLUSTER_ZSTD_LEVEL: i32 = 1;
 /// zstd worker threads. Fixed, not the machine's core count, so an archive is byte-for-byte the
 /// same on every host (zstd's output depends on the worker setting).
 const ZSTD_WORKERS: u32 = 4;
@@ -67,6 +72,8 @@ pub enum ArchiveKind {
     Node,
     /// `.dbck`: compressed logical dump of databases.
     Database,
+    /// `.cbck`: cluster backup (format v2).
+    Cluster,
 }
 
 impl ArchiveKind {
@@ -77,6 +84,7 @@ impl ArchiveKind {
             Self::Bak => "rustegon-bak",
             Self::Node => "rustegon-nbck",
             Self::Database => "rustegon-dbck",
+            Self::Cluster => "rustegon-cbck",
         }
     }
 
@@ -87,6 +95,7 @@ impl ArchiveKind {
             Self::Bak => "bak",
             Self::Node => "nbck",
             Self::Database => "dbck",
+            Self::Cluster => "cbck",
         }
     }
 
@@ -94,7 +103,7 @@ impl ArchiveKind {
     #[must_use]
     pub fn dir(self) -> &'static str {
         match self {
-            Self::Bak | Self::Node => BACKUPS_DIR,
+            Self::Bak | Self::Node | Self::Cluster => BACKUPS_DIR,
             Self::Database => DUMPS_DIR,
         }
     }
@@ -105,10 +114,20 @@ impl ArchiveKind {
         self != Self::Bak
     }
 
+    /// zstd level of the entries this build writes.
+    #[must_use]
+    pub fn zstd_level(self) -> i32 {
+        if self == Self::Cluster {
+            CLUSTER_ZSTD_LEVEL
+        } else {
+            ZSTD_LEVEL
+        }
+    }
+
     /// The kind whose marker `format` is `format`.
     #[must_use]
     pub fn from_format(format: &str) -> Option<Self> {
-        [Self::Bak, Self::Node, Self::Database]
+        [Self::Bak, Self::Node, Self::Database, Self::Cluster]
             .into_iter()
             .find(|k| k.format() == format)
     }
@@ -257,7 +276,7 @@ impl<'a> ArchiveBuilder<'a> {
             hasher: blake3::Hasher::new(),
             bytes: 0,
         };
-        let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_LEVEL)
+        let mut encoder = zstd::stream::write::Encoder::new(writer, self.kind.zstd_level())
             .map_err(|e| spool_err("compress", &spool, e))?;
         // Each frame carries its own checksum; worker threads speed up level 19 on big files.
         encoder

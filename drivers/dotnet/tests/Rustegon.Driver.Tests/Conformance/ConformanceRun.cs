@@ -667,7 +667,17 @@ internal sealed class ConformanceRun : IAsyncDisposable
                 InsertManyResult many = await c.InsertManyAsync(((List<object?>)args["documents"]!).Select(Document), new InsertOptions { Session = session }, Ct).ConfigureAwait(false);
                 return Doc(("insertedIds", Array(many.InsertedIds)));
             case "findById":
-                RDocument? found = await c.FindByIdAsync(Value(args["id"]), new FindOptions { Session = session }, Ct).ConfigureAwait(false);
+                // DEC-050 (1): the operation's read consistency, a level or an alias (bounded_staleness = BoundedStaleness).
+                var findOptions = new FindOptions { Session = session };
+                if (args.GetValueOrDefault("readConsistency") is string rc)
+                {
+                    findOptions.ReadConsistency = Enum.Parse<ReadConsistency>(rc.Replace("_", "", StringComparison.Ordinal), ignoreCase: true);
+                }
+                if (args.GetValueOrDefault("maxStalenessMs") is { } ms)
+                {
+                    findOptions.MaxStaleness = TimeSpan.FromMilliseconds(Convert.ToDouble(ms, System.Globalization.CultureInfo.InvariantCulture));
+                }
+                RDocument? found = await c.FindByIdAsync(Value(args["id"]), findOptions, Ct).ConfigureAwait(false);
                 return found is null ? RDocValue.Null : RDocValue.FromDocument(found);
             case "find":
                 IFindFluent<RDocument> find = c.Find(Filter(args["filter"]), new FindOptions { Session = session });

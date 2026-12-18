@@ -10,3 +10,8 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+rustegon-catalog.workspace = true
+rustegon-common.workspace = true
+rustegon-doc.workspace = true

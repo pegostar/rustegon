@@ -3,19 +3,33 @@
 
 //! Frames of the peer transport (replication.md §2 "Peer transport"; FR-REP-001, ADR-034).
 //!
-//! Every frame on a peer stream is an **envelope v1** naming the range and the sending and
+//! Every frame on a peer stream is an **envelope v2** naming the range and the sending and
 //! receiving nodes around one body: a Raft message (wire format v1, [`PeerMessage::encode`]), the
-//! head of a snapshot ([`SnapshotHead`]) or one chunk of a snapshot's data. A snapshot travels as
+//! head of a snapshot ([`SnapshotHead`]), one chunk of a snapshot's data, a clock probe, or one
+//! chunk of a forwarding tunnel ([`TunnelChunk`]). A snapshot travels as
 //! its head followed by chunks of at most [`SNAPSHOT_CHUNK_LEN`] bytes, so no frame grows with
 //! the range. All formats are spoken between versions during a rolling upgrade: they change only
 //! per implementation-rules.md §6 (fixtures
-//! `tests/fixtures/formats/{envelope,snapshot_head,clock_probe}/1/`).
+//! `tests/fixtures/formats/{envelope/2,snapshot_head/1,clock_probe/1,tunnel_chunk/1}/`).
 //! Wire format v1 of a Raft message is unchanged (additive change). The clock ping and pong of
 //! the offset monitor (frame kinds 4 and 5, body [`ClockProbe`]) were added to envelope v1
 //! before any cluster release (PD-410): a build without them refuses them as an unknown kind
-//! and closes the connection, so such a build and this one do not form a cluster. Every decoder refuses
+//! and closes the connection, so such a build and this one do not form a cluster.
+//!
+//! **Peer wire version 2** (PD-445, PD-480): the forwarding tunnel frames (kinds 6 and 7) came
+//! with envelope v2. Two nodes agree on the version in the TLS handshake (ALPN [`PEER_ALPN`]):
+//! a node of another version is refused before any frame, and a frame of another envelope
+//! version is refused too. No cluster build with envelope v1 was ever published, so v1 is not
+//! read any more (its fixture stays, refused). Every decoder refuses
 //! unknown versions and kinds, truncation and trailing bytes and never panics; nothing here uses
 //! the `protobuf` decoder (DEC-023).
+//!
+//! **Peer wire version 3** (M10a lane WC, PD-769): envelope v2 unchanged plus the applied report
+//! (kind 8, [`AppliedReport`], fixture `tests/fixtures/formats/applied_report/1/`). A dialler
+//! offers [`PEER_ALPN_OFFERED`] (`rgn-peer/3`, then `rgn-peer/2`) and a listener selects the first
+//! of the same list that the dialler offers, so a 0.3 node (version 2 only) still forms a cluster
+//! with this build during a rolling upgrade; [`wire_version`] names what a connection selected,
+//! and kind 8 is legal only on a version-3 connection ([`FrameKind::needs_version`]).
 //!
 //! The envelope's node ids are what the transport checks against the identity the peer proved
 //! with its certificate; the ids inside the body must agree with them ([`check_ids`]).
@@ -24,8 +38,30 @@ use raft::eraftpb::{Message, MessageType, Snapshot};
 
 use crate::group::{GroupError, Membership, PeerMessage, Result};
 
-/// Format version of the envelope.
-pub const ENVELOPE_VERSION: u8 = 1;
+/// Format version of the envelope, spoken at peer wire versions 2 and 3.
+pub const ENVELOPE_VERSION: u8 = 2;
+
+/// The ALPN protocol of peer wire version 2 (a 0.3 node offers only this one).
+pub const PEER_ALPN: &[u8] = b"rgn-peer/2";
+
+/// The ALPN protocol of peer wire version 3 (module docs).
+pub const PEER_ALPN_V3: &[u8] = b"rgn-peer/3";
+
+/// The peer wire versions this build speaks, newest first: what a dialler offers and the order
+/// in which a listener selects (module docs). Two nodes of versions with nothing in common fail
+/// the TLS handshake instead of exchanging frames they cannot read.
+pub const PEER_ALPN_OFFERED: [&[u8]; 2] = [PEER_ALPN_V3, PEER_ALPN];
+
+/// The peer wire version a connection selected in its handshake, `None` for an ALPN protocol
+/// this build does not speak (or none).
+#[must_use]
+pub fn wire_version(alpn: Option<&[u8]>) -> Option<u8> {
+    match alpn? {
+        p if p == PEER_ALPN_V3 => Some(3),
+        p if p == PEER_ALPN => Some(2),
+        _ => None,
+    }
+}
 
 /// Length of an envelope header: `version u8 ‖ kind u8 ‖ range_id u64 ‖ from_node u64 ‖
 /// to_node u64 ‖ body_len u32`.
@@ -57,6 +93,12 @@ pub enum FrameKind {
     /// The answer to a [`FrameKind::ClockPing`]: the probe echoed with the answering node's
     /// physical clock; range 0.
     ClockPong,
+    /// Bytes of a forwarding tunnel from the node that opened it ([`TunnelChunk`]); range 0.
+    TunnelRequest,
+    /// Bytes of a forwarding tunnel back to the node that opened it ([`TunnelChunk`]); range 0.
+    TunnelReply,
+    /// The sender's applied indexes ([`AppliedReport`]); range 0. Peer wire version 3 only.
+    AppliedReport,
 }
 
 impl FrameKind {
@@ -67,6 +109,18 @@ impl FrameKind {
             Self::SnapshotChunk => 3,
             Self::ClockPing => 4,
             Self::ClockPong => 5,
+            Self::TunnelRequest => 6,
+            Self::TunnelReply => 7,
+            Self::AppliedReport => 8,
+        }
+    }
+
+    /// The oldest peer wire version whose connections may carry this kind.
+    #[must_use]
+    pub fn needs_version(self) -> u8 {
+        match self {
+            Self::AppliedReport => 3,
+            _ => 2,
         }
     }
 
@@ -77,6 +131,9 @@ impl FrameKind {
             3 => Self::SnapshotChunk,
             4 => Self::ClockPing,
             5 => Self::ClockPong,
+            6 => Self::TunnelRequest,
+            7 => Self::TunnelReply,
+            8 => Self::AppliedReport,
             _ => return None,
         })
     }
@@ -139,6 +196,144 @@ impl ClockProbe {
     }
 }
 
+/// Format version of a [`TunnelChunk`].
+pub const TUNNEL_CHUNK_VERSION: u8 = 1;
+/// Largest data of one tunnel chunk: 1 MiB, so tunnel bytes interleave with Raft traffic like
+/// snapshot chunks do.
+pub const TUNNEL_CHUNK_LEN: usize = 1 << 20;
+/// Length of a tunnel chunk before its data.
+const TUNNEL_CHUNK_HEAD: usize = 10;
+/// [`TunnelChunk::open`] on the wire.
+const TUNNEL_OPEN: u8 = 1;
+/// [`TunnelChunk::close`] on the wire.
+const TUNNEL_CLOSE: u8 = 2;
+
+/// The body of a [`FrameKind::TunnelRequest`] or [`FrameKind::TunnelReply`] frame: a piece of
+/// the byte stream of a forwarding tunnel (PD-445, PD-480; replication.md §2 "Peer frames").
+/// **Tunnel chunk v1**, big endian: `version u8 (= 1) ‖ tunnel_id u64 ‖ flags u8 ‖ data`, flags
+/// bit 0 = open (the first chunk of the tunnel), bit 1 = close (the sender is done with it),
+/// every other bit 0; `data` at most [`TUNNEL_CHUNK_LEN`] bytes. Tunnel ids are the opening
+/// node's: a request chunk names a tunnel its sender opened, a reply chunk one its receiver
+/// opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelChunk {
+    /// The tunnel, numbered by the node that opened it.
+    pub tunnel_id: u64,
+    /// The first chunk of the tunnel.
+    pub open: bool,
+    /// The sender closed the tunnel: nothing follows.
+    pub close: bool,
+    /// Bytes of the stream.
+    pub data: Vec<u8>,
+}
+
+impl TunnelChunk {
+    /// Encodes the chunk (type docs).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(TUNNEL_CHUNK_HEAD + self.data.len());
+        out.push(TUNNEL_CHUNK_VERSION);
+        out.extend(self.tunnel_id.to_be_bytes());
+        out.push(
+            if self.open { TUNNEL_OPEN } else { 0 } | if self.close { TUNNEL_CLOSE } else { 0 },
+        );
+        out.extend(&self.data);
+        out
+    }
+
+    /// Decodes a chunk received from a peer.
+    ///
+    /// # Errors
+    /// [`GroupError::Invalid`] for another version, unknown flags, truncation or data longer
+    /// than [`TUNNEL_CHUNK_LEN`] (never panics).
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let Some((head, data)) = bytes.split_at_checked(TUNNEL_CHUNK_HEAD) else {
+            return Err(bad("tunnel chunk length"));
+        };
+        if head[0] != TUNNEL_CHUNK_VERSION {
+            return Err(bad("tunnel chunk version"));
+        }
+        let flags = head[9];
+        if flags & !(TUNNEL_OPEN | TUNNEL_CLOSE) != 0 {
+            return Err(bad("tunnel chunk flags"));
+        }
+        if data.len() > TUNNEL_CHUNK_LEN {
+            return Err(bad("tunnel chunk too long"));
+        }
+        let mut id = [0u8; 8];
+        id.copy_from_slice(&head[1..9]);
+        Ok(Self {
+            tunnel_id: u64::from_be_bytes(id),
+            open: flags & TUNNEL_OPEN != 0,
+            close: flags & TUNNEL_CLOSE != 0,
+            data: data.to_vec(),
+        })
+    }
+}
+
+/// Format version of an [`AppliedReport`].
+pub const APPLIED_REPORT_VERSION: u8 = 1;
+/// Most entries of one applied report: 1 MiB of body.
+pub const APPLIED_REPORT_MAX_ENTRIES: usize = 65_536;
+
+/// The body of a [`FrameKind::AppliedReport`] frame (replication.md §2, consistency.md §3
+/// "Write concern `all` as implemented"; PD-769): the applied index of some of the sender's
+/// replicas. **Applied report v1**, big endian: `version u8 (= 1) ‖ count u32 ‖ (range_id u64 ‖
+/// applied_index u64)*`, `count` from 1 to [`APPLIED_REPORT_MAX_ENTRIES`], no range twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedReport {
+    /// `(range id, applied index)` of the sender's replicas.
+    pub entries: Vec<(u64, u64)>,
+}
+
+impl AppliedReport {
+    /// Encodes the report (type docs). The caller keeps within the entry bound.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + 16 * self.entries.len());
+        out.push(APPLIED_REPORT_VERSION);
+        out.extend(
+            u32::try_from(self.entries.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        for (range_id, applied) in &self.entries {
+            out.extend(range_id.to_be_bytes());
+            out.extend(applied.to_be_bytes());
+        }
+        out
+    }
+
+    /// Decodes a report received from a peer.
+    ///
+    /// # Errors
+    /// [`GroupError::Invalid`] for another version, a count of 0 or above the bound, a length
+    /// that disagrees with the count, or a range listed twice (never panics).
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let bad = || bad("applied report");
+        let (&APPLIED_REPORT_VERSION, rest) = bytes.split_first().ok_or_else(bad)? else {
+            return Err(bad());
+        };
+        let (count, mut rest) = rest.split_first_chunk::<4>().ok_or_else(bad)?;
+        let count = u32::from_be_bytes(*count) as usize;
+        if count == 0 || count > APPLIED_REPORT_MAX_ENTRIES || rest.len() != count * 16 {
+            return Err(bad());
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some((range, tail)) = rest.split_first_chunk::<8>() {
+            let (applied, tail) = tail.split_first_chunk::<8>().ok_or_else(bad)?;
+            let range_id = u64::from_be_bytes(*range);
+            if !seen.insert(range_id) {
+                return Err(bad());
+            }
+            entries.push((range_id, u64::from_be_bytes(*applied)));
+            rest = tail;
+        }
+        Ok(Self { entries })
+    }
+}
+
 /// The fixed part of a frame (module docs), all integers big endian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Envelope {
@@ -179,7 +374,11 @@ impl Envelope {
     /// [`MAX_FRAME_BODY`] (never panics).
     pub fn decode(bytes: &[u8; ENVELOPE_HEADER_LEN]) -> Result<Self> {
         if bytes[0] != ENVELOPE_VERSION {
-            return Err(bad("envelope version"));
+            return Err(bad(&format!(
+                "envelope version {}, this node reads envelope version {ENVELOPE_VERSION} (peer \
+                 wire versions 2 and 3)",
+                bytes[0]
+            )));
         }
         let kind = FrameKind::from_code(bytes[1]).ok_or_else(|| bad("frame kind"))?;
         let u64_at = |at: usize| {
@@ -406,7 +605,7 @@ mod tests {
             body_len: 3,
         };
         // Spoken between versions during a rolling upgrade: a fixture.
-        let fixture: &[u8] = include_bytes!("../tests/fixtures/formats/envelope/1/header.bin");
+        let fixture: &[u8] = include_bytes!("../tests/fixtures/formats/envelope/2/header.bin");
         assert_eq!(envelope.encode(), fixture);
         let header: [u8; ENVELOPE_HEADER_LEN] = fixture.try_into().unwrap();
         assert_eq!(Envelope::decode(&header).unwrap(), envelope);
@@ -415,8 +614,16 @@ mod tests {
             bytes[at] = byte;
             Envelope::decode(&bytes)
         };
-        assert!(with(0, 2).is_err(), "unknown version");
-        for kind in [0u8, 6, 255] {
+        assert!(with(0, 3).is_err(), "unknown version");
+        // PD-445: envelope v1 is refused with the version this node speaks.
+        let v1: &[u8] = include_bytes!("../tests/fixtures/formats/envelope/1/header.bin");
+        let err = Envelope::decode(v1.try_into().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("envelope version 1")
+                && err.to_string().contains("reads envelope version 2"),
+            "{err}"
+        );
+        for kind in [0u8, 9, 255] {
             assert!(with(1, kind).is_err(), "kind {kind}");
         }
         assert!(with(26, 0xFF).is_err(), "body longer than the limit");
@@ -451,6 +658,95 @@ mod tests {
         other[0] = 2;
         assert!(ClockProbe::decode(&other).is_err(), "unknown version");
         for kind in [FrameKind::ClockPing, FrameKind::ClockPong] {
+            let frame = Envelope::frame(kind, 0, 1, 2, fixture).unwrap();
+            let header: [u8; ENVELOPE_HEADER_LEN] =
+                frame[..ENVELOPE_HEADER_LEN].try_into().unwrap();
+            assert_eq!(Envelope::decode(&header).unwrap().kind, kind);
+        }
+    }
+
+    /// PD-769 (FR-CON-002): the applied report of peer wire version 3, v1 fixture.
+    #[test]
+    fn tc_con_005_applied_report_round_trips_and_refuses_damage() {
+        let report = AppliedReport {
+            entries: vec![(1, 42), (0x0102_0304_0506_0708, 0x1122_3344_5566_7788)],
+        };
+        let fixture: &[u8] =
+            include_bytes!("../tests/fixtures/formats/applied_report/1/report.bin");
+        assert_eq!(report.encode(), fixture);
+        assert_eq!(AppliedReport::decode(fixture).unwrap(), report);
+        for cut in 0..fixture.len() {
+            assert!(AppliedReport::decode(&fixture[..cut]).is_err(), "cut {cut}");
+        }
+        assert!(AppliedReport::decode(&[fixture, &[0][..]].concat()).is_err());
+        let with = |at: usize, byte: u8| {
+            let mut bytes = fixture.to_vec();
+            bytes[at] = byte;
+            AppliedReport::decode(&bytes)
+        };
+        assert!(with(0, 2).is_err(), "unknown version");
+        assert!(with(4, 3).is_err(), "count beyond the body");
+        let empty = AppliedReport { entries: vec![] };
+        assert!(AppliedReport::decode(&empty.encode()).is_err(), "no entry");
+        let twice = AppliedReport {
+            entries: vec![(5, 1), (5, 2)],
+        };
+        assert!(
+            AppliedReport::decode(&twice.encode()).is_err(),
+            "range twice"
+        );
+        let frame = Envelope::frame(FrameKind::AppliedReport, 0, 1, 2, fixture).unwrap();
+        let header: [u8; ENVELOPE_HEADER_LEN] = frame[..ENVELOPE_HEADER_LEN].try_into().unwrap();
+        let kind = Envelope::decode(&header).unwrap().kind;
+        assert_eq!(kind, FrameKind::AppliedReport);
+        assert_eq!(kind.needs_version(), 3);
+        assert_eq!(FrameKind::Message.needs_version(), 2);
+        assert_eq!(wire_version(Some(PEER_ALPN_V3)), Some(3));
+        assert_eq!(wire_version(Some(PEER_ALPN)), Some(2));
+        assert_eq!(wire_version(Some(b"rgn-peer/1")), None);
+        assert_eq!(wire_version(None), None);
+    }
+
+    /// PD-445 (FR-MM-001): the tunnel chunk of the forwarding frames, v1 fixture.
+    #[test]
+    fn tc_mm_007_tunnel_chunk_round_trips_and_refuses_damage() {
+        let chunk = TunnelChunk {
+            tunnel_id: 0x0102_0304_0506_0708,
+            open: true,
+            close: false,
+            data: b"PRI * HTTP/2.0".to_vec(),
+        };
+        let fixture: &[u8] = include_bytes!("../tests/fixtures/formats/tunnel_chunk/1/chunk.bin");
+        assert_eq!(chunk.encode(), fixture);
+        assert_eq!(TunnelChunk::decode(fixture).unwrap(), chunk);
+        for cut in 0..TUNNEL_CHUNK_HEAD {
+            assert!(TunnelChunk::decode(&fixture[..cut]).is_err(), "cut {cut}");
+        }
+        let with = |at: usize, byte: u8| {
+            let mut bytes = fixture.to_vec();
+            bytes[at] = byte;
+            TunnelChunk::decode(&bytes)
+        };
+        assert!(with(0, 2).is_err(), "unknown version");
+        assert!(with(9, 4).is_err(), "unknown flag");
+        let both = with(9, 3).unwrap();
+        assert!(both.open && both.close);
+        let empty = TunnelChunk {
+            tunnel_id: 1,
+            open: false,
+            close: true,
+            data: Vec::new(),
+        };
+        assert_eq!(TunnelChunk::decode(&empty.encode()).unwrap(), empty);
+        let full = TunnelChunk {
+            data: vec![7; TUNNEL_CHUNK_LEN],
+            ..empty.clone()
+        };
+        assert_eq!(TunnelChunk::decode(&full.encode()).unwrap(), full);
+        let mut long = full.encode();
+        long.push(0);
+        assert!(TunnelChunk::decode(&long).is_err(), "data past the limit");
+        for kind in [FrameKind::TunnelRequest, FrameKind::TunnelReply] {
             let frame = Envelope::frame(kind, 0, 1, 2, fixture).unwrap();
             let header: [u8; ENVELOPE_HEADER_LEN] =
                 frame[..ENVELOPE_HEADER_LEN].try_into().unwrap();

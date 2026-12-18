@@ -19,6 +19,10 @@
 //!   readable (still plaintext until compaction rewrites it; the node warns and the scan finds
 //!   exactly those canaries, which also shows the scan sees the real layout), new data is not
 //!   on disk in plaintext.
+//! - TC-EAR-006 (AC-EAR-003, PD-763): `POST /api/v1/node/kek/rotate` while a writer inserts:
+//!   the node switches to the KEK its edited `rustegon.toml` names, keeps serving, a new backup
+//!   is under the new KEK; the node restarts with only the new key file (the old one deleted)
+//!   and reads everything; started with the old key alone it refuses with `RGN-4006`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // The server under test is a separate OS process on real time and real sockets.
@@ -306,6 +310,7 @@ fn run_to_exit(mut cmd: Command) -> (Option<i32>, String) {
 // REST client (HTTP/1.1 over TLS, one connection per request)
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Api {
     client: Arc<rustls::ClientConfig>,
     addr: SocketAddr,
@@ -829,4 +834,130 @@ fn tc_ear_004_rustegond_switches_a_plaintext_store_to_encryption() {
         assert_eq!(api.secret(305).await["document"]["secret"], canary(305));
     });
     daemon.stop();
+}
+
+/// A `rustegon.toml` whose `[storage]` encrypts with the key file `key` (TC-EAR-006: the
+/// rotation reads the file again, so the key must not come from a `--set` flag).
+fn write_config(path: &Path, key: &Path) {
+    std::fs::write(
+        path,
+        format!(
+            "[storage]\nencryption = \"aes-256-gcm\"\nencryption_key_file = '{}'\n",
+            key.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// TC-EAR-006 / AC-EAR-003: online KEK rotation through `rustegond` (module docs).
+#[test]
+fn tc_ear_006_rustegond_rotates_the_kek_under_writes_and_restarts_with_the_new_key_only() {
+    const WRITER_BATCHES: usize = 40;
+    const BATCH: usize = 50;
+    let env = Env::new();
+    let rt = runtime();
+    let config = env.root.path().join("rustegon.toml");
+    let old_key = env.key_file("kek-1.key", KEK_HEX);
+    write_config(&config, &old_key);
+    let args = ["--config".to_owned(), config.display().to_string()];
+    let daemon = Daemon::spawn(env.command(&strings(&args)));
+    let (old_id, new_id) = rt.block_on(async {
+        let api = Api::login(&env, &daemon).await;
+        api.ok("POST", "/api/v1/databases", Some(&json!({"name": "vault"})))
+            .await;
+        api.insert(0..200).await;
+
+        // The configuration still names the active key: nothing to rotate (idempotent retry).
+        let same = api.ok("POST", "/api/v1/node/kek/rotate", None).await;
+        assert_eq!(same["rotated"], false, "{same}");
+        assert_eq!(same["kekId"], same["previousKekId"], "{same}");
+        let old_id = same["kekId"].as_str().unwrap().to_owned();
+
+        // A writer inserts throughout the rotation.
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = {
+            let (api, done) = (api.clone(), Arc::clone(&done));
+            tokio::spawn(async move {
+                for b in 0..WRITER_BATCHES {
+                    let start = 1000 + b * BATCH;
+                    api.insert(start..start + BATCH).await;
+                    done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        while done.load(std::sync::atomic::Ordering::SeqCst) < 5 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The operator stages the new key and edits [storage] (security.md §6.2 step 1).
+        let new_key = env.key_file("kek-2.key", OTHER_KEK_HEX);
+        write_config(&config, &new_key);
+        let rotated = api.ok("POST", "/api/v1/node/kek/rotate", None).await;
+        let at_rotation = done.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(rotated["rotated"], true, "{rotated}");
+        assert_eq!(rotated["previousKekId"], old_id.as_str(), "{rotated}");
+        let new_id = rotated["kekId"].as_str().unwrap().to_owned();
+        assert_ne!(new_id, old_id);
+        writer.await.unwrap();
+        assert!(
+            at_rotation < WRITER_BATCHES,
+            "the writer must still be running when the rotation answers"
+        );
+
+        // Reads across the rotation; a new backup is under the new KEK (the shared key ring).
+        assert_eq!(api.secret(7).await["document"]["secret"], canary(7));
+        assert_eq!(api.secret(2999).await["document"]["secret"], canary(2999));
+        let dest = env.data_dir().join("backups").display().to_string();
+        let backup = api
+            .ok(
+                "POST",
+                "/api/v1/backups",
+                Some(&json!({"destination": dest})),
+            )
+            .await;
+        assert_eq!(backup["backup"]["kekId"], new_id.as_str(), "{backup}");
+        (old_id, new_id)
+    });
+    daemon.stop();
+    assert_no_canary(&env.data_dir(), "after the rotation");
+
+    // Only the new key is left: the node opens (the chain holds the old KEK) and reads all.
+    std::fs::remove_file(&old_key).unwrap();
+    let daemon = Daemon::spawn(env.command(&strings(&args)));
+    rt.block_on(async {
+        let api = Api::login(&env, &daemon).await;
+        for i in (0..200)
+            .chain(1000..1000 + WRITER_BATCHES * BATCH)
+            .step_by(37)
+        {
+            assert_eq!(api.secret(i).await["document"]["secret"], canary(i), "{i}");
+        }
+        let again = api.ok("POST", "/api/v1/node/kek/rotate", None).await;
+        assert_eq!(again["rotated"], false, "{again}");
+        assert_eq!(again["kekId"], new_id.as_str(), "{again}");
+    });
+    daemon.stop();
+
+    // The old key alone no longer opens the store.
+    let old_key = env.key_file("kek-1.key", KEK_HEX);
+    write_config(&config, &old_key);
+    let (code, stderr) = run_to_exit(env.command(&strings(&args)));
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("RGN-4006"), "{stderr}");
+    assert!(
+        !stderr.contains(KEK_HEX) && !stderr.contains(OTHER_KEK_HEX),
+        "{stderr}"
+    );
+    let logs = env
+        .log_lines()
+        .iter()
+        .map(Value::to_string)
+        .collect::<String>();
+    assert!(
+        logs.contains("key-encryption key rotated") && logs.contains(&old_id),
+        "the rotation is logged with its KEK ids"
+    );
+    assert!(
+        !logs.contains(KEK_HEX) && !logs.contains(OTHER_KEK_HEX),
+        "a key reached the log"
+    );
 }

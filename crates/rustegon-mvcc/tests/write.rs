@@ -271,6 +271,8 @@ fn tc_txn_031_txn_record_round_trip() {
             start: b"a".to_vec(),
             end: b"c".to_vec(),
         }],
+        epoch: 0,
+        ignored_seq_ranges: Vec::new(),
     };
     let mut w = MvccWriter::new(&engine, None);
     w.put_txn_record(b"k", &[4; 16], &record);

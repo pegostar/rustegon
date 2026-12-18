@@ -21,6 +21,10 @@ pub enum DescriptorState {
     Public,
     /// Dropped: the name is released, the id is never reused, and the data span waits for GC.
     Dropping,
+    /// Being restored from a cluster backup (PD-758, DEC-047): the name is reserved, the object
+    /// is invisible to every read, write and listing until the restore publishes it (`Public`)
+    /// or abandons it (`Dropping`). Added before the first release: `catalog_format` stays 1.
+    Offline,
 }
 
 /// Collection kind (data-model.md §1). Only `Document` is used before M8/M9; the other kinds
@@ -154,12 +158,69 @@ pub struct DatabaseOptions {
     /// (FR-SCH-001; default `true`, feature-analysis F03). When false the write fails with
     /// `RGN-1030`.
     pub implicit_collection_creation: bool,
+    /// `survivalGoal` (FR-MDC-002, PD-770): the failure the database's ranges survive.
+    pub survival_goal: SurvivalGoal,
+    /// `xdcRole`/`xdcStream` (ADR-049 point 7): the database's part in XDC streams, if any.
+    pub xdc: Option<XdcRole>,
 }
 
 impl Default for DatabaseOptions {
     fn default() -> Self {
         Self {
             implicit_collection_creation: true,
+            survival_goal: SurvivalGoal::Zone,
+            xdc: None,
+        }
+    }
+}
+
+/// A database's part in XDC streams (ADR-049 point 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XdcRole {
+    /// The source of at least one stream: XDC write concerns are accepted, `async_cross_dc`
+    /// is the default.
+    Source,
+    /// The target of stream `stream`: user data writes are refused until its failover.
+    Target {
+        /// The stream's name.
+        stream: String,
+    },
+}
+
+/// Survival goal of a database (FR-MDC-002; distributed-architecture.md §5, PD-770).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurvivalGoal {
+    /// The loss of one zone: voters spread over distinct zones (the default).
+    #[default]
+    Zone,
+    /// The loss of one region (M10b; the API refuses it until then).
+    Region,
+}
+
+impl SurvivalGoal {
+    /// The value of the `survival_goal` database option (case ignored). Until M10b only `zone`
+    /// is accepted (PD-770): the message says why `region` and anything else are refused.
+    ///
+    /// # Errors
+    /// The refusal's message (the caller makes it `RGN-1001`).
+    pub fn from_option(text: &str) -> Result<Self, String> {
+        if text.eq_ignore_ascii_case("zone") {
+            Ok(Self::Zone)
+        } else if text.eq_ignore_ascii_case("region") {
+            Err("survival_goal 'region' is not supported yet (multi-region, M10b)".into())
+        } else {
+            Err(format!(
+                "survival_goal must be 'zone' or 'region', not {text:?}"
+            ))
+        }
+    }
+
+    /// The option's text.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zone => "zone",
+            Self::Region => "region",
         }
     }
 }

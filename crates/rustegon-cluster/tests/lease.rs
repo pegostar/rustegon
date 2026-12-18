@@ -23,9 +23,9 @@ use common::{LOG_DIR, LSM_DIR, Op, RANGE, command, engine_options, key};
 use rustegon_cluster::{
     clock_offset::{self, OffsetMonitor},
     lease::LeaseOptions,
-    raft_replica::{RaftStore, RangeOptions, Ticket, Transport},
+    raft_replica::{RaftReplica, RaftStore, RangeOptions, Ticket, Transport},
 };
-use rustegon_mvcc::{Hlc, ReplicaError, Timestamp};
+use rustegon_mvcc::{Hlc, Replica, ReplicaError, Timestamp};
 use rustegon_raft::{
     LogStore, LogStoreOptions,
     group::{Membership, PeerMessage},
@@ -307,7 +307,13 @@ fn tc_rep_016_stalled_leaseholder_refuses_reads_before_the_new_leader_serves() {
     ));
     cluster.run_until("the new leader to serve", |c| c.serves(new));
     // By then the old holder's lease, as extended last, expired on the new leader's clock.
-    let expired = cluster.store(old).lease(RANGE).unwrap().expiration.wall;
+    let expired = cluster
+        .store(old)
+        .lease(RANGE)
+        .unwrap()
+        .expiration()
+        .unwrap()
+        .wall;
     assert!(ns(cluster.nodes[&new].clock.now()) >= expired);
     let taken = cluster.store(new).lease(RANGE).unwrap();
     assert_eq!((taken.holder, taken.sequence), (new, 2));
@@ -430,6 +436,92 @@ fn tc_rep_018_restarted_leaseholder_serves_only_after_it_leads_again() {
     }
 }
 
+/// The leaseholder of a cluster whose nodes stopped ticking (a slow log sync holding the store
+/// lock delays the tick that proposes the extension; nobody campaigns meanwhile) once its lease
+/// is inside the clock margin: still the leader, still the holder, refusing with no leader
+/// (`RGN-3001 … known leader: None`, the error a gateway relays). Returns the holder.
+fn holder_in_the_clock_margin(cluster: &mut Cluster) -> u64 {
+    let holder = cluster.holder();
+    cluster.put(holder, 1);
+    cluster.paused = vec![1, 2, 3];
+    cluster.run_until("the lease in the clock margin", |c| !c.serves(holder));
+    assert!(cluster.store(holder).is_leader(RANGE));
+    assert_eq!(cluster.store(holder).lease(RANGE).unwrap().holder, holder);
+    let refused = cluster.store(holder).read_fence(RANGE, Timestamp::MIN);
+    assert!(
+        matches!(refused, Err(ReplicaError::NotLeader { leader: None, .. })),
+        "{refused:?}"
+    );
+    holder
+}
+
+/// A `RaftReplica` of `id` measuring time on its node's clock, as `rustegond` builds it.
+fn replica(cluster: &Cluster, id: u64) -> RaftReplica {
+    let clock: Arc<dyn Clock> = cluster.nodes[&id].clock.clone();
+    RaftReplica::new(Arc::clone(cluster.store(id)), RANGE, None).with_clock(clock)
+}
+
+/// FR-REP-004, PD-530 (gateway flakes of TC-MM-007 / FR-REP-004 on a loaded disk): a read and
+/// a write evaluation asked of the leaseholder while its lease sits in the clock margin wait
+/// for the extension instead of refusing; both are served under the same lease once it
+/// applied. A follower is still refused at once, with the leader.
+#[test]
+fn fr_rep_004_leaseholder_in_the_clock_margin_waits_for_its_extension() {
+    let mut cluster = Cluster::new([0, 0, 0]);
+    let holder = holder_in_the_clock_margin(&mut cluster);
+    let lease = cluster.store(holder).lease(RANGE).unwrap();
+    let waiter = replica(&cluster, holder);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let read = waiter.read_fence(Timestamp::MIN);
+        tx.send((read, waiter.fence())).unwrap();
+    });
+    // It waits: no answer while nothing ticks.
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    cluster.paused.clear();
+    let (read, low_water) = loop {
+        cluster.step();
+        if let Ok(answer) = rx.recv_timeout(Duration::from_millis(20)) {
+            break answer;
+        }
+    };
+    assert_eq!(read.unwrap(), lease.start);
+    assert_eq!(low_water, lease.start, "the write fence is open");
+    let extended = cluster.store(holder).lease(RANGE).unwrap();
+    assert_eq!(
+        (extended.sequence, extended.start),
+        (lease.sequence, lease.start)
+    );
+    assert!(extended.expiration() > lease.expiration());
+
+    let follower = (1..=3).find(|id| *id != holder).unwrap();
+    let refused = replica(&cluster, follower).read_fence(Timestamp::MIN);
+    assert!(
+        matches!(refused, Err(ReplicaError::NotLeader { leader: Some(l), .. }) if l == holder),
+        "{refused:?}"
+    );
+}
+
+/// PD-530: the wait is bounded. An extension that never comes (nothing ticks again) leaves the
+/// read refused after one lease duration of the node's clock, never hanging.
+#[test]
+fn fr_rep_004_wait_for_an_extension_that_never_comes_is_bounded() {
+    let mut cluster = Cluster::new([0, 0, 0]);
+    let holder = holder_in_the_clock_margin(&mut cluster);
+    let waiter = replica(&cluster, holder);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(waiter.read_fence(Timestamp::MIN)).unwrap());
+    let max = LEASE.as_millis() / STEP.as_millis() + 10;
+    for steps in 0.. {
+        assert!(steps <= max, "still waiting after {steps} steps");
+        if let Ok(read) = rx.recv_timeout(Duration::from_millis(20)) {
+            assert!(not_leader(&read), "{read:?}");
+            break;
+        }
+        cluster.step();
+    }
+}
+
 /// TC-REP-008 with leases: a leader transfer carries the lease. The old holder stops at once,
 /// the new one serves as soon as it leads, without waiting for an expiration, and its lease
 /// starts above every read the old holder served (the low-water mark of its timestamp cache).
@@ -440,12 +532,12 @@ fn tc_rep_008_lease_moves_with_the_leader_transfer() {
     cluster.put(old, 1);
     let lease = cluster.store(old).lease(RANGE).unwrap();
     // A read the old holder serves, as late as its clock allows.
-    let read_ts = Timestamp::new(lease.expiration.wall - ns(OFFSET) - 1, 0);
+    let read_ts = Timestamp::new(lease.expiration().unwrap().wall - ns(OFFSET) - 1, 0);
     assert_eq!(
         cluster.store(old).read_fence(RANGE, read_ts).unwrap(),
         lease.start
     );
-    let late = Timestamp::new(lease.expiration.wall - ns(OFFSET), 0);
+    let late = Timestamp::new(lease.expiration().unwrap().wall - ns(OFFSET), 0);
     assert!(not_leader(&cluster.store(old).read_fence(RANGE, late)));
 
     let new = 2;
@@ -581,7 +673,12 @@ fn tc_rep_006_closed_timestamps_are_monotonic_across_transfers_and_take_overs() 
     cluster.close(second, ct2, &[1, 2, 3]);
 
     // A take-over: the holder stalls, another replica waits its lease out and takes over.
-    let expiration = cluster.store(second).lease(RANGE).unwrap().expiration;
+    let expiration = cluster
+        .store(second)
+        .lease(RANGE)
+        .unwrap()
+        .expiration()
+        .unwrap();
     cluster.paused.push(second);
     cluster.run_until("another holder", |c| {
         (1..=3).any(|n| n != second && c.serves(n))

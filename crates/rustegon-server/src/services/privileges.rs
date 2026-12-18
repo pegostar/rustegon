@@ -415,7 +415,8 @@ impl Walk<'_> {
     fn alter_collection(&mut self, action: &AlterCollectionAction) {
         match action {
             AlterCollectionAction::SetOptions { options } => self.options(options),
-            AlterCollectionAction::SplitAt { points } => {
+            AlterCollectionAction::SplitAt { points }
+            | AlterCollectionAction::UnsplitAt { points } => {
                 for point in points {
                     self.exprs(point);
                 }

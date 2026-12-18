@@ -306,20 +306,33 @@ impl Parser<'_> {
             AlterCollectionAction::SetOptions {
                 options: self.option_list()?,
             }
+        } else if self.eat_kw("UNSPLIT") {
+            // PD-592: the inverse of `SPLIT AT`, same point list.
+            self.expect_kw("AT")?;
+            AlterCollectionAction::UnsplitAt {
+                points: self.split_points()?,
+            }
         } else {
             self.expect_kws(&["SPLIT", "AT"])?;
-            let mut points = Vec::new();
-            loop {
-                self.expect(&TokenKind::LParen, "'('")?;
-                points.push(self.expr_list()?);
-                self.expect(&TokenKind::RParen, "')'")?;
-                if !self.eat(&TokenKind::Comma, "','") {
-                    break;
-                }
+            AlterCollectionAction::SplitAt {
+                points: self.split_points()?,
             }
-            AlterCollectionAction::SplitAt { points }
         };
         Ok(Statement::AlterCollection { name, action })
+    }
+
+    /// `(k1, …), (…)` of `SPLIT AT` / `UNSPLIT AT`.
+    fn split_points(&mut self) -> PResult<Vec<Vec<crate::ast::Expr>>> {
+        let mut points = Vec::new();
+        loop {
+            self.expect(&TokenKind::LParen, "'('")?;
+            points.push(self.expr_list()?);
+            self.expect(&TokenKind::RParen, "')'")?;
+            if !self.eat(&TokenKind::Comma, "','") {
+                break;
+            }
+        }
+        Ok(points)
     }
 
     pub(super) fn drop_stmt(&mut self) -> PResult<Statement> {

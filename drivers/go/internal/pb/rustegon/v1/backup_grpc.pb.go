@@ -22,17 +22,23 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	BackupService_CreateBackup_FullMethodName     = "/rustegon.v1.BackupService/CreateBackup"
-	BackupService_ListBackups_FullMethodName      = "/rustegon.v1.BackupService/ListBackups"
-	BackupService_GetBackup_FullMethodName        = "/rustegon.v1.BackupService/GetBackup"
-	BackupService_VerifyBackup_FullMethodName     = "/rustegon.v1.BackupService/VerifyBackup"
-	BackupService_CreateSnapshot_FullMethodName   = "/rustegon.v1.BackupService/CreateSnapshot"
-	BackupService_ListSnapshots_FullMethodName    = "/rustegon.v1.BackupService/ListSnapshots"
-	BackupService_DeleteSnapshot_FullMethodName   = "/rustegon.v1.BackupService/DeleteSnapshot"
-	BackupService_Dump_FullMethodName             = "/rustegon.v1.BackupService/Dump"
-	BackupService_LogicalRestore_FullMethodName   = "/rustegon.v1.BackupService/LogicalRestore"
-	BackupService_RestoreBackup_FullMethodName    = "/rustegon.v1.BackupService/RestoreBackup"
-	BackupService_GetRestoreStatus_FullMethodName = "/rustegon.v1.BackupService/GetRestoreStatus"
+	BackupService_CreateBackup_FullMethodName         = "/rustegon.v1.BackupService/CreateBackup"
+	BackupService_ListBackups_FullMethodName          = "/rustegon.v1.BackupService/ListBackups"
+	BackupService_GetBackup_FullMethodName            = "/rustegon.v1.BackupService/GetBackup"
+	BackupService_VerifyBackup_FullMethodName         = "/rustegon.v1.BackupService/VerifyBackup"
+	BackupService_CreateSnapshot_FullMethodName       = "/rustegon.v1.BackupService/CreateSnapshot"
+	BackupService_ListSnapshots_FullMethodName        = "/rustegon.v1.BackupService/ListSnapshots"
+	BackupService_DeleteSnapshot_FullMethodName       = "/rustegon.v1.BackupService/DeleteSnapshot"
+	BackupService_Dump_FullMethodName                 = "/rustegon.v1.BackupService/Dump"
+	BackupService_LogicalRestore_FullMethodName       = "/rustegon.v1.BackupService/LogicalRestore"
+	BackupService_RestoreBackup_FullMethodName        = "/rustegon.v1.BackupService/RestoreBackup"
+	BackupService_GetRestoreStatus_FullMethodName     = "/rustegon.v1.BackupService/GetRestoreStatus"
+	BackupService_StartClusterBackup_FullMethodName   = "/rustegon.v1.BackupService/StartClusterBackup"
+	BackupService_GetBackupJob_FullMethodName         = "/rustegon.v1.BackupService/GetBackupJob"
+	BackupService_StartClusterRestore_FullMethodName  = "/rustegon.v1.BackupService/StartClusterRestore"
+	BackupService_CreateBackupSchedule_FullMethodName = "/rustegon.v1.BackupService/CreateBackupSchedule"
+	BackupService_ListBackupSchedules_FullMethodName  = "/rustegon.v1.BackupService/ListBackupSchedules"
+	BackupService_DeleteBackupSchedule_FullMethodName = "/rustegon.v1.BackupService/DeleteBackupSchedule"
 )
 
 // BackupServiceClient is the client API for BackupService service.
@@ -52,11 +58,13 @@ type BackupServiceClient interface {
 	// Takes an online backup of the node consistent at one MVCC timestamp T (PD-063) and writes
 	// it to a destination (backup format v1, PD-064). Returns once `COMPLETE` is written.
 	CreateBackup(ctx context.Context, in *CreateBackupRequest, opts ...grpc.CallOption) (*CreateBackupResponse, error)
-	// Lists the complete backups at a destination, oldest first.
+	// Lists the complete backups at a destination, oldest first: node and cluster backups
+	// (`BackupInfo.kind`; PD-761).
 	ListBackups(ctx context.Context, in *ListBackupsRequest, opts ...grpc.CallOption) (*ListBackupsResponse, error)
-	// Describes one complete backup (its manifest).
+	// Describes one complete backup (its manifest), node or cluster.
 	GetBackup(ctx context.Context, in *GetBackupRequest, opts ...grpc.CallOption) (*GetBackupResponse, error)
-	// Verifies a backup against its manifest (shallow: presence and sizes; deep: checksums).
+	// Verifies a backup, node or cluster, against its manifest (shallow: presence and sizes;
+	// deep: checksums).
 	VerifyBackup(ctx context.Context, in *VerifyBackupRequest, opts ...grpc.CallOption) (*VerifyBackupResponse, error)
 	// Creates a local snapshot (hard-link checkpoint) of the node's store (FR-BKP-003).
 	CreateSnapshot(ctx context.Context, in *CreateSnapshotRequest, opts ...grpc.CallOption) (*CreateSnapshotResponse, error)
@@ -78,6 +86,23 @@ type BackupServiceClient interface {
 	RestoreBackup(ctx context.Context, in *RestoreBackupRequest, opts ...grpc.CallOption) (*RestoreBackupResponse, error)
 	// The outcome of the last online restore of this node (ADR-037).
 	GetRestoreStatus(ctx context.Context, in *GetRestoreStatusRequest, opts ...grpc.CallOption) (*GetRestoreStatusResponse, error)
+	// Starts a backup of the cluster (M13b, PD-757, PD-760): a durable job that exports the scope
+	// at one cluster snapshot to a destination (cluster backup format v2), resumed by another
+	// node if the one running it fails. Returns once the job exists; `GetBackupJob` follows it.
+	StartClusterBackup(ctx context.Context, in *StartClusterBackupRequest, opts ...grpc.CallOption) (*StartClusterBackupResponse, error)
+	// A backup job's state and progress (PD-760); restore jobs too.
+	GetBackupJob(ctx context.Context, in *GetBackupJobRequest, opts ...grpc.CallOption) (*GetBackupJobResponse, error)
+	// Restores a cluster backup chain into this cluster under new ids (M13b, PD-758): a durable
+	// job; the restored databases and collections stay invisible until all of their data is in,
+	// then appear at once. Returns once the job exists; `GetBackupJob` follows it.
+	StartClusterRestore(ctx context.Context, in *StartClusterRestoreRequest, opts ...grpc.CallOption) (*StartClusterRestoreResponse, error)
+	// Creates a backup schedule (M13b, PD-765): full (and, in cluster mode, incremental) backups
+	// at cron times (UTC) to one destination, with retention by chain at each run.
+	CreateBackupSchedule(ctx context.Context, in *CreateBackupScheduleRequest, opts ...grpc.CallOption) (*CreateBackupScheduleResponse, error)
+	// The backup schedules, with their next run times (PD-765).
+	ListBackupSchedules(ctx context.Context, in *ListBackupSchedulesRequest, opts ...grpc.CallOption) (*ListBackupSchedulesResponse, error)
+	// Deletes a backup schedule; its backups stay (PD-765).
+	DeleteBackupSchedule(ctx context.Context, in *DeleteBackupScheduleRequest, opts ...grpc.CallOption) (*DeleteBackupScheduleResponse, error)
 }
 
 type backupServiceClient struct {
@@ -210,6 +235,66 @@ func (c *backupServiceClient) GetRestoreStatus(ctx context.Context, in *GetResto
 	return out, nil
 }
 
+func (c *backupServiceClient) StartClusterBackup(ctx context.Context, in *StartClusterBackupRequest, opts ...grpc.CallOption) (*StartClusterBackupResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartClusterBackupResponse)
+	err := c.cc.Invoke(ctx, BackupService_StartClusterBackup_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *backupServiceClient) GetBackupJob(ctx context.Context, in *GetBackupJobRequest, opts ...grpc.CallOption) (*GetBackupJobResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetBackupJobResponse)
+	err := c.cc.Invoke(ctx, BackupService_GetBackupJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *backupServiceClient) StartClusterRestore(ctx context.Context, in *StartClusterRestoreRequest, opts ...grpc.CallOption) (*StartClusterRestoreResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartClusterRestoreResponse)
+	err := c.cc.Invoke(ctx, BackupService_StartClusterRestore_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *backupServiceClient) CreateBackupSchedule(ctx context.Context, in *CreateBackupScheduleRequest, opts ...grpc.CallOption) (*CreateBackupScheduleResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateBackupScheduleResponse)
+	err := c.cc.Invoke(ctx, BackupService_CreateBackupSchedule_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *backupServiceClient) ListBackupSchedules(ctx context.Context, in *ListBackupSchedulesRequest, opts ...grpc.CallOption) (*ListBackupSchedulesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListBackupSchedulesResponse)
+	err := c.cc.Invoke(ctx, BackupService_ListBackupSchedules_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *backupServiceClient) DeleteBackupSchedule(ctx context.Context, in *DeleteBackupScheduleRequest, opts ...grpc.CallOption) (*DeleteBackupScheduleResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteBackupScheduleResponse)
+	err := c.cc.Invoke(ctx, BackupService_DeleteBackupSchedule_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BackupServiceServer is the server API for BackupService service.
 // All implementations should embed UnimplementedBackupServiceServer
 // for forward compatibility.
@@ -227,11 +312,13 @@ type BackupServiceServer interface {
 	// Takes an online backup of the node consistent at one MVCC timestamp T (PD-063) and writes
 	// it to a destination (backup format v1, PD-064). Returns once `COMPLETE` is written.
 	CreateBackup(context.Context, *CreateBackupRequest) (*CreateBackupResponse, error)
-	// Lists the complete backups at a destination, oldest first.
+	// Lists the complete backups at a destination, oldest first: node and cluster backups
+	// (`BackupInfo.kind`; PD-761).
 	ListBackups(context.Context, *ListBackupsRequest) (*ListBackupsResponse, error)
-	// Describes one complete backup (its manifest).
+	// Describes one complete backup (its manifest), node or cluster.
 	GetBackup(context.Context, *GetBackupRequest) (*GetBackupResponse, error)
-	// Verifies a backup against its manifest (shallow: presence and sizes; deep: checksums).
+	// Verifies a backup, node or cluster, against its manifest (shallow: presence and sizes;
+	// deep: checksums).
 	VerifyBackup(context.Context, *VerifyBackupRequest) (*VerifyBackupResponse, error)
 	// Creates a local snapshot (hard-link checkpoint) of the node's store (FR-BKP-003).
 	CreateSnapshot(context.Context, *CreateSnapshotRequest) (*CreateSnapshotResponse, error)
@@ -253,6 +340,23 @@ type BackupServiceServer interface {
 	RestoreBackup(context.Context, *RestoreBackupRequest) (*RestoreBackupResponse, error)
 	// The outcome of the last online restore of this node (ADR-037).
 	GetRestoreStatus(context.Context, *GetRestoreStatusRequest) (*GetRestoreStatusResponse, error)
+	// Starts a backup of the cluster (M13b, PD-757, PD-760): a durable job that exports the scope
+	// at one cluster snapshot to a destination (cluster backup format v2), resumed by another
+	// node if the one running it fails. Returns once the job exists; `GetBackupJob` follows it.
+	StartClusterBackup(context.Context, *StartClusterBackupRequest) (*StartClusterBackupResponse, error)
+	// A backup job's state and progress (PD-760); restore jobs too.
+	GetBackupJob(context.Context, *GetBackupJobRequest) (*GetBackupJobResponse, error)
+	// Restores a cluster backup chain into this cluster under new ids (M13b, PD-758): a durable
+	// job; the restored databases and collections stay invisible until all of their data is in,
+	// then appear at once. Returns once the job exists; `GetBackupJob` follows it.
+	StartClusterRestore(context.Context, *StartClusterRestoreRequest) (*StartClusterRestoreResponse, error)
+	// Creates a backup schedule (M13b, PD-765): full (and, in cluster mode, incremental) backups
+	// at cron times (UTC) to one destination, with retention by chain at each run.
+	CreateBackupSchedule(context.Context, *CreateBackupScheduleRequest) (*CreateBackupScheduleResponse, error)
+	// The backup schedules, with their next run times (PD-765).
+	ListBackupSchedules(context.Context, *ListBackupSchedulesRequest) (*ListBackupSchedulesResponse, error)
+	// Deletes a backup schedule; its backups stay (PD-765).
+	DeleteBackupSchedule(context.Context, *DeleteBackupScheduleRequest) (*DeleteBackupScheduleResponse, error)
 }
 
 // UnimplementedBackupServiceServer should be embedded to have
@@ -294,6 +398,24 @@ func (UnimplementedBackupServiceServer) RestoreBackup(context.Context, *RestoreB
 }
 func (UnimplementedBackupServiceServer) GetRestoreStatus(context.Context, *GetRestoreStatusRequest) (*GetRestoreStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetRestoreStatus not implemented")
+}
+func (UnimplementedBackupServiceServer) StartClusterBackup(context.Context, *StartClusterBackupRequest) (*StartClusterBackupResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartClusterBackup not implemented")
+}
+func (UnimplementedBackupServiceServer) GetBackupJob(context.Context, *GetBackupJobRequest) (*GetBackupJobResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetBackupJob not implemented")
+}
+func (UnimplementedBackupServiceServer) StartClusterRestore(context.Context, *StartClusterRestoreRequest) (*StartClusterRestoreResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartClusterRestore not implemented")
+}
+func (UnimplementedBackupServiceServer) CreateBackupSchedule(context.Context, *CreateBackupScheduleRequest) (*CreateBackupScheduleResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateBackupSchedule not implemented")
+}
+func (UnimplementedBackupServiceServer) ListBackupSchedules(context.Context, *ListBackupSchedulesRequest) (*ListBackupSchedulesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListBackupSchedules not implemented")
+}
+func (UnimplementedBackupServiceServer) DeleteBackupSchedule(context.Context, *DeleteBackupScheduleRequest) (*DeleteBackupScheduleResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteBackupSchedule not implemented")
 }
 func (UnimplementedBackupServiceServer) testEmbeddedByValue() {}
 
@@ -495,6 +617,114 @@ func _BackupService_GetRestoreStatus_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BackupService_StartClusterBackup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartClusterBackupRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BackupServiceServer).StartClusterBackup(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BackupService_StartClusterBackup_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BackupServiceServer).StartClusterBackup(ctx, req.(*StartClusterBackupRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BackupService_GetBackupJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetBackupJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BackupServiceServer).GetBackupJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BackupService_GetBackupJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BackupServiceServer).GetBackupJob(ctx, req.(*GetBackupJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BackupService_StartClusterRestore_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartClusterRestoreRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BackupServiceServer).StartClusterRestore(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BackupService_StartClusterRestore_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BackupServiceServer).StartClusterRestore(ctx, req.(*StartClusterRestoreRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BackupService_CreateBackupSchedule_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateBackupScheduleRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BackupServiceServer).CreateBackupSchedule(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BackupService_CreateBackupSchedule_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BackupServiceServer).CreateBackupSchedule(ctx, req.(*CreateBackupScheduleRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BackupService_ListBackupSchedules_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListBackupSchedulesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BackupServiceServer).ListBackupSchedules(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BackupService_ListBackupSchedules_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BackupServiceServer).ListBackupSchedules(ctx, req.(*ListBackupSchedulesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BackupService_DeleteBackupSchedule_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteBackupScheduleRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BackupServiceServer).DeleteBackupSchedule(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BackupService_DeleteBackupSchedule_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BackupServiceServer).DeleteBackupSchedule(ctx, req.(*DeleteBackupScheduleRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // BackupService_ServiceDesc is the grpc.ServiceDesc for BackupService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -537,6 +767,30 @@ var BackupService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetRestoreStatus",
 			Handler:    _BackupService_GetRestoreStatus_Handler,
+		},
+		{
+			MethodName: "StartClusterBackup",
+			Handler:    _BackupService_StartClusterBackup_Handler,
+		},
+		{
+			MethodName: "GetBackupJob",
+			Handler:    _BackupService_GetBackupJob_Handler,
+		},
+		{
+			MethodName: "StartClusterRestore",
+			Handler:    _BackupService_StartClusterRestore_Handler,
+		},
+		{
+			MethodName: "CreateBackupSchedule",
+			Handler:    _BackupService_CreateBackupSchedule_Handler,
+		},
+		{
+			MethodName: "ListBackupSchedules",
+			Handler:    _BackupService_ListBackupSchedules_Handler,
+		},
+		{
+			MethodName: "DeleteBackupSchedule",
+			Handler:    _BackupService_DeleteBackupSchedule_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

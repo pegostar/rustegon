@@ -203,12 +203,12 @@ impl Transaction {
                     (exec.settings.read_consistency, exec.settings.max_staleness),
                     |(l, d)| (Some(l), d),
                 );
-                consistency_of(l, d)?
+                consistency_of(l, d, None)?
             } else {
                 None
             },
             idle_timeout_ms: None,
-            write_concern: concern_of(o.write_concern.or(exec.settings.write_concern)),
+            write_concern: concern_of(o.write_concern.or(exec.settings.default_write_concern())),
         };
         let r = unary!(
             exec,

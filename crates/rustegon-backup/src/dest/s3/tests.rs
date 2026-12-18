@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The Rustegon Authors
 
-//! Unit tests of the S3 destination internals (addressing, part sizing, backoff). Behaviour
+//! Unit tests of the S3 destination internals (addressing, part sizing; the backoff is tested in
+//! `rustegon_net::http`). Behaviour
 //! against a server is tested in `tests/s3.rs` (fake) and `tests/s3_minio.rs` (TC-BKP-006).
 
 use super::*;
@@ -10,10 +11,10 @@ use super::*;
 fn tc_bkp_006_endpoint_addressing_styles() {
     // AWS default: virtual-hosted, default port omitted.
     let e = Endpoint::new("https://s3.eu-south-1.amazonaws.com", "acme", None, false).unwrap();
-    assert!(e.https && !e.path_style);
-    assert_eq!(e.host, "acme.s3.eu-south-1.amazonaws.com");
+    assert!(e.origin.https && !e.path_style);
+    assert_eq!(e.origin.host, "acme.s3.eu-south-1.amazonaws.com");
     assert_eq!(
-        (e.port, e.host_header.as_str()),
+        (e.origin.port, e.host_header.as_str()),
         (443, "acme.s3.eu-south-1.amazonaws.com")
     );
     // A bucket with dots would not match the wildcard certificate: path-style.
@@ -22,8 +23,8 @@ fn tc_bkp_006_endpoint_addressing_styles() {
     assert_eq!(e.host_header, "s3.amazonaws.com");
     // Custom endpoint: path-style unless forced off; explicit port kept in Host.
     let e = Endpoint::new("http://minio:9000/", "bkt", None, true).unwrap();
-    assert!(!e.https && e.path_style);
-    assert_eq!((e.host.as_str(), e.port), ("minio", 9000));
+    assert!(!e.origin.https && e.path_style);
+    assert_eq!((e.origin.host.as_str(), e.origin.port), ("minio", 9000));
     assert_eq!(e.host_header, "minio:9000");
     let e = Endpoint::new("https://storage.example", "bkt", Some(false), true).unwrap();
     assert_eq!(e.host_header, "bkt.storage.example");
@@ -31,7 +32,7 @@ fn tc_bkp_006_endpoint_addressing_styles() {
     let e = Endpoint::new("http://[::1]:9000", "bkt", Some(false), true).unwrap();
     assert!(e.path_style);
     assert_eq!(
-        (e.host.as_str(), e.host_header.as_str()),
+        (e.origin.host.as_str(), e.host_header.as_str()),
         ("::1", "[::1]:9000")
     );
     let e = Endpoint::new("http://127.0.0.1:80", "bkt", None, true).unwrap();
@@ -82,19 +83,6 @@ fn part_size_grows_to_stay_within_ten_thousand_parts() {
     let part = d.part_size_for(tib);
     assert_eq!(part, 105 * mib);
     assert!(tib.div_ceil(part) <= MAX_PARTS);
-}
-
-#[test]
-fn backoff_is_bounded_and_grows() {
-    let d = destination(16);
-    for attempt in 1..30 {
-        let delay = d.client.backoff(attempt);
-        assert!(delay <= BACKOFF_CAP, "{attempt}: {delay:?}");
-        let ceiling = BACKOFF_BASE
-            .saturating_mul(1 << (attempt.min(16) - 1))
-            .min(BACKOFF_CAP);
-        assert!(delay >= ceiling / 2, "{attempt}: {delay:?}");
-    }
 }
 
 #[test]

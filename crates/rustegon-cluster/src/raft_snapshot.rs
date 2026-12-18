@@ -42,7 +42,7 @@ use rustegon_mvcc::{MvccError, RangeAppliedState, ReplicaError, replica::read_ap
 use rustegon_raft::{SnapshotData, group::Membership};
 use rustegon_sim_api::File;
 use rustegon_storage::{
-    InternalKey, LsmEngine, StorageError, ValueKind,
+    InternalKey, LsmEngine, Snapshot, StorageError, ValueKind,
     ingest::MemFile,
     range_del::RangeTombstone,
     sst::{FilterPolicy, SstWriter, SstWriterOptions},
@@ -296,23 +296,37 @@ pub fn generate_range(
     range: &RangeDescriptor,
     spill: Option<SpillTo>,
 ) -> Result<(SnapshotData, Option<Arc<dyn File>>), ReplicaError> {
+    generate_range_at(engine, &engine.snapshot(), range, spill)
+}
+
+/// As [`generate_range`], from the engine snapshot `snap`: the applied state, the membership
+/// and the data all come from it, so a caller may take `snap` (and the descriptor) at one
+/// instant and generate later, while the store keeps applying (PD-753).
+///
+/// # Errors
+/// As [`generate_spilled`].
+pub fn generate_range_at(
+    engine: &LsmEngine,
+    snap: &Snapshot,
+    range: &RangeDescriptor,
+    spill: Option<SpillTo>,
+) -> Result<(SnapshotData, Option<Arc<dyn File>>), ReplicaError> {
     let range_id = range.range_id;
-    let snap = engine.snapshot();
     let state = match engine
-        .get(&RangeAppliedState::engine_key(range_id), Some(&snap))
+        .get(&RangeAppliedState::engine_key(range_id), Some(snap))
         .map_err(MvccError::from)?
     {
         Some(bytes) => RangeAppliedState::decode(&bytes)?,
         None => RangeAppliedState::initial(range_id),
     };
     let membership = engine
-        .get(&membership_key(range_id), Some(&snap))
+        .get(&membership_key(range_id), Some(snap))
         .map_err(MvccError::from)?
         .map(|bytes| Membership::decode(&bytes))
         .transpose()
         .map_err(|e| corrupt(format!("range {range_id}: {e}")))?;
     let storage = |e| ReplicaError::from(MvccError::from(e));
-    let mut it = engine.iterator(Some(&snap)).map_err(storage)?;
+    let mut it = engine.iterator(Some(snap)).map_err(storage)?;
     let options = SstWriterOptions {
         // The receiver reads the file once, front to back.
         filter: FilterPolicy::Disabled,
@@ -508,6 +522,41 @@ pub fn install(
 ) -> Result<RangeAppliedState, ReplicaError> {
     let source: Arc<dyn File> = Arc::new(MemFile::from_bytes(snapshot.data.clone()));
     install_from(engine, range_id, (snapshot.index, snapshot.term), &source)
+}
+
+/// The descriptor of `range_id` the payload filling `source` carries, read before it is
+/// installed (replication.md §2 "Splits and merges": an install that widens the range must
+/// first stop the local ranges it covers). `None` for a payload without one (a store that
+/// predates descriptors).
+///
+/// # Errors
+/// As [`install_from`] for the payload; storage errors reading an SST.
+pub fn peek_descriptor(
+    range_id: u64,
+    source: &Arc<dyn File>,
+) -> Result<Option<RangeDescriptor>, ReplicaError> {
+    let layout = Layout::read(&**source)?;
+    let key = crate::range_desc::descriptor_key(range_id);
+    for &(offset, len) in &layout.files {
+        let file: Box<dyn File> = Box::new(Slice {
+            source: Arc::clone(source),
+            offset,
+            len,
+        });
+        let reader = rustegon_storage::sst::SstReader::open(
+            file,
+            rustegon_storage::sst::SstReaderOptions::default(),
+        )
+        .map_err(MvccError::from)?;
+        if let Some(entry) = reader
+            .get(&key, rustegon_storage::MAX_SEQNO)
+            .map_err(MvccError::from)?
+            && entry.kind == ValueKind::Put
+        {
+            return RangeDescriptor::decode(&entry.value).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// Installs the payload filling `source` as the snapshot of `range_id` at `(index, term)`

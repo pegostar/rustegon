@@ -615,7 +615,9 @@ type CreateCollectionRequest struct {
 	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
 	// Name.
 	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	// Options (`WITH` option names).
+	// Options (`WITH` option names): `shard_key`, a string `"hashed"` (the default) or
+	// `"range"` (`"hashed(_id)"` / `"range(_id)"` too), immutable afterwards (FR-SHD-002,
+	// PD-601 (b)); any other name is RGN-1001.
 	Options map[string]*Value `protobuf:"bytes,3,rep,name=options,proto3" json:"options,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Optional validator.
 	Validator *Validator `protobuf:"bytes,4,opt,name=validator,proto3,oneof" json:"validator,omitempty"`
@@ -961,7 +963,8 @@ type CollectionInfo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Name.
 	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	// Options.
+	// Options: `shard_key = "range"` for a range-sharded collection (the default `hashed` is
+	// not listed).
 	Options map[string]*Value `protobuf:"bytes,2,rep,name=options,proto3" json:"options,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Validator, if any.
 	Validator     *Validator `protobuf:"bytes,3,opt,name=validator,proto3,oneof" json:"validator,omitempty"`

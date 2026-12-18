@@ -10,3 +10,17 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+hyper-util = { workspace = true, features = ["tokio"] }
+rustegon-common.workspace = true
+rustegon-engine.workspace = true
+rustegon-jobs.workspace = true
+rustegon-mvcc.workspace = true
+rustegon-net.workspace = true
+rustegon-proto.workspace = true
+rustegon-sim-api.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tonic.workspace = true
+tower = { workspace = true, features = ["util"] }
+tracing.workspace = true

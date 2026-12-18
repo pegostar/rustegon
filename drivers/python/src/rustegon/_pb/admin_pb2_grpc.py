@@ -117,6 +117,11 @@ class AdminServiceStub:
                 request_serializer=rustegon_dot_v1_dot_admin__pb2.UpdateSettingsRequest.SerializeToString,
                 response_deserializer=rustegon_dot_v1_dot_admin__pb2.UpdateSettingsResponse.FromString,
                 _registered_method=True)
+        self.RotateKek = channel.unary_unary(
+                '/rustegon.v1.AdminService/RotateKek',
+                request_serializer=rustegon_dot_v1_dot_admin__pb2.RotateKekRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_admin__pb2.RotateKekResponse.FromString,
+                _registered_method=True)
 
 
 class AdminServiceServicer:
@@ -237,6 +242,14 @@ class AdminServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def RotateKek(self, request, context):
+        """Rotates the answering node's key-encryption key online to the one its pending [storage]
+        names (security.md §6.2, PD-763).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_AdminServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -319,6 +332,11 @@ def add_AdminServiceServicer_to_server(servicer, server):
                     servicer.UpdateSettings,
                     request_deserializer=rustegon_dot_v1_dot_admin__pb2.UpdateSettingsRequest.FromString,
                     response_serializer=rustegon_dot_v1_dot_admin__pb2.UpdateSettingsResponse.SerializeToString,
+            ),
+            'RotateKek': grpc.unary_unary_rpc_method_handler(
+                    servicer.RotateKek,
+                    request_deserializer=rustegon_dot_v1_dot_admin__pb2.RotateKekRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_admin__pb2.RotateKekResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -756,6 +774,33 @@ class AdminService:
             '/rustegon.v1.AdminService/UpdateSettings',
             rustegon_dot_v1_dot_admin__pb2.UpdateSettingsRequest.SerializeToString,
             rustegon_dot_v1_dot_admin__pb2.UpdateSettingsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RotateKek(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.AdminService/RotateKek',
+            rustegon_dot_v1_dot_admin__pb2.RotateKekRequest.SerializeToString,
+            rustegon_dot_v1_dot_admin__pb2.RotateKekResponse.FromString,
             options,
             channel_credentials,
             insecure,

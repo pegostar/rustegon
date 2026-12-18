@@ -1,0 +1,1 @@
+{"catalog_format":3,"type":"database","id":122,"name":"orders-dr","version":2,"state":"public","options":{"implicitCollectionCreation":true,"xdcRole":"target","xdcStream":"orders-to-dr"}}

@@ -112,9 +112,25 @@
       "GET /api/v1/subscriptions",
       "POST /api/v1/subscriptions",
       "DELETE /api/v1/subscriptions/{name}"
+    ],
+    "/backup/cluster": [
+      "GET /api/v1/settings",
+      "GET /api/v1/databases",
+      "GET /api/v1/backups",
+      "POST /api/v1/cluster-backups",
+      "GET /api/v1/backup-jobs/{job_id}",
+      "POST /api/v1/cluster-restores",
+      "POST /api/v1/backups/{backup_id}/verify"
+    ],
+    "/backup/schedules": [
+      "GET /api/v1/settings",
+      "GET /api/v1/backup-schedules",
+      "POST /api/v1/backup-schedules",
+      "DELETE /api/v1/backup-schedules/{name}"
     ]
   },
   "excluded": {
+    "POST /api/v1/node/kek/rotate": "Operator procedure that needs a new key staged on the node's disk and its rustegon.toml edited first; run with `rustegon key rotate` (security.md §6.2, PD-763).",
     "GET /api/v1/health/live": "Probe/monitoring endpoint for load balancers and Prometheus, not an admin operation.",
     "GET /api/v1/ping": "Probe/monitoring endpoint for load balancers and Prometheus, not an admin operation.",
     "GET /metrics": "Probe/monitoring endpoint for load balancers and Prometheus, not an admin operation.",
@@ -134,6 +150,11 @@
     "POST /api/v1/databases/{db}/collections/{coll}/import": "Bulk import is a CLI/driver flow (rustegon import, FR-BLK-002, DEC-030); no GUI screen in M7a.",
     "GET /api/v1/cluster/members": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet.",
     "PUT /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet.",
-    "DELETE /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet."
+    "DELETE /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet.",
+    "GET /api/v1/cluster/ranges": "Range and lease listing (FR-MM-002, PD-523), an operator REST call in M6; the GUI ranges screen is S20 (angular-gui.md), not built yet.",
+    "POST /api/v1/cluster/ranges/{range_id}/lease": "Lease transfer (FR-MM-002, PD-521, PD-523), an operator REST call in M6; the GUI ranges screen is S20 (angular-gui.md), not built yet.",
+    "POST /api/v1/cluster/nodes/{node_id}/drain": "Node drain (FR-OPS-005, PD-701), an operator REST call in M6; the GUI nodes screen (drain/decommission actions) is not built yet.",
+    "POST /api/v1/cluster/nodes/{node_id}/undrain": "Ends a node drain (FR-OPS-005, PD-701), an operator REST call and `rustegon node undrain` in M6; the GUI nodes screen (drain/decommission actions) is not built yet.",
+    "POST /api/v1/cluster/nodes/{node_id}/decommission": "Node decommission (FR-OPS-005, PD-701), an operator REST call in M6; the GUI nodes screen (drain/decommission actions) is not built yet."
   }
 }

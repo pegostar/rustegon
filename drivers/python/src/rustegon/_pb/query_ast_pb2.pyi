@@ -4035,6 +4035,7 @@ class AstAlterCollectionAction(_message.Message):
     SET_OPTIONS_FIELD_NUMBER: _builtins.int
     SPLIT_AT_FIELD_NUMBER: _builtins.int
     SET_REVISIONS_FIELD_NUMBER: _builtins.int
+    UNSPLIT_AT_FIELD_NUMBER: _builtins.int
     @_builtins.property
     def set_options(self) -> Global___AstSetOptions:
         """`SET (…)`."""
@@ -4047,18 +4048,23 @@ class AstAlterCollectionAction(_message.Message):
     def set_revisions(self) -> Global___AstSetRevisions:
         """`SET REVISIONS (…)`."""
 
+    @_builtins.property
+    def unsplit_at(self) -> Global___AstSplitAt:
+        """`UNSPLIT AT …` (PD-592): the points to forget, in the form of `SPLIT AT`."""
+
     def __init__(
         self,
         *,
         set_options: Global___AstSetOptions | None = ...,
         split_at: Global___AstSplitAt | None = ...,
         set_revisions: Global___AstSetRevisions | None = ...,
+        unsplit_at: Global___AstSplitAt | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["kind", b"kind", "set_options", b"set_options", "set_revisions", b"set_revisions", "split_at", b"split_at"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["kind", b"kind", "set_options", b"set_options", "set_revisions", b"set_revisions", "split_at", b"split_at", "unsplit_at", b"unsplit_at"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["kind", b"kind", "set_options", b"set_options", "set_revisions", b"set_revisions", "split_at", b"split_at"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["kind", b"kind", "set_options", b"set_options", "set_revisions", b"set_revisions", "split_at", b"split_at", "unsplit_at", b"unsplit_at"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
-    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["set_options", "split_at", "set_revisions"]  # noqa: Y015
+    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["set_options", "split_at", "set_revisions", "unsplit_at"]  # noqa: Y015
     _WhichOneofArgType_kind: _TypeAlias = _typing.Literal["kind", b"kind"]  # noqa: Y015
     def WhichOneof(self, oneof_group: _WhichOneofArgType_kind) -> _WhichOneofReturnType_kind | None: ...
 

@@ -18,13 +18,14 @@ pub mod changes;
 pub mod error;
 pub mod gc;
 pub mod hlc;
+pub mod intents;
 pub mod key;
 pub mod read;
 pub mod replica;
 pub mod value;
 pub mod write;
 
-pub use changes::{KeyChange, just_below};
+pub use changes::{ChangedKeys, KeyChange, just_below};
 pub use error::{MvccError, Result};
 pub use gc::{
     GcPin, GcThreshold, MvccGcFilter, gc_batch, gc_batch_limited, mvcc_engine_options,
@@ -33,7 +34,9 @@ pub use gc::{
 pub use hlc::{Hlc, HlcBoundStore, Timestamp};
 pub use key::{MvccKey, MvccPrefixExtractor, meta_key, txn_record_key, version_key};
 pub use read::{MvccReader, ReadOptions, TxnContext};
-pub use replica::{IngestSst, RangeAppliedState, Replica, ReplicaCommand, ReplicaError, Sideload};
+pub use replica::{
+    IngestSst, ProposerView, RangeAppliedState, Replica, ReplicaCommand, ReplicaError, Sideload,
+};
 pub use value::{
     Intent, IntentValue, SeqRange, TxnId, TxnMeta, TxnRecord, TxnStatus, VersionValue,
 };

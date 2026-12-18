@@ -28,6 +28,7 @@ import {
   type Database,
   type RDocument,
   type RValue,
+  type ReadConsistency,
   type TransactionOptions,
   type WatchOptions,
 } from '../../../src/index.ts';
@@ -463,8 +464,17 @@ export class ConformanceRun {
         return doc(['insertedId', (await c.insertOne(this.dsl.document(args.document ?? null), so)).insertedId]);
       case 'insertMany':
         return doc(['insertedIds', [...(await c.insertMany(asList(args.documents).map((d) => this.dsl.document(d)), so)).insertedIds]]);
-      case 'findById':
-        return await c.findById(this.dsl.value(args.id ?? null), so);
+      case 'findById': {
+        // DEC-050 (1): the operation's read consistency, a level or an alias.
+        const rc = typeof args.readConsistency === 'string' ? args.readConsistency.toLowerCase() : undefined;
+        const ms = typeof args.maxStalenessMs === 'bigint' ? Number(args.maxStalenessMs) : undefined;
+        const read = {
+          ...so,
+          ...(rc === undefined ? {} : { readConsistency: rc as ReadConsistency }),
+          ...(ms === undefined ? {} : { maxStalenessMs: ms }),
+        };
+        return await c.findById(this.dsl.value(args.id ?? null), read);
+      }
       case 'find': {
         const find = c.find(this.dsl.filter(args.filter ?? {}), so);
         if (args.sort !== undefined) {
