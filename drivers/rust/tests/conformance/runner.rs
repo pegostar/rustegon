@@ -1262,6 +1262,9 @@ async fn drain(mut c: Cursor) -> Res<Out> {
 pub fn txn_options(args: &Yaml) -> TransactionOptions {
     let o = args.get("options");
     let mut t = TransactionOptions::new().read_only(o.is_true("readOnly"));
+    if o.has("label") {
+        t = t.label(o.str_("label"));
+    }
     match o.str_("isolation") {
         "serializable" => t = t.isolation(Isolation::Serializable),
         "snapshot" => t = t.isolation(Isolation::Snapshot),

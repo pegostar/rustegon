@@ -3,7 +3,7 @@
 # Copyright The Rustegon Authors
 #
 # Local stand-in for .github/workflows/ci.yml while no git remote exists (PD-021).
-# Runs the host gates, then clippy + tests in Linux x64 and arm64 containers (arm64 via QEMU).
+# Runs the host gates, then clippy + tests in a Linux x64 container (arm64 on request, DEC-055).
 # Then the driver gates (.NET, Java, Node.js, Python, Go, Rust) and the AC-DRV-003 cross-driver comparison, in both modes,
 # and the GUI gate (lint, unit tests, build, Playwright e2e against rustegond), then the host
 # release archive and the TC-INS-009 walk-through from it, the dev-build MSI and TC-INS-011 on a
@@ -36,7 +36,7 @@ step "nextest";  cargo nextest run --workspace --all-features --profile ci
 step "doctest";  cargo test --workspace --all-features --doc
 step "rustdoc";  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 step "deny";     cargo deny check
-step "audit";    cargo audit
+step "audit: known vulnerabilities (NFR-SEC-002)"; scripts/audit-deps.sh
 
 # API contract gates (protocol.md §10, PD-060). The baseline of `buf breaking` (TC-API-001) and
 # `oasdiff breaking` (TC-API-002) is the last released API: the tag `api-v1-alpha` (M4 exit)
@@ -368,18 +368,31 @@ if [[ -z "$no_gui" ]] && command -v npm >/dev/null 2>&1; then
   step "dist: linux-x86_64 DEB + RPM (FR-INS-002, PD-201)"
   cargo xtask dist --target linux-x86_64 --packages
   step "TC-INS-004/005/013: DEB and RPM in containers"; scripts/package-tests.sh
+  step "TC-INS-006/017: DEB and RPM under systemd (AC-INS-002 matrix)"; scripts/package-systemd-test.sh
 fi
 
 # Git Bash on Windows needs a Windows path for the volume and no MSYS path rewriting.
 src="$(pwd -W 2>/dev/null || pwd)"
-for platform in amd64 arm64; do
+# 1.0 is x86_64 only (DEC-055 (4)): amd64 by default; RGN_LINUX_PLATFORMS="amd64 arm64" adds arm64
+# on a host whose Docker runs arm64 containers (QEMU binfmt).
+for platform in ${RGN_LINUX_PLATFORMS:-amd64}; do
   step "linux/$platform: clippy + tests"
+  # nextest, as on the host: `.config/nextest.toml` runs the heaviest cluster tests alone, which
+  # `cargo test` ignores (dozens of rustegond at once saturated the disk: 5 s limits missed).
+  # Prebuilt release, pinned by digest; nextest does not run doctests.
   # Under QEMU a 50 000-row cursor outlives its 60 s transaction; the memory bound is the same.
   rows=50000; [[ "$platform" == arm64 ]] && rows=10000
+  nextest="linux b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f"
+  [[ "$platform" == arm64 ]] && nextest="linux-arm 9164568e9840c6509177086828ac7d3178c2d8feb0658b4d2bff62fa620e98c8"
   MSYS_NO_PATHCONV=1 docker run --rm --platform "linux/$platform" \
-    -e CARGO_TARGET_DIR=/tmp/target -e RGQL_CURSOR_ROWS=$rows -v "$src:/src:ro" -w /src rust:1-bookworm \
+    -e CARGO_TARGET_DIR=/tmp/target -e RGQL_CURSOR_ROWS=$rows -e "NEXTEST=$nextest" -v "$src:/src:ro" -w /src rust:1-bookworm \
     bash -euo pipefail -c 'rustup toolchain install >/dev/null 2>&1
       cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      cargo test --locked --workspace --all-features'
+      read -r file sha <<<"$NEXTEST"
+      curl -sSfL -o /tmp/nextest.tgz "https://get.nexte.st/0.9.150/$file"
+      echo "$sha  /tmp/nextest.tgz" | sha256sum -c -
+      tar xzf /tmp/nextest.tgz -C "$CARGO_HOME/bin"
+      cargo nextest run --locked --workspace --all-features --profile ci
+      cargo test --locked --workspace --all-features --doc'
 done
 step "all gates green"

@@ -6,6 +6,7 @@ import { QueryService, ExecOptionsSchema, GetMoreRequestSchema, KillCursorReques
 import type { Document } from './generated/rustegon/v1/common_pb.js';
 import type { Context } from './context.ts';
 import type { CallSpec } from './transport/executor.ts';
+import type { PoolNode } from './transport/channel-pool.ts';
 import { decodeDocument } from './codec/index.ts';
 import type { DocumentCodec } from './mapping/index.ts';
 import { InvalidStateError, RustegonError } from './errors/errors.ts';
@@ -20,23 +21,27 @@ export class Cursor<T> implements AsyncIterable<T>, AsyncDisposable {
   private readonly codec: DocumentCodec<T>;
   private readonly spec: CallSpec;
   private readonly batchSize: number | undefined;
+  /** The node that opened the cursor: only it can serve the rest (R9). */
+  private readonly node: PoolNode;
   private readonly buffer: Document[] = [];
   private cursorId: string | undefined;
   private closed = false;
 
-  private constructor(context: Context, codec: DocumentCodec<T>, spec: CallSpec, batchSize: number | undefined) {
+  private constructor(context: Context, codec: DocumentCodec<T>, spec: CallSpec, batchSize: number | undefined, node: PoolNode) {
     this.context = context;
     this.codec = codec;
     this.spec = spec;
     this.batchSize = batchSize;
+    this.node = node;
   }
 
   /** @internal Runs the request (first batch only, `max_batches = 1`) and opens the cursor. */
   static async open<T>(context: Context, codec: DocumentCodec<T>, request: ExecuteRequest, spec: CallSpec): Promise<Cursor<T>> {
     request.options ??= create(ExecOptionsSchema);
     request.options.maxBatches = 1;
-    const cursor = new Cursor(context, codec, spec, request.options.batchSize);
-    for (const batch of await context.execute(request, spec)) {
+    const { value: batches, node } = await context.execute(request, spec);
+    const cursor = new Cursor(context, codec, spec, request.options.batchSize, node);
+    for (const batch of batches) {
       cursor.take(batch);
     }
     return cursor;
@@ -62,6 +67,7 @@ export class Cursor<T> implements AsyncIterable<T>, AsyncDisposable {
         kind: 'none',
         session: this.spec.session,
         signal: this.spec.signal,
+        only: this.node,
       });
       if (response.batch !== undefined) {
         this.take(response.batch);
@@ -97,7 +103,7 @@ export class Cursor<T> implements AsyncIterable<T>, AsyncDisposable {
       return;
     }
     try {
-      await this.context.executor.unary(QueryService.method.killCursor, create(KillCursorRequestSchema, { cursorId: id }), { kind: 'none', timeoutMs: 5_000 });
+      await this.context.executor.unary(QueryService.method.killCursor, create(KillCursorRequestSchema, { cursorId: id }), { kind: 'none', timeoutMs: 5_000, only: this.node });
     } catch (e) {
       // Best effort: an unreachable server expires the cursor on its own.
       if (!(e instanceof RustegonError) && !(e instanceof InvalidStateError)) {

@@ -24,33 +24,45 @@
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
-    Value,
+    Document, Value,
     json::{JsonMode, value_to_json},
 };
-use rustegon_engine::{CancelHandle, CursorOptions, EmbeddedDb, OwnedCursor};
-use rustegon_query::{
-    CursorLimits, ExecOptions, Interrupt, Params, QueryResult, Statement, parse_statement,
+use rustegon_engine::{
+    CancelHandle, CursorOptions, EmbeddedDb, Isolation, OwnedCursor, QueryInfo, QueryListing,
+    RunningQuery, TxnInfo, format_txn_id, parse_txn_id,
 };
+use rustegon_query::{
+    CursorLimits, ExecOptions, Interrupt, Params, QueryResult, Statement,
+    ast::{KillTarget, QualifiedName, ShowTarget},
+    bind::ExprBinder,
+    parse_statement,
+    plan::rewrite::fold_constant,
+};
+use rustegon_security::rbac::{Action, Resource};
 use tokio::sync::mpsc;
 
 use super::{
     RequestContext, ServiceDeps,
+    context::Deadline,
     cursors::close_off_thread,
     data::{
         DataPlane, ReadConsistency, WriteConcern, check_consistency, level_error, owner_of,
         run_implicit, txn_id_of,
     },
     privileges::statement_privileges,
+    schema::{IndexStatus, SHARD_KEY, SchemaService, index_text},
+    transactions::TransactionService,
 };
 use crate::Completion;
 
@@ -276,6 +288,14 @@ fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
+fn missing_node(node: u64) -> Warning {
+    Warning {
+        kind: "NodeUnreachable".to_owned(),
+        message: format!("node {node} did not answer: what runs there is missing"),
+        details: BTreeMap::from([("node".to_owned(), node.to_string())]),
+    }
+}
+
 fn evaluation_warnings(count: u64) -> Vec<Warning> {
     if count == 0 {
         return Vec::new();
@@ -292,6 +312,113 @@ fn evaluation_warnings(count: u64) -> Vec<Warning> {
 pub struct QueryService {
     deps: ServiceDeps,
     plane: Arc<DataPlane>,
+}
+
+/// A row of `SHOW TRANSACTIONS` (transactions.md §7).
+fn transaction_row(node: u64, txn: &TxnInfo, now: SystemTime) -> Document {
+    let text = |s: &Option<String>| s.clone().map_or(Value::Null, Value::String);
+    let start_ms = i64::try_from(txn.start_ts.wall / 1_000_000).unwrap_or(i64::MAX);
+    let mut row = Document::new();
+    row.insert("txn_id", Value::String(format_txn_id(&txn.id)));
+    row.insert("label", text(&txn.label));
+    row.insert("user", text(&txn.user));
+    row.insert("node", int(node));
+    let isolation = match txn.isolation {
+        Isolation::Serializable => "SERIALIZABLE",
+        Isolation::Snapshot => "SNAPSHOT",
+        Isolation::ReadCommitted => "READ COMMITTED",
+    };
+    row.insert("isolation", Value::String(isolation.to_owned()));
+    let status = if txn.committing {
+        "committing"
+    } else {
+        "active"
+    };
+    row.insert("status", Value::String(status.to_owned()));
+    row.insert("start", Value::DateTime(start_ms));
+    row.insert("duration_ms", int(txn_age_ms(txn, now)));
+    for (name, ts) in [("read_ts", txn.read_ts), ("write_ts", txn.write_ts)] {
+        row.insert(name, Value::String(format!("{}.{}", ts.wall, ts.logical)));
+    }
+    row.insert("keys_written", int(txn.keys_written));
+    row.insert("ranges", int(u64::from(txn.ranges)));
+    let waiting_on = txn.waiting_on.as_ref().map(format_txn_id);
+    row.insert("waiting_on", text(&waiting_on));
+    row
+}
+
+/// The id of query `number` of node `node`, as `SHOW QUERIES` lists it.
+fn query_id(node: u64, number: u64) -> String {
+    format!("{node}-{number}")
+}
+
+fn parse_query_id(id: &str) -> Option<(u64, u64)> {
+    let (node, number) = id.split_once('-')?;
+    Some((node.parse().ok()?, number.parse().ok()?))
+}
+
+/// A key as lowercase hex, as `GET /cluster/ranges` shows it.
+fn hex(key: &[u8]) -> Value {
+    let mut text = String::with_capacity(key.len() * 2);
+    for b in key {
+        let _ = write!(text, "{b:02x}");
+    }
+    Value::String(text)
+}
+
+/// Integers of a result row.
+fn int(n: u64) -> Value {
+    Value::Int64(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// A row of `n` named values.
+fn row<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    let mut row = Document::new();
+    for (name, value) in fields {
+        row.insert(name, value);
+    }
+    Value::Object(row)
+}
+
+/// Milliseconds since `txn` started, by this node's clock.
+pub(crate) fn txn_age_ms(txn: &TxnInfo, now: SystemTime) -> u64 {
+    age_ms(txn.start_ts.wall, now)
+}
+
+/// Milliseconds from `start_ns` (since the epoch) to `now`.
+fn age_ms(start_ns: u64, now: SystemTime) -> u64 {
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let age = now.saturating_sub(Duration::from_nanos(start_ns));
+    u64::try_from(age.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The audited operation and object of a DDL statement (FR-SEC-004), named as the RPCs name
+/// theirs; `None` for the others.
+fn ddl_target(stmt: &Statement, database: &str) -> Option<(&'static str, String)> {
+    let on = |c: &rustegon_query::ast::QualifiedName| {
+        format!("{}.{}", c.database.as_deref().unwrap_or(database), c.name)
+    };
+    Some(match stmt {
+        Statement::CreateDatabase { name, .. } => ("create_database", name.clone()),
+        Statement::CreateCollection { name, .. } => ("create_collection", on(name)),
+        Statement::AlterCollection { name, .. } => ("alter_collection", on(name)),
+        Statement::CreateIndex(c) => ("create_index", format!("{}.{}", on(&c.on), c.name)),
+        Statement::DropIndex { name } | Statement::AlterIndex { name, .. } => {
+            let target = format!("{}.{}", on(&name.collection), name.index);
+            let altered = matches!(stmt, Statement::AlterIndex { .. });
+            (if altered { "alter_index" } else { "drop_index" }, target)
+        }
+        Statement::DropCollection { name } => ("drop_collection", on(name)),
+        Statement::DropDatabase { name } => ("drop_database", name.clone()),
+        Statement::CreateChangeSubscription { name, on: c, .. } => {
+            ("create_change_subscription", format!("{}.{name}", on(c)))
+        }
+        // A kind added to the engine's DDL is audited before it has a name here.
+        other if rustegon_engine::is_ddl(other) => ("ddl", database.to_owned()),
+        _ => return None,
+    })
 }
 
 impl QueryService {
@@ -355,6 +482,18 @@ impl QueryService {
         self.plane
             .authorize(ctx, &statement_privileges(&stmt, &input.database))
             .await?;
+        if let Some(batch) = self
+            .admin_statement(
+                ctx,
+                &stmt,
+                &input.params,
+                &input.database,
+                input.options.max_time,
+            )
+            .await?
+        {
+            return Ok(ExecuteStream::single(Ok(batch)));
+        }
         // A cursor serves reads; a query that writes returns one batch like `INSERT`.
         if matches!(stmt, Statement::Query(_)) && !stmt.writes() {
             return self
@@ -415,6 +554,284 @@ impl QueryService {
         Ok(ExecuteStream::single(Ok(batch)))
     }
 
+    /// `SHOW TRANSACTIONS`, `KILL TRANSACTION` (transactions.md §7) and `ANALYZE` (PD-803),
+    /// which run outside the statement's transaction; `None` for the others.
+    async fn admin_statement(
+        &self,
+        ctx: &RequestContext,
+        stmt: &Statement,
+        params: &Params,
+        database: &str,
+        max_time: Option<Duration>,
+    ) -> Result<Option<ResultBatch>, Error> {
+        let service = TransactionService::new(self.deps.clone(), Arc::clone(&self.plane));
+        let started = self.deps.clock.monotonic();
+        let (rows, warnings) = match stmt {
+            Statement::Show {
+                target: ShowTarget::Transactions,
+            } => {
+                let listing = service.list(ctx).await?;
+                let now = self.deps.clock.wall();
+                let rows = listing
+                    .transactions
+                    .iter()
+                    .map(|(node, txn)| Value::Object(transaction_row(*node, txn, now)))
+                    .collect();
+                (
+                    rows,
+                    listing
+                        .unreachable
+                        .iter()
+                        .copied()
+                        .map(missing_node)
+                        .collect(),
+                )
+            }
+            Statement::Show { target } => return self.show(ctx, target, database).await.map(Some),
+            Statement::Kill { target, id } => {
+                let id = fold_constant(ExprBinder::new(params, None).bind(id)?);
+                let Some(Value::String(id)) = id else {
+                    return Err(Error::new(
+                        ErrorCode::InvalidArgument,
+                        "KILL takes the id as a string",
+                    ));
+                };
+                let (name, killed) = match target {
+                    KillTarget::Transaction => ("txn_id", service.kill(ctx, &id).await?),
+                    KillTarget::Query => ("query_id", self.kill_query(ctx, &id).await?),
+                };
+                let row = row([(name, Value::String(id)), ("killed", Value::Bool(killed))]);
+                (vec![row], Vec::new())
+            }
+            Statement::Analyze { collection } => {
+                let schema = SchemaService::new(self.deps.clone(), Arc::clone(&self.plane));
+                let database = collection.database.as_deref().unwrap_or(database);
+                let limit = max_time.map(|t| Deadline::after(self.deps.clock.as_ref(), t));
+                // The earlier of the request's deadline and the statement's.
+                let deadline = [ctx.deadline(), limit]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|d| d.at);
+                let ctx = ctx.clone().with_deadline(deadline);
+                let running = self.register(&ctx, database, Arc::new(stmt.clone()), None);
+                let stop = running.stop_flag();
+                let stats = schema
+                    .analyze_until(&ctx, database.to_owned(), collection.name.clone(), &stop)
+                    .await?;
+                let row = row([
+                    ("documents", int(stats.row_count)),
+                    ("bytes", int(stats.total_bytes)),
+                    ("measured_at", Value::DateTime(stats.collected_at_ms)),
+                ]);
+                (vec![row], Vec::new())
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(ResultBatch {
+            stats: Some(QueryStats {
+                docs_returned: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+                docs_affected: 0,
+                execution_time_us: micros(self.deps.clock.monotonic().saturating_sub(started)),
+            }),
+            rows,
+            warnings,
+            ..ResultBatch::default()
+        }))
+    }
+
+    /// `SHOW COLLECTIONS | INDEXES | RANGES | QUERIES` (query-language.md §11).
+    async fn show(
+        &self,
+        ctx: &RequestContext,
+        target: &ShowTarget,
+        database: &str,
+    ) -> Result<ResultBatch, Error> {
+        let started = self.deps.clock.monotonic();
+        let schema = SchemaService::new(self.deps.clone(), Arc::clone(&self.plane));
+        let of = |c: &QualifiedName| {
+            let database = c.database.as_deref().unwrap_or(database);
+            (database.to_owned(), c.name.clone())
+        };
+        let mut warnings = Vec::new();
+        let rows: Vec<Value> = match target {
+            ShowTarget::Collections => schema
+                .list_collections(ctx, database.to_owned())
+                .await?
+                .into_iter()
+                .map(|c| {
+                    // Listed only when it is not the default.
+                    let key = c.options.into_iter().find(|(name, _)| name == SHARD_KEY);
+                    let key = key.map_or_else(|| Value::String("hashed".to_owned()), |(_, v)| v);
+                    row([
+                        ("name", Value::String(c.name)),
+                        (SHARD_KEY, key),
+                        ("validator", Value::Bool(c.validator.is_some())),
+                    ])
+                })
+                .collect(),
+            ShowTarget::Indexes { on } => {
+                let (database, collection) = of(on);
+                let indexes = schema.list_indexes(ctx, database, collection).await?;
+                indexes
+                    .iter()
+                    .map(|i| {
+                        let state = match i.state {
+                            IndexStatus::Building => "building",
+                            IndexStatus::Ready => "ready",
+                            IndexStatus::Failed => "failed",
+                            IndexStatus::Hidden => "hidden",
+                        };
+                        row([
+                            ("name", Value::String(i.definition.name.clone())),
+                            ("state", Value::String(state.to_owned())),
+                            ("definition", Value::String(index_text(i))),
+                        ])
+                    })
+                    .collect()
+            }
+            ShowTarget::Ranges { collection } => {
+                let (database, collection) = of(collection);
+                let db = Arc::clone(&self.plane.db);
+                let read = move |_: &_| db.collection_ranges(&database, &collection);
+                let ranges = self.deps.executor.run(ctx, Completion::Abandon, read);
+                ranges
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        row([
+                            ("range_id", int(r.range_id)),
+                            ("start_key", hex(&r.start)),
+                            ("end_key", hex(&r.end)),
+                            ("leaseholder", r.leaseholder.map_or(Value::Null, int)),
+                        ])
+                    })
+                    .collect()
+            }
+            ShowTarget::Queries => {
+                let listing = self.reachable_queries(ctx).await?;
+                warnings = listing
+                    .unreachable
+                    .iter()
+                    .copied()
+                    .map(missing_node)
+                    .collect();
+                self.query_rows(ctx, listing.queries)
+            }
+            // Answered by the caller, which has its service.
+            ShowTarget::Transactions => Vec::new(),
+        };
+        Ok(ResultBatch {
+            stats: Some(QueryStats {
+                docs_returned: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+                docs_affected: 0,
+                execution_time_us: micros(self.deps.clock.monotonic().saturating_sub(started)),
+            }),
+            rows,
+            warnings,
+            ..ResultBatch::default()
+        })
+    }
+
+    /// The rows of `SHOW QUERIES`.
+    fn query_rows(&self, ctx: &RequestContext, queries: Vec<(u64, QueryInfo)>) -> Vec<Value> {
+        let now = self.deps.clock.wall();
+        let me = owner_of(ctx);
+        let text = |s: Option<String>| s.map_or(Value::Null, Value::String);
+        let rows = queries.into_iter().map(|(node, q)| {
+            // The text may quote data: others' only for who may look at queries.
+            let on = Resource::database(&q.database);
+            let readable = q.user == me || self.plane.allows(ctx, &on, Action::QueryStatsView);
+            let start = i64::try_from(q.start_ms).unwrap_or(i64::MAX);
+            row([
+                ("query_id", Value::String(query_id(node, q.number))),
+                ("user", text(q.user)),
+                ("node", int(node)),
+                ("database", Value::String(q.database)),
+                ("txn_id", text(q.txn.as_ref().map(format_txn_id))),
+                ("start", Value::DateTime(start)),
+                (
+                    "duration_ms",
+                    int(age_ms(q.start_ms.saturating_mul(1_000_000), now)),
+                ),
+                ("statement", text(readable.then_some(q.statement))),
+            ])
+        });
+        rows.collect()
+    }
+
+    /// The running queries the caller may stop (DEC-065): its own, and those started on a
+    /// database where it holds `query_kill`.
+    async fn reachable_queries(&self, ctx: &RequestContext) -> Result<QueryListing, Error> {
+        let db = Arc::clone(&self.plane.db);
+        let mut listing = self
+            .deps
+            .executor
+            .run(ctx, Completion::Abandon, move |_| Ok(db.list_queries()))
+            .await?;
+        let me = owner_of(ctx);
+        listing.queries.retain(|(_, q)| {
+            q.user == me
+                || self
+                    .plane
+                    .allows(ctx, &Resource::database(&q.database), Action::QueryKill)
+        });
+        Ok(listing)
+    }
+
+    /// `KILL QUERY`: tells the query to stop, on whichever node; `false` when it ended
+    /// meanwhile. Audited.
+    ///
+    /// # Errors
+    /// RGN-1001 (malformed id), RGN-1030 (no such query, or one the caller may not stop),
+    /// RGN-3002 while the node that ran it does not answer.
+    async fn kill_query(&self, ctx: &RequestContext, id: &str) -> Result<bool, Error> {
+        let (node, number) = parse_query_id(id).ok_or_else(|| {
+            Error::new(ErrorCode::InvalidArgument, "malformed query id")
+                .with_detail("field", "query_id")
+        })?;
+        let listing = self.reachable_queries(ctx).await?;
+        let found = listing
+            .queries
+            .iter()
+            .any(|(n, q)| (*n, q.number) == (node, number));
+        if !found {
+            if listing.unreachable.contains(&node) {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    format!("node {node} did not answer"),
+                )
+                .with_retryable(true)
+                .with_detail("node", node.to_string()));
+            }
+            self.plane.audit_query_kill(ctx, id, false).await;
+            return Err(
+                Error::new(ErrorCode::NotFound, "query not found").with_detail("kind", "query")
+            );
+        }
+        let db = Arc::clone(&self.plane.db);
+        let killed = self
+            .deps
+            .executor
+            .run(ctx, Completion::Await, move |_| {
+                Ok(db.kill_query(node, number))
+            })
+            .await?;
+        self.plane.audit_query_kill(ctx, id, killed).await;
+        Ok(killed)
+    }
+
+    fn register(
+        &self,
+        ctx: &RequestContext,
+        database: &str,
+        stmt: Arc<Statement>,
+        txn_id: Option<&str>,
+    ) -> RunningQuery {
+        let txn = txn_id.and_then(|id| parse_txn_id(id).ok());
+        let db = &self.plane.db;
+        db.register_query(owner_of(ctx), database, stmt, txn)
+    }
+
     /// Runs one non-cursor statement (in the transaction `txn_id` or an implicit one).
     async fn run_statement(
         &self,
@@ -426,7 +843,11 @@ impl QueryService {
         txn_id: Option<&str>,
     ) -> Result<QueryResult, Error> {
         let write = !read_only(&stmt);
-        let flag = Arc::new(AtomicBool::new(false));
+        let ddl = ddl_target(&stmt, &database);
+        let stmt = Arc::new(stmt);
+        // Listed until the statement ended; stopped by `KILL QUERY` or a client that left.
+        let running = self.register(ctx, &database, Arc::clone(&stmt), txn_id);
+        let flag = running.stop_flag();
         let mut options = ExecOptions {
             interrupt: self.interrupt(ctx, request.max_time, true),
             allow_disk_use: request.allow_disk_use,
@@ -446,7 +867,7 @@ impl QueryService {
                 .deps
                 .executor
                 .run(ctx, completion, move |_| {
-                    txn.query_with(&database, &stmt, &params, &options)
+                    txn.query_with(&database, &*stmt, &params, &options)
                 })
                 .await;
             self.plane.txns.mark_finished_if_done(lease.entry());
@@ -470,7 +891,7 @@ impl QueryService {
                         None,
                         WriteConcern::All,
                         token,
-                        |txn| txn.query_with(&database, &stmt, &params, &options),
+                        |txn| txn.query_with(&database, &*stmt, &params, &options),
                     )
                 })
                 .await
@@ -479,11 +900,15 @@ impl QueryService {
             self.deps
                 .executor
                 .run(ctx, completion, move |_| {
-                    db.query_with(&database, &stmt, &params, &options)
+                    db.query_with(&database, &*stmt, &params, &options)
                 })
                 .await
         };
         guard.disarm();
+        drop(running);
+        if let Some((op, target)) = ddl {
+            self.plane.audit_ddl(ctx, op, &target, result.is_ok()).await;
+        }
         result
     }
 
@@ -497,12 +922,30 @@ impl QueryService {
         txn_id: Option<String>,
     ) -> Result<ExecuteStream, Error> {
         let owner = owner_of(ctx);
-        let resume_token = options
-            .continuation_token
-            .as_deref()
-            .map(|t| self.plane.sealer.open(t, owner.as_deref()))
-            .transpose()?;
+        // On the executor: the first query of the process reads the key from the store. After
+        // it, sealing a batch's token finds the key in memory.
+        let (plane, token, token_owner) = (
+            Arc::clone(&self.plane),
+            options.continuation_token.clone(),
+            owner.clone(),
+        );
+        let open = move || {
+            let sealer = plane.sealer()?;
+            token
+                .map(|t| sealer.open(&t, token_owner.as_deref()))
+                .transpose()
+        };
+        let resume_token = if self.plane.has_sealer() {
+            open()?
+        } else {
+            self.deps
+                .executor
+                .run(ctx, Completion::Abandon, move |_| open())
+                .await?
+        };
         let started = self.deps.clock.monotonic();
+        let stmt = Arc::new(stmt);
+        let running = self.register(ctx, &database, Arc::clone(&stmt), txn_id.as_deref());
         let cursor_options = CursorOptions {
             limits: CursorLimits {
                 batch_rows: self.batch_rows(options.batch_size),
@@ -511,7 +954,9 @@ impl QueryService {
             // The request deadline bounds this call's batches through the executor; only
             // `max_time` travels with the cursor to its later GetMore calls (§5.3).
             exec: ExecOptions {
-                interrupt: self.interrupt(ctx, options.max_time, false),
+                interrupt: self
+                    .interrupt(ctx, options.max_time, false)
+                    .with_cancel(running.stop_flag()),
                 allow_disk_use: options.allow_disk_use,
                 ..ExecOptions::default()
             },
@@ -521,14 +966,14 @@ impl QueryService {
                 None => self.plane.read_timestamp(ctx, options.consistency)?,
             },
         };
-        let cursor = if let Some(id) = txn_id.as_deref() {
+        let mut cursor = if let Some(id) = txn_id.as_deref() {
             let lease = self.plane.txns.statement_lease(ctx, id)?;
             let txn = Arc::clone(lease.txn());
             let r = self
                 .deps
                 .executor
                 .run(ctx, Completion::Abandon, move |_| {
-                    txn.open_cursor(&database, &stmt, &params, &cursor_options)
+                    txn.open_cursor(&database, &*stmt, &params, &cursor_options)
                 })
                 .await;
             self.plane.txns.mark_finished_if_done(lease.entry());
@@ -538,11 +983,12 @@ impl QueryService {
             self.deps
                 .executor
                 .run(ctx, Completion::Abandon, move |_| {
-                    db.open_owned_cursor(&database, &stmt, &params, &cursor_options)
+                    db.open_owned_cursor(&database, &*stmt, &params, &cursor_options)
                 })
                 .await
                 .map_err(|e| level_error(options.consistency, e))?
         };
+        cursor.set_running(running);
         if let Some(ts) = cursor.read_ts() {
             ctx.note_timestamp(ts);
         }
@@ -567,7 +1013,9 @@ impl QueryService {
     }
 
     fn seal(&self, token: Option<Vec<u8>>, owner: Option<&str>) -> Result<Option<Vec<u8>>, Error> {
-        token.map(|t| self.plane.sealer.seal(&t, owner)).transpose()
+        token
+            .map(|t| self.plane.sealer()?.seal(&t, owner))
+            .transpose()
     }
 
     /// Runs one batch of `cursor` on the executor; the cursor comes back with the batch.
@@ -669,7 +1117,12 @@ impl QueryService {
                 ..ResultBatch::default()
             });
         }
-        self.plane.cursors.put_back(&entry, cursor);
+        if let Err((cursor, e)) = self.plane.cursors.put_back(&entry, cursor) {
+            let cursor = *cursor;
+            self.plane.cursors.remove(cursor_id);
+            close_off_thread(Some(cursor));
+            return Err(e);
+        }
         Ok(ResultBatch {
             rows: batch.rows,
             cursor_id: Some(cursor_id.to_owned()),
@@ -812,6 +1265,7 @@ impl Drop for StreamCount {
 impl Producer {
     async fn run(self, cursor: OwnedCursor) {
         let _count = StreamCount::new(&self.service.plane);
+        let mut held = self.service.plane.cursors.reserve(self.owner.clone());
         let mut cursor = Some(cursor);
         let mut sent: u32 = 0;
         let clock = Arc::clone(&self.service.deps.clock);
@@ -870,7 +1324,14 @@ impl Producer {
                 let _ = self.tx.send(Ok(out)).await;
                 return;
             }
+            if let Err(e) = held.hold(&current) {
+                close_off_thread(Some(current));
+                let _ = self.tx.send(Err(e)).await;
+                return;
+            }
             if self.max_batches.is_some_and(|m| sent >= m) {
+                // The registered cursor makes a reservation of its own.
+                drop(held);
                 self.shared.detached.store(true, Ordering::Release);
                 let registered = self.service.plane.cursors.register(
                     current,

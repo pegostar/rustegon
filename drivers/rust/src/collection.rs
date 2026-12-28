@@ -7,7 +7,10 @@
 //! [`Filter::id`] goes to `DocumentService` (`Update` / `Replace` / `Upsert` / `Delete`); any
 //! other filter becomes an `UPDATE`/`DELETE … LIMIT 1` statement on `QueryService.Execute`.
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use crate::{
     Filter,
@@ -26,7 +29,7 @@ use crate::{
         InsertRequest, ListIndexesRequest, ReplaceRequest, UpdateRequest, UpsertRequest,
         bulk_operation, execute_request,
     },
-    transport::{Attempt, Failure, MAX_MESSAGE_SIZE, OpKind, unary},
+    transport::{Attempt, CallSpec, Failure, MAX_MESSAGE_SIZE, On, OpKind, unary, unary_located},
 };
 
 /// Default `RDoc` bytes per `ImportBatch` message of [`Collection::import_documents`] (1 MiB).
@@ -683,25 +686,26 @@ impl Collection {
                 skip_validation: o.skip_validation,
             };
             let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
-            let mut input = Some((
-                ImportStream::new(header, docs, limit as usize, failed_tx),
-                failed_rx,
-            ));
+            let failed_rx = Arc::new(tokio::sync::Mutex::new(failed_rx));
+            let input =
+                SharedInput::new(ImportStream::new(header, docs, limit as usize, failed_tx));
             let r = self
                 .ctx
                 .exec
                 .run(self.ctx.spec(OpKind::NoRetry, &o), |a: Attempt| {
-                    let input = input.take();
+                    let (stream, failed) = (input.clone(), Arc::clone(&failed_rx));
                     async move {
-                        // NoRetry still re-sends once after RGN-4005 (retry.yaml R5), but the
-                        // first attempt consumed the input.
-                        let Some((stream, mut failed)) = input else {
+                        // A node that could not be reached read none of the input, so the next
+                        // one gets it whole (R9). NoRetry still re-sends once after RGN-4005
+                        // (R5), but there the first attempt consumed it.
+                        if stream.started() {
                             return Err(Failure::from(Error::coded(
                                 crate::codes::SESSION_EXPIRED,
                                 false,
                                 "the session expired during an import whose input is consumed",
                             )));
-                        };
+                        }
+                        let mut failed = failed.lock().await;
                         let mut client =
                             pb::import_service_client::ImportServiceClient::new(a.channel.clone())
                                 .max_decoding_message_size(MAX_MESSAGE_SIZE)
@@ -711,7 +715,7 @@ impl Collection {
                         // resets the HTTP/2 stream, which the server treats as a cancel.
                         tokio::select! {
                             biased;
-                            Ok(e) = &mut failed => Err(Failure::from(e)),
+                            Ok(e) = &mut *failed => Err(Failure::from(e)),
                             r = call => r.map_err(Failure::from),
                         }
                     }
@@ -745,7 +749,7 @@ impl Collection {
                 definition: Some(def.clone()),
                 if_not_exists: false,
             };
-            let r = unary!(
+            let (r, node) = unary_located!(
                 self.ctx.exec,
                 self.ctx.spec(OpKind::NoRetry, &o),
                 schema_service_client::SchemaServiceClient,
@@ -764,9 +768,14 @@ impl Collection {
                     collection: self.name.clone(),
                     name: name.clone(),
                 };
+                // Only the node that builds the index knows that the build failed.
+                let spec = CallSpec {
+                    on: On::First(&node),
+                    ..self.ctx.spec(OpKind::Read, &o)
+                };
                 state = unary!(
                     self.ctx.exec,
-                    self.ctx.spec(OpKind::Read, &o),
+                    spec,
                     schema_service_client::SchemaServiceClient,
                     index_build_progress,
                     preq
@@ -1022,6 +1031,38 @@ impl ImportStream {
             batch.push(b);
         }
         (!batch.is_empty()).then_some(Ok(batch))
+    }
+}
+
+/// The input of an import, handed to one attempt after the other: it is read only when a
+/// connection takes the call.
+#[derive(Clone)]
+struct SharedInput(Arc<Mutex<ImportStream>>);
+
+impl SharedInput {
+    fn new(input: ImportStream) -> Self {
+        Self(Arc::new(Mutex::new(input)))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ImportStream> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn started(&self) -> bool {
+        self.lock().header.is_none()
+    }
+}
+
+impl tokio_stream::Stream for SharedInput {
+    type Item = pb::ImportRequest;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut *self.lock()).poll_next(cx)
     }
 }
 

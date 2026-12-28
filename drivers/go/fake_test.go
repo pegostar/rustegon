@@ -17,8 +17,10 @@ import (
 	"math"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,7 +46,9 @@ const (
 )
 
 type fakeCall struct {
-	rpc         string
+	rpc string
+	// node is the index of the listener the call came in through.
+	node        int
 	requestID   string
 	hasDeadline bool
 	arrival     time.Duration
@@ -67,28 +71,60 @@ type fakeServer struct {
 	consumed map[string]int
 	calls    []*fakeCall
 	sessions int
-	srv      *grpc.Server
-	addr     string
+	// One server per node: they share the script and the record of calls.
+	srvs  []*grpc.Server
+	addrs []string
+	// announced are the nodeAddresses of the default GetServerInfo reply.
+	announced []string
+	// killOn is an RPC whose first call takes its node down instead of being answered.
+	killOn string
 }
 
-func startFake(script *ymap) (*fakeServer, error) {
+func startFake(script *ymap, nodes int) (*fakeServer, error) {
 	f := &fakeServer{script: map[string][]any{}, start: time.Now(), consumed: map[string]int{}}
 	if script != nil {
 		for _, k := range script.keys {
 			f.script[k] = script.list(k)
 		}
 	}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
+	for node := range nodes {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			f.stop()
+			return nil, err
+		}
+		srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error { return f.handle(node, stream) }))
+		f.addrs, f.srvs = append(f.addrs, lis.Addr().String()), append(f.srvs, srv)
+		go func() { _ = srv.Serve(lis) }()
 	}
-	f.addr = lis.Addr().String()
-	f.srv = grpc.NewServer(grpc.UnknownServiceHandler(f.handle))
-	go func() { _ = f.srv.Serve(lis) }()
 	return f, nil
 }
 
-func (f *fakeServer) stop() { f.srv.Stop() }
+func (f *fakeServer) stop() {
+	for _, s := range f.srvs {
+		s.Stop()
+	}
+}
+
+// deadEndpoint returns an address where connections are refused until release is called: the port
+// is bound, so nobody else takes it, but nothing listens on it.
+func deadEndpoint() (address string, release func(), err error) {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return "", nil, err
+	}
+	release = func() { _ = syscall.Close(fd) }
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		release()
+		return "", nil, err
+	}
+	sa, err := syscall.Getsockname(fd)
+	if err != nil {
+		release()
+		return "", nil, err
+	}
+	return fmt.Sprintf("127.0.0.1:%d", sa.(*syscall.SockaddrInet4).Port), release, nil
+}
 
 func (f *fakeServer) callList() []fakeCall {
 	f.mu.Lock()
@@ -100,9 +136,14 @@ func (f *fakeServer) callList() []fakeCall {
 	return out
 }
 
-func (f *fakeServer) record(ctx context.Context, rpc string) *fakeCall {
+// callsOf returns the recorded calls of the listed RPCs, in order.
+func (f *fakeServer) callsOf(rpcs ...string) []fakeCall {
+	return slices.DeleteFunc(f.callList(), func(c fakeCall) bool { return !slices.Contains(rpcs, c.rpc) })
+}
+
+func (f *fakeServer) record(ctx context.Context, node int, rpc string) *fakeCall {
 	md, _ := metadata.FromIncomingContext(ctx)
-	c := &fakeCall{rpc: rpc, arrival: time.Since(f.start)}
+	c := &fakeCall{rpc: rpc, node: node, arrival: time.Since(f.start)}
 	if v := md.Get(requestIDHeader); len(v) > 0 {
 		c.requestID = v[0]
 	}
@@ -133,7 +174,7 @@ func (f *fakeServer) next(rpc string) *ymap {
 	return replies[min(n, len(replies)-1)].(*ymap)
 }
 
-func (f *fakeServer) handle(_ any, stream grpc.ServerStream) error {
+func (f *fakeServer) handle(node int, stream grpc.ServerStream) error {
 	full, _ := grpc.MethodFromServerStream(stream)
 	svc, method, _ := strings.Cut(strings.TrimPrefix(full, "/"), "/")
 	rpc := strings.TrimPrefix(svc, "rustegon.v1.") + "." + method
@@ -146,13 +187,20 @@ func (f *fakeServer) handle(_ any, stream grpc.ServerStream) error {
 		return status.Error(codes.Unimplemented, "unknown method "+rpc)
 	}
 	if md.IsStreamingClient() {
-		return f.authenticate(stream, rpc)
+		return f.authenticate(node, stream, rpc)
 	}
 	in := newMessage(md.Input())
 	if err := stream.RecvMsg(in); err != nil {
 		return err
 	}
-	call := f.record(stream.Context(), rpc)
+	call := f.record(stream.Context(), node, rpc)
+	if rpc == f.killOn && len(f.callsOf(rpc)) == 1 {
+		// As a node that drains and is then killed: GOAWAY first, then the connection drops.
+		go f.srvs[node].GracefulStop()
+		time.AfterFunc(50*time.Millisecond, f.srvs[node].Stop)
+		<-stream.Context().Done()
+		return status.FromContextError(stream.Context().Err()).Err()
+	}
 	reply := f.next(rpc)
 	if d, ok := reply.get("delayMs").(int64); ok {
 		select {
@@ -177,6 +225,9 @@ func (f *fakeServer) handle(_ any, stream grpc.ServerStream) error {
 	if err != nil {
 		f.done(call, true)
 		return status.Error(codes.Internal, err.Error())
+	}
+	if info, ok := msgs[0].(*pb.GetServerInfoResponse); ok && reply.get("ok") == nil {
+		info.NodeAddresses = f.announced
 	}
 	for _, m := range msgs {
 		if err := stream.SendMsg(m); err != nil {
@@ -408,8 +459,8 @@ func num(v any) int64 {
 }
 
 // authenticate runs the SCRAM-SHA-256 server side for fakeScramUser.
-func (f *fakeServer) authenticate(stream grpc.ServerStream, rpc string) error {
-	call := f.record(stream.Context(), rpc)
+func (f *fakeServer) authenticate(node int, stream grpc.ServerStream, rpc string) error {
+	call := f.record(stream.Context(), node, rpc)
 	fail := func() error {
 		f.done(call, true)
 		return status.Error(codes.Unauthenticated, "fake-authentication-failed")
@@ -494,11 +545,29 @@ func runRetryScenarios(file, only string) error {
 		if only != "" && s.str("name") != only {
 			continue
 		}
-		if err := runScenario(root, s); err != nil {
-			return fmt.Errorf("%s: %w", s.str("name"), err)
+		// With several nodes the driver's choice is random: a few rounds see each of them.
+		rounds := 1
+		if nodes := s.mp("nodes"); nodes != nil {
+			rounds = 8
+			if nodes.get("down") != nil {
+				rounds = 3
+			}
+		}
+		for range rounds {
+			if err := runScenario(root, s); err != nil {
+				return fmt.Errorf("%s: %w", s.str("name"), err)
+			}
 		}
 	}
 	return nil
+}
+
+func nodesOf(calls []fakeCall) []int {
+	var out []int
+	for _, c := range calls {
+		out = append(out, c.node)
+	}
+	return out
 }
 
 func runScenario(root, scenario *ymap) error {
@@ -511,19 +580,40 @@ func runScenario(root, scenario *ymap) error {
 			}
 		}
 	}
-	fake, err := startFake(scenario.mp("server"))
+	nodes := scenario.mp("nodes")
+	count := func(key string, def int) int {
+		if n, ok := nodes.get(key).(int64); ok {
+			return int(n)
+		}
+		return def
+	}
+	fake, err := startFake(scenario.mp("server"), count("up", 1))
 	if err != nil {
 		return err
 	}
 	defer fake.stop()
+	endpoints := slices.Clone(fake.addrs)
+	if seeds := count("seeds", 0); seeds > 0 {
+		fake.announced = fake.addrs
+		endpoints = endpoints[:seeds]
+	}
+	for range count("down", 0) {
+		address, release, err := deadEndpoint()
+		if err != nil {
+			return err
+		}
+		defer release()
+		endpoints = append(endpoints, address)
+	}
 	cred := APIKeyCredential("rgn_fake_key")
 	if scenario.str("credential") == "scram" {
 		cred = ScramCredential(fakeScramUser, fakeScramPassword)
 	}
-	c, err := New(WithEndpoints(fake.addr), WithCredential(cred), WithRetryReads(settings["retryReads"].(bool)),
+	c, err := New(WithEndpoints(endpoints...), WithCredential(cred), WithRetryReads(settings["retryReads"].(bool)),
 		WithRetryWrites(settings["retryWrites"].(bool)), WithMaxRetries(int(settings["maxRetries"].(int64))),
 		WithOperationTimeout(time.Duration(settings["operationTimeoutMs"].(int64))*time.Millisecond),
-		WithDefaultDatabase("fake"), WithConnectionsPerEndpoint(1))
+		WithDefaultDatabase("fake"), WithConnectionsPerEndpoint(1),
+		WithDiscoverTopology(settings["discoverTopology"].(bool)))
 	if err != nil {
 		return err
 	}
@@ -538,6 +628,9 @@ func runScenario(root, scenario *ymap) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	r := newRun(ctx, c, "fake", "c", func(s string) string { return s }, "")
+	if before := scenario.mp("before"); before != nil {
+		_ = r.runOps([]any{before}, true) // Its outcome does not matter.
+	}
 	runErr := r.runOps([]any{op}, true)
 	r.close()
 	_ = c.Close(ctx)
@@ -571,6 +664,18 @@ func runScenario(root, scenario *ymap) error {
 		}
 		if len(ids) != 1 || ids[""] {
 			return fmt.Errorf("%s request ids %v", rpcAny, ids)
+		}
+	}
+	var one []string
+	for _, rpc := range expect.list("oneNode") {
+		one = append(one, rpc.(string))
+	}
+	if on := nodesOf(fake.callsOf(one...)); len(slices.Compact(slices.Clone(on))) > 1 {
+		return fmt.Errorf("%v went to nodes %v", one, on)
+	}
+	for _, rpc := range expect.list("otherNode") {
+		if on := nodesOf(fake.callsOf(rpc.(string))); len(slices.Compact(slices.Clone(on))) != len(on) {
+			return fmt.Errorf("%v tried again on the same node: %v", rpc, on)
 		}
 	}
 	if expect.isTrue("grpcTimeoutSent") {

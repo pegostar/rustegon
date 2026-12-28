@@ -11,7 +11,7 @@ import {
   viewChild,
 } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
-import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
+import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import {
   NgbDropdown,
   NgbDropdownItem,
@@ -20,7 +20,7 @@ import {
 } from '@ng-bootstrap/ng-bootstrap/dropdown';
 import { NgbOffcanvas, NgbOffcanvasRef } from '@ng-bootstrap/ng-bootstrap/offcanvas';
 import { NgbTooltip } from '@ng-bootstrap/ng-bootstrap/tooltip';
-import { map } from 'rxjs';
+import { filter, map } from 'rxjs';
 import { LOCALES, Locale, pickLocale, switchLocale } from '../core/i18n';
 import { Action, PermissionsService } from '../core/permissions.service';
 import { SessionService } from '../core/session.service';
@@ -68,7 +68,19 @@ export class Shell {
   private readonly drawerTpl = viewChild.required<TemplateRef<unknown>>('drawer');
   private drawerRef?: NgbOffcanvasRef;
 
-  protected readonly layout = toSignal(
+  private readonly url = toSignal(
+    this.router.events.pipe(
+      filter((e) => e instanceof NavigationEnd),
+      map(() => this.router.url),
+    ),
+    { initialValue: this.router.url },
+  );
+  // The Settings area has its own category column (angular-gui.md S17 "1.0", ADR-050): inside
+  // it the main navigation takes the rail layout wherever it would be expanded.
+  protected readonly layout = computed<Layout>(() =>
+    this.width() === 'full' && /^\/settings(\/|$)/.test(this.url()) ? 'rail' : this.width(),
+  );
+  private readonly width = toSignal(
     inject(BreakpointObserver)
       .observe(['(min-width: 1280px)', '(min-width: 960px)'])
       .pipe(
@@ -111,6 +123,12 @@ export class Shell {
           needs: 'user_manage',
         },
         { path: '/backup', label: groupLabel('backup'), icon: 'backup', needs: 'backup' },
+        {
+          path: '/cluster',
+          label: $localize`:@@nav.cluster:Cluster`,
+          icon: 'dns',
+          needs: 'cluster_view',
+        },
         {
           path: '/settings',
           label: groupLabel('settings'),

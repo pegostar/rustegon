@@ -29,7 +29,7 @@ import grpc
 import grpc.aio
 
 from rustegon import errors, rdoc
-from rustegon._ops import NO_CONTEXT, Kind, OpContext, Operations, Stubs, backoff_ms, from_detail, map_rpc_error
+from rustegon._ops import NO_CONTEXT, Kind, Node, OpContext, Operations, Stubs, backoff_ms, from_detail, map_rpc_error
 from rustegon._pb import (
     admin_pb2,
     change_stream_pb2,
@@ -346,11 +346,13 @@ _BULK_ATOMIC = {
 
 @dataclass(frozen=True, slots=True)
 class TransactionOptions:
-    """``max_retry_time`` (seconds) bounds the retries of ``with_transaction`` (transactions.md §5)."""
+    """``max_retry_time`` (seconds) bounds the retries of ``with_transaction`` (transactions.md §5);
+    ``label`` (at most 128 bytes) is the name shown by ``SHOW TRANSACTIONS``."""
 
     isolation: IsolationLevel | None = None
     read_only: bool = False
     max_retry_time: float = 120.0
+    label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,11 +520,13 @@ class AsyncRustegonClient:
         r = transaction_pb2.BeginRequest(read_only=options.read_only, write_concern=self._ops.write_concern(NO_CONTEXT))
         if options.isolation is not None:
             r.isolation = query_ast_pb2.AstIsolation.Value(f"AST_ISOLATION_{options.isolation.name}")
+        if options.label is not None:
+            r.label = options.label
         consistency = self._ops.read_consistency(NO_CONTEXT)
         if options.read_only and consistency is not None:  # accepted on read-only transactions only
             r.consistency.CopyFrom(consistency)
-        resp = await self._ops.unary(lambda s: s.transaction.Begin, r, Kind.NONE, NO_CONTEXT)
-        return AsyncTransaction(self, resp.txn_id, resp.heartbeat_interval_ms / 1000)
+        resp, node = await self._ops.unary_located(lambda s: s.transaction.Begin, r, Kind.NONE, NO_CONTEXT)
+        return AsyncTransaction(self, resp.txn_id, resp.heartbeat_interval_ms / 1000, node)
 
     async def with_transaction(
         self,
@@ -742,13 +746,14 @@ class AsyncDatabase:
         ctx: OpContext,
         codec: DocumentCodec[Any],
     ) -> AsyncCursor[Any]:
-        batches = await self._execute(statement, rgql, params, batch_size, kind, ctx)
-        return AsyncCursor(self._ops, ctx, codec, batch_size, batches)
+        batches, node = await self._execute(statement, rgql, params, batch_size, kind, ctx)
+        # Only the node that opened the cursor can serve the rest (R9).
+        return AsyncCursor(self._ops, ctx.with_(node=node), codec, batch_size, batches)
 
     async def _execute_write(
         self, statement: query_ast_pb2.AstStatement, params: dict[str, common_pb2.Value], ctx: OpContext
     ) -> int:
-        batches = await self._execute(statement, None, params, None, Kind.WRITE, ctx)
+        batches, _ = await self._execute(statement, None, params, None, Kind.WRITE, ctx)
         return int(batches[-1].stats.docs_affected) if batches else 0
 
     async def _execute(
@@ -759,7 +764,7 @@ class AsyncDatabase:
         batch_size: int | None,
         kind: Kind,
         ctx: OpContext,
-    ) -> list[query_pb2.ResultBatch]:
+    ) -> tuple[list[query_pb2.ResultBatch], Node]:
         o = query_pb2.ExecOptions(max_batches=1, write_concern=self._ops.write_concern(ctx))
         if batch_size is not None:
             o.batch_size = batch_size
@@ -1162,7 +1167,10 @@ class AsyncCollection(Generic[T]):
             key = IndexKey(k) if isinstance(k, str) else k
             definition.keys.append(query_ast_pb2.AstIndexKey(path=path(key.path), descending=key.descending))
         r = schema_pb2.CreateIndexRequest(database=self.database.name, definition=definition)
-        info = _index_info((await self._ops.unary(lambda s: s.schema.CreateIndex, r, Kind.NONE, self._ctx)).index)
+        resp, node = await self._ops.unary_located(lambda s: s.schema.CreateIndex, r, Kind.NONE, self._ctx)
+        info = _index_info(resp.index)
+        # Only the node that builds the index knows that the build failed: ask it first (R9).
+        poll = self._ctx.with_(node=node, elsewhere=True)
         timeout = self._ctx.timeout if self._ctx.timeout is not None else self._ops.settings.operation_timeout
         deadline = time.monotonic() + timeout
         state = info.state
@@ -1171,7 +1179,7 @@ class AsyncCollection(Generic[T]):
                 raise errors.local(5006, f"index {name} still building after {timeout} s")
             await asyncio.sleep(_INDEX_POLL)
             p = schema_pb2.IndexBuildProgressRequest(database=self.database.name, collection=self.name, name=name)
-            progress = await self._ops.unary(lambda s: s.schema.IndexBuildProgress, p, Kind.READ, self._ctx)
+            progress = await self._ops.unary(lambda s: s.schema.IndexBuildProgress, p, Kind.READ, poll)
             state = _STATES.get(progress.state, IndexState.UNKNOWN)
         return IndexInfo(info.name, info.keys, info.unique, state)
 
@@ -1650,10 +1658,11 @@ class AsyncTransaction:
     driver sends ``Heartbeat`` every ``heartbeat_interval_ms`` (``Behavior.TransactionHeartbeat``).
     """
 
-    def __init__(self, client: AsyncRustegonClient, txn_id: str, heartbeat_interval: float) -> None:
+    def __init__(self, client: AsyncRustegonClient, txn_id: str, heartbeat_interval: float, node: Node) -> None:
         self.client = client
         self.id = txn_id
-        self._ctx = OpContext(txn_id=txn_id)
+        # Only the node that coordinates the transaction can serve its operations (R9).
+        self._ctx = OpContext(txn_id=txn_id, node=node)
         self._state = "active"
         self._heartbeat: asyncio.Task[None] | None = None
         if heartbeat_interval > 0:
@@ -1727,7 +1736,11 @@ class AsyncTransaction:
     async def resolve(self) -> str:
         """``committed``, ``aborted`` or ``unknown`` (``TransactionService.Status``)."""
         r = await self.client._ops.unary(
-            lambda s: s.transaction.Status, transaction_pb2.StatusRequest(txn_id=self.id), Kind.NONE, self._ctx
+            lambda s: s.transaction.Status,
+            transaction_pb2.StatusRequest(txn_id=self.id),
+            Kind.NONE,
+            # With its node gone the others answer from the transaction's record.
+            self._ctx.with_(elsewhere=True),
         )
         if r.state == transaction_pb2.TRANSACTION_STATE_COMMITTED:
             return "committed"

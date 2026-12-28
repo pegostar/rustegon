@@ -5,7 +5,7 @@
 //! following ones with `GetMore`, which is never retried (R3: the server may already have
 //! advanced the cursor). Closing (or dropping) a cursor with a server-side id kills it.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use crate::{
     codec::{Document, rdoc},
@@ -14,7 +14,7 @@ use crate::{
     options::OpOptions,
     pb::{self, ExecOptions, ExecuteRequest, GetMoreRequest, KillCursorRequest, ResultBatch},
     session::Session,
-    transport::{CallSpec, OpKind, unary},
+    transport::{CallSpec, Node, On, OpKind, unary},
 };
 
 /// A cursor over documents; read with [`next`](Self::next).
@@ -25,6 +25,8 @@ pub struct Cursor {
     batch_size: Option<u32>,
     buffer: VecDeque<pb::Document>,
     cursor_id: Option<String>,
+    /// The node that opened the cursor: only it can serve the rest (R9).
+    node: Arc<Node>,
     closed: bool,
 }
 
@@ -51,7 +53,7 @@ impl Cursor {
         let options = req.options.get_or_insert_with(ExecOptions::default);
         options.max_batches = Some(1);
         let batch_size = options.batch_size;
-        let batches = ctx.execute(req, ctx.spec(kind, o)).await?;
+        let (batches, node) = ctx.execute(req, ctx.spec(kind, o)).await?;
         let mut c = Self {
             ctx: ctx.clone(),
             session: if ctx.txn.is_none() {
@@ -62,6 +64,7 @@ impl Cursor {
             batch_size,
             buffer: VecDeque::new(),
             cursor_id: None,
+            node,
             closed: false,
         };
         for b in batches {
@@ -92,6 +95,7 @@ impl Cursor {
             };
             let spec = CallSpec {
                 kind: OpKind::NoRetry,
+                on: On::Only(&self.node),
                 timeout: None,
                 session: self.session.as_ref(),
             };
@@ -127,15 +131,16 @@ impl Cursor {
         self.closed = true;
         self.buffer.clear();
         if let Some(id) = self.cursor_id.take() {
-            kill(&self.ctx, id).await;
+            kill(&self.ctx, &self.node, id).await;
         }
         Ok(())
     }
 }
 
-async fn kill(ctx: &DataContext, id: String) {
+async fn kill(ctx: &DataContext, node: &Arc<Node>, id: String) {
     let spec = CallSpec {
         kind: OpKind::NoRetry,
+        on: On::Only(node),
         timeout: Some(Duration::from_secs(5)),
         session: None,
     };
@@ -156,8 +161,8 @@ impl Drop for Cursor {
         if let Some(id) = self.cursor_id.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
-            let ctx = self.ctx.clone();
-            rt.spawn(async move { kill(&ctx, id).await });
+            let (ctx, node) = (self.ctx.clone(), Arc::clone(&self.node));
+            rt.spawn(async move { kill(&ctx, &node, id).await });
         }
     }
 }

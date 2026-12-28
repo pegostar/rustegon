@@ -4,6 +4,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -12,6 +13,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -32,7 +34,8 @@ namespace Rustegon.Driver.Tests.Conformance;
 /// <param name="GrpcTimeout">The <c>grpc-timeout</c> header, if any.</param>
 /// <param name="Arrival">Arrival time (since the server was created).</param>
 /// <param name="Request">The (first) request message.</param>
-internal sealed record FakeCall(string Rpc, string? RequestId, string? TxnId, string? GrpcTimeout, TimeSpan Arrival, IMessage? Request)
+/// <param name="Node">The node the call was sent to (<c>host:port</c>).</param>
+internal sealed record FakeCall(string Rpc, string? RequestId, string? TxnId, string? GrpcTimeout, TimeSpan Arrival, IMessage? Request, string Node)
 {
     /// <summary>When the reply was sent (null while pending or when the client gave up first).</summary>
     internal TimeSpan? Replied { get; set; }
@@ -48,13 +51,40 @@ internal sealed record FakeCall(string Rpc, string? RequestId, string? TxnId, st
 }
 
 /// <summary>
+/// Loopback addresses bound, so that nobody else takes the port, but never listening: a connection
+/// to them is refused.
+/// </summary>
+internal sealed class FakeNodes : IDisposable
+{
+    private readonly List<Socket> _sockets = [];
+
+    internal FakeNodes(int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            _sockets.Add(socket);
+        }
+
+        Addresses = [.. _sockets.Select(s => s.LocalEndPoint!.ToString()!)];
+    }
+
+    internal string[] Addresses { get; }
+
+    public void Dispose() => _sockets.ForEach(s => s.Dispose());
+}
+
+/// <summary>
 /// The in-process fake gRPC server of retry.yaml (PD-073, conformance README §8): an
 /// <see cref="HttpMessageHandler"/> given to the driver's <c>GrpcChannel</c> that decodes gRPC
 /// frames, answers each RPC with the next scripted reply (the last one repeats; unscripted RPCs
 /// get README §8's defaults) and records every call. No sockets and no ASP.NET Core: requests
 /// and responses are HTTP/2-shaped messages handled in memory; the duplex
 /// <c>AuthService.Authenticate</c> stream is served through <see cref="Pipe"/>s, running the
-/// SCRAM-SHA-256 server side for user <c>fake</c> / <c>fake-password-123</c>.
+/// SCRAM-SHA-256 server side for user <c>fake</c> / <c>fake-password-123</c>. It is every node of
+/// <c>nodes.up</c> at once (a call records the address it was sent to); a call to a node of
+/// <see cref="Down"/> goes to the network, where nothing listens, so the failure is the real one.
 /// </summary>
 internal sealed class FakeGrpcServer : HttpMessageHandler
 {
@@ -68,6 +98,7 @@ internal sealed class FakeGrpcServer : HttpMessageHandler
     private readonly Dictionary<string, int> _consumed = new(StringComparer.Ordinal);
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly List<FakeCall> _calls = [];
+    private readonly HttpMessageInvoker _network = new(new SocketsHttpHandler());
     private int _sessions;
 
     /// <param name="script">retry.yaml <c>server</c>: RPC name → list of replies.</param>
@@ -78,6 +109,15 @@ internal sealed class FakeGrpcServer : HttpMessageHandler
 
     /// <summary>When set, successful replies carry this <c>rgn-causality-token</c> trailer (session tests).</summary>
     internal string? CausalityToken { get; set; }
+
+    /// <summary>The nodes <c>GetServerInfo</c> announces by default (README §8, <c>seeds</c>).</summary>
+    internal List<string> Announced { get; } = [];
+
+    /// <summary>The nodes that are down: addresses of <see cref="FakeNodes"/>.</summary>
+    internal ConcurrentDictionary<string, bool> Down { get; } = new();
+
+    /// <summary>Test hook: runs when a call has been recorded, before its reply.</summary>
+    internal Action<FakeCall>? OnCall { get; set; }
 
     /// <summary>A snapshot of the calls so far.</summary>
     internal List<FakeCall> Calls
@@ -93,7 +133,12 @@ internal sealed class FakeGrpcServer : HttpMessageHandler
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        string[] path = request.RequestUri!.AbsolutePath.Trim('/').Split('/');
+        if (Down.ContainsKey(request.RequestUri!.Authority))
+        {
+            return await _network.SendAsync(request, cancellationToken);
+        }
+
+        string[] path = request.RequestUri.AbsolutePath.Trim('/').Split('/');
         string rpc = path[0]["rustegon.v1.".Length..] + "." + path[1];
         if (!Methods.TryGetValue(rpc, out MethodDescriptor? method))
         {
@@ -145,6 +190,16 @@ internal sealed class FakeGrpcServer : HttpMessageHandler
         return response;
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _network.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
     private FakeCall Record(HttpRequestMessage request, string rpc, IMessage? message)
     {
         string? Header(string name) => request.Headers.TryGetValues(name, out IEnumerable<string>? v) ? v.FirstOrDefault() : null;
@@ -154,7 +209,7 @@ internal sealed class FakeGrpcServer : HttpMessageHandler
             txn = id;
         }
 
-        var call = new FakeCall(rpc, Header("rgn-request-id"), txn, Header("grpc-timeout"), _clock.Elapsed, message)
+        var call = new FakeCall(rpc, Header("rgn-request-id"), txn, Header("grpc-timeout"), _clock.Elapsed, message, request.RequestUri!.Authority)
         {
             RequestHeaders = request.Headers.ToDictionary(h => h.Key, h => string.Join(",", h.Value), StringComparer.OrdinalIgnoreCase),
         };
@@ -163,6 +218,7 @@ internal sealed class FakeGrpcServer : HttpMessageHandler
             _calls.Add(call);
         }
 
+        OnCall?.Invoke(call);
         return call;
     }
 
@@ -182,7 +238,7 @@ internal sealed class FakeGrpcServer : HttpMessageHandler
     }
 
     /// <summary>The response messages of an <c>ok</c> reply, or of README §8's default for the RPC.</summary>
-    private static List<IMessage> OkMessages(string rpc, MethodDescriptor method, IMessage request, object? ok)
+    private List<IMessage> OkMessages(string rpc, MethodDescriptor method, IMessage request, object? ok)
     {
         if (ok is null)
         {
@@ -198,9 +254,9 @@ internal sealed class FakeGrpcServer : HttpMessageHandler
         return [Build(method.OutputType, ok)];
     }
 
-    private static IMessage Default(string rpc, MethodDescriptor method, IMessage request) => rpc switch
+    private IMessage Default(string rpc, MethodDescriptor method, IMessage request) => rpc switch
     {
-        "SessionService.GetServerInfo" => new V1.GetServerInfoResponse { ServerVersion = "0.0.0-fake", ProtocolVersion = "1.0" },
+        "SessionService.GetServerInfo" => new V1.GetServerInfoResponse { ServerVersion = "0.0.0-fake", ProtocolVersion = "1.0", NodeAddresses = { Announced } },
         "TransactionService.Begin" => new V1.BeginResponse { TxnId = FakeTxnId, HeartbeatIntervalMs = 1000 },
         "TransactionService.Status" => new V1.StatusResponse { State = V1.TransactionState.Committed },
         "DocumentService.Insert" => InsertDefault((V1.InsertRequest)request),

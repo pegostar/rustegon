@@ -31,6 +31,7 @@
 #   maxStalenessMs -> maxStalenessMs (required by bounded_staleness)
 #   writeConcern (majority | all) -> writeConcern
 #   retryReads (bool) | retryWrites (bool) | maxRetries (0..10) | connectionsPerEndpoint (1..64)
+#   discoverTopology (bool): use the nodes the cluster announces, not only the listed ones (R10)
 # Passwords and API keys in connection strings are accepted but discouraged; they are secrets
 # (never logged, excluded from ToString()/toString(), never quoted in an error).
 version: 1
@@ -55,6 +56,7 @@ defaults:
   retryWrites: true
   maxRetries: 1
   connectionsPerEndpoint: 2
+  discoverTopology: true
 cases:
   # -------------------------------------------------------------- valid
   - name: host_only
@@ -146,6 +148,10 @@ cases:
     uri: "rustegon://localhost/?retryReads=false&retryWrites=false&maxRetries=0&connectionsPerEndpoint=4"
     valid: true
     expect: {retryReads: false, retryWrites: false, maxRetries: 0, connectionsPerEndpoint: 4}
+  - name: no_topology_discovery
+    uri: "rustegon://db1,db2/?discoverTopology=false"
+    valid: true
+    expect: {hosts: [{host: "db1", port: 7700}, {host: "db2", port: 7700}], discoverTopology: false}
   - name: x509_without_user
     uri: "rustegon://db1/shop?authMechanism=X509&tlsCaFile=%2Fetc%2Frustegon%2Fca.crt"
     valid: true
@@ -239,6 +245,7 @@ cases:
   - {name: unknown_read_consistency, uri: "rustegon://localhost/?readConsistency=eventual", valid: false}
   - {name: bounded_staleness_without_bound, uri: "rustegon://localhost/?readConsistency=bounded_staleness", valid: false}
   - {name: negative_timeout, uri: "rustegon://localhost/?connectTimeoutMs=-1", valid: false}
+  - {name: discover_topology_not_a_bool, uri: "rustegon://localhost/?discoverTopology=maybe", valid: false}
   - {name: max_retries_out_of_range, uri: "rustegon://localhost/?maxRetries=11", valid: false}
   - {name: x509_with_password, uri: "rustegon://u:p@localhost/?authMechanism=X509", valid: false}
   - {name: database_with_slash, uri: "rustegon://localhost/shop/orders", valid: false}

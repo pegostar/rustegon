@@ -63,7 +63,7 @@ use std::{
     collections::BTreeSet,
     path::Path,
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -83,6 +83,7 @@ use crate::{
     merge::{full_merge, partial_merge},
     range_del::{FragmentedTombstones, RangeTombstone},
     sst::{CompressionPolicy, SstReader, SstReaderOptions, SstWriter},
+    table_cache::open_sst,
     version::{FileKind, FileMeta, VersionEdit, VersionSet, parse_file_name, sst_file_name},
 };
 
@@ -236,6 +237,9 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// An open input file.
+type Input = (Arc<FileMeta>, SstReader);
+
 impl Job<'_> {
     fn reader_options(&self) -> SstReaderOptions {
         SstReaderOptions {
@@ -244,6 +248,7 @@ impl Job<'_> {
             // set.
             block_cache: None,
             encryption: self.options.writer.encryption.clone(),
+            corrupt: self.compaction.repair.blocks.clone(),
         }
     }
 
@@ -252,14 +257,23 @@ impl Job<'_> {
         let options = self.reader_options();
         let mut readers = Vec::with_capacity(self.compaction.inputs.len());
         for (_, file) in &self.compaction.inputs {
-            let handle = self
-                .fs
-                .open(&self.dir.join(sst_file_name(file.number)), OpenMode::Read)?;
-            readers.push(SstReader::open_numbered(
-                handle,
-                file.number,
-                options.clone(),
-            )?);
+            match open_sst(self.fs, self.dir, file.number, &options) {
+                Ok(reader) => readers.push((Arc::clone(file), reader)),
+                // Damaged metadata (ADR-053): left out when every reader can do without the
+                // file, else recorded, so that the next picks leave it alone.
+                Err(e) if e.is_corruption() => {
+                    let repair = &self.compaction.repair;
+                    let Some(blocks) = &repair.blocks else {
+                        return Err(e);
+                    };
+                    blocks.add_file(file);
+                    let hidden = repair.hidden.as_ref();
+                    if !hidden.is_some_and(|h| blocks.hides_file(h, file)) {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         let ranges = self.sub_ranges(&readers)?;
         let results: Vec<Result<Option<SubOutput>>> =
@@ -339,15 +353,20 @@ impl Job<'_> {
     /// L0, so the L0 drain waits for running base → next-level jobs (`picker::pick_l0` skips busy
     /// inputs); splitting those multi-GB jobs shortens that wait. The correctness argument is
     /// the L0 one unchanged — it never relied on the source level.
-    fn sub_ranges(&self, readers: &[SstReader]) -> Result<Vec<SubRange>> {
+    fn sub_ranges(&self, readers: &[Input]) -> Result<Vec<SubRange>> {
         if self.options.max_subcompactions < 2 {
             return Ok(vec![SubRange::default()]);
         }
         let mut candidates = Vec::new();
         let mut tombstones = Vec::new();
-        for reader in readers {
+        for (_, reader) in readers {
             tombstones.extend_from_slice(reader.range_tombstones());
-            for separator in reader.data_block_separators()? {
+            let separators = match reader.data_block_separators() {
+                // A corrupt index partition: no split, and the merge decides (ADR-052).
+                Err(e) if e.is_corruption() => return Ok(vec![SubRange::default()]),
+                separators => separators?,
+            };
+            for separator in separators {
                 let parsed = ParsedKey::parse(&separator)
                     .map_err(|e| StorageError::corruption(format!("index separator: {e}")))?;
                 candidates.push(parsed.user_key.to_vec());
@@ -369,7 +388,7 @@ impl Job<'_> {
     }
 
     /// Runs one sub-job; `Ok(None)` when it stopped because another sub-job failed.
-    fn run_sub(&self, readers: &[SstReader], range: &SubRange) -> Result<Option<SubOutput>> {
+    fn run_sub(&self, readers: &[Input], range: &SubRange) -> Result<Option<SubOutput>> {
         let mut outputs = Outputs::new(self);
         let result = self
             .merge_range(readers, range, &mut outputs)
@@ -506,7 +525,7 @@ impl Job<'_> {
     /// entries out)`, or `None` when it stopped because another sub-job failed.
     fn merge_range(
         &self,
-        readers: &[SstReader],
+        readers: &[Input],
         range: &SubRange,
         outputs: &mut Outputs<'_, '_>,
     ) -> Result<Option<(u64, u64)>> {
@@ -523,10 +542,14 @@ impl Job<'_> {
         let ctx = &local;
         let mut children: Vec<Box<dyn InternalIterator>> = Vec::new();
         let mut tombstones: Vec<RangeTombstone> = Vec::new();
-        for ((_, file), reader) in self.compaction.inputs.iter().zip(readers) {
+        for (file, reader) in readers {
             if range.overlaps(file) {
                 tombstones.extend_from_slice(reader.range_tombstones());
-                children.push(Box::new(reader.new_iterator()));
+                let mut it = reader.new_iterator();
+                if let Some(hidden) = &self.compaction.repair.hidden {
+                    it = it.hidden_by(hidden, file);
+                }
+                children.push(Box::new(it));
             }
         }
         // Coverage uses every tombstone of the opened files (one starting in an earlier range

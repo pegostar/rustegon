@@ -51,18 +51,16 @@ final class SessionAuth {
 
     private final ReentrantLock lock = new ReentrantLock();
     private final String applicationName;
-    private final Duration timeout;
     private final boolean allowPasswordChangeOnly;
     /** Guarded by {@link #lock}. */
     private RustegonCredential credential;
     private volatile String authorization;
     private volatile boolean passwordChangeRequired;
 
-    SessionAuth(RustegonCredential credential, String applicationName, Duration timeout,
+    SessionAuth(RustegonCredential credential, String applicationName,
             boolean allowPasswordChangeOnly) {
         this.credential = credential;
         this.applicationName = applicationName;
-        this.timeout = timeout;
         this.allowPasswordChangeOnly = allowPasswordChangeOnly;
     }
 
@@ -87,16 +85,17 @@ final class SessionAuth {
      *
      * @param channel channel for the handshake
      * @param passwordChangeCall whether the call is the password change itself (PD-076)
+     * @param timeout longest wait for each answer of the handshake
      * @return the value, {@code null} for an anonymous client
      */
-    String authorization(Channel channel, boolean passwordChangeCall) {
+    String authorization(Channel channel, boolean passwordChangeCall, Duration timeout) {
         String value = authorization;
         if (value == null) {
             lock.lock();
             try {
                 value = authorization;
                 if (value == null && credential != null) {
-                    value = authenticate(channel);
+                    value = authenticate(channel, timeout);
                     authorization = value;
                 }
             } finally {
@@ -142,7 +141,7 @@ final class SessionAuth {
     }
 
     /** Runs the handshake of the credential (lock held). */
-    private String authenticate(Channel channel) {
+    private String authenticate(Channel channel, Duration timeout) {
         return switch (credential.mechanism()) {
             case API_KEY -> {
                 char[] key = credential.secret();
@@ -152,13 +151,14 @@ final class SessionAuth {
                     Arrays.fill(key, '\0');
                 }
             }
-            case X509 -> success(handshake(channel, AuthMechanism.AUTH_MECHANISM_X509, null));
+            case X509 -> success(handshake(channel, AuthMechanism.AUTH_MECHANISM_X509, null,
+                    timeout));
             case SCRAM_SHA_256 -> {
                 char[] password = credential.secret();
                 try {
                     ScramClient scram = new ScramClient(credential.user(), password);
                     yield success(handshake(channel, AuthMechanism.AUTH_MECHANISM_SCRAM_SHA_256,
-                            scram));
+                            scram, timeout));
                 } finally {
                     Arrays.fill(password, '\0');
                 }
@@ -178,7 +178,8 @@ final class SessionAuth {
      * through a queue, so the caller blocks (fine on a virtual thread) and the CPU-bound PBKDF2
      * runs on the caller's thread rather than on a transport thread.
      */
-    private AuthSuccess handshake(Channel channel, AuthMechanism mechanism, ScramClient scram) {
+    private AuthSuccess handshake(Channel channel, AuthMechanism mechanism, ScramClient scram,
+            Duration timeout) {
         BlockingQueue<Object> inbox = new LinkedBlockingQueue<>();
         StreamObserver<AuthenticateRequest> requests = AuthServiceGrpc.newStub(channel)
                 .withDeadlineAfter(timeout.toNanos(), TimeUnit.NANOSECONDS)
@@ -209,7 +210,7 @@ final class SessionAuth {
                 first.setPayload(utf8(scram.clientFirst()));
             }
             requests.onNext(first.build());
-            AuthenticateResponse r = take(inbox);
+            AuthenticateResponse r = take(inbox, timeout);
             if (scram == null) {
                 return expectSuccess(r);
             }
@@ -218,7 +219,7 @@ final class SessionAuth {
             }
             String clientFinal = scram.clientFinal(r.getChallenge().toStringUtf8());
             requests.onNext(AuthenticateRequest.newBuilder().setPayload(utf8(clientFinal)).build());
-            AuthSuccess s = expectSuccess(take(inbox));
+            AuthSuccess s = expectSuccess(take(inbox, timeout));
             // Mutual authentication: the server proves it knows the stored key.
             scram.verifyServerFinal(s.getServerFinal().toStringUtf8());
             requests.onCompleted();
@@ -244,7 +245,7 @@ final class SessionAuth {
         return r.getSuccess();
     }
 
-    private AuthenticateResponse take(BlockingQueue<Object> inbox) {
+    private AuthenticateResponse take(BlockingQueue<Object> inbox, Duration timeout) {
         Object o;
         try {
             o = inbox.poll(timeout.toNanos(), TimeUnit.NANOSECONDS);

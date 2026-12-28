@@ -98,6 +98,16 @@ class SchemaServiceStub:
                 request_serializer=rustegon_dot_v1_dot_schema__pb2.IndexBuildProgressRequest.SerializeToString,
                 response_deserializer=rustegon_dot_v1_dot_schema__pb2.IndexBuildProgressResponse.FromString,
                 _registered_method=True)
+        self.IndexStats = channel.unary_unary(
+                '/rustegon.v1.SchemaService/IndexStats',
+                request_serializer=rustegon_dot_v1_dot_schema__pb2.IndexStatsRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_schema__pb2.IndexStatsResponse.FromString,
+                _registered_method=True)
+        self.Analyze = channel.unary_unary(
+                '/rustegon.v1.SchemaService/Analyze',
+                request_serializer=rustegon_dot_v1_dot_schema__pb2.AnalyzeRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_schema__pb2.AnalyzeResponse.FromString,
+                _registered_method=True)
         self.GetValidator = channel.unary_unary(
                 '/rustegon.v1.SchemaService/GetValidator',
                 request_serializer=rustegon_dot_v1_dot_schema__pb2.GetValidatorRequest.SerializeToString,
@@ -206,6 +216,21 @@ class SchemaServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def IndexStats(self, request, context):
+        """Size and use of the indexes of a collection.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def Analyze(self, request, context):
+        """Collects the statistics of a collection: index sizes, and what the optimizer plans with. It
+        reads the whole collection at a limited rate; the request timeout bounds it.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def GetValidator(self, request, context):
         """Reads the validator of a collection.
         """
@@ -289,6 +314,16 @@ def add_SchemaServiceServicer_to_server(servicer, server):
                     servicer.IndexBuildProgress,
                     request_deserializer=rustegon_dot_v1_dot_schema__pb2.IndexBuildProgressRequest.FromString,
                     response_serializer=rustegon_dot_v1_dot_schema__pb2.IndexBuildProgressResponse.SerializeToString,
+            ),
+            'IndexStats': grpc.unary_unary_rpc_method_handler(
+                    servicer.IndexStats,
+                    request_deserializer=rustegon_dot_v1_dot_schema__pb2.IndexStatsRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_schema__pb2.IndexStatsResponse.SerializeToString,
+            ),
+            'Analyze': grpc.unary_unary_rpc_method_handler(
+                    servicer.Analyze,
+                    request_deserializer=rustegon_dot_v1_dot_schema__pb2.AnalyzeRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_schema__pb2.AnalyzeResponse.SerializeToString,
             ),
             'GetValidator': grpc.unary_unary_rpc_method_handler(
                     servicer.GetValidator,
@@ -634,6 +669,60 @@ class SchemaService:
             '/rustegon.v1.SchemaService/IndexBuildProgress',
             rustegon_dot_v1_dot_schema__pb2.IndexBuildProgressRequest.SerializeToString,
             rustegon_dot_v1_dot_schema__pb2.IndexBuildProgressResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def IndexStats(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.SchemaService/IndexStats',
+            rustegon_dot_v1_dot_schema__pb2.IndexStatsRequest.SerializeToString,
+            rustegon_dot_v1_dot_schema__pb2.IndexStatsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Analyze(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.SchemaService/Analyze',
+            rustegon_dot_v1_dot_schema__pb2.AnalyzeRequest.SerializeToString,
+            rustegon_dot_v1_dot_schema__pb2.AnalyzeResponse.FromString,
             options,
             channel_credentials,
             insecure,

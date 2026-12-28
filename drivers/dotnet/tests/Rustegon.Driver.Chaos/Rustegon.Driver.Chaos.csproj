@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- TC-CHAOS-020: run by scripts/chaos-drivers.sh, compiled by every build of the solution. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- An application has no synchronization context to escape: ConfigureAwait would be noise. -->
+    <NoWarn>$(NoWarn);CA2007</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Rustegon.Driver\Rustegon.Driver.csproj" />
+  </ItemGroup>
+
+</Project>

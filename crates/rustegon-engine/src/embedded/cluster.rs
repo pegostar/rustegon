@@ -450,6 +450,41 @@ impl RaftRangeTransport {
         skip_decommissioned(nodes, self.store.liveness().map(AsRef::as_ref))
     }
 
+    /// This node's id.
+    pub(crate) fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    /// Sends the node-level request `frame` to every other member `to` chooses, at once; each answer, `None`
+    /// from a member that gave none within `wait` (down, partitioned, no sender yet).
+    pub(crate) fn ask_members(
+        &self,
+        frame: &[u8],
+        wait: Duration,
+        to: impl Fn(u64) -> bool,
+    ) -> Vec<(u64, Option<Vec<u8>>)> {
+        let sender = self.sender.get().or_else(|| self.drain_sender.get());
+        let trace = rustegon_common::trace::current();
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = self
+                .drain_targets()
+                .into_iter()
+                .filter(|&node| to(node))
+                .map(|node| {
+                    let call = scope.spawn(move || {
+                        let send = || sender?.send(node, frame.to_vec(), Some(wait)).ok();
+                        rustegon_common::trace::scope(trace, send)
+                    });
+                    (node, call)
+                })
+                .collect();
+            calls
+                .into_iter()
+                .map(|(node, call)| (node, call.join().ok().flatten()))
+                .collect()
+        })
+    }
+
     fn replica_turns(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, (Vec<u64>, usize)>> {
         self.replicas
             .lock()
@@ -716,45 +751,24 @@ impl rustegon_txn::DrainPeers for SchemaDrainBroadcast {
         let Some(hlc) = transport.hlc.get() else {
             return;
         };
-        let targets = transport.drain_targets();
-        if targets.is_empty() {
-            return;
+        let frame = rustegon_txn::encode_drain(hlc.now(), DRAIN_WAIT, commit_ts, keys);
+        let answers = transport.ask_members(&frame, DRAIN_WAIT, |_| true);
+        let members = answers.len();
+        let mut answered = true;
+        // No short circuit: each answer is merged.
+        for (node, answer) in answers {
+            match answer.as_deref().map(rustegon_txn::decode_drained) {
+                Some(Ok((clock, h))) => {
+                    hlc.update(clock);
+                    hlc.update(h);
+                }
+                Some(Err(e)) => {
+                    tracing::debug!(node, error = %e, "schema drain refused");
+                    answered = false;
+                }
+                None => answered = false,
+            }
         }
-        let sender = transport
-            .sender
-            .get()
-            .or_else(|| transport.drain_sender.get());
-        let answered = sender.is_some_and(|sender| {
-            std::thread::scope(|scope| {
-                let calls: Vec<_> = targets
-                    .iter()
-                    .map(|&node| {
-                        scope.spawn(move || {
-                            let frame =
-                                rustegon_txn::encode_drain(hlc.now(), DRAIN_WAIT, commit_ts, keys);
-                            let answer = sender.send(node, frame, Some(DRAIN_WAIT)).ok()?;
-                            match rustegon_txn::decode_drained(&answer) {
-                                Ok((clock, h)) => {
-                                    hlc.update(clock);
-                                    hlc.update(h);
-                                    Some(())
-                                }
-                                Err(e) => {
-                                    tracing::debug!(node, error = %e, "schema drain refused");
-                                    None
-                                }
-                            }
-                        })
-                    })
-                    .collect();
-                // Every call is joined (no short circuit): each merges its answer.
-                let answers: Vec<bool> = calls
-                    .into_iter()
-                    .map(|c| c.join().ok().flatten().is_some())
-                    .collect();
-                answers.into_iter().all(|ok| ok)
-            })
-        });
         if answered {
             return;
         }
@@ -764,7 +778,7 @@ impl rustegon_txn::DrainPeers for SchemaDrainBroadcast {
             .wall
             .saturating_add(u64::try_from(lease.as_nanos()).unwrap_or(u64::MAX));
         tracing::info!(
-            members = targets.len(),
+            members,
             "schema drain: a member did not answer, waiting the lease out"
         );
         loop {
@@ -981,6 +995,28 @@ impl EmbeddedDb {
             .unwrap_or_default()
     }
 
+    /// Raft proposals this node made as a leader since it started ([`RaftStore::proposals`]);
+    /// 0 on a single node, which has no Raft group.
+    #[must_use]
+    pub fn raft_proposals(&self) -> u64 {
+        self.raft.as_deref().map_or(0, RaftStore::proposals)
+    }
+
+    /// Ranges this node leads; 1 on a single node, which serves its only range.
+    #[must_use]
+    pub fn leader_ranges(&self) -> u64 {
+        self.raft.as_deref().map_or(1, RaftStore::leader_ranges)
+    }
+
+    /// Ranges of this node out of service until they rebuilt themselves from their leader
+    /// (corrupt data or a failed apply; NFR-REL-003, ADR-052); 0 on a single node.
+    #[must_use]
+    pub fn quarantined_ranges(&self) -> u64 {
+        self.raft
+            .as_deref()
+            .map_or(0, RaftStore::quarantined_ranges)
+    }
+
     /// Publishes the closed timestamp of every range whose lease this node holds,
     /// [`EmbeddedDb::cdc_lag`] behind the clock (`closed_ts.target_duration_ms`; replication.md
     /// §5, TC-REP-006; per range, PD-578 (a)), and returns the smallest closed timestamp those
@@ -1051,6 +1087,14 @@ impl EmbeddedDb {
         self.raft
             .as_ref()
             .is_none_or(|s| s.descriptors().iter().any(|d| s.serves(d.range_id)))
+    }
+
+    /// Whether this node serves range 1, the system records; always true on a single node.
+    #[must_use]
+    pub fn serves_first_range(&self) -> bool {
+        self.raft
+            .as_ref()
+            .is_none_or(|s| s.serves(rustegon_cluster::range_desc::FIRST_RANGE_ID))
     }
 
     /// Names every member of the cluster (node ids), so that schema drains (ADR-046 point 4)
@@ -1222,6 +1266,59 @@ mod tests {
     /// Three nodes in one process, a pump thread delivering their messages and ticking the one
     /// node `ticking` names: the others never time out, so the test, not the election jitter,
     /// decides who leads.
+    /// The fragment counters of `rustegon_txn::fragment` and `rustegon_query::fragment` are
+    /// process-wide, so a test that reads them must be the only trio running: in one process
+    /// (`cargo test`, as the Linux container step of the gate runs it; nextest gives each test
+    /// its own process) the other trios' queries were counted too (`left: 4, right: 1` in
+    /// `gate-m14-lx-1.log`); the fragment budget is process-wide too. Every trio holds this
+    /// gate shared, [`Trio::start_alone`] exclusively.
+    ///
+    /// Not an `RwLock`: a test with two trios takes the shared side twice on one thread, which
+    /// an `RwLock` with a writer waiting turns into a deadlock. Here a shared entry waits only
+    /// for a trio that *is* alone, never for one that waits to be.
+    struct Gate {
+        /// Trios inside, and whether one of them is alone.
+        inside: Mutex<(usize, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    static TRIOS: Gate = Gate {
+        inside: Mutex::new((0, false)),
+        changed: std::sync::Condvar::new(),
+    };
+
+    /// A trio's place inside [`TRIOS`], given back when it is dropped.
+    struct Isolation {
+        alone: bool,
+    }
+
+    impl Isolation {
+        fn enter(alone: bool) -> Self {
+            let poisoned = std::sync::PoisonError::into_inner;
+            let mut inside = TRIOS.inside.lock().unwrap_or_else(poisoned);
+            while inside.1 || (alone && inside.0 > 0) {
+                inside = TRIOS.changed.wait(inside).unwrap_or_else(poisoned);
+            }
+            inside.0 += 1;
+            inside.1 = alone;
+            Self { alone }
+        }
+    }
+
+    impl Drop for Isolation {
+        fn drop(&mut self) {
+            let mut inside = TRIOS
+                .inside
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inside.0 -= 1;
+            if self.alone {
+                inside.1 = false;
+            }
+            TRIOS.changed.notify_all();
+        }
+    }
+
     struct Trio {
         dbs: Vec<Arc<EmbeddedDb>>,
         stores: Vec<Arc<RaftStore>>,
@@ -1233,12 +1330,24 @@ mod tests {
         /// Leadership messages the pump delivered (votes, transfers), for [`Trio::diagnose`].
         events: Arc<Mutex<Vec<String>>>,
         _dirs: Vec<tempfile::TempDir>,
+        /// Dropped last: the nodes stop before another trio may count on being alone.
+        _isolation: Isolation,
     }
 
     impl Trio {
         /// Node `i + 1` runs `offsets[i]` ahead; node 1 leads on return.
-        #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
         fn start(offsets: [Duration; 3]) -> Self {
+            Self::start_isolated(offsets, Isolation::enter(false))
+        }
+
+        /// As [`Trio::start`], with no other trio of this process running until it is dropped:
+        /// for the tests that read process-wide counters (`TRIOS`).
+        fn start_alone(offsets: [Duration; 3]) -> Self {
+            Self::start_isolated(offsets, Isolation::enter(true))
+        }
+
+        #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
+        fn start_isolated(offsets: [Duration; 3], isolation: Isolation) -> Self {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
             let net = Arc::new(Net::default());
@@ -1361,6 +1470,7 @@ mod tests {
                 pump: Some(pump),
                 events,
                 _dirs: dirs,
+                _isolation: isolation,
             };
             Trio::until("node 1 to serve", || trio.stores[0].serves(RANGE_ID));
             trio.dbs[0]
@@ -1419,11 +1529,19 @@ mod tests {
         /// load), it gave the transfer up after its election timeout with its lease already
         /// handed over; the nodes that do not tick then stay in their leader lease and refuse
         /// every vote of the transferee, so nobody served again.
+        ///
+        /// The move is `transfer_lease`, asked again until it is accepted: `transfer_leader`
+        /// hands the lease over only if no lease proposal is in flight, and otherwise moves
+        /// the leadership alone, leaving the transferee to wait the old lease out by its own
+        /// clock — an hour here when `from + 1` runs an hour ahead (the second cause of
+        /// `fr_con_004_new_leader_with_a_lagging_clock_*`, seen in `gate-m14-dz-1.log`: a
+        /// transfer asked while the lease's extension was pending).
         fn move_leadership(&self, from: usize, to: usize) {
             self.tick_only(NOBODY);
-            self.stores[from]
-                .transfer_leader(RANGE_ID, u64::try_from(to).unwrap() + 1)
-                .unwrap();
+            let target = u64::try_from(to).unwrap() + 1;
+            self.until_or_dump("the lease move to be accepted", || {
+                self.stores[from].transfer_lease(RANGE_ID, target).is_ok()
+            });
             self.until_or_dump("the transferee to lead", || {
                 self.stores[to].is_leader(RANGE_ID)
             });
@@ -1579,16 +1697,16 @@ mod tests {
         }
     }
 
-    /// Inserts `d` into `shop.items` through `db`, retrying a refusal before anything was
-    /// written (`RGN-3001`, retryable): under a loaded host a leader that missed its quorum for
-    /// an election timeout steps down (check-quorum) and is elected again, and a test's setup
-    /// write must not fail on that window, as no client would.
+    /// Runs a setup write, retrying a refusal before anything was written (`RGN-3001`,
+    /// retryable): under a loaded host a leader that missed its quorum for an election timeout
+    /// steps down (check-quorum) and is elected again, and a test's setup must not fail on that
+    /// window, as no client would.
     #[allow(clippy::disallowed_methods)] // Paced on the OS clock, like the pump thread.
-    fn put(db: &EmbeddedDb, d: &Document) {
+    fn retried<T>(mut write: impl FnMut() -> Result<T, Error>) -> T {
         let start = std::time::Instant::now();
         loop {
-            match db.insert("shop", "items", d) {
-                Ok(_) => return,
+            match write() {
+                Ok(done) => return done,
                 Err(e)
                     if e.code() == ErrorCode::NotLeaseholder
                         && e.retryable()
@@ -1596,9 +1714,14 @@ mod tests {
                 {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => panic!("insert of {d:?}: {e}"),
+                Err(e) => panic!("setup write: {e}"),
             }
         }
+    }
+
+    /// Inserts `d` into `shop.items` through `db` ([`retried`]).
+    fn put(db: &EmbeddedDb, d: &Document) {
+        retried(|| db.insert("shop", "items", d));
     }
 
     fn doc(id: i64) -> Document {
@@ -1849,7 +1972,7 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn pd_750_where_is_pushed_to_range_fragments_with_the_same_result() {
-        let trio = Trio::start([Duration::ZERO; 3]);
+        let trio = Trio::start_alone([Duration::ZERO; 3]);
         trio.tick_only(EVERYONE);
         trio.connect();
         for i in 0..60 {
@@ -1888,7 +2011,7 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn pd_750_partial_aggregates_equal_one_range_and_the_gateway_grouping() {
-        let trio = Trio::start([Duration::ZERO; 3]);
+        let trio = Trio::start_alone([Duration::ZERO; 3]);
         trio.tick_only(EVERYONE);
         trio.connect();
         let third =
@@ -1913,12 +2036,8 @@ mod tests {
             put(&trio.dbs[0], &d);
         }
         let p = rustegon_query::Params::new();
-        trio.dbs[0]
-            .increment_counter("shop", "items", &Value::Int64(4), "views", 3)
-            .unwrap();
-        trio.dbs[0]
-            .query("shop", "ALTER COLLECTION shop.items SET (ttl = true)", &p)
-            .unwrap();
+        retried(|| trio.dbs[0].increment_counter("shop", "items", &Value::Int64(4), "views", 3));
+        retried(|| trio.dbs[0].query("shop", "ALTER COLLECTION shop.items SET (ttl = true)", &p));
         let queries = [
             "FROM shop.items SELECT count(*) AS c, sum(n) AS sn, sum(f) AS sf, avg(f) AS af, \
              sum(d) AS sd, min(n) AS lo, max(f) AS hi, count(s) AS cs, sum(s) AS ss",
@@ -1978,7 +2097,7 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods, clippy::too_many_lines)] // One scenario: two layouts.
     fn pd_750_unwind_before_a_pipeline_group_equals_one_range_and_the_gateway() {
-        let trio = Trio::start([Duration::ZERO; 3]);
+        let trio = Trio::start_alone([Duration::ZERO; 3]);
         trio.tick_only(EVERYONE);
         trio.connect();
         for i in 0..60 {
@@ -2014,12 +2133,8 @@ mod tests {
             put(&trio.dbs[0], &d);
         }
         let p = rustegon_query::Params::new();
-        trio.dbs[0]
-            .increment_counter("shop", "items", &Value::Int64(4), "views", 3)
-            .unwrap();
-        trio.dbs[0]
-            .query("shop", "ALTER COLLECTION shop.items SET (ttl = true)", &p)
-            .unwrap();
+        retried(|| trio.dbs[0].increment_counter("shop", "items", &Value::Int64(4), "views", 3));
+        retried(|| trio.dbs[0].query("shop", "ALTER COLLECTION shop.items SET (ttl = true)", &p));
         let queries = [
             "FROM shop.items |> UNWIND items AS it \
              |> GROUP BY it.sku AGG q = sum(it.qty), n = count(*), lo = min(it.qty), w = sum(it.w)",
@@ -2099,7 +2214,7 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn pd_750_top_rows_equal_one_range_and_the_gateway_sort() {
-        let trio = Trio::start([Duration::ZERO; 3]);
+        let trio = Trio::start_alone([Duration::ZERO; 3]);
         trio.tick_only(EVERYONE);
         trio.connect();
         for i in 0..60 {
@@ -2116,12 +2231,8 @@ mod tests {
             put(&trio.dbs[0], &d);
         }
         let p = rustegon_query::Params::new();
-        trio.dbs[0]
-            .increment_counter("shop", "items", &Value::Int64(3), "views", 1)
-            .unwrap();
-        trio.dbs[0]
-            .query("shop", "ALTER COLLECTION shop.items SET (ttl = true)", &p)
-            .unwrap();
+        retried(|| trio.dbs[0].increment_counter("shop", "items", &Value::Int64(3), "views", 1));
+        retried(|| trio.dbs[0].query("shop", "ALTER COLLECTION shop.items SET (ttl = true)", &p));
         let queries = [
             "FROM shop.items ORDER BY rank, n DESC LIMIT 5",
             "FROM shop.items WHERE n >= 3 SELECT _id, a ORDER BY a DESC LIMIT 4 OFFSET 2",
@@ -2180,7 +2291,7 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn tc_agg_020_explain_shows_pushdown_and_results_equal_one_range() {
-        let trio = Trio::start([Duration::ZERO; 3]);
+        let trio = Trio::start_alone([Duration::ZERO; 3]);
         trio.tick_only(EVERYONE);
         trio.connect();
         let blob = "x".repeat(2048);
@@ -2195,9 +2306,7 @@ mod tests {
             put(&trio.dbs[0], &d);
         }
         let p = rustegon_query::Params::new();
-        trio.dbs[0]
-            .query("shop", "ALTER COLLECTION shop.items SET (ttl = true)", &p)
-            .unwrap();
+        retried(|| trio.dbs[0].query("shop", "ALTER COLLECTION shop.items SET (ttl = true)", &p));
         let cases: [(&str, &[&str]); 3] = [
             (
                 "FROM shop.items WHERE n >= 3 GROUP BY g \
@@ -2279,8 +2388,21 @@ mod tests {
             time::Instant,
         };
 
+        // The budget is process-wide: set while this trio is the only one running and put back
+        // before it ends. Left at 16, it made the fragment tests after this one in the same
+        // process (`cargo test`) count four reductions where one is expected
+        // (`gate-m14-lx-1.log`).
+        struct DefaultBudget;
+        impl Drop for DefaultBudget {
+            fn drop(&mut self) {
+                rustegon_txn::fragment::set_fragment_budget(
+                    rustegon_txn::fragment::DEFAULT_FRAGMENT_BUDGET,
+                );
+            }
+        }
+        let trio = Trio::start_alone([Duration::ZERO; 3]);
+        let _budget = DefaultBudget;
         rustegon_txn::fragment::set_fragment_budget(16);
-        let trio = Trio::start([Duration::ZERO; 3]);
         trio.tick_only(EVERYONE);
         trio.connect();
         let text = "y".repeat(8192);
@@ -2634,12 +2756,13 @@ mod tests {
             })
             .expect("the load split cut at a document");
         let p = rustegon_query::Params::new();
-        db.query(
-            "shop",
-            format!("ALTER COLLECTION shop.items SPLIT AT ({id})").as_str(),
-            &p,
-        )
-        .unwrap();
+        retried(|| {
+            db.query(
+                "shop",
+                format!("ALTER COLLECTION shop.items SPLIT AT ({id})").as_str(),
+                &p,
+            )
+        });
         let mut tracker = rustegon_cluster::split_queue::Tracker::default();
         for _ in 0..20 {
             db.run_split_queue(&mut tracker, &merging()).unwrap();
@@ -2658,12 +2781,13 @@ mod tests {
         });
         // Idempotent: forgetting a point twice (a retried statement) succeeds.
         for _ in 0..2 {
-            db.query(
-                "shop",
-                format!("ALTER COLLECTION shop.items UNSPLIT AT ({id})").as_str(),
-                &p,
-            )
-            .unwrap();
+            retried(|| {
+                db.query(
+                    "shop",
+                    format!("ALTER COLLECTION shop.items UNSPLIT AT ({id})").as_str(),
+                    &p,
+                )
+            });
         }
         run_queues(&trio, &[0], &merging(), "the merge", || {
             trio.stores.iter().all(|s| s.descriptors().len() == 1)
@@ -2767,9 +2891,9 @@ mod tests {
                 .is_ok()
         });
         for id in 0..20 {
-            src.dbs[0].insert("orders", "items", &item(id, 0)).unwrap();
+            retried(|| src.dbs[0].insert("orders", "items", &item(id, 0)));
         }
-        src.dbs[0].insert("orders", "notes", &item(1, 9)).unwrap();
+        retried(|| src.dbs[0].insert("orders", "notes", &item(1, 9)));
         let closed_now = || {
             let written = src.dbs[0].hlc_now();
             Trio::until("closed timestamps past the writes", || {
@@ -2848,7 +2972,7 @@ mod tests {
         src.dbs[2]
             .delete("orders", "items", &Value::Int64(4))
             .unwrap();
-        src.dbs[0].insert("orders", "items", &item(100, 1)).unwrap();
+        retried(|| src.dbs[0].insert("orders", "items", &item(100, 1)));
         closed_now();
         let changed = step(&mut record);
         assert_eq!(changed, 3, "only the changed keys");
@@ -2866,7 +2990,7 @@ mod tests {
         assert_eq!(holds[0].ts, first_frontier);
         // A third step starts above the bootstrap's hold: the hold moves up to its `from`.
         let second_frontier = record.frontier.unwrap();
-        src.dbs[0].insert("orders", "items", &item(101, 1)).unwrap();
+        retried(|| src.dbs[0].insert("orders", "items", &item(101, 1)));
         closed_now();
         assert_eq!(step(&mut record), 1);
         let holds: Vec<_> = src.dbs[0]
@@ -2887,7 +3011,7 @@ mod tests {
             .xdc_apply_step(&[], &[], &record, &record)
             .unwrap_err();
         assert_eq!(late.code(), ErrorCode::Cancelled, "{late}");
-        dst.dbs[2].insert("dr", "items", &item(500, 0)).unwrap();
+        retried(|| dst.dbs[2].insert("dr", "items", &item(500, 0)));
         assert_eq!(
             dst.dbs[0].xdc_stream("s1").unwrap().unwrap().state,
             StreamState::FailedOver
@@ -2973,7 +3097,7 @@ mod tests {
                 .is_ok()
         });
         for id in 1..=3 {
-            db.insert("orders", "items", &doc(id)).unwrap();
+            retried(|| db.insert("orders", "items", &doc(id)));
         }
         // A consistent timestamp above `floor`, then a pull.
         let closed_above = |floor: rustegon_mvcc::Timestamp| {
@@ -2987,7 +3111,7 @@ mod tests {
         closed_above(db.hlc_now());
         let first = db.xdc_pull(STREAM, "orders", None, None, None, 1).unwrap();
         let resume = first.resume.clone().expect("three documents, pages of one");
-        db.insert("orders", "items", &doc(4)).unwrap();
+        retried(|| db.insert("orders", "items", &doc(4)));
         closed_above(db.hlc_now());
         let second = db.xdc_pull(STREAM, "orders", None, None, None, 1).unwrap();
         assert!(second.to > first.to, "a snapshot of its own");
@@ -3012,7 +3136,7 @@ mod tests {
         let step = db
             .xdc_pull(STREAM, "orders", Some(second.to), None, None, 10)
             .unwrap();
-        db.insert("orders", "items", &doc(5)).unwrap();
+        retried(|| db.insert("orders", "items", &doc(5)));
         closed_above(step.to.max(db.hlc_now()));
         let next = step.to.max(second.to);
         db.xdc_pull(STREAM, "orders", Some(next), None, None, 10)
@@ -3058,7 +3182,7 @@ mod tests {
             },
         )
         .unwrap();
-        db.insert("dr", "items", &doc(1)).unwrap();
+        retried(|| db.insert("dr", "items", &doc(1)));
         db.set_database_xdc(
             "dr",
             Some(&XdcRole::Target {
@@ -3095,7 +3219,7 @@ mod tests {
             db.create_database("orders", &DatabaseOptions::default())
                 .is_ok()
         });
-        db.insert("orders", "items", &doc(1)).unwrap();
+        retried(|| db.insert("orders", "items", &doc(1)));
         db.set_xdc_max_retention(Duration::from_secs(120));
         Trio::until("a bootstrap pull", || {
             // The bootstrap reads at a cluster snapshot: every range needs a closed timestamp.
@@ -3146,7 +3270,7 @@ mod tests {
             db1.create_database("dr", &DatabaseOptions::default())
                 .is_ok()
         });
-        db1.insert("dr", "items", &item(1)).unwrap();
+        retried(|| db1.insert("dr", "items", &item(1)));
         db1.set_database_xdc(
             "dr",
             Some(&XdcRole::Target {
@@ -3188,7 +3312,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        trio.dbs[2].insert("dr", "items", &item(20)).unwrap();
+        retried(|| trio.dbs[2].insert("dr", "items", &item(20)));
     }
 
     /// TC-MDC-001 at the engine level (FR-MDC-001, PD-770): each of three nodes publishes the
@@ -3223,6 +3347,121 @@ mod tests {
         trio.dbs[0].publish_locality(1, &tiers("z")).unwrap();
         assert_eq!(trio.dbs[2].localities()[&1], tiers("z"));
         assert_eq!(trio.dbs[2].localities().len(), 3);
+    }
+
+    /// DEC-067 (AC-DRV-003): every node reads the addresses the nodes announce, and one that
+    /// stops announcing its own disappears from the list.
+    #[test]
+    fn ac_drv_003_nodes_publish_their_address_and_every_node_reads_it() {
+        let trio = Trio::start([Duration::ZERO; 3]);
+        trio.connect();
+        let publish = |node: u64, address: &str| {
+            let db = &trio.dbs[usize::try_from(node - 1).unwrap()];
+            Trio::until("the advertised address record to be written", || {
+                db.publish_advertised(node, address).is_ok()
+            });
+        };
+        publish(1, "db1:7700");
+        publish(2, "");
+        publish(3, "db3:7700");
+        for db in &trio.dbs {
+            let read = db.advertised().unwrap();
+            assert_eq!(
+                read,
+                [(1, "db1:7700".into()), (3, "db3:7700".into())].into()
+            );
+        }
+        publish(1, "");
+        let read = trio.dbs[1].advertised().unwrap();
+        assert_eq!(read, [(3, "db3:7700".into())].into());
+    }
+
+    /// TC-ENG-005 / TC-ENG-006 (PD-777; database-engine.md §8.1) at the engine: the first
+    /// node adopts the store at its version; nodes on N+1 serve the cluster at N; a
+    /// finalization waits for every node, a node may go back to N before it and none after it.
+    #[test]
+    fn tc_eng_005_006_node_versions_finalization_and_rollback() {
+        use rustegon_cluster::version::Version;
+        use rustegon_common::ErrorCode;
+
+        // The verdict of `op`, tried again while range 1 is not served yet.
+        fn settled<T>(mut op: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+            let mut verdict = None;
+            Trio::until("the version transaction to settle", || match op() {
+                Err(e)
+                    if !matches!(
+                        e.code(),
+                        ErrorCode::VersionIncompatible | ErrorCode::PreconditionFailed
+                    ) =>
+                {
+                    false
+                }
+                other => {
+                    verdict = Some(other);
+                    true
+                }
+            });
+            verdict.unwrap()
+        }
+        let old = Version { major: 0, minor: 3 };
+        let new = Version { major: 0, minor: 4 };
+        let trio = Trio::start([Duration::ZERO; 3]);
+        trio.connect();
+        let publish = |node: u64, version| {
+            let db = &trio.dbs[usize::try_from(node - 1).unwrap()];
+            settled(|| db.publish_node_version(node, version))
+        };
+        for node in 1..=3 {
+            assert_eq!(publish(node, old).unwrap(), old);
+        }
+        let read = trio.dbs[2].cluster_versions().unwrap();
+        assert_eq!(read.cluster.unwrap().version, old);
+        assert_eq!(read.member_versions().len(), 3, "{read:?}");
+        assert!(read.member_versions().iter().all(|(_, v)| *v == Some(old)));
+
+        // Two nodes upgraded: they serve the cluster at the old version, which stays.
+        assert_eq!(publish(1, new).unwrap(), old);
+        assert_eq!(publish(2, new).unwrap(), old);
+        let err = settled(|| trio.dbs[0].finalize_cluster_version(new)).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::PreconditionFailed);
+        assert_eq!(
+            err.details().get("blocked_by").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            trio.dbs[1]
+                .cluster_versions()
+                .unwrap()
+                .cluster
+                .unwrap()
+                .version,
+            old
+        );
+
+        // Rollback before the finalization: node 2 goes back and comes forward again.
+        assert_eq!(publish(2, old).unwrap(), old);
+        assert_eq!(publish(2, new).unwrap(), old);
+        assert_eq!(publish(3, new).unwrap(), old);
+        assert_eq!(
+            settled(|| trio.dbs[2].finalize_cluster_version(new)).unwrap(),
+            new
+        );
+        assert_eq!(
+            settled(|| trio.dbs[0].finalize_cluster_version(new)).unwrap(),
+            new
+        );
+
+        // After it the old binary is refused and its record stays as it was.
+        let err = publish(2, old).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::VersionIncompatible);
+        let read = trio.dbs[0].cluster_versions().unwrap();
+        assert_eq!(read.cluster.unwrap().version, new);
+        assert!(
+            read.member_versions().iter().all(|(_, v)| *v == Some(new)),
+            "{read:?}"
+        );
+        // The same version again writes nothing and reports the cluster version.
+        assert_eq!(publish(2, new).unwrap(), new);
     }
 
     /// PD-773: a node that moved a right range's lease to the left range's holder for a merge

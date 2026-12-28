@@ -8,6 +8,7 @@ pub mod cache;
 pub mod checkpoint;
 mod coding;
 pub mod compaction;
+mod corrupt;
 pub mod encryption;
 pub mod engine;
 pub mod error;
@@ -26,13 +27,14 @@ pub mod table_cache;
 pub mod version;
 
 pub use admission::{
-    AdmissionOptions, StallReason, WriteCondition, WriteConditionCell, pending_compaction_bytes,
-    write_condition,
+    AdmissionOptions, DiskSpace, StallReason, WriteCondition, WriteConditionCell, min_free_space,
+    pending_compaction_bytes, write_condition,
 };
 pub use cache::{BlockCache, CacheStats};
 pub use checkpoint::{
     CHECKPOINT_KEYS_DIR, CheckpointInfo, CheckpointSource, checkpoint_keys_dir, create_checkpoint,
 };
+pub use corrupt::{CompactionRepair, CorruptBlocks, CorruptSpan, WHOLE_FILE};
 pub use engine::{
     BatchOp, EngineOptions, FlushBarrier, LsmEngine, PreparedIngest, Snapshot, WriteBatch,
 };

@@ -28,6 +28,8 @@ type Cursor struct {
 	current   rdoc.Document
 	err       error
 	closed    bool
+	// node opened the cursor: only it can serve the rest (R9).
+	node *node
 }
 
 func openCursor(ctx context.Context, d dataContext, req *pb.ExecuteRequest, spec callSpec) (*Cursor, error) {
@@ -39,10 +41,11 @@ func openCursor(ctx context.Context, d dataContext, req *pb.ExecuteRequest, spec
 	one := uint32(1)
 	req.Options.MaxBatches = &one
 	c := &Cursor{ctx: d, session: spec.session, batchSize: req.Options.BatchSize}
-	batches, err := d.execute(ctx, req, spec)
+	batches, n, err := d.execute(ctx, req, spec)
 	if err != nil {
 		return nil, err
 	}
+	c.node = n
 	for _, b := range batches {
 		c.take(b)
 	}
@@ -72,7 +75,7 @@ func (c *Cursor) Next(ctx context.Context) bool {
 		// server closes an exhausted cursor itself.
 		c.cursorID = ""
 		var r *pb.GetMoreResponse
-		err := c.ctx.exec.unary(ctx, callSpec{kind: opNoRetry, session: c.session}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) (err error) {
+		err := c.ctx.exec.unary(ctx, callSpec{kind: opNoRetry, node: c.node, session: c.session}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) (err error) {
 			r, err = pb.NewQueryServiceClient(cc).GetMore(ctx, req, o...)
 			return err
 		})
@@ -125,7 +128,7 @@ func (c *Cursor) Close(ctx context.Context) error {
 		return nil
 	}
 	// An unreachable server expires the cursor on its own; a closed client killed it already.
-	_ = c.ctx.exec.unary(ctx, callSpec{kind: opNoRetry, timeout: 5 * time.Second}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) error {
+	_ = c.ctx.exec.unary(ctx, callSpec{kind: opNoRetry, node: c.node, timeout: 5 * time.Second}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) error {
 		_, err := pb.NewQueryServiceClient(cc).KillCursor(ctx, &pb.KillCursorRequest{CursorId: id}, o...)
 		return err
 	})

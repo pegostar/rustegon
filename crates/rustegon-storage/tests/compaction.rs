@@ -20,7 +20,7 @@ use proptest::prelude::*;
 use rustegon_sim::SimFileSystem;
 use rustegon_sim_api::{FileSystem, OpenMode};
 use rustegon_storage::{
-    MAX_SEQNO, Memtable, ParsedKey, SeqNo, ValueKind,
+    CompactionRepair, MAX_SEQNO, Memtable, ParsedKey, SeqNo, ValueKind,
     compaction::{
         Compaction, CompactionFilter, CompactionOptions, CompactionOutput, FilterDecision,
         delete_obsolete_files, install_compaction, pick_compaction, run_compaction,
@@ -612,6 +612,7 @@ fn level_compaction(store: &Store) -> Option<Compaction> {
         inputs,
         bottommost: (level + 2..=LAST_LEVEL).all(|l| current.files(l).is_empty()),
         score: 1000,
+        repair: CompactionRepair::default(),
     })
 }
 

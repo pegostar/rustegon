@@ -32,6 +32,9 @@ rustegon-sim-api.workspace = true
 rustegon-storage.workspace = true
 # The KMS-wrapped KEK file of `rustegon key kms-wrap` (PD-762).
 serde_json.workspace = true
+# The zip writer of `debug zip`; flate2 named so that its pure-Rust backend is selected.
+flate2.workspace = true
+zip.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "io-util"] }
 toml.workspace = true
 tonic.workspace = true

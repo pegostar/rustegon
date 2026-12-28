@@ -283,6 +283,133 @@
     },
     {
       "capture": {
+        "lb": "/ok/txnId"
+      },
+      "expect": {
+        "ok": {
+          "heartbeatIntervalMs": 1000,
+          "txnId": "${lb}"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "begin a labelled transaction",
+      "request": {
+        "label": "nightly report"
+      },
+      "rpc": "rustegon.v1.TransactionService/Begin"
+    },
+    {
+      "expect": {
+        "ok": {
+          "transactions": [
+            {
+              "durationMs": "<volatile>",
+              "isolation": "AST_ISOLATION_SERIALIZABLE",
+              "label": "nightly report",
+              "nodeId": "1",
+              "readTs": "<volatile>",
+              "startUnixMs": "<volatile>",
+              "state": "TRANSACTION_STATE_ACTIVE",
+              "txnId": "${lb}",
+              "user": "admin",
+              "writeTs": "<volatile>"
+            }
+          ]
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "list",
+      "request": {},
+      "rpc": "rustegon.v1.TransactionService/List",
+      "volatile": [
+        "startUnixMs",
+        "durationMs",
+        "readTs",
+        "writeTs"
+      ]
+    },
+    {
+      "expect": {
+        "ok": {
+          "killed": true
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "kill",
+      "request": {
+        "txnId": "${lb}"
+      },
+      "rpc": "rustegon.v1.TransactionService/Kill"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 2002,
+            "details": {
+              "reason": "killed"
+            },
+            "name": "TransactionAborted",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "Aborted",
+          "message": "transaction aborted: killed"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "commit after the kill",
+      "request": {
+        "txnId": "${lb}"
+      },
+      "rpc": "rustegon.v1.TransactionService/Commit"
+    },
+    {
+      "expect": {
+        "ok": {}
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "kill of a finished transaction",
+      "request": {
+        "txnId": "${lb}"
+      },
+      "rpc": "rustegon.v1.TransactionService/Kill"
+    },
+    {
+      "expect": {
+        "error": {
+          "detail": {
+            "code": 1030,
+            "details": {
+              "kind": "transaction"
+            },
+            "name": "NotFound",
+            "traceId": "<trace-id>"
+          },
+          "grpcCode": "NotFound",
+          "message": "transaction not found"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "kill of an unknown transaction",
+      "request": {
+        "txnId": "00000000-0000-4000-8000-000000000000"
+      },
+      "rpc": "rustegon.v1.TransactionService/Kill"
+    },
+    {
+      "capture": {
         "ro": "/ok/txnId"
       },
       "expect": {

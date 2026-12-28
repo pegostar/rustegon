@@ -60,7 +60,7 @@ internal sealed class DataContext
 
     internal CallSpec Spec(OperationKind kind, OperationOptions? options) => Transaction is null
         ? new CallSpec(kind, options?.Timeout, ClientSession.Of(options?.Session))
-        : new CallSpec(OperationKind.NoRetry, options?.Timeout);
+        : new CallSpec(OperationKind.NoRetry, options?.Timeout, Only: Transaction.Node);
 
     internal V1.ReadConsistency? Consistency(ReadOperationOptions? options) =>
         Transaction is null
@@ -78,15 +78,15 @@ internal sealed class DataContext
         }
     }
 
-    /// <summary>Runs an <c>Execute</c> (retry before the first batch only) and returns its batches.</summary>
-    internal async Task<List<V1.ResultBatch>> ExecuteAsync(V1.ExecuteRequest request, CallSpec spec, CancellationToken cancellationToken)
+    /// <summary>Runs an <c>Execute</c> (retry before the first batch only) and returns its batches and the node that has their cursor.</summary>
+    internal async Task<(List<V1.ResultBatch> Batches, Node Node)> ExecuteAsync(V1.ExecuteRequest request, CallSpec spec, CancellationToken cancellationToken)
     {
         if (TxnId is { } txn)
         {
             request.TxnId = txn;
         }
 
-        List<V1.ExecuteResponse> responses = await Executor.ServerStreamAsync(
+        (List<V1.ExecuteResponse> responses, Node node) = await Executor.ServerStreamAsync(
             (invoker, o) => new V1.QueryService.QueryServiceClient(invoker).Execute(request, o),
             spec,
             cancellationToken).ConfigureAwait(false);
@@ -96,7 +96,7 @@ internal sealed class DataContext
             batches.Add(r.Batch ?? new V1.ResultBatch());
         }
 
-        return batches;
+        return (batches, node);
     }
 
     /// <summary>Runs a data-modifying statement and returns the server's <c>docs_affected</c>.</summary>
@@ -109,7 +109,7 @@ internal sealed class DataContext
             request.Options.WriteConcern = Executor.Concern(options?.WriteConcern);
         }
 
-        List<V1.ResultBatch> batches = await ExecuteAsync(request, Spec(OperationKind.Write, options), cancellationToken).ConfigureAwait(false);
+        (List<V1.ResultBatch> batches, _) = await ExecuteAsync(request, Spec(OperationKind.Write, options), cancellationToken).ConfigureAwait(false);
         long affected = 0;
         foreach (V1.ResultBatch b in batches)
         {

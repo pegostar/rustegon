@@ -45,8 +45,8 @@ pub use crate::{
     ast::Statement,
     error::{ExecError, ExecResult},
     exec::{
-        CursorBatch, CursorLimits, ExecOptions, Interrupt, Optimizer, QueryCursor, QueryResult,
-        QueryStore, SpillConfig, execute, open_cursor,
+        CursorBatch, CursorLimits, ExecOptions, HeldBytes, Interrupt, Optimizer, QueryCursor,
+        QueryResult, QueryStore, SpillConfig, execute, open_cursor,
     },
     params::Params,
     parse::{ParseError, parse_expr, parse_script, parse_statement},

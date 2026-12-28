@@ -5,9 +5,12 @@ SPDX-License-Identifier: Apache-2.0
 Copyright The Rustegon Authors
 """
 
+from collections import abc as _abc
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
+from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
+from rustegon._pb import backup_pb2 as _backup_pb2
 from rustegon._pb import common_pb2 as _common_pb2
 from rustegon._pb import query_ast_pb2 as _query_ast_pb2
 import builtins as _builtins
@@ -65,6 +68,7 @@ class BeginRequest(_message.Message):
     CONSISTENCY_FIELD_NUMBER: _builtins.int
     IDLE_TIMEOUT_MS_FIELD_NUMBER: _builtins.int
     WRITE_CONCERN_FIELD_NUMBER: _builtins.int
+    LABEL_FIELD_NUMBER: _builtins.int
     isolation: _query_ast_pb2.AstIsolation.ValueType
     """Isolation level (same enum as RGQL `BEGIN`)."""
     read_only: _builtins.bool
@@ -75,6 +79,8 @@ class BeginRequest(_message.Message):
     """Idle timeout requested by the client (server caps it)."""
     write_concern: _common_pb2.WriteConcern.ValueType
     """Write concern applied at commit."""
+    label: _builtins.str
+    """Name shown by List and `SHOW TRANSACTIONS`, at most 128 bytes."""
     @_builtins.property
     def consistency(self) -> _common_pb2.ReadConsistency:
         """Read consistency; only FOLLOWER/BOUNDED_STALENESS on read-only transactions
@@ -90,14 +96,20 @@ class BeginRequest(_message.Message):
         consistency: _common_pb2.ReadConsistency | None = ...,
         idle_timeout_ms: _builtins.int | None = ...,
         write_concern: _common_pb2.WriteConcern.ValueType = ...,
+        label: _builtins.str | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_idle_timeout_ms", b"_idle_timeout_ms", "consistency", b"consistency", "idle_timeout_ms", b"idle_timeout_ms"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_idle_timeout_ms", b"_idle_timeout_ms", "_label", b"_label", "consistency", b"consistency", "idle_timeout_ms", b"idle_timeout_ms", "label", b"label"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_idle_timeout_ms", b"_idle_timeout_ms", "consistency", b"consistency", "idle_timeout_ms", b"idle_timeout_ms", "isolation", b"isolation", "priority", b"priority", "read_only", b"read_only", "write_concern", b"write_concern"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_idle_timeout_ms", b"_idle_timeout_ms", "_label", b"_label", "consistency", b"consistency", "idle_timeout_ms", b"idle_timeout_ms", "isolation", b"isolation", "label", b"label", "priority", b"priority", "read_only", b"read_only", "write_concern", b"write_concern"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__idle_timeout_ms: _TypeAlias = _typing.Literal["idle_timeout_ms"]  # noqa: Y015
     _WhichOneofArgType__idle_timeout_ms: _TypeAlias = _typing.Literal["_idle_timeout_ms", b"_idle_timeout_ms"]  # noqa: Y015
+    _WhichOneofReturnType__label: _TypeAlias = _typing.Literal["label"]  # noqa: Y015
+    _WhichOneofArgType__label: _TypeAlias = _typing.Literal["_label", b"_label"]  # noqa: Y015
+    @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__idle_timeout_ms) -> _WhichOneofReturnType__idle_timeout_ms | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__label) -> _WhichOneofReturnType__label | None: ...
 
 Global___BeginRequest: _TypeAlias = BeginRequest  # noqa: Y015
 
@@ -298,3 +310,179 @@ class HeartbeatResponse(_message.Message):
     def WhichOneof(self, oneof_group: _Never) -> None: ...
 
 Global___HeartbeatResponse: _TypeAlias = HeartbeatResponse  # noqa: Y015
+
+@_typing.final
+class ListRequest(_message.Message):
+    """Request of TransactionService.List."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    def __init__(
+        self,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___ListRequest: _TypeAlias = ListRequest  # noqa: Y015
+
+@_typing.final
+class TransactionInfo(_message.Message):
+    """An open transaction."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    TXN_ID_FIELD_NUMBER: _builtins.int
+    LABEL_FIELD_NUMBER: _builtins.int
+    USER_FIELD_NUMBER: _builtins.int
+    NODE_ID_FIELD_NUMBER: _builtins.int
+    ISOLATION_FIELD_NUMBER: _builtins.int
+    STATE_FIELD_NUMBER: _builtins.int
+    START_UNIX_MS_FIELD_NUMBER: _builtins.int
+    DURATION_MS_FIELD_NUMBER: _builtins.int
+    READ_TS_FIELD_NUMBER: _builtins.int
+    WRITE_TS_FIELD_NUMBER: _builtins.int
+    KEYS_WRITTEN_FIELD_NUMBER: _builtins.int
+    RANGES_FIELD_NUMBER: _builtins.int
+    WAITING_ON_FIELD_NUMBER: _builtins.int
+    txn_id: _builtins.str
+    """Transaction id."""
+    label: _builtins.str
+    """Label given at Begin."""
+    user: _builtins.str
+    """Principal that began it."""
+    node_id: _builtins.int
+    """Node that began it and holds it."""
+    isolation: _query_ast_pb2.AstIsolation.ValueType
+    """Isolation level."""
+    state: Global___TransactionState.ValueType
+    """ACTIVE, or COMMITTING once its commit started."""
+    start_unix_ms: _builtins.int
+    """Start, milliseconds since the Unix epoch."""
+    duration_ms: _builtins.int
+    """Time since the start."""
+    keys_written: _builtins.int
+    """Distinct keys written."""
+    ranges: _builtins.int
+    """Distinct ranges written to."""
+    waiting_on: _builtins.str
+    """Transaction whose lock it waits for."""
+    @_builtins.property
+    def read_ts(self) -> _backup_pb2.HlcTimestamp:
+        """Read timestamp."""
+
+    @_builtins.property
+    def write_ts(self) -> _backup_pb2.HlcTimestamp:
+        """Provisional commit timestamp."""
+
+    def __init__(
+        self,
+        *,
+        txn_id: _builtins.str = ...,
+        label: _builtins.str | None = ...,
+        user: _builtins.str | None = ...,
+        node_id: _builtins.int = ...,
+        isolation: _query_ast_pb2.AstIsolation.ValueType = ...,
+        state: Global___TransactionState.ValueType = ...,
+        start_unix_ms: _builtins.int = ...,
+        duration_ms: _builtins.int = ...,
+        read_ts: _backup_pb2.HlcTimestamp | None = ...,
+        write_ts: _backup_pb2.HlcTimestamp | None = ...,
+        keys_written: _builtins.int = ...,
+        ranges: _builtins.int = ...,
+        waiting_on: _builtins.str | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_label", b"_label", "_user", b"_user", "_waiting_on", b"_waiting_on", "label", b"label", "read_ts", b"read_ts", "user", b"user", "waiting_on", b"waiting_on", "write_ts", b"write_ts"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_label", b"_label", "_user", b"_user", "_waiting_on", b"_waiting_on", "duration_ms", b"duration_ms", "isolation", b"isolation", "keys_written", b"keys_written", "label", b"label", "node_id", b"node_id", "ranges", b"ranges", "read_ts", b"read_ts", "start_unix_ms", b"start_unix_ms", "state", b"state", "txn_id", b"txn_id", "user", b"user", "waiting_on", b"waiting_on", "write_ts", b"write_ts"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__label: _TypeAlias = _typing.Literal["label"]  # noqa: Y015
+    _WhichOneofArgType__label: _TypeAlias = _typing.Literal["_label", b"_label"]  # noqa: Y015
+    _WhichOneofReturnType__user: _TypeAlias = _typing.Literal["user"]  # noqa: Y015
+    _WhichOneofArgType__user: _TypeAlias = _typing.Literal["_user", b"_user"]  # noqa: Y015
+    _WhichOneofReturnType__waiting_on: _TypeAlias = _typing.Literal["waiting_on"]  # noqa: Y015
+    _WhichOneofArgType__waiting_on: _TypeAlias = _typing.Literal["_waiting_on", b"_waiting_on"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__label) -> _WhichOneofReturnType__label | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__user) -> _WhichOneofReturnType__user | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__waiting_on) -> _WhichOneofReturnType__waiting_on | None: ...
+
+Global___TransactionInfo: _TypeAlias = TransactionInfo  # noqa: Y015
+
+@_typing.final
+class ListResponse(_message.Message):
+    """Response of TransactionService.List."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    TRANSACTIONS_FIELD_NUMBER: _builtins.int
+    UNREACHABLE_NODES_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def transactions(self) -> _containers.RepeatedCompositeFieldContainer[Global___TransactionInfo]:
+        """Open transactions, oldest first."""
+
+    @_builtins.property
+    def unreachable_nodes(self) -> _containers.RepeatedScalarFieldContainer[_builtins.int]:
+        """Nodes that did not answer: their transactions are missing."""
+
+    def __init__(
+        self,
+        *,
+        transactions: _abc.Iterable[Global___TransactionInfo] | None = ...,
+        unreachable_nodes: _abc.Iterable[_builtins.int] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["transactions", b"transactions", "unreachable_nodes", b"unreachable_nodes"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___ListResponse: _TypeAlias = ListResponse  # noqa: Y015
+
+@_typing.final
+class KillRequest(_message.Message):
+    """Request of TransactionService.Kill."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    TXN_ID_FIELD_NUMBER: _builtins.int
+    txn_id: _builtins.str
+    """Transaction."""
+    def __init__(
+        self,
+        *,
+        txn_id: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["txn_id", b"txn_id"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___KillRequest: _TypeAlias = KillRequest  # noqa: Y015
+
+@_typing.final
+class KillResponse(_message.Message):
+    """Response of TransactionService.Kill."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    KILLED_FIELD_NUMBER: _builtins.int
+    killed: _builtins.bool
+    """False when its commit had started or it had ended: nothing was done."""
+    def __init__(
+        self,
+        *,
+        killed: _builtins.bool = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["killed", b"killed"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___KillResponse: _TypeAlias = KillResponse  # noqa: Y015

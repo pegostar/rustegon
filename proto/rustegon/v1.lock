@@ -124,6 +124,11 @@ field rustegon.v1.AlterCollectionRequest.database = 1 singular string json=datab
 field rustegon.v1.AlterCollectionRequest.name = 2 singular string json=name
 field rustegon.v1.AlterCollectionRequest.set_options = 3 repeated rustegon.v1.AlterCollectionRequest.SetOptionsEntry json=setOptions
 field rustegon.v1.AlterCollectionRequest.unset_options = 4 repeated string json=unsetOptions
+field rustegon.v1.AnalyzeRequest.collection = 2 singular string json=collection
+field rustegon.v1.AnalyzeRequest.database = 1 singular string json=database
+field rustegon.v1.AnalyzeResponse.bytes = 2 singular uint64 json=bytes
+field rustegon.v1.AnalyzeResponse.documents = 1 singular uint64 json=documents
+field rustegon.v1.AnalyzeResponse.measured_unix_ms = 3 singular int64 json=measuredUnixMs
 field rustegon.v1.ApiKey.created_at_unix_ms = 7 singular int64 json=createdAtUnixMs
 field rustegon.v1.ApiKey.description = 3 singular string json=description
 field rustegon.v1.ApiKey.expires_at_unix_ms = 5 optional int64 json=expiresAtUnixMs
@@ -143,6 +148,7 @@ field rustegon.v1.AstAlterCollectionAction.split_at = 2 singular rustegon.v1.Ast
 field rustegon.v1.AstAlterCollectionAction.unsplit_at = 4 singular rustegon.v1.AstSplitAt json=unsplitAt oneof=kind
 field rustegon.v1.AstAlterIndex.hidden = 2 singular bool json=hidden
 field rustegon.v1.AstAlterIndex.name = 1 singular rustegon.v1.AstIndexName json=name
+field rustegon.v1.AstAnalyze.collection = 1 singular rustegon.v1.AstQualifiedName json=collection
 field rustegon.v1.AstArray.elements = 1 repeated rustegon.v1.AstExpr json=elements
 field rustegon.v1.AstBegin.as_of = 4 singular rustegon.v1.AstExpr json=asOf
 field rustegon.v1.AstBegin.isolation = 1 singular rustegon.v1.AstIsolation json=isolation
@@ -415,6 +421,7 @@ field rustegon.v1.AstShowIndexes.on = 1 singular rustegon.v1.AstQualifiedName js
 field rustegon.v1.AstShowRanges.collection = 1 singular rustegon.v1.AstQualifiedName json=collection
 field rustegon.v1.AstShowTarget.collections = 1 singular rustegon.v1.AstEmpty json=collections oneof=kind
 field rustegon.v1.AstShowTarget.indexes = 2 singular rustegon.v1.AstShowIndexes json=indexes oneof=kind
+field rustegon.v1.AstShowTarget.queries = 5 singular rustegon.v1.AstEmpty json=queries oneof=kind
 field rustegon.v1.AstShowTarget.ranges = 3 singular rustegon.v1.AstShowRanges json=ranges oneof=kind
 field rustegon.v1.AstShowTarget.transactions = 4 singular rustegon.v1.AstEmpty json=transactions oneof=kind
 field rustegon.v1.AstSortStage.items = 1 repeated rustegon.v1.AstOrderItem json=items
@@ -446,6 +453,7 @@ field rustegon.v1.AstStage.unwind = 9 singular rustegon.v1.AstUnwindStage json=u
 field rustegon.v1.AstStage.window = 20 singular rustegon.v1.AstWindowStage json=window oneof=kind
 field rustegon.v1.AstStatement.alter_collection = 15 singular rustegon.v1.AstAlterCollection json=alterCollection oneof=kind
 field rustegon.v1.AstStatement.alter_index = 16 singular rustegon.v1.AstAlterIndex json=alterIndex oneof=kind
+field rustegon.v1.AstStatement.analyze = 35 singular rustegon.v1.AstAnalyze json=analyze oneof=kind
 field rustegon.v1.AstStatement.begin = 22 singular rustegon.v1.AstBegin json=begin oneof=kind
 field rustegon.v1.AstStatement.commit = 26 singular rustegon.v1.AstEmpty json=commit oneof=kind
 field rustegon.v1.AstStatement.create_change_subscription = 14 singular rustegon.v1.AstCreateChangeSubscription json=createChangeSubscription oneof=kind
@@ -563,6 +571,7 @@ field rustegon.v1.BackupSchedule.retention_days = 6 singular uint32 json=retenti
 field rustegon.v1.BeginRequest.consistency = 4 singular rustegon.v1.ReadConsistency json=consistency
 field rustegon.v1.BeginRequest.idle_timeout_ms = 5 optional uint32 json=idleTimeoutMs
 field rustegon.v1.BeginRequest.isolation = 1 singular rustegon.v1.AstIsolation json=isolation
+field rustegon.v1.BeginRequest.label = 7 optional string json=label
 field rustegon.v1.BeginRequest.priority = 3 singular rustegon.v1.AstPriority json=priority
 field rustegon.v1.BeginRequest.read_only = 2 singular bool json=readOnly
 field rustegon.v1.BeginRequest.write_concern = 6 singular rustegon.v1.WriteConcern json=writeConcern
@@ -842,6 +851,18 @@ field rustegon.v1.IndexInfo.error = 3 optional string json=error
 field rustegon.v1.IndexInfo.state = 2 singular rustegon.v1.IndexState json=state
 field rustegon.v1.IndexStaleness.index = 1 singular string json=index
 field rustegon.v1.IndexStaleness.lag_ms = 2 singular uint64 json=lagMs
+field rustegon.v1.IndexStatistics.bytes = 3 optional uint64 json=bytes
+field rustegon.v1.IndexStatistics.entries = 2 optional uint64 json=entries
+field rustegon.v1.IndexStatistics.entries_read = 6 singular uint64 json=entriesRead
+field rustegon.v1.IndexStatistics.last_used_unix_ms = 7 optional int64 json=lastUsedUnixMs
+field rustegon.v1.IndexStatistics.lookups = 4 singular uint64 json=lookups
+field rustegon.v1.IndexStatistics.name = 1 singular string json=name
+field rustegon.v1.IndexStatistics.scans = 5 singular uint64 json=scans
+field rustegon.v1.IndexStatsRequest.collection = 2 singular string json=collection
+field rustegon.v1.IndexStatsRequest.database = 1 singular string json=database
+field rustegon.v1.IndexStatsResponse.indexes = 1 repeated rustegon.v1.IndexStatistics json=indexes
+field rustegon.v1.IndexStatsResponse.measured_unix_ms = 2 optional int64 json=measuredUnixMs
+field rustegon.v1.IndexStatsResponse.unreachable_nodes = 3 repeated uint64 json=unreachableNodes
 field rustegon.v1.InsertRequest.collection = 2 singular string json=collection
 field rustegon.v1.InsertRequest.database = 1 singular string json=database
 field rustegon.v1.InsertRequest.documents = 3 repeated rustegon.v1.Document json=documents
@@ -851,6 +872,8 @@ field rustegon.v1.InsertResponse.results = 1 repeated rustegon.v1.WriteResult js
 field rustegon.v1.InsertResponse.warnings = 2 repeated rustegon.v1.Warning json=warnings
 field rustegon.v1.KillCursorRequest.cursor_id = 1 singular string json=cursorId
 field rustegon.v1.KillCursorResponse.killed = 1 singular bool json=killed
+field rustegon.v1.KillRequest.txn_id = 1 singular string json=txnId
+field rustegon.v1.KillResponse.killed = 1 singular bool json=killed
 field rustegon.v1.ListApiKeysRequest.user = 1 optional string json=user
 field rustegon.v1.ListApiKeysResponse.keys = 1 repeated rustegon.v1.ApiKey json=keys
 field rustegon.v1.ListBackupSchedulesResponse.schedules = 1 repeated rustegon.v1.BackupSchedule json=schedules
@@ -867,6 +890,8 @@ field rustegon.v1.ListDeletedRevisionsResponse.documents = 1 repeated rustegon.v
 field rustegon.v1.ListIndexesRequest.collection = 2 singular string json=collection
 field rustegon.v1.ListIndexesRequest.database = 1 singular string json=database
 field rustegon.v1.ListIndexesResponse.indexes = 1 repeated rustegon.v1.IndexInfo json=indexes
+field rustegon.v1.ListResponse.transactions = 1 repeated rustegon.v1.TransactionInfo json=transactions
+field rustegon.v1.ListResponse.unreachable_nodes = 2 repeated uint64 json=unreachableNodes
 field rustegon.v1.ListRevisionsRequest.collection = 2 singular string json=collection
 field rustegon.v1.ListRevisionsRequest.database = 1 singular string json=database
 field rustegon.v1.ListRevisionsRequest.id = 3 singular rustegon.v1.Value json=id
@@ -1020,6 +1045,19 @@ field rustegon.v1.SubscriptionSpec.mode = 6 singular rustegon.v1.SubscriptionMod
 field rustegon.v1.SubscriptionSpec.name = 1 singular string json=name
 field rustegon.v1.SubscriptionSpec.partitions = 7 singular uint32 json=partitions
 field rustegon.v1.SubscriptionSpec.scope = 2 singular rustegon.v1.ChangeScope json=scope
+field rustegon.v1.TransactionInfo.duration_ms = 8 singular uint64 json=durationMs
+field rustegon.v1.TransactionInfo.isolation = 5 singular rustegon.v1.AstIsolation json=isolation
+field rustegon.v1.TransactionInfo.keys_written = 11 singular uint64 json=keysWritten
+field rustegon.v1.TransactionInfo.label = 2 optional string json=label
+field rustegon.v1.TransactionInfo.node_id = 4 singular uint64 json=nodeId
+field rustegon.v1.TransactionInfo.ranges = 12 singular uint32 json=ranges
+field rustegon.v1.TransactionInfo.read_ts = 9 singular rustegon.v1.HlcTimestamp json=readTs
+field rustegon.v1.TransactionInfo.start_unix_ms = 7 singular int64 json=startUnixMs
+field rustegon.v1.TransactionInfo.state = 6 singular rustegon.v1.TransactionState json=state
+field rustegon.v1.TransactionInfo.txn_id = 1 singular string json=txnId
+field rustegon.v1.TransactionInfo.user = 3 optional string json=user
+field rustegon.v1.TransactionInfo.waiting_on = 13 optional string json=waitingOn
+field rustegon.v1.TransactionInfo.write_ts = 10 singular rustegon.v1.HlcTimestamp json=writeTs
 field rustegon.v1.UnreadableBackup.backup_id = 1 singular string json=backupId
 field rustegon.v1.UnreadableBackup.error = 2 singular rustegon.v1.ErrorDetail json=error
 field rustegon.v1.UpdateDescription.removed = 2 repeated string json=removed
@@ -1048,6 +1086,7 @@ field rustegon.v1.UpdateUserRequest.must_change_password = 5 optional bool json=
 field rustegon.v1.UpdateUserRequest.name = 1 singular string json=name
 field rustegon.v1.UpdateUserRequest.password = 2 optional string json=password
 field rustegon.v1.UpdateUserRequest.roles = 3 optional rustegon.v1.RoleGrantList json=roles
+field rustegon.v1.UpdateUserRequest.unlock = 7 singular bool json=unlock
 field rustegon.v1.UpdateUserRequest.x509_subject = 6 optional string json=x509Subject
 field rustegon.v1.UpdateUserResponse.user = 1 singular rustegon.v1.User json=user
 field rustegon.v1.UpsertRequest.collection = 2 singular string json=collection
@@ -1158,6 +1197,7 @@ rpc rustegon.v1.QueryService/Explain (rustegon.v1.ExplainRequest) -> (rustegon.v
 rpc rustegon.v1.QueryService/GetMore (rustegon.v1.GetMoreRequest) -> (rustegon.v1.GetMoreResponse)
 rpc rustegon.v1.QueryService/KillCursor (rustegon.v1.KillCursorRequest) -> (rustegon.v1.KillCursorResponse)
 rpc rustegon.v1.SchemaService/AlterCollection (rustegon.v1.AlterCollectionRequest) -> (rustegon.v1.AlterCollectionResponse)
+rpc rustegon.v1.SchemaService/Analyze (rustegon.v1.AnalyzeRequest) -> (rustegon.v1.AnalyzeResponse)
 rpc rustegon.v1.SchemaService/CreateCollection (rustegon.v1.CreateCollectionRequest) -> (rustegon.v1.CreateCollectionResponse)
 rpc rustegon.v1.SchemaService/CreateDatabase (rustegon.v1.CreateDatabaseRequest) -> (rustegon.v1.CreateDatabaseResponse)
 rpc rustegon.v1.SchemaService/CreateIndex (rustegon.v1.CreateIndexRequest) -> (rustegon.v1.CreateIndexResponse)
@@ -1167,6 +1207,7 @@ rpc rustegon.v1.SchemaService/DropIndex (rustegon.v1.DropIndexRequest) -> (ruste
 rpc rustegon.v1.SchemaService/GetCollection (rustegon.v1.GetCollectionRequest) -> (rustegon.v1.GetCollectionResponse)
 rpc rustegon.v1.SchemaService/GetValidator (rustegon.v1.GetValidatorRequest) -> (rustegon.v1.GetValidatorResponse)
 rpc rustegon.v1.SchemaService/IndexBuildProgress (rustegon.v1.IndexBuildProgressRequest) -> (rustegon.v1.IndexBuildProgressResponse)
+rpc rustegon.v1.SchemaService/IndexStats (rustegon.v1.IndexStatsRequest) -> (rustegon.v1.IndexStatsResponse)
 rpc rustegon.v1.SchemaService/ListCollections (rustegon.v1.ListCollectionsRequest) -> (rustegon.v1.ListCollectionsResponse)
 rpc rustegon.v1.SchemaService/ListDatabases (rustegon.v1.ListDatabasesRequest) -> (rustegon.v1.ListDatabasesResponse)
 rpc rustegon.v1.SchemaService/ListIndexes (rustegon.v1.ListIndexesRequest) -> (rustegon.v1.ListIndexesResponse)
@@ -1177,6 +1218,8 @@ rpc rustegon.v1.SessionService/Ping (rustegon.v1.PingRequest) -> (rustegon.v1.Pi
 rpc rustegon.v1.TransactionService/Begin (rustegon.v1.BeginRequest) -> (rustegon.v1.BeginResponse)
 rpc rustegon.v1.TransactionService/Commit (rustegon.v1.CommitRequest) -> (rustegon.v1.CommitResponse)
 rpc rustegon.v1.TransactionService/Heartbeat (rustegon.v1.HeartbeatRequest) -> (rustegon.v1.HeartbeatResponse)
+rpc rustegon.v1.TransactionService/Kill (rustegon.v1.KillRequest) -> (rustegon.v1.KillResponse)
+rpc rustegon.v1.TransactionService/List (rustegon.v1.ListRequest) -> (rustegon.v1.ListResponse)
 rpc rustegon.v1.TransactionService/Rollback (rustegon.v1.RollbackRequest) -> (rustegon.v1.RollbackResponse)
 rpc rustegon.v1.TransactionService/Status (rustegon.v1.StatusRequest) -> (rustegon.v1.StatusResponse)
 rpc rustegon.v1.XdcService/CreateStream (rustegon.v1.CreateStreamRequest) -> (rustegon.v1.CreateStreamResponse)

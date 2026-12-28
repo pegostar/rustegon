@@ -30,10 +30,13 @@ use std::{
 };
 
 use rustegon_catalog::{
-    CollectionDescriptor, CollectionForWrite, IndexDescriptor, IndexKind, IndexSpec, IndexState,
+    CatalogRead as _, CollectionDescriptor, CollectionForWrite, IndexDescriptor, IndexKind,
+    IndexSpec, IndexState,
     index::ops::{
-        create_index, drop_index, list_indexes, mark_multikey, require_index, write_indexes,
+        create_index, drop_index, list_indexes, mark_multikey, require_index, set_index_hidden,
+        write_indexes,
     },
+    ops::KvPairs,
     resolve_collection_for_write,
 };
 use rustegon_common::{Error, ErrorCode};
@@ -41,7 +44,10 @@ use rustegon_doc::{Document, Value, rdoc};
 use rustegon_index::{
     BuildConfig, BuildStep, IndexBuild, IndexError, IndexHit, NoPartialFilter, PartialFilter,
     apply_changes,
-    build::{build_record_mutation, cancel_build, delete_build_record, pending_builds},
+    build::{
+        build_record_key, build_record_mutation, build_record_prefix, cancel_build,
+        delete_build_record, pending_builds,
+    },
     document_key_for_element, index_span, plan_changes, scan_index,
 };
 use rustegon_txn::{Txn, TxnError};
@@ -247,6 +253,7 @@ impl EmbeddedDb {
         spec: &IndexSpec,
         config: &BuildConfig,
     ) -> Result<IndexBuild, Error> {
+        self.check_disk_space()?;
         // A partial predicate must compile (syntax, names, functions) before anything is built.
         if let Some(text) = &spec.partial {
             rustegon_query::partial::bind_partial(text)?;
@@ -269,7 +276,40 @@ impl EmbeddedDb {
     /// Transaction and storage errors (the step can be retried).
     pub fn step_index_build(&self, build: &mut IndexBuild) -> Result<BuildStep, Error> {
         let filter = self.filter_or_none();
-        build.step(&self.coord, filter.as_ref())
+        let step = build.step(&self.coord, filter.as_ref())?;
+        self.note_build(build, &step);
+        Ok(step)
+    }
+
+    /// Keeps the progress of a build for [`EmbeddedDb::index_build_ratio`].
+    fn note_build(&self, build: &IndexBuild, step: &BuildStep) {
+        let mut builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
+        let BuildStep::Continue { progress, .. } = step else {
+            builds.remove(&build.index_id());
+            return;
+        };
+        // Range-sharded: against the documents counted by the last `analyze`, if any; they may
+        // be more by now, so never the whole.
+        let counted = || {
+            let stats = self.stats_cache.get(build.collection_id())?;
+            let read = progress.docs_scanned.saturating_mul(1000);
+            let permille = read.checked_div(stats.row_count)?.min(990);
+            (progress.state == IndexState::Backfilling).then_some(permille)
+        };
+        let permille = progress.read_permille.map(u64::from).or_else(counted);
+        match permille.and_then(|p| u32::try_from(p).ok()) {
+            Some(permille) => builds.insert(build.index_id(), f64::from(permille) / 1000.0),
+            None => builds.remove(&build.index_id()),
+        };
+    }
+
+    /// How far the least advanced index build driven by this node has read its collection,
+    /// 0 to 1 (FR-OPS-001); `None` when none runs, or none of them can tell: a range-sharded
+    /// collection that was never analyzed.
+    #[must_use]
+    pub fn index_build_ratio(&self) -> Option<f64> {
+        let builds = self.builds.lock().unwrap_or_else(PoisonError::into_inner);
+        builds.values().copied().reduce(f64::min)
     }
 
     /// Cancels the in-progress build of index `name`: it becomes `Dropping` and its job turns
@@ -317,11 +357,41 @@ impl EmbeddedDb {
         &self,
         config: &BuildConfig,
     ) -> Result<Vec<Result<IndexDescriptor, Error>>, Error> {
-        let filter = self.filter_or_none();
+        self.drive_builds(self.pending_index_builds(config)?)
+    }
+
+    /// Drives to their end the unfinished builds nobody drives (FR-IDX-003, PD-813): those whose
+    /// job record is what it was at the previous call with the same `seen`; at the first one,
+    /// all of them. A build whose node is gone is so taken over by the node that asks; two
+    /// drivers of one build are safe (`rustegon_index::build`), only wasteful.
+    ///
+    /// # Errors
+    /// As [`EmbeddedDb::resume_index_builds`]; call again.
+    pub fn resume_stalled_index_builds(
+        &self,
+        config: &BuildConfig,
+        seen: &mut Option<KvPairs>,
+    ) -> Result<Vec<Result<IndexDescriptor, Error>>, Error> {
+        let records = self.system_transaction(|t| t.scan_prefix(&build_record_prefix()))?;
+        let before = seen.replace(records.clone());
+        let stalled = |b: &IndexBuild| {
+            let key = build_record_key(b.collection_id(), b.index_id());
+            let of = |all: &KvPairs| all.iter().find(|(k, _)| *k == key).cloned();
+            before.as_ref().is_none_or(|b| of(b) == of(&records))
+        };
+        let mut builds = self.pending_index_builds(config)?;
+        builds.retain(stalled);
+        self.drive_builds(builds)
+    }
+
+    fn drive_builds(
+        &self,
+        builds: Vec<IndexBuild>,
+    ) -> Result<Vec<Result<IndexDescriptor, Error>>, Error> {
         let mut out = Vec::new();
-        for mut build in self.pending_index_builds(config)? {
+        for mut build in builds {
             loop {
-                match build.step(&self.coord, filter.as_ref())? {
+                match self.step_index_build(&mut build)? {
                     BuildStep::Continue { .. } => {}
                     BuildStep::Public(d) => {
                         out.push(Ok(d));
@@ -371,8 +441,32 @@ impl EmbeddedDb {
             Ok(Ok(dropped.id))
         })?;
         // FR-IDX-004: the counters of a dropped index are forgotten (ids are never reused).
-        self.usage.remove(dropped_id);
+        self.open_txns.usage.remove(dropped_id);
         Ok(())
+    }
+
+    /// `ALTER INDEX name SET HIDDEN | VISIBLE` on `database.collection`.
+    ///
+    /// # Errors
+    /// `RGN-1021` (no such index), `RGN-1030` (database or collection missing), transaction
+    /// errors.
+    pub fn set_index_hidden(
+        &self,
+        database: &str,
+        collection: &str,
+        name: &str,
+        hidden: bool,
+    ) -> Result<(), Error> {
+        self.run(|txn| {
+            let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
+                return Ok(Err(missing_collection(collection)));
+            };
+            let changed = req!(catalog(txn, |r| set_index_hidden(r, &coll, name, hidden))?);
+            if let Some((_, mutations)) = changed {
+                apply(txn, &mutations)?;
+            }
+            Ok(Ok(()))
+        })
     }
 
     /// The non-dropping indexes of `database.collection` (empty if the collection is missing).

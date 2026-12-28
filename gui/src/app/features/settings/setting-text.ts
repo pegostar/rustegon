@@ -251,6 +251,10 @@ function build(): Record<string, SettingText> {
       $localize`:@@setting.storage.memtable_size:Write buffer size`,
       $localize`:@@setting.storage.memtable_size.doc:Bytes of recent writes kept in memory before they are flushed to disk.`,
     ),
+    'storage.min_free_space': t(
+      $localize`:@@setting.storage.min_free_space:Reserved disk space`,
+      $localize`:@@setting.storage.min_free_space.doc:Free bytes on the data volume below which writes are refused (0: 5 % of the volume, at most 10 GiB).`,
+    ),
     'storage.encryption': t(
       $localize`:@@setting.storage.encryption:Encryption at rest`,
       $localize`:@@setting.storage.encryption.doc:Encryption of the data files: none or aes-256-gcm.`,

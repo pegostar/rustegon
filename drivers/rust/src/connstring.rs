@@ -233,6 +233,7 @@ fn apply_option(
         "connectionsperendpoint" => {
             s.connections_per_endpoint = u32::try_from(int_opt(key, &value, 1, 64)?).unwrap_or(1);
         }
+        "discovertopology" => s.discover_topology = bool_opt(key, &value)?,
         "maxretries" => s.max_retries = u32::try_from(int_opt(key, &value, 0, 10)?).unwrap_or(0),
         "readconsistency" => {
             s.read_consistency = Some(

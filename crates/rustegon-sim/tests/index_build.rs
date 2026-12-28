@@ -238,6 +238,35 @@ fn tc_idx_002_resume_after_reopen_continues_from_checkpoint() {
     verify_index(&db, "a", false, &model, true).unwrap();
 }
 
+/// PD-813 (TC-CHAOS-015): a build is taken over once its record stands still between two looks,
+/// not while its driver goes on; the first look takes every unfinished one.
+#[test]
+fn pd_813_only_a_build_at_a_standstill_is_taken_over() {
+    let (_fs, db) = fresh(3);
+    let model = populate(&db, &SimRng::new(3), 20, false);
+    let config = small_batches(2);
+    let mut seen = Some(Vec::new());
+    let mut build = db.start_index_build(DB, COLL, &spec_a(), &config).unwrap();
+    for _ in 0..3 {
+        db.step_index_build(&mut build).unwrap();
+        db.step_index_build(&mut build).unwrap();
+        db.step_index_build(&mut build).unwrap();
+        let taken = db.resume_stalled_index_builds(&config, &mut seen).unwrap();
+        assert!(
+            taken.is_empty(),
+            "taken from a driver that goes on: {taken:?}"
+        );
+    }
+    let taken = db.resume_stalled_index_builds(&config, &mut seen).unwrap();
+    assert!(matches!(taken.as_slice(), [Ok(_)]), "{taken:?}");
+    verify_index(&db, "a", false, &model, true).unwrap();
+
+    let other = IndexSpec::new("other", vec![IndexField::asc("b")]);
+    db.start_index_build(DB, COLL, &other, &config).unwrap();
+    let taken = db.resume_stalled_index_builds(&config, &mut None).unwrap();
+    assert!(matches!(taken.as_slice(), [Ok(_)]), "{taken:?}");
+}
+
 #[test]
 fn tc_idx_002_deterministic_writes_between_every_step() {
     // Phases (state before the next step) in which writes happened, over all seeds.
@@ -564,4 +593,62 @@ fn tc_idx_002_simulation_workload_is_reproducible() {
     let a = run_index_build(&IndexBuildConfig::new(42)).unwrap();
     let b = run_index_build(&IndexBuildConfig::new(42)).unwrap();
     assert_eq!(a, b);
+}
+
+/// AC-OPS-001 `rustegon_index_build_progress_ratio`: grows with the documents read, close to
+/// their share, and is gone when the build ends; a range-sharded collection has one only once
+/// it was analyzed.
+#[test]
+fn tc_ops_004_index_build_ratio_follows_the_backfill() {
+    for sharding in ["hashed", "range"] {
+        let (_, db) = fresh(8);
+        let q = |text: &str| db.query(DB, text, &rustegon_query::Params::new()).unwrap();
+        q(&format!(
+            "CREATE COLLECTION r WITH (shard_key = {sharding}(_id))"
+        ));
+        let docs: Vec<String> = (0..400).map(|i| format!("{{_id: {i}, a: {i}}}")).collect();
+        q(&format!("INSERT INTO r VALUES {}", docs.join(", ")));
+        let config = small_batches(20);
+        let ratios = |analyzed: bool, name: &str| {
+            if analyzed {
+                let stats = rustegon_query::stats::StatsConfig::default();
+                db.analyze(DB, "r", &stats).unwrap();
+                // The planner's cache, which a server's first query loads.
+                q("FROM r LIMIT 1");
+                db.reload_statistics();
+                q("FROM r LIMIT 1");
+            }
+            let spec = IndexSpec::new(name, vec![IndexField::asc("a")]);
+            let mut build = db.start_index_build(DB, "r", &spec, &config).unwrap();
+            let mut seen = Vec::new();
+            while let BuildStep::Continue { progress, .. } =
+                db.step_index_build(&mut build).unwrap()
+            {
+                if progress.state == IndexState::Backfilling && progress.docs_scanned > 0 {
+                    seen.push((progress.docs_scanned, db.index_build_ratio()));
+                }
+            }
+            assert_eq!(db.index_build_ratio(), None, "{sharding}: the build ended");
+            seen
+        };
+        let first = ratios(false, "i1");
+        assert!(first.len() > 10);
+        let seen = if sharding == "hashed" {
+            first
+        } else {
+            assert!(first.iter().all(|(_, ratio)| ratio.is_none()));
+            ratios(true, "i2")
+        };
+        let mut last = 0.0;
+        for (scanned, ratio) in seen {
+            let ratio = ratio.unwrap();
+            let share = f64::from(u32::try_from(scanned).unwrap()) / 400.0;
+            assert!(
+                (ratio - share).abs() < 0.1,
+                "{sharding}: {ratio} for {share}"
+            );
+            assert!(ratio >= last);
+            last = ratio;
+        }
+    }
 }

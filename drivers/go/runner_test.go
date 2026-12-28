@@ -486,6 +486,9 @@ func txnOptions(args *ymap) []OpOption {
 	case "read_committed":
 		out = append(out, Isolation(ReadCommitted))
 	}
+	if label := o.str("label"); label != "" {
+		out = append(out, Label(label))
+	}
 	if ms, ok := o.get("maxRetryTimeMs").(int64); ok {
 		out = append(out, MaxRetryTime(time.Duration(ms)*time.Millisecond))
 	}

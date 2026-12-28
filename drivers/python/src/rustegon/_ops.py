@@ -12,7 +12,9 @@ retry policy of ``drivers/conformance/retry.yaml`` (python-driver.md §8, PD-073
   control, admin) are never retried;
 - R4 the caller's own deadline maps to RGN-5006, not retryable;
 - R5 RGN-4005 on a session token: one fresh login and one resend, outside the retry budget;
-- R8 the timeout is one deadline for the whole operation, attempts and backoff included.
+- R8 the timeout is one deadline for the whole operation, attempts and backoff included;
+- R9 which node serves a call and a retry, with several endpoints (DEC-066);
+- R10 the nodes the cluster announces are used as well (DEC-067).
 
 Concurrency: everything runs on the event loop that first used the client (grpc.aio channels
 are bound to it). Handshakes are serialized by an ``asyncio.Lock``; the CPU-bound PBKDF2 of
@@ -29,7 +31,7 @@ import os
 import random
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, TypeVar
@@ -50,12 +52,13 @@ from rustegon._pb import (
     query_pb2,
     query_pb2_grpc,
     schema_pb2_grpc,
+    session_pb2,
     session_pb2_grpc,
     transaction_pb2_grpc,
 )
 from rustegon._scram import ScramClient, ScramError
 from rustegon._version import __version__
-from rustegon.settings import APIKEY, SCRAM_SHA_256, X509, ClientSettings, ReadConsistency, WriteConcern
+from rustegon.settings import APIKEY, SCRAM_SHA_256, X509, ClientSettings, ReadConsistency, WriteConcern, parse_host
 
 if TYPE_CHECKING:
     from rustegon.session import ClientSession
@@ -68,6 +71,18 @@ _MAX_MESSAGE: Final = 64 * 1024 * 1024
 _LOGOUT_TIMEOUT: Final = 2.0
 # Longest wait for the status of a streaming call whose response headers were empty.
 _ACCEPT_GRACE: Final = 0.25
+# How long a node that cannot be reached is left aside: doubled at each failure in a row (R9).
+_EJECT_BASE: Final = 5.0
+_EJECT_CAP: Final = 60.0
+# Topology discovery (R10): how often, and how long a call may wait for it.
+_DISCOVERY_PERIOD: Final = 60.0
+_DISCOVERY_TIMEOUT: Final = 5.0
+# What gRPC says of a call that found no connection and could not open one: its pick failed, so the
+# call never reached a transport. The status of a connection lost under a call is another one
+# ("Socket closed", "Stream removed", ...).
+_NO_CONNECTION: Final = "failed to connect to all addresses"
+# What grpc.aio says of a write on a stream that already ended, in place of the stream's own status.
+_WRITE_FAILED: Final = "Internal error from Core"
 _STATUS_DETAILS: Final = "grpc-status-details-bin"
 _ERROR_DETAIL_TYPE: Final = "/rustegon.v1.ErrorDetail"
 
@@ -84,7 +99,8 @@ class Kind(enum.Enum):
 
 @dataclass(frozen=True, slots=True)
 class OpContext:
-    """Per-handle overrides (PD-172): session, timeout, consistency, concern, transaction."""
+    """Per-handle overrides (PD-172): session, timeout, consistency, concern, transaction; and the
+    node that holds the transaction or cursor of the call (R9)."""
 
     txn_id: str | None = None
     session: ClientSession | None = None
@@ -92,6 +108,10 @@ class OpContext:
     read_consistency: ReadConsistency | None = None
     max_staleness: float | None = None
     write_concern: WriteConcern | None = None
+    # The only node that can serve the call; with ``elsewhere`` the first one to ask, any other
+    # when it cannot be reached.
+    node: Node | None = None
+    elsewhere: bool = False
 
     def with_(self, **changes: Any) -> OpContext:
         return replace(self, **changes)
@@ -178,7 +198,7 @@ def error_detail(status_details: bytes | None) -> error_pb2.ErrorDetail | None:
 
 def from_detail(message: str, d: error_pb2.ErrorDetail) -> errors.RustegonException:
     """The exception of an ``ErrorDetail``: class by code, flags from the response."""
-    return errors.create(
+    e = errors.create(
         message,
         d.code,
         name=d.name,
@@ -188,6 +208,8 @@ def from_detail(message: str, d: error_pb2.ErrorDetail) -> errors.RustegonExcept
         trace_id=d.trace_id,
         retry_after_ms=d.retry_after_ms if d.HasField("retry_after_ms") else None,
     )
+    e._answered = True
+    return e
 
 
 def map_status(status_name: str, message: str, details: bytes | None) -> errors.RustegonException:
@@ -207,20 +229,93 @@ def _trailer(metadata: Any, key: str) -> Any:
 
 def map_rpc_error(e: grpc.aio.AioRpcError) -> errors.RustegonException:
     details = _trailer(e.trailing_metadata(), _STATUS_DETAILS)
-    return map_status(e.code().name, e.details() or "", details if isinstance(details, bytes) else None)
+    message = e.details() or ""
+    failure = map_status(e.code().name, message, details if isinstance(details, bytes) else None)
+    failure._unconnected = not failure._answered and failure.code == 3002 and message.startswith(_NO_CONNECTION)
+    return failure
 
 
 # ------------------------------------------------------------------------- channels
 
 
-class _Channels:
-    """``connections_per_endpoint`` channels per endpoint, round robin (multi-endpoint selection
-    is deferred to M5: R1 nodes are single, ``Behavior.MultiEndpoint``)."""
+class Slot:
+    """One HTTP/2 connection of a node: its channel, opened on first use, and its calls in flight."""
+
+    def __init__(self, node: Node) -> None:
+        self.node = node
+        self.channel: grpc.aio.Channel | None = None
+        self.in_flight = 0
+
+
+class Node:
+    """One endpoint: its ``connections_per_endpoint`` connections and whether it can be reached."""
+
+    def __init__(self, address: tuple[str, int], connections: int) -> None:
+        self.address = address
+        self.slots = [Slot(self) for _ in range(connections)]
+        self._failures = 0  # in a row
+        self._ejected_until = 0.0
+
+    @property
+    def ejected(self) -> bool:
+        return time.monotonic() < self._ejected_until
+
+    def eject(self) -> None:
+        """Leaves the node aside for 5 s, doubled at each failure in a row up to 60 s (R9)."""
+        if self.ejected:
+            return  # the calls in flight when a node dies fail together: they count as one failure
+        self._ejected_until = time.monotonic() + min(_EJECT_BASE * 2**self._failures, _EJECT_CAP)
+        self._failures += 1
+
+    def reached(self) -> None:
+        self._failures = 0
+        self._ejected_until = 0.0
+
+
+class Pool:
+    """The nodes the client knows; connections chosen by power of two choices on in-flight calls
+    (dotnet-driver.md §3). Used from the client's event loop only, so it needs no lock."""
 
     def __init__(self, settings: ClientSettings) -> None:
         self._settings = settings
-        self._channels: list[grpc.aio.Channel] = []
-        self._next = 0
+        # The endpoints of the settings first (they always stay), then the discovered ones (R10).
+        self.nodes = [Node(h, settings.connections_per_endpoint) for h in dict.fromkeys(settings.hosts)]
+        self._seeds = len(self.nodes)
+        self._tls: grpc.ChannelCredentials | None = None
+
+    def announced(self, addresses: Iterable[str]) -> None:
+        """Makes the discovered nodes those of ``addresses`` that the settings do not list. The
+        ones already known keep their connections; one that left is closed when the last
+        transaction, cursor or call that uses it lets it go. What is no address is skipped."""
+        nodes = {n.address: n for n in self.nodes[: self._seeds]}
+        discovered = {n.address: n for n in self.nodes[self._seeds :]}
+        for a in addresses:
+            with contextlib.suppress(ValueError):
+                address = parse_host(a)
+                if address not in nodes:
+                    nodes[address] = discovered.get(address) or Node(address, self._settings.connections_per_endpoint)
+        self.nodes = list(nodes.values())
+
+    def acquire(self, only: Node | None, unreached: list[Node], avoid: Slot | None, *, other_node: bool) -> Slot:
+        """A connection of ``only``, else of a node not in ``unreached`` and preferably not left
+        aside. ``avoid``, the one that just failed (with ``other_node`` its whole node), is taken
+        only when nothing else is left."""
+        nodes = [only] if only is not None else self._untried(unreached) or self.nodes
+        # With every node left aside the choice is between all of them: one may be back.
+        nodes = [n for n in nodes if not n.ejected] or nodes
+        if avoid is not None and other_node:
+            nodes = [n for n in nodes if n is not avoid.node] or nodes
+        slots = [s for n in nodes for s in n.slots]
+        slots = [s for s in slots if s is not avoid] or slots
+        a, b = random.choice(slots), random.choice(slots)  # noqa: S311 - load balancing, not cryptography
+        return b if b.in_flight < a.in_flight else a
+
+    def _untried(self, unreached: list[Node]) -> list[Node]:
+        return [n for n in self.nodes if n not in unreached]
+
+    def others(self, unreached: list[Node]) -> bool:
+        """Whether a node is left that is not in ``unreached``."""
+        return bool(self._untried(unreached))
 
     def _credentials(self) -> grpc.ChannelCredentials:
         s = self._settings
@@ -233,52 +328,83 @@ class _Channels:
             certificate_chain=Path(cert_file).read_bytes() if cert_file else None,
         )
 
-    def _open(self) -> None:
+    def _open(self, host: str, port: int) -> grpc.aio.Channel:
         s = self._settings
         user_agent = f"{DRIVER_NAME}/{__version__}"
         if s.application_name:
             user_agent += f" ({s.application_name})"
-        credentials = self._credentials() if s.tls else None
-        for host, port in s.hosts:
-            target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-            for _ in range(s.connections_per_endpoint):
-                options: list[tuple[str, Any]] = [
-                    ("grpc.primary_user_agent", user_agent),
-                    ("grpc.keepalive_time_ms", 30_000),
-                    ("grpc.max_receive_message_length", _MAX_MESSAGE),
-                    ("grpc.max_send_message_length", _MAX_MESSAGE),
-                    # One connection per channel: the pool, not gRPC, spreads the load.
-                    ("grpc.use_local_subchannel_pool", 1),
-                ]
-                if s.tls_server_name:
-                    options.append(("grpc.ssl_target_name_override", s.tls_server_name))
-                if credentials is not None:
-                    self._channels.append(grpc.aio.secure_channel(target, credentials, options))
-                else:
-                    self._channels.append(grpc.aio.insecure_channel(target, options))
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        options: list[tuple[str, Any]] = [
+            ("grpc.primary_user_agent", user_agent),
+            ("grpc.keepalive_time_ms", 30_000),
+            ("grpc.max_receive_message_length", _MAX_MESSAGE),
+            ("grpc.max_send_message_length", _MAX_MESSAGE),
+            # One connection per channel: the pool, not gRPC, spreads the load.
+            ("grpc.use_local_subchannel_pool", 1),
+        ]
+        if s.tls_server_name:
+            options.append(("grpc.ssl_target_name_override", s.tls_server_name))
+        if not s.tls:
+            return grpc.aio.insecure_channel(target, options)
+        if self._tls is None:
+            self._tls = self._credentials()
+        return grpc.aio.secure_channel(target, self._tls, options)
 
-    async def next(self) -> grpc.aio.Channel:
-        """A channel connected within ``connect_timeout`` (PD-081), else RGN-3002."""
-        if not self._channels:
-            self._open()
-        ch = self._channels[self._next % len(self._channels)]
-        self._next += 1
-        if ch.get_state(try_to_connect=True) != grpc.ChannelConnectivity.READY:
-            try:
-                await asyncio.wait_for(ch.channel_ready(), self._settings.connect_timeout)
-            except TimeoutError:
-                raise errors.local(
-                    3002, f"no connection within the connect timeout ({self._settings.connect_timeout} s)"
-                ) from None
+    async def connect(self, slot: Slot, remaining: float) -> grpc.aio.Channel:
+        """The channel of ``slot``, connected within ``connect_timeout`` (PD-081), else RGN-3002
+        marked ``_unconnected``.
+
+        A single node gets the whole ``connect_timeout``, during which gRPC tries again: there is
+        nowhere else to go and it may be restarting. With several nodes the first refusal ends the
+        wait, and so does the operation's deadline (``remaining`` seconds)."""
+        several = len(self.nodes) > 1
+        timeout = self._settings.connect_timeout
+        limit = min(timeout, remaining) if several else timeout
+        refused = grpc.ChannelConnectivity.TRANSIENT_FAILURE
+        ch = slot.channel
+        if ch is None or (several and ch.get_state() is refused):
+            # A channel that failed stays so until gRPC's own backoff (up to 2 min) lets it try
+            # again; a new one tries now. No call can be alive on the old one.
+            ch = slot.channel = self._open(*slot.node.address)
+        state = ch.get_state(try_to_connect=True)
+        if state is grpc.ChannelConnectivity.READY:
+            return ch
+        try:
+            async with asyncio.timeout(limit):
+                while state is not grpc.ChannelConnectivity.READY:
+                    if several and state is refused:
+                        raise _unconnected(f"cannot connect to {slot.node.address}")
+                    await ch.wait_for_state_change(state)
+                    state = ch.get_state(try_to_connect=True)
+        except TimeoutError:
+            if limit < timeout:
+                raise errors.local(5006, "the operation timeout passed") from None
+            raise _unconnected(f"no connection within the connect timeout ({timeout} s)") from None
         return ch
 
-    def any(self) -> grpc.aio.Channel | None:
-        return self._channels[0] if self._channels else None
+    def connected(self) -> grpc.aio.Channel | None:
+        """A channel for a best-effort call outside ``Operations.run`` (logout)."""
+        channels = [s.channel for n in self.nodes for s in n.slots if s.channel is not None]
+        ready = (ch for ch in channels if ch.get_state() is grpc.ChannelConnectivity.READY)
+        return next(ready, channels[0] if channels else None)
 
     async def close(self) -> None:
-        for ch in self._channels:
-            await ch.close(None)
-        self._channels.clear()
+        for slot in (s for n in self.nodes for s in n.slots):
+            if slot.channel is not None:
+                await slot.channel.close(None)
+                slot.channel = None
+
+
+def _unconnected(message: str) -> errors.RustegonException:
+    e = errors.local(3002, message)
+    e._unconnected = True
+    return e
+
+
+def _may_have_been_applied(e: errors.RustegonException) -> bool:
+    """Whether a write that was sent and failed with ``e`` may still have been applied (R9): the
+    answer was lost, or the server itself does not know."""
+    return not e._unconnected and (not e._answered or e.code in (3002, 2006))
 
 
 # ------------------------------------------------------------------------- authentication
@@ -373,6 +499,8 @@ class _Auth:
             call.cancel()
             raise _failed(str(e)) from e
         except grpc.aio.AioRpcError as e:
+            if e.code() is grpc.StatusCode.INTERNAL and e.details() == _WRITE_FAILED:
+                raise errors.transport("UNAVAILABLE", "the connection was lost during the login") from None
             raise map_rpc_error(e) from None
         except BaseException:
             call.cancel()
@@ -427,7 +555,9 @@ class Operations:
 
     def __init__(self, settings: ClientSettings) -> None:
         self.settings = settings
-        self._channels = _Channels(settings)
+        self._pool = Pool(settings)
+        self._discovering = False
+        self._next_discovery = 0.0
         self.auth = _Auth(settings)
         self.closed = False
 
@@ -437,6 +567,12 @@ class Operations:
 
     async def unary(self, call: Callable[[Stubs], Any], request: Any, kind: Kind, ctx: OpContext) -> Any:
         """A unary call: ``call(stubs)`` selects the stub method, e.g. ``lambda s: s.document.Get``."""
+        return (await self.unary_located(call, request, kind, ctx))[0]
+
+    async def unary_located(
+        self, call: Callable[[Stubs], Any], request: Any, kind: Kind, ctx: OpContext
+    ) -> tuple[Any, Node]:
+        """``unary``, also returning the node that answered: what it opened lives there (R9)."""
 
         async def attempt(stubs: Stubs, metadata: list[tuple[str, str]], timeout: float, _d: list[bool]) -> Any:
             return await self._observe(call(stubs)(request, metadata=metadata, timeout=timeout), ctx)
@@ -449,7 +585,9 @@ class Operations:
         async def attempt(stubs: Stubs, metadata: list[tuple[str, str]], timeout: float, _d: list[bool]) -> Any:
             return await call(stubs)(request, metadata=metadata, timeout=timeout)
 
-        return await self.run(Kind.NONE, NO_CONTEXT, attempt, password_change_call=True)
+        # Without the discovery of ``run``: until the caller records the new password, a login
+        # would use the old one.
+        return (await self._run(Kind.NONE, NO_CONTEXT, attempt, password_change_call=True))[0]
 
     async def commit(self, request: Any, ctx: OpContext) -> Any:
         """``TransactionService.Commit`` (never retried alone). A failure without ``ErrorDetail``
@@ -461,13 +599,14 @@ class Operations:
             try:
                 return await stubs.transaction.Commit(request, metadata=metadata, timeout=timeout)
             except grpc.aio.AioRpcError as e:
-                if error_detail(_trailer(e.trailing_metadata(), _STATUS_DETAILS)) is not None:
+                failure = map_rpc_error(e)
+                if failure._answered or failure._unconnected:
                     raise
                 raise errors.local(
                     2006, f"commit failed in transport ({e.code().name}); its outcome is unknown"
                 ) from None
 
-        return await self.run(Kind.NONE, ctx, attempt)
+        return (await self.run(Kind.NONE, ctx, attempt))[0]
 
     async def client_stream(
         self, call: Callable[[Stubs], Any], send: Callable[[Any], Awaitable[None]], ctx: OpContext
@@ -493,7 +632,7 @@ class Operations:
                 raise
             return await self._observe(stream, ctx)
 
-        return await self.run(Kind.NONE, ctx, attempt)
+        return (await self.run(Kind.NONE, ctx, attempt))[0]
 
     async def open_stream(self, call: Callable[[Stubs], Any], request: Any, kind: Kind, *, bidi: bool = False) -> Any:
         """Starts a long-lived streaming call (change streams, subscription consumers) with the
@@ -523,14 +662,17 @@ class Operations:
                 raise
             return stream
 
-        return await self.run(kind, NO_CONTEXT, attempt)
+        return (await self.run(kind, NO_CONTEXT, attempt))[0]
 
     async def execute(
         self, request: query_pb2.ExecuteRequest, kind: Kind, ctx: OpContext
-    ) -> list[query_pb2.ResultBatch]:
-        """``QueryService.Execute`` read to the end of the stream (one batch; the rest by GetMore)."""
+    ) -> tuple[list[query_pb2.ResultBatch], Node]:
+        """``QueryService.Execute`` read to the end of the stream (one batch; the rest by GetMore),
+        and the node that has the rest."""
 
-        async def attempt(stubs: Stubs, metadata: list[tuple[str, str]], timeout: float, delivered: list[bool]) -> Any:
+        async def attempt(
+            stubs: Stubs, metadata: list[tuple[str, str]], timeout: float, delivered: list[bool]
+        ) -> list[query_pb2.ResultBatch]:
             batches: list[query_pb2.ResultBatch] = []
             call = stubs.query.Execute(request, metadata=metadata, timeout=timeout)
             stream: AsyncIterator[query_pb2.ExecuteResponse] = call.__aiter__()
@@ -540,8 +682,7 @@ class Operations:
             await self._causality(call, ctx)
             return batches
 
-        result: list[query_pb2.ResultBatch] = await self.run(kind, ctx, attempt)
-        return result
+        return await self.run(kind, ctx, attempt)
 
     async def _observe(self, call: Any, ctx: OpContext) -> Any:
         response = await call
@@ -559,7 +700,40 @@ class Operations:
             if isinstance(token, str) and token:
                 session.observe(token)
 
-    async def run(self, kind: Kind, ctx: OpContext, attempt: Attempt[T], *, password_change_call: bool = False) -> T:
+    async def run(self, kind: Kind, ctx: OpContext, attempt: Attempt[T]) -> tuple[T, Node]:
+        """Runs one operation with the retry policy; also returns the node that answered."""
+        result = await self._run(kind, ctx, attempt)
+        if self.settings.discover_topology:
+            await self._discover()
+        return result
+
+    async def _discover(self) -> None:
+        """Asks a node for the addresses the cluster announces, when it is time to (R10). Not a
+        background task: the client would need one that outlives its calls, for one short call a
+        minute."""
+        if self._discovering or time.monotonic() < self._next_discovery:
+            return
+
+        async def attempt(stubs: Stubs, metadata: list[tuple[str, str]], timeout: float, _d: list[bool]) -> Any:
+            return await stubs.session.GetServerInfo(
+                session_pb2.GetServerInfoRequest(), metadata=metadata, timeout=timeout
+            )
+
+        self._discovering = True
+        try:
+            async with asyncio.timeout(_DISCOVERY_TIMEOUT):
+                info, _ = await self._run(Kind.NONE, OpContext(timeout=_DISCOVERY_TIMEOUT), attempt)
+            if info.node_addresses:
+                self._pool.announced(info.node_addresses)
+        except Exception as e:  # noqa: BLE001 - the caller's operation succeeded, whatever happens here
+            _LOG.debug("topology discovery failed: %s", e)
+        finally:
+            self._discovering = False
+        self._next_discovery = time.monotonic() + _DISCOVERY_PERIOD
+
+    async def _run(
+        self, kind: Kind, ctx: OpContext, attempt: Attempt[T], *, password_change_call: bool = False
+    ) -> tuple[T, Node]:
         self.ensure_open()
         if ctx.session is not None:
             ctx.session.ensure_open()
@@ -568,27 +742,56 @@ class Operations:
         deadline = time.monotonic() + timeout  # R8: one deadline for every attempt and backoff
         reauthenticated = False
         retries = 0
+        only = ctx.node
+        unreached: list[Node] = []  # could not be reached and not tried again yet (R9)
+        # The failure of a write that may have been applied: only its node can tell (R9).
+        unknown: errors.RustegonException | None = None
+        last: Slot | None = None
+        other_node = False  # whether a retry prefers another node to that of ``last``
         while True:
             delivered = [False]
             authorization: str | None = None
+            sent = False
+            slot = last = self._pool.acquire(only, unreached, last, other_node=other_node)
+            node = slot.node
+            slot.in_flight += 1
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise errors.local(5006, "the operation timeout passed")
-                channel = await self._channels.next()
+                channel = await self._pool.connect(slot, remaining)
                 authorization = await self.auth.get(channel, remaining, password_change_call)
                 metadata = [("rgn-request-id", request_id)]
                 if authorization is not None:
                     metadata.append(("authorization", authorization))
                 if ctx.session is not None and ctx.session.causal_consistency and ctx.session.causality_token:
                     metadata.append(("rgn-causality-token", ctx.session.causality_token))
-                return await attempt(Stubs(channel), metadata, max(deadline - time.monotonic(), 0.001), delivered)
+                sent = True
+                result = await attempt(Stubs(channel), metadata, max(deadline - time.monotonic(), 0.001), delivered)
+                node.reached()
+                return result, node
             except grpc.aio.AioRpcError as e:
                 failure = map_rpc_error(e)
             except errors.PasswordChangeRequiredException:
                 raise
             except errors.RustegonException as e:
-                failure = e  # connect timeout or a failed handshake: classified like any failure
+                failure = e  # no connection or a failed handshake: classified like any failure
+            finally:
+                slot.in_flight -= 1
+            if failure._unconnected and not delivered[0]:
+                node.eject()
+                if unknown is not None and len(self._pool.nodes) > 1:
+                    raise unknown  # the only node that knew whether the write was applied is gone
+                unreached.append(node)
+                movable = ctx.node is None or ctx.elsewhere
+                if movable and self._pool.others(unreached) and time.monotonic() < deadline:
+                    only = None  # nothing was sent: not a retry, whatever the operation
+                    continue
+                unreached.clear()
+            elif failure.code == 3004:  # NodeDraining
+                node.eject()
+            elif failure.code != 5006:  # a deadline that passed says nothing of the node
+                node.reached()
             if failure.code == 4005 and not reauthenticated and authorization is not None and self.auth.uses_session:
                 _LOG.debug("session expired; re-authenticating")  # R5, outside the budget
                 reauthenticated = True
@@ -605,6 +808,10 @@ class Operations:
             wait = backoff_ms(retries, failure.retry_after_ms) / 1000
             if deadline - time.monotonic() <= wait:
                 raise failure
+            if kind is Kind.WRITE and sent and _may_have_been_applied(failure):
+                only = node
+                unknown = unknown or failure
+            other_node = only is None
             await asyncio.sleep(wait)
 
     def _retry_allowed(self, kind: Kind, ctx: OpContext) -> bool:
@@ -646,7 +853,7 @@ class Operations:
         if self.closed:
             return
         self.closed = True
-        channel = self._channels.any()
+        channel = self._pool.connected()
         if channel is not None and self.auth.authorization is not None and self.auth.uses_session:
             try:
                 await auth_pb2_grpc.AuthServiceStub(channel).Logout(
@@ -656,4 +863,4 @@ class Operations:
                 )
             except grpc.aio.AioRpcError as e:
                 _LOG.debug("logout at close failed: %s", e.code().name)
-        await self._channels.close()
+        await self._pool.close()

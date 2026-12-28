@@ -30,6 +30,10 @@ pub struct CostConfig {
     /// 16 384 (the SST data block target, storage-engine.md §4); range `> 0`.
     /// *Provisional (PD pending)*: the formula does not define a page.
     pub page_bytes: f64,
+    /// `query.cost.min_pages` — collections smaller than this when measured are planned by the
+    /// rules. Default 64 (1 MiB). *Provisional (PD-803)*: at a few pages a full scan always
+    /// looks cheaper than a lookup, and the choice would outlive the collection's growth.
+    pub min_pages: f64,
 }
 
 impl Default for CostConfig {
@@ -41,6 +45,7 @@ impl Default for CostConfig {
             network_byte: 0.002,
             rpc: 50.0,
             page_bytes: 16_384.0,
+            min_pages: 64.0,
         }
     }
 }
@@ -57,6 +62,7 @@ impl CostConfig {
             ("query.cost.cpu_row", self.cpu_row),
             ("query.cost.network_byte", self.network_byte),
             ("query.cost.rpc", self.rpc),
+            ("query.cost.min_pages", self.min_pages),
         ];
         if let Some((name, _)) = all.iter().find(|(_, v)| !v.is_finite() || *v < 0.0) {
             return Err(format!("{name} must be finite and >= 0"));

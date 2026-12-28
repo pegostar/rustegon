@@ -7,7 +7,8 @@
 //! should receive traffic. It is `ready` only while the lifecycle is [`Lifecycle::Serving`]
 //! *and* the store accepts writes: a node that is still starting (listeners not yet both
 //! bound), draining for a graceful shutdown or drained by the cluster (PD-701), or whose store
-//! was poisoned by a failed apply answers 503, so a load balancer or orchestrator stops routing
+//! was poisoned by a failed apply, or holds a range that is out of service until it rebuilt
+//! itself (cluster mode, any range: ADR-052), answers 503, so a load balancer or orchestrator stops routing
 //! to it.
 //!
 //! The lifecycle starts at [`Lifecycle::Starting`]; the binary marks it serving once both

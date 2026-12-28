@@ -53,11 +53,15 @@ pub enum AuditEventKind {
     AccountLocked,
     /// Account unlocked by an administrator (PD-048).
     AccountUnlocked,
+    /// An open transaction was killed (FR-TXN-010).
+    TransactionKilled,
+    /// A running query was stopped (`KILL QUERY`).
+    QueryKilled,
 }
 
 impl AuditEventKind {
     /// Every kind, in declaration order (TC-SEC-004 iterates it).
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 21] = [
         Self::LoginSuccess,
         Self::LoginFailure,
         Self::Logout,
@@ -77,6 +81,8 @@ impl AuditEventKind {
         Self::DataWrite,
         Self::AccountLocked,
         Self::AccountUnlocked,
+        Self::TransactionKilled,
+        Self::QueryKilled,
     ];
 
     /// Wire name (`event` field).
@@ -102,6 +108,8 @@ impl AuditEventKind {
             Self::DataWrite => "data_write",
             Self::AccountLocked => "account_locked",
             Self::AccountUnlocked => "account_unlocked",
+            Self::TransactionKilled => "transaction_killed",
+            Self::QueryKilled => "query_killed",
         }
     }
 }

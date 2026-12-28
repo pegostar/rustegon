@@ -32,7 +32,10 @@ use crate::{
         StatusRequest, TransactionState,
     },
     settings::{ReadConsistency, WriteConcern},
-    transport::{CallSpec, Executor, OpKind, backoff_delay, may_have_reached_server, unary},
+    transport::{
+        CallSpec, Executor, Node, On, OpKind, backoff_delay, may_have_reached_server, unary,
+        unary_located,
+    },
 };
 
 /// Isolation level of a transaction.
@@ -59,6 +62,8 @@ pub struct TransactionOptions {
     pub write_concern: Option<WriteConcern>,
     /// `with_transaction`: how long to keep retrying (default 2 minutes).
     pub max_retry_time: Option<Duration>,
+    /// Name shown by `SHOW TRANSACTIONS`, at most 128 bytes.
+    pub label: Option<String>,
 }
 
 impl TransactionOptions {
@@ -83,6 +88,12 @@ impl TransactionOptions {
     #[must_use]
     pub fn max_retry_time(mut self, d: Duration) -> Self {
         self.max_retry_time = Some(d);
+        self
+    }
+    /// Name shown by `SHOW TRANSACTIONS`, at most 128 bytes.
+    #[must_use]
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
         self
     }
     /// Write concern of the commit.
@@ -125,6 +136,8 @@ struct Inner {
     exec: Arc<Executor>,
     default_db: String,
     id: String,
+    /// The node that coordinates the transaction: only it can serve its operations (R9).
+    node: Arc<Node>,
     state: AtomicU8,
     closed: AtomicBool,
     heartbeat: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -149,16 +162,16 @@ impl Drop for Inner {
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             let exec = Arc::clone(&self.exec);
-            let id = self.id.clone();
-            rt.spawn(async move { rollback_call(&exec, id).await });
+            let (id, node) = (self.id.clone(), Arc::clone(&self.node));
+            rt.spawn(async move { rollback_call(&exec, &node, id).await });
         }
     }
 }
 
-async fn rollback_call(exec: &Executor, id: String) -> Result<()> {
+async fn rollback_call(exec: &Executor, node: &Arc<Node>, id: String) -> Result<()> {
     unary!(
         exec,
-        CallSpec::of(OpKind::NoRetry),
+        CallSpec::on(OpKind::NoRetry, On::Only(node)),
         transaction_service_client::TransactionServiceClient,
         rollback,
         RollbackRequest { txn_id: id }
@@ -209,8 +222,9 @@ impl Transaction {
             },
             idle_timeout_ms: None,
             write_concern: concern_of(o.write_concern.or(exec.settings.default_write_concern())),
+            label: o.label.clone(),
         };
-        let r = unary!(
+        let (r, node) = unary_located!(
             exec,
             CallSpec::of(OpKind::NoRetry),
             transaction_service_client::TransactionServiceClient,
@@ -222,6 +236,7 @@ impl Transaction {
                 exec: Arc::clone(exec),
                 default_db,
                 id: r.txn_id,
+                node,
                 state: AtomicU8::new(ACTIVE),
                 closed: AtomicBool::new(false),
                 heartbeat: Mutex::new(None),
@@ -231,14 +246,14 @@ impl Transaction {
             // The task holds only the executor and the id, so dropping the transaction is not
             // prevented by its own heartbeat.
             let exec = Arc::clone(exec);
-            let id = t.inner.id.clone();
+            let (id, node) = (t.inner.id.clone(), Arc::clone(&t.inner.node));
             let every = Duration::from_millis(u64::from(r.heartbeat_interval_ms));
             let h = tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(every).await;
                     let _ = unary!(
                         exec,
-                        CallSpec::of(OpKind::NoRetry),
+                        CallSpec::on(OpKind::NoRetry, On::Only(&node)),
                         transaction_service_client::TransactionServiceClient,
                         heartbeat,
                         HeartbeatRequest { txn_id: id.clone() }
@@ -256,6 +271,10 @@ impl Transaction {
     #[must_use]
     pub fn id(&self) -> &str {
         &self.inner.id
+    }
+
+    pub(crate) fn node(&self) -> &Arc<Node> {
+        &self.inner.node
     }
 
     pub(crate) fn check_active(&self) -> Result<()> {
@@ -319,7 +338,7 @@ impl Transaction {
         self.check_active()?;
         let r = unary!(
             self.inner.exec,
-            CallSpec::of(OpKind::NoRetry),
+            CallSpec::on(OpKind::NoRetry, On::Only(&self.inner.node)),
             transaction_service_client::TransactionServiceClient,
             commit,
             CommitRequest {
@@ -354,14 +373,15 @@ impl Transaction {
     pub async fn rollback(&self) -> Result<()> {
         self.check_active()?;
         self.leave(ENDED);
-        rollback_call(&self.inner.exec, self.inner.id.clone()).await
+        rollback_call(&self.inner.exec, &self.inner.node, self.inner.id.clone()).await
     }
 
     /// Asks the server for the outcome (`TransactionService.Status`).
     pub async fn resolve(&self) -> Result<TransactionOutcome> {
         let r = unary!(
             self.inner.exec,
-            CallSpec::of(OpKind::NoRetry),
+            // With its node gone the others answer from the transaction's record.
+            CallSpec::on(OpKind::NoRetry, On::First(&self.inner.node)),
             transaction_service_client::TransactionServiceClient,
             status,
             StatusRequest {
@@ -383,7 +403,7 @@ impl Transaction {
         }
         if self.inner.state.load(Ordering::Acquire) == ACTIVE {
             self.leave(ENDED);
-            let _ = rollback_call(&self.inner.exec, self.inner.id.clone()).await;
+            let _ = rollback_call(&self.inner.exec, &self.inner.node, self.inner.id.clone()).await;
         }
         self.inner.closed.store(true, Ordering::Release);
         self.inner.stop_heartbeat();

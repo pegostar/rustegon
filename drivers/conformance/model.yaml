@@ -652,13 +652,14 @@ operations:
     notes: "PD-076."
   - id: Behavior.MultiEndpoint
     kind: behavior
-    status: deferred(M5)
+    status: r1
     dotnet: "power-of-two-choices over Endpoints, ejection with backoff"
     java: "power-of-two-choices over endpoints, ejection with backoff"
-    notes: "R1 servers are single nodes; several seeds are parsed but only the first reachable one is used."
+    notes: "retry.yaml R9 (DEC-066, M15 lane GC): choice, ejection, and the node of transactions, cursors and retried writes."
   - id: Behavior.TopologyDiscovery
     kind: behavior
-    status: deferred(M5)
+    status: r1
+    notes: "retry.yaml R10 (DEC-067, M15 lane GC)."
     dotnet: "DiscoverTopology = true"
     java: "discoverTopology(true)"
   - id: Behavior.SrvSeed

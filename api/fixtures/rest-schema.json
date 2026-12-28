@@ -543,6 +543,67 @@
     {
       "expect": {
         "body": {
+          "bytes": 0,
+          "documents": 0,
+          "measuredUnixMs": "<volatile>"
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "analyze a collection",
+      "path": "/api/v1/databases/shop/collections/items/analyze",
+      "volatile": [
+        "measuredUnixMs"
+      ]
+    },
+    {
+      "expect": {
+        "body": {
+          "indexes": [
+            {
+              "bytes": 0,
+              "entries": 0,
+              "entriesRead": 0,
+              "lookups": 0,
+              "name": "by_sku",
+              "scans": 0
+            }
+          ],
+          "measuredUnixMs": "<volatile>",
+          "unreachableNodes": []
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "index statistics",
+      "path": "/api/v1/databases/shop/collections/items/index-stats",
+      "volatile": [
+        "measuredUnixMs"
+      ]
+    },
+    {
+      "expect": {
+        "body": {
           "dropped": true
         },
         "headers": {

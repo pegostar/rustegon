@@ -8,11 +8,13 @@ import {
   Validators,
 } from '@angular/forms';
 import { Router } from '@angular/router';
+import { ApiClient } from '../../api/api-client';
 import { ApiError } from '../../api/api-error';
 import { SessionService } from '../../core/session.service';
 import { safeReturnUrl } from './login.page';
 import { FIELD } from '../../shared/field';
 import { Icon } from '../../shared/icon';
+import { turnkeyNode } from '../welcome/welcome.page';
 
 function sameAsNew(c: AbstractControl): ValidationErrors | null {
   return c.value === c.parent?.get('newPassword')?.value ? null : { mismatch: true };
@@ -116,6 +118,7 @@ export class ChangePasswordPage {
   readonly returnUrl = input<string>();
   protected readonly session = inject(SessionService);
   private readonly router = inject(Router);
+  private readonly api = inject(ApiClient);
   protected readonly form = new FormGroup({
     current: new FormControl('', { nonNullable: true, validators: [Validators.required] }),
     newPassword: new FormControl('', { nonNullable: true, validators: [Validators.required] }),
@@ -142,8 +145,16 @@ export class ChangePasswordPage {
     this.error.set(null);
     try {
       const { current, newPassword } = this.form.getRawValue();
+      const mandatory = this.session.mustChangePassword();
       await this.session.changePassword(current, newPassword);
-      await this.router.navigateByUrl(safeReturnUrl(this.returnUrl()));
+      // A turnkey node's first sign-in continues on the first-run page (S02, PD-785 (a)).
+      if (mandatory && (await turnkeyNode(this.api))) {
+        await this.router.navigate(['/welcome'], {
+          queryParams: { returnUrl: safeReturnUrl(this.returnUrl()) },
+        });
+      } else {
+        await this.router.navigateByUrl(safeReturnUrl(this.returnUrl()));
+      }
     } catch (e) {
       const err = ApiError.from(e);
       this.error.set(

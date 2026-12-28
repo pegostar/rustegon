@@ -337,6 +337,16 @@ type User = components['schemas']['UserJson'];
                             }
                           </button>
                           <button
+                            class="btn btn-ghost btn-sm"
+                            type="button"
+                            [disabled]="mutation.busy()"
+                            (click)="unlock(u)"
+                            [attr.aria-label]="unlockLabel(u.name)"
+                            i18n="@@users.unlock"
+                          >
+                            Unlock
+                          </button>
+                          <button
                             class="btn btn-ghost btn-sm danger"
                             type="button"
                             [disabled]="!canDrop(u, list)"
@@ -514,6 +524,18 @@ export class UsersPage {
     if (ok) this.users.reload();
   }
 
+  /** Ends a lockout after failed sign-ins; harmless when there is none. */
+  protected async unlock(u: User): Promise<void> {
+    await this.mutation.run(
+      () =>
+        this.api.request('patch', '/api/v1/users/{name}', {
+          path: { name: u.name },
+          body: { unlock: true },
+        }),
+      $localize`:@@users.unlockedDone:User unlocked.`,
+    );
+  }
+
   protected async drop(u: User): Promise<void> {
     if (
       !(await confirm(this.dialog, {
@@ -536,6 +558,10 @@ export class UsersPage {
 
   protected editLabel(name: string): string {
     return $localize`:@@users.editLabel:Edit ${name}:name:`;
+  }
+
+  protected unlockLabel(name: string): string {
+    return $localize`:@@users.unlockLabel:Unlock ${name}:name:`;
   }
 
   protected deleteLabel(name: string): string {

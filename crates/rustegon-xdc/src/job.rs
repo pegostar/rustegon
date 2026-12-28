@@ -14,7 +14,7 @@ use rustegon_engine::{
     EmbeddedDb,
     embedded::{SourceCollection, StreamRecord, StreamState},
 };
-use rustegon_jobs::{JobContext, JobHandler};
+use rustegon_jobs::{JobContext, JobHandler, LEASE_RENEW_INTERVAL};
 use rustegon_mvcc::Timestamp;
 use rustegon_proto::v1 as pb;
 use rustegon_sim_api::{Clock, Network};
@@ -29,8 +29,11 @@ pub const XDC_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub const XDC_STEP_MAX_KEYS: usize = 10_000;
 /// Bytes of one step before it is pulled again with a lower end (point 3).
 pub const XDC_STEP_MAX_BYTES: usize = 16 << 20;
-/// Keys asked per page.
+/// Keys asked per page, at most ([`next_page`]).
 const PAGE_KEYS: u32 = 1_000;
+/// The first page of a run (PD-801): small, because the run may have just adopted the job from
+/// a node whose steps were too slow, and what that node had learned is lost with it.
+const FIRST_PAGE_KEYS: u32 = 32;
 
 /// The RPO of every stream this node runs (`rustegon_xdc_lag_seconds{stream}`, point 11):
 /// target wall clock minus the frontier's wall time.
@@ -95,6 +98,23 @@ fn halve(from: Timestamp, r: Timestamp) -> Timestamp {
         mid
     } else {
         Timestamp::new(from.wall, from.logical.saturating_add(1)).min(r)
+    }
+}
+
+/// The page after a step that took `took` (PD-788, PD-801). The job's lease is renewed between
+/// steps only, so a step must stay well within it: past the lease another node starts the same
+/// step, and the two hold each other up. The page is halved, down to one key, after a step
+/// longer than [`LEASE_RENEW_INTERVAL`] or whose transaction ran out of time (`RGN-2003`), and
+/// doubled, up to [`PAGE_KEYS`], after a step under half of it that the page had `limited`: a
+/// quick step with little to do says nothing about a full one. A step's key budget follows the
+/// page ([`XDC_STEP_MAX_KEYS`] at a full page).
+fn next_page(page: u32, took: Duration, limited: bool, timed_out: bool) -> u32 {
+    if timed_out || took > LEASE_RENEW_INTERVAL {
+        (page / 2).max(1)
+    } else if limited && took < LEASE_RENEW_INTERVAL / 2 {
+        page.saturating_mul(2).min(PAGE_KEYS)
+    } else {
+        page
     }
 }
 
@@ -189,7 +209,7 @@ impl XdcStreamHandler {
         record: &StreamRecord,
         from: Timestamp,
         to: Option<Timestamp>,
-        bounded: bool,
+        bounded: Option<usize>,
     ) -> Result<Pulled, Error> {
         let request = |to: Option<Timestamp>, resume: Vec<u8>| pb::PullChangesRequest {
             stream_id: record.id.clone(),
@@ -210,7 +230,9 @@ impl XdcStreamHandler {
                 bytes += c.key.len() + c.value.as_ref().map_or(0, Vec::len);
                 changes.push((c.key, c.value));
             }
-            if bounded && (changes.len() > XDC_STEP_MAX_KEYS || bytes > XDC_STEP_MAX_BYTES) {
+            if bounded
+                .is_some_and(|max_keys| changes.len() > max_keys || bytes > XDC_STEP_MAX_BYTES)
+            {
                 return Ok(Pulled {
                     to,
                     collections,
@@ -232,9 +254,14 @@ impl XdcStreamHandler {
         }
     }
 
-    /// One step of `record` (points 2, 3, 5); `true` when another one may follow at once (a
-    /// bootstrap page).
-    async fn step(&self, client: &SourceClient, record: &StreamRecord) -> Result<bool, Error> {
+    /// One step of `record` (points 2, 3, 5); `true` when the page limited it, so that more is
+    /// waiting and another one follows at once (a bootstrap page, a step pulled again shorter).
+    async fn step(
+        &self,
+        client: &SourceClient,
+        record: &StreamRecord,
+        page_keys: u32,
+    ) -> Result<bool, Error> {
         let Some(from) = record.frontier else {
             // Bootstrap: one page per transaction; the frontier comes with the last one.
             let (to, resume) = record
@@ -248,7 +275,7 @@ impl XdcStreamHandler {
                     from: None,
                     to: to.map(pb_ts),
                     resume_key: resume,
-                    max_keys: PAGE_KEYS,
+                    max_keys: page_keys,
                 })
                 .await?;
             let to = ts_of(page.to)?;
@@ -268,7 +295,10 @@ impl XdcStreamHandler {
         };
         let mut to = None;
         let pulled = loop {
-            let pulled = Self::pull_step(client, record, from, to, true).await?;
+            // [`XDC_STEP_MAX_KEYS`] at a full page, less after timeouts ([`next_page`]).
+            let budget = usize::try_from(page_keys).unwrap_or(usize::MAX)
+                * (XDC_STEP_MAX_KEYS / PAGE_KEYS as usize);
+            let pulled = Self::pull_step(client, record, from, to, Some(budget)).await?;
             if !pulled.too_big {
                 break pulled;
             }
@@ -278,7 +308,7 @@ impl XdcStreamHandler {
                 continue;
             }
             // One source timestamp: applied whole (point 3).
-            break Self::pull_step(client, record, from, Some(pulled.to), false).await?;
+            break Self::pull_step(client, record, from, Some(pulled.to), None).await?;
         };
         if pulled.to <= from {
             return Ok(false);
@@ -288,7 +318,7 @@ impl XdcStreamHandler {
         after.state = StreamState::Running;
         self.engine
             .xdc_apply_step(&pulled.collections, &pulled.changes, record, &after)?;
-        Ok(false)
+        Ok(to.is_some())
     }
 }
 
@@ -301,6 +331,7 @@ impl JobHandler for XdcStreamHandler {
         let name = String::from_utf8(ctx.record().payload.clone())
             .map_err(|_| Error::new(ErrorCode::Internal, "XDC job payload is not a name"))?;
         let mut client: Option<SourceClient> = None;
+        let mut page_keys = FIRST_PAGE_KEYS;
         loop {
             // A lost lease or a cancellation (failover, drop) ends the run here.
             ctx.heartbeat(0, None)?;
@@ -325,13 +356,18 @@ impl JobHandler for XdcStreamHandler {
                     Arc::clone(&self.clock),
                 )),
             };
+            let started = self.clock.monotonic();
             let outcome = match connected {
                 Ok(c) => {
                     client = Some(c.clone());
-                    self.runtime.block_on(self.step(&c, &record))
+                    self.runtime.block_on(self.step(&c, &record, page_keys))
                 }
                 Err(e) => Err(e),
             };
+            let timed_out = matches!(&outcome, Err(e) if e.code() == ErrorCode::TransactionTimeout);
+            let took = self.clock.monotonic().saturating_sub(started);
+            let limited = matches!(outcome, Ok(true));
+            page_keys = next_page(page_keys, took, limited, timed_out);
             match outcome {
                 Ok(true) => {}
                 Ok(false) => self.sleep(),
@@ -351,6 +387,33 @@ impl JobHandler for XdcStreamHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PD-788: a step that ran out of its transaction's time halves the page, down to one key;
+    /// quick steps the page limited double it back, up to the full page.
+    #[test]
+    fn pd_788_the_page_halves_after_a_timeout_and_grows_back() {
+        let quick = Duration::from_millis(100);
+        let mut page = PAGE_KEYS;
+        for want in [500, 250, 125, 62, 31, 15, 7, 3, 1, 1] {
+            page = next_page(page, Duration::from_secs(60), false, true);
+            assert_eq!(page, want);
+        }
+        for want in [2, 4, 8, 16, 32, 64, 128, 256, 512, 1000, 1000] {
+            page = next_page(page, quick, true, false);
+            assert_eq!(page, want);
+        }
+    }
+
+    /// PD-801: a committed step that used too much of the job's lease halves the page too, one
+    /// in between keeps it, and a quick step with nothing more waiting does not grow it.
+    #[test]
+    fn pd_801_the_page_keeps_a_step_within_the_job_lease() {
+        let page = |secs, limited| next_page(200, Duration::from_secs(secs), limited, false);
+        assert_eq!(page(11, true), 100);
+        assert_eq!(page(7, true), 200);
+        assert_eq!(page(1, true), 400);
+        assert_eq!(page(1, false), 200);
+    }
 
     /// ADR-049 point 3: a halved end lies strictly between `from` and `r` while one fits, and
     /// is `r` once `from` and `r` are adjacent.

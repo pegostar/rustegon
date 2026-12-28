@@ -65,41 +65,100 @@ impl NodeCommand {
     }
 }
 
-/// Runs `rustegon node`.
+/// Largest answer of the cluster listings (members, ranges, versions).
+const MAX_ANSWER: u64 = 4 << 20;
+
+/// An HTTP answer of the node's REST port.
+pub struct RestAnswer {
+    /// The status code (0: no status line).
+    pub status: u16,
+    /// The status line and the headers.
+    pub head: String,
+    /// The body.
+    pub body: String,
+}
+
+/// Sends `method path` (no body) to the REST port of the node `client` is logged in to, with
+/// the session's `authorization`, and returns the answer whatever its status (at most `max`
+/// bytes of it).
 ///
 /// # Errors
-/// Login, connection, TLS or HTTP failures; a status other than 200 (with the server's error
-/// body).
-pub fn run(args: &NodeArgs) -> CliResult<()> {
-    let path = args.command.path();
-    let client = Client::connect(&args.conn)?;
-    let host = &args.conn.host;
-    let name = args.conn.tls_server_name.clone().unwrap_or_else(|| {
+/// Connection, TLS or HTTP failures.
+pub fn rest_answer(
+    client: &Client,
+    conn: &ConnArgs,
+    http_port: u16,
+    method: &str,
+    path: &str,
+    max: u64,
+) -> CliResult<RestAnswer> {
+    let host = &conn.host;
+    let name = conn.tls_server_name.clone().unwrap_or_else(|| {
         host.trim_start_matches('[')
             .trim_end_matches(']')
             .to_owned()
     });
-    let target = format!("{}:{}", bracketed(host), args.http_port);
+    let target = format!("{}:{}", bracketed(host), http_port);
     let addr = target
         .to_socket_addrs()
         .map_err(|e| io_err(&target, &e))?
         .next()
         .ok_or_else(|| CliError(format!("{target}: no address")))?;
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {name}\r\nAuthorization: {}\r\nContent-Length: 0\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: {name}\r\nAuthorization: {}\r\nContent-Length: 0\r\n\
          Connection: close\r\n\r\n",
         client.authorization()
     );
-    let response = client.call(exchange(&name, addr, args.conn.ca.as_deref(), &request));
-    client.close();
-    let response = response?;
+    let response = client.call(exchange(&name, addr, conn.ca.as_deref(), &request, max))?;
     let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
     let status = head.lines().next().unwrap_or_default();
-    if status.split(' ').nth(1) == Some("200") {
-        out(body)
+    Ok(RestAnswer {
+        status: status
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0),
+        head: head.to_owned(),
+        body: body.to_owned(),
+    })
+}
+
+/// As [`rest_answer`], for the body of a 200 answer.
+///
+/// # Errors
+/// Connection, TLS or HTTP failures; a status other than 200 (with the server's error body).
+pub fn rest(
+    client: &Client,
+    conn: &ConnArgs,
+    http_port: u16,
+    method: &str,
+    path: &str,
+) -> CliResult<String> {
+    let answer = rest_answer(client, conn, http_port, method, path, MAX_ANSWER)?;
+    if answer.status == 200 {
+        Ok(answer.body)
     } else {
-        fail(format!("{path}: {status} {body}"))
+        let status = answer.head.lines().next().unwrap_or_default();
+        fail(format!("{path}: {status} {}", answer.body))
     }
+}
+
+/// Runs `rustegon node`.
+///
+/// # Errors
+/// Login, connection, TLS or HTTP failures; a status other than 200 (with the server's error
+/// body).
+pub fn run(args: &NodeArgs) -> CliResult<()> {
+    let client = Client::connect(&args.conn)?;
+    let body = rest(
+        &client,
+        &args.conn,
+        args.http_port,
+        "POST",
+        &args.command.path(),
+    );
+    client.close();
+    out(&body?)
 }
 
 #[cfg(test)]

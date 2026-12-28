@@ -16,6 +16,12 @@
 //! authenticating one record at a time (PD-296): no install holds more than the threshold in
 //! memory, whatever the size of the range. The file is deleted once the store is done with it,
 //! installed or refused.
+//!
+//! **Delivery.** What the store has to take (messages, snapshots, applied reports) goes through
+//! a queue per connection, in order, to a task that delivers all that is waiting at once: the
+//! messages share one log sync (PD-812). The reader goes on meanwhile, so with a slow log the
+//! clock probes and the tunnels, which share the connection, are not held up; only a full queue
+//! stops it, and then TCP the peer.
 
 use std::{
     collections::BTreeMap,
@@ -55,6 +61,17 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// Largest snapshot a receiver accepts: 1 TiB. Above the threshold a snapshot costs disk, not
 /// memory; the bound only stops an absurd announced length from filling the staging disk.
 const MAX_SNAPSHOT_BYTES: u64 = 1 << 40;
+
+/// Longest delivery queue of a connection (module docs, "Delivery"). The bytes in it are
+/// bounded by the leaders, which stop at `raft.max_inflight_bytes` unacknowledged per replica.
+const DELIVERIES: usize = 256;
+
+/// What the store takes from a connection.
+enum Delivery {
+    Message(u64, PeerMessage),
+    Snapshot(u64, Done),
+    Applied(AppliedReport),
+}
 
 /// What the connections of a listener share.
 pub(super) struct Receiver {
@@ -111,22 +128,35 @@ impl Receiver {
         }
     }
 
-    /// Hands a message to the store on the blocking pool (the store lock and the log write).
-    async fn deliver(&self, range_id: u64, message: PeerMessage) {
-        let store = Arc::clone(&self.store);
-        if let Err(e) = tokio::task::spawn_blocking(move || store.step(range_id, message)).await {
-            warn!(range_id, error = %e, "delivering a raft message failed");
-        }
-    }
-
-    /// An applied report from `peer`, kept by the store on the blocking pool (its lock).
-    async fn applied(&self, peer: u64, report: AppliedReport) {
-        let store = Arc::clone(&self.store);
-        let kept = tokio::task::spawn_blocking(move || {
-            store.note_applied_report(peer, &report.entries);
-        });
-        if let Err(e) = kept.await {
-            warn!(peer, error = %e, "keeping an applied report failed");
+    /// Hands what `peer`'s connection queues to the store until the queue closes (module docs,
+    /// "Delivery"), on the blocking pool (the store's locks and the log write).
+    async fn deliver(&self, peer: u64, mut queue: mpsc::Receiver<Delivery>) {
+        let mut waiting = Vec::new();
+        while queue.recv_many(&mut waiting, DELIVERIES).await > 0 {
+            let store = Arc::clone(&self.store);
+            let batch = std::mem::take(&mut waiting);
+            let delivered = tokio::task::spawn_blocking(move || {
+                let mut messages = Vec::new();
+                for delivery in batch {
+                    match delivery {
+                        Delivery::Message(range_id, message)
+                        | Delivery::Snapshot(range_id, Done::Memory(message)) => {
+                            messages.push((range_id, message));
+                        }
+                        Delivery::Snapshot(range_id, Done::Staged(message, staged)) => {
+                            store.step_all(std::mem::take(&mut messages));
+                            store.step_staged(range_id, message, staged);
+                        }
+                        Delivery::Applied(report) => {
+                            store.note_applied_report(peer, &report.entries);
+                        }
+                    }
+                }
+                store.step_all(messages);
+            });
+            if let Err(e) = delivered.await {
+                warn!(peer, error = %e, "delivering to the store failed");
+            }
         }
     }
 
@@ -148,22 +178,6 @@ impl Receiver {
             .is_none_or(|q| q.try_send(out).is_err())
         {
             self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// Hands a complete snapshot to the store (module docs, "Staging").
-    async fn deliver_snapshot(&self, range_id: u64, done: Done) {
-        match done {
-            Done::Memory(message) => self.deliver(range_id, message).await,
-            Done::Staged(message, staged) => {
-                let store = Arc::clone(&self.store);
-                let delivered = tokio::task::spawn_blocking(move || {
-                    store.step_staged(range_id, message, staged);
-                });
-                if let Err(e) = delivered.await {
-                    warn!(range_id, error = %e, "delivering a staged snapshot failed");
-                }
-            }
         }
     }
 }
@@ -263,11 +277,18 @@ async fn serve(
         .get(&name)
         .ok_or_else(|| refused(format!("unknown node {name:?}")))?;
     let conn = receiver.next_conn.fetch_add(1, Ordering::Relaxed);
-    let mut assembly = None;
-    let result = frames(&mut tls, receiver, peer, conn, version, &mut assembly).await;
-    discard(assembly).await;
-    // Whatever the peer sent after the last frame read is lost: so are the tunnels it fed.
-    receiver.forwarding.fail_connection(peer, conn);
+    let (queue, deliveries) = mpsc::channel(DELIVERIES);
+    let read = async move {
+        let mut assembly = None;
+        let from = (peer, conn, version);
+        let result = frames(&mut tls, receiver, from, &mut assembly, &queue).await;
+        discard(assembly).await;
+        // Whatever the peer sent after the last frame read is lost: so are the tunnels it fed.
+        receiver.forwarding.fail_connection(peer, conn);
+        result
+    };
+    // The end of the reader closes the queue; what it holds is still delivered.
+    let (result, ()) = tokio::join!(read, receiver.deliver(peer, deliveries));
     result
 }
 
@@ -278,15 +299,16 @@ async fn discard(assembly: Option<Assembly>) {
     }
 }
 
-/// Reads and delivers the frames of an identified peer until the stream ends.
+/// Reads the frames of an identified peer until the stream ends; `queue` takes what is the
+/// store's.
 async fn frames(
     stream: &mut (impl AsyncRead + Unpin),
     receiver: &Receiver,
-    peer: u64,
-    conn: u64,
-    version: u8,
+    (peer, conn, version): (u64, u64, u8),
     assembly: &mut Option<Assembly>,
+    queue: &mpsc::Sender<Delivery>,
 ) -> io::Result<()> {
+    let deliver = async |delivery| queue.send(delivery).await.map_err(io::Error::other);
     loop {
         let mut header = [0u8; ENVELOPE_HEADER_LEN];
         match stream.read_exact(&mut header).await {
@@ -317,7 +339,7 @@ async fn frames(
                     return Err(refused("applied report for a range"));
                 }
                 let report = AppliedReport::decode(&body).map_err(refused)?;
-                receiver.applied(peer, report).await;
+                deliver(Delivery::Applied(report)).await?;
             }
             FrameKind::ClockPing | FrameKind::ClockPong => {
                 if envelope.range_id != 0 {
@@ -340,7 +362,7 @@ async fn frames(
                 discard(assembly.take()).await;
                 let message = PeerMessage::decode(&body).map_err(refused)?;
                 check_ids(&envelope, message.from(), message.to()).map_err(refused)?;
-                receiver.deliver(envelope.range_id, message).await;
+                deliver(Delivery::Message(envelope.range_id, message)).await?;
             }
             FrameKind::SnapshotHead => {
                 discard(assembly.take()).await;
@@ -368,6 +390,13 @@ async fn frames(
         if assembly.as_ref().is_some_and(Assembly::complete)
             && let Some(done) = assembly.take()
         {
+            if done.skipped {
+                debug!(
+                    range_id = done.range_id,
+                    "snapshot dropped: short of disk space"
+                );
+                continue;
+            }
             let range_id = done.range_id;
             let done = tokio::task::spawn_blocking(move || done.finish())
                 .await
@@ -376,7 +405,7 @@ async fn frames(
                 .stats
                 .snapshots_received
                 .fetch_add(1, Ordering::Relaxed);
-            receiver.deliver_snapshot(range_id, done).await;
+            deliver(Delivery::Snapshot(range_id, done)).await?;
         }
     }
 }
@@ -387,6 +416,8 @@ pub(super) struct Assembly {
     range_id: u64,
     head: SnapshotHead,
     received: u64,
+    /// The volume is almost full (ADR-054 point 4): counted to its end and dropped.
+    skipped: bool,
     memory: Vec<u8>,
     staging: Option<Staging>,
     threshold: u64,
@@ -398,14 +429,16 @@ pub(super) struct Assembly {
 impl Assembly {
     fn new(range_id: u64, head: SnapshotHead, receiver: &Receiver) -> Self {
         let number = receiver.next_staging.fetch_add(1, Ordering::Relaxed);
-        Self::with(
+        let mut assembly = Self::with(
             range_id,
             head,
             receiver.staging_threshold,
             Arc::clone(&receiver.fs),
             Arc::clone(&receiver.rng),
             receiver.staging_dir.join(format!("{number:020}.snap")),
-        )
+        );
+        assembly.skipped = !receiver.store.takes_data();
+        assembly
     }
 
     fn with(
@@ -420,6 +453,7 @@ impl Assembly {
             range_id,
             head,
             received: 0,
+            skipped: false,
             memory: Vec::new(),
             staging: None,
             threshold,
@@ -437,6 +471,9 @@ impl Assembly {
         self.received += chunk.len() as u64;
         if self.received > self.head.data_len {
             return Err(refused("snapshot chunks past the announced length"));
+        }
+        if self.skipped {
+            return Ok(());
         }
         if self.staging.is_none() && self.received > self.threshold {
             let mut staging = Staging::create(&self.fs, &*self.rng, self.path.clone())?;

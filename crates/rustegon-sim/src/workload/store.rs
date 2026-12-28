@@ -34,7 +34,7 @@ use rustegon_raft::{
     wire::SnapshotHead,
 };
 use rustegon_sim_api::{BoxFuture, Clock, FileSystem};
-use rustegon_storage::{EngineOptions, LsmEngine};
+use rustegon_storage::{EngineOptions, LsmEngine, compaction::CompactionOptions};
 use rustegon_txn::{TxnConfig, TxnCoordinator};
 
 use super::{clock::SimClock, rng::SimRng};
@@ -131,6 +131,13 @@ impl Clock for NodeClock {
 }
 
 pub(super) fn open_engine(fs: &Arc<SimFileSystem>) -> Result<Arc<LsmEngine>, Box<dyn Error>> {
+    open_engine_with(fs, EngineOptions::default().compaction)
+}
+
+pub(super) fn open_engine_with(
+    fs: &Arc<SimFileSystem>,
+    compaction: CompactionOptions,
+) -> Result<Arc<LsmEngine>, Box<dyn Error>> {
     Ok(Arc::new(LsmEngine::open(
         fs.clone(),
         Path::new(LSM_DIR),
@@ -138,6 +145,7 @@ pub(super) fn open_engine(fs: &Arc<SimFileSystem>) -> Result<Arc<LsmEngine>, Box
         mvcc_filter_options(EngineOptions {
             // Small memtables: flushes (and SST reads after recovery) happen in short runs.
             memtable_size: 256 << 10,
+            compaction,
             ..EngineOptions::default()
         }),
     )?))

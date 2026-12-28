@@ -29,8 +29,14 @@
 //! - DDL: the matching schema action on the named database or collection (never the session
 //!   database when the statement names another); change subscriptions need
 //!   `subscription_manage` and `change_stream` on the watched collection;
-//! - `SHOW INDEXES|RANGES`: `find` on the named collection; `SHOW COLLECTIONS|TRANSACTIONS`:
-//!   `find` on the session database; `KILL QUERY|TRANSACTION`: `query_kill` / `txn_kill` on it;
+//! - `ANALYZE`: `create_index` on the collection (PD-803);
+//! - `SHOW INDEXES|RANGES`: `find` on the named collection; `SHOW COLLECTIONS`: `find` on the
+//!   session database;
+//! - `SHOW QUERIES`, `KILL QUERY`: nothing here: everyone reaches their own, and those of others
+//!   with `query_kill` on the database each was started on (DEC-065, `super::query`);
+//! - `SHOW TRANSACTIONS`, `KILL TRANSACTION`: nothing here, since a transaction belongs to no
+//!   database: everyone reaches their own, and those of others with `txn_kill` on `cluster`
+//!   (DEC-063, `super::transactions`);
 //! - transaction-control statements: nothing (beyond what their expressions reference).
 //!
 //! Every `match` on an AST enum is exhaustive (no `_` arm) and every AST struct is destructured
@@ -156,12 +162,14 @@ impl Walk<'_> {
             }
             Statement::DropCollection { name } => self.on_coll(name, Action::DropCollection),
             Statement::DropIndex { name } => self.index_name(name, Action::DropIndex),
+            // Reads every document and changes how the collection is queried, as an index does.
+            Statement::Analyze { collection } => self.on_coll(collection, Action::CreateIndex),
             Statement::Show { target } => self.show(target),
             Statement::Kill { target, id } => {
-                self.on_session_db(match target {
-                    KillTarget::Query => Action::QueryKill,
-                    KillTarget::Transaction => Action::TxnKill,
-                });
+                // Both decided on what is killed.
+                match target {
+                    KillTarget::Query | KillTarget::Transaction => {}
+                }
                 self.expr(id);
             }
             Statement::Begin(b) => self.begin(b),
@@ -446,9 +454,8 @@ impl Walk<'_> {
 
     fn show(&mut self, target: &ShowTarget) {
         match target {
-            ShowTarget::Collections | ShowTarget::Transactions => {
-                self.on_session_db(Action::Find);
-            }
+            ShowTarget::Collections => self.on_session_db(Action::Find),
+            ShowTarget::Transactions | ShowTarget::Queries => {}
             ShowTarget::Indexes { on: name } | ShowTarget::Ranges { collection: name } => {
                 self.on_coll(name, Action::Find);
             }

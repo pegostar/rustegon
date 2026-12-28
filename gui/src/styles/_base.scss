@@ -93,19 +93,10 @@ h3,
   font-size: 1.05rem;
 }
 
-// Gradient text for page titles; color stays as the fallback and for forced colors.
+// Page titles in the plain text color (ADR-050 removed the gradient title).
 .rg-gradient-text,
 main h1 {
   color: var(--rg-text);
-}
-
-@supports (background-clip: text) {
-  .rg-gradient-text,
-  main h1 {
-    background: var(--rg-heading-gradient);
-    background-clip: text;
-    color: transparent;
-  }
 }
 
 a {

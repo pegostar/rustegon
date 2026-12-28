@@ -40,6 +40,8 @@
 //! - **Revision prune loop** (one, FR-REV-001; database-engine.md §7 `revisions_prune`): every
 //!   [`REVISIONS_POLL`] (hourly) deletes the revisions older than their collection's `maxAge`
 //!   (`EmbeddedDb::prune_revisions`); writes prune their own document's revisions already.
+//! - **Statistics loop** (one, PD-803): every [`STATISTICS_POLL`] reads the stored statistics
+//!   again, so that every node plans with what `ANALYZE` collected on another.
 //! - **Cluster mode**: GC runs on every node and collects the ranges that node serves (their
 //!   deletions are replicated; PD-754 (2)); TTL and revision prune run on range 1's
 //!   leaseholder only (their transactions reach every range); flush and compaction run on every
@@ -57,6 +59,7 @@
 //! Every engine call runs on the blocking pool: no blocking in async tasks.
 
 use std::{
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -65,7 +68,7 @@ use std::{
 };
 
 use rustegon_engine::{EmbeddedDb, embedded::TtlSweepOutcome};
-use rustegon_sim_api::Clock;
+use rustegon_sim_api::{Clock, FileSystem};
 use tokio::{sync::Notify, sync::watch, task::JoinHandle};
 
 /// Period of the flush loop's check for immutable memtables.
@@ -79,6 +82,8 @@ pub const COMPACTION_POLL: Duration = Duration::from_secs(5);
 pub const GC_POLL: Duration = Duration::from_secs(300);
 /// Period of the revision prune loop (`revisions_prune`, hourly, database-engine.md §7).
 pub const REVISIONS_POLL: Duration = Duration::from_secs(3600);
+/// Period of the statistics loop: how late a node plans with the statistics of another.
+pub const STATISTICS_POLL: Duration = Duration::from_secs(60);
 /// Documents one TTL pass deletes at most before yielding to the loop.
 pub const TTL_PASS_DOCS: usize = 10_000;
 /// Wait after a failed flush or compaction before the next attempt.
@@ -163,6 +168,31 @@ pub enum Step {
     Pause(Duration),
 }
 
+/// How often a cluster looks for index builds at a standstill.
+const BUILD_POLL: Duration = Duration::from_secs(30);
+/// How often the free space is read (one system call).
+const SPACE_POLL: Duration = Duration::from_secs(1);
+
+/// What [`Maintenance::watch_space`] looks at.
+pub struct SpaceWatch {
+    pub fs: Arc<dyn FileSystem>,
+    pub dir: PathBuf,
+    /// `storage.min_free_space`.
+    pub min_free_space: u64,
+}
+
+impl SpaceWatch {
+    /// Tells `engine` the free space now. An unreadable volume leaves the last verdict: the
+    /// writes themselves will say more.
+    pub fn look(&self, engine: &EmbeddedDb) {
+        match self.fs.volume_space(&self.dir) {
+            Ok(Some(space)) => engine.note_disk_space(space, self.min_free_space),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "free disk space not read"),
+        }
+    }
+}
+
 impl Maintenance {
     /// Starts the flush loop, `workers` compaction workers (at least one), the MVCC GC loop
     /// keeping `gc` of history, the revision prune loop and the TTL loop paced by `ttl`, on the
@@ -176,7 +206,7 @@ impl Maintenance {
     ) -> Self {
         let (stop, stop_rx) = watch::channel(false);
         let flushed = Arc::new(Notify::new());
-        let mut tasks = Vec::with_capacity(5 + workers.max(1));
+        let mut tasks = Vec::with_capacity(6 + workers.max(1));
         tasks.push(tokio::spawn(crate::slow_io::stall_probe(
             Arc::clone(clock),
             stop_rx.clone(),
@@ -201,6 +231,17 @@ impl Maintenance {
                 None,
                 REVISIONS_POLL,
                 move || revisions_step(&engine),
+            )));
+        }
+        {
+            let engine = Arc::clone(engine);
+            tasks.push(tokio::spawn(run_loop(
+                "statistics",
+                Arc::clone(clock),
+                stop_rx.clone(),
+                None,
+                STATISTICS_POLL,
+                move || statistics_step(&engine),
             )));
         }
         {
@@ -239,6 +280,75 @@ impl Maintenance {
             )));
         }
         Self { stop, tasks }
+    }
+
+    /// Watches the free space of the volume (NFR-REL-004, ADR-054) every [`SPACE_POLL`].
+    pub fn watch_space(
+        &mut self,
+        engine: &Arc<EmbeddedDb>,
+        clock: &Arc<dyn Clock>,
+        watch: SpaceWatch,
+    ) {
+        let engine = Arc::clone(engine);
+        self.tasks.push(tokio::spawn(run_loop(
+            "disk space",
+            Arc::clone(clock),
+            self.stop.subscribe(),
+            None,
+            SPACE_POLL,
+            move || {
+                watch.look(&engine);
+                Step::Idle
+            },
+        )));
+    }
+
+    /// Resumes the index builds that lost their node (FR-IDX-003, PD-813). A single node takes
+    /// every unfinished one, once, at the start. In a cluster the node serving range 1 looks
+    /// every [`BUILD_POLL`] for those at a standstill: a restarted node cannot tell whether
+    /// another one drives a build, and several drivers only get in each other's way.
+    // shortcut: a validation longer than two looks is run by a second driver too, which is
+    // wasted work but safe; index builds as durable jobs (`rustegon-jobs`) would end that.
+    pub fn resume_index_builds(&mut self, engine: &Arc<EmbeddedDb>, clock: &Arc<dyn Clock>) {
+        let engine = Arc::clone(engine);
+        let cluster = engine.raft_store().is_some();
+        let seen = std::sync::Mutex::new(cluster.then(Vec::new));
+        self.tasks.push(tokio::spawn(run_loop(
+            "index builds",
+            Arc::clone(clock),
+            self.stop.subscribe(),
+            None,
+            BUILD_POLL,
+            move || {
+                let mut seen = seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mine = if cluster { engine.serves_first_range() } else { seen.is_none() };
+                if !mine {
+                    return Step::Idle;
+                }
+                match engine.resume_stalled_index_builds(&rustegon_index::BuildConfig::default(), &mut seen) {
+                    Ok(results) => {
+                        for result in results {
+                            match result {
+                                Ok(index) => {
+                                    tracing::info!(index = %index.name, "index build resumed and finished");
+                                }
+                                // Code only: a build error can quote an indexed value (duplicate
+                                // key), and document contents never reach the log (PD-057). The
+                                // reason is in the index's build status.
+                                Err(e) => tracing::warn!(code = %e.code(), "resumed index build abandoned"),
+                            }
+                        }
+                        Step::Idle
+                    }
+                    Err(e) => {
+                        tracing::info!(code = %e.code(), "interrupted index builds not resumed yet; retrying");
+                        Step::Failed
+                    }
+                }
+            },
+        )));
     }
 
     /// Stops every loop (module docs, "Shutdown"); waits at most [`STOP_TIMEOUT`] in total
@@ -323,6 +433,15 @@ fn is_follower(engine: &EmbeddedDb) -> bool {
     engine
         .raft_store()
         .is_some_and(|s| !s.serves(rustegon_engine::embedded::RANGE_ID))
+}
+
+/// Reads the stored statistics again (module docs, "Statistics loop"). Advisory: a failure
+/// (no leaseholder yet) leaves the ones in use until the next round.
+fn statistics_step(engine: &EmbeddedDb) -> Step {
+    if let Err(e) = engine.refresh_statistics() {
+        tracing::debug!(code = %e.code(), "statistics not refreshed");
+    }
+    Step::Idle
 }
 
 /// Prunes revisions past their `maxAge` (module docs, "Revision prune loop").

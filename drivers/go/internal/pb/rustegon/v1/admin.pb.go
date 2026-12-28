@@ -478,7 +478,9 @@ type UpdateUserRequest struct {
 	// Force a password change.
 	MustChangePassword *bool `protobuf:"varint,5,opt,name=must_change_password,json=mustChangePassword,proto3,oneof" json:"must_change_password,omitempty"`
 	// New X.509 subject mapping ("" removes it).
-	X509Subject   *string `protobuf:"bytes,6,opt,name=x509_subject,json=x509Subject,proto3,oneof" json:"x509_subject,omitempty"`
+	X509Subject *string `protobuf:"bytes,6,opt,name=x509_subject,json=x509Subject,proto3,oneof" json:"x509_subject,omitempty"`
+	// End a lockout after failed logins, on every node (FR-SEC-006).
+	Unlock        bool `protobuf:"varint,7,opt,name=unlock,proto3" json:"unlock,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -553,6 +555,13 @@ func (x *UpdateUserRequest) GetX509Subject() string {
 		return *x.X509Subject
 	}
 	return ""
+}
+
+func (x *UpdateUserRequest) GetUnlock() bool {
+	if x != nil {
+		return x.Unlock
+	}
+	return false
 }
 
 // Response of AdminService.UpdateUser.
@@ -2156,14 +2165,15 @@ const file_rustegon_v1_admin_proto_rawDesc = "" +
 	"\x11ListUsersResponse\x12'\n" +
 	"\x05users\x18\x01 \x03(\v2\x11.rustegon.v1.UserR\x05users\"?\n" +
 	"\rRoleGrantList\x12.\n" +
-	"\x06grants\x18\x01 \x03(\v2\x16.rustegon.v1.RoleGrantR\x06grants\"\xcd\x02\n" +
+	"\x06grants\x18\x01 \x03(\v2\x16.rustegon.v1.RoleGrantR\x06grants\"\xe5\x02\n" +
 	"\x11UpdateUserRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
 	"\bpassword\x18\x02 \x01(\tH\x00R\bpassword\x88\x01\x01\x125\n" +
 	"\x05roles\x18\x03 \x01(\v2\x1a.rustegon.v1.RoleGrantListH\x01R\x05roles\x88\x01\x01\x12\x1f\n" +
 	"\bdisabled\x18\x04 \x01(\bH\x02R\bdisabled\x88\x01\x01\x125\n" +
 	"\x14must_change_password\x18\x05 \x01(\bH\x03R\x12mustChangePassword\x88\x01\x01\x12&\n" +
-	"\fx509_subject\x18\x06 \x01(\tH\x04R\vx509Subject\x88\x01\x01B\v\n" +
+	"\fx509_subject\x18\x06 \x01(\tH\x04R\vx509Subject\x88\x01\x01\x12\x16\n" +
+	"\x06unlock\x18\a \x01(\bR\x06unlockB\v\n" +
 	"\t_passwordB\b\n" +
 	"\x06_rolesB\v\n" +
 	"\t_disabledB\x17\n" +

@@ -69,15 +69,17 @@ import javax.crypto.spec.SecretKeySpec;
  * name ({@code DocumentService.Get}) to replies consumed one per call, the last one repeating;
  * unscripted RPCs answer the defaults of README.md §8. A reply is {@code {ok: json}},
  * {@code {error: {code, retryable, committed?, details?, retryAfterMs?}}} (the catalog's gRPC
- * status with a packed {@code ErrorDetail}) or {@code {transport: STATUS}}, optionally with
- * {@code delayMs}. With {@code scram} the server runs the SCRAM-SHA-256 server side for
- * {@code fake} / {@code fake-password-123} (4096 iterations). Every call is recorded.
+ * status with a packed {@code ErrorDetail}) or {@code {transport: STATUS}} (here also with a
+ * {@code message}), optionally with {@code delayMs}. With {@code scram} the server runs the SCRAM-SHA-256 server side for
+ * {@code fake} / {@code fake-password-123} (4096 iterations). Every call is recorded. It can listen
+ * on several ports, the nodes of a cluster, which share the script and the record of calls.
  */
 final class FakeServer implements AutoCloseable {
     static final String SCRAM_USER = "fake";
     static final String SCRAM_PASSWORD = "fake-password-123";
     static final String TXN_ID = "0190f3a4-7b1c-7cc1-8a9e-1d2c3b4a5f60";
     private static final Context.Key<String> REQUEST_ID = Context.key("rgn-request-id");
+    private static final Context.Key<Integer> NODE = Context.key("node");
     private static final Context.Key<String> CAUSALITY = Context.key("rgn-causality-token");
     private static final Metadata.Key<String> REQUEST_ID_HEADER =
             Metadata.Key.of("rgn-request-id", Metadata.ASCII_STRING_MARSHALLER);
@@ -90,6 +92,8 @@ final class FakeServer implements AutoCloseable {
     /** One recorded call. */
     static final class Call {
         final String rpc;
+        /** The listener the call came in through. */
+        final int node = NODE.get();
         final String requestId;
         /** The {@code rgn-causality-token} the client sent, or {@code null}. */
         final String causalityToken;
@@ -113,7 +117,9 @@ final class FakeServer implements AutoCloseable {
     private final Map<String, Integer> consumed = new HashMap<>();
     private final Function<Object, Object> toValue;
     private final List<Call> calls = new CopyOnWriteArrayList<>();
-    private final Server server;
+    private final List<Server> servers = new ArrayList<>();
+    /** The nodes {@code GetServerInfo} announces. */
+    private volatile List<String> announced = List.of();
     private int tokens;
     private final java.util.concurrent.atomic.AtomicInteger causalityTokens =
             new java.util.concurrent.atomic.AtomicInteger();
@@ -126,15 +132,27 @@ final class FakeServer implements AutoCloseable {
      */
     FakeServer(Map<String, List<Map<String, Object>>> script, Function<Object, Object> toValue)
             throws IOException {
+        this(script, toValue, 1);
+    }
+
+    /** As above, on {@code nodes} listeners. */
+    FakeServer(Map<String, List<Map<String, Object>>> script, Function<Object, Object> toValue,
+            int nodes) throws IOException {
         this.script = script;
         this.toValue = toValue;
+        for (int node = 0; node < nodes; node++) {
+            servers.add(listen(node));
+        }
+    }
+
+    private Server listen(int node) throws IOException {
         ServerInterceptor recorder = new ServerInterceptor() {
             @Override
             public <Q, R> ServerCall.Listener<Q> interceptCall(ServerCall<Q, R> call,
                     Metadata headers, ServerCallHandler<Q, R> next) {
                 Context ctx = Context.current().withValue(REQUEST_ID,
                         headers.get(REQUEST_ID_HEADER)).withValue(CAUSALITY,
-                        headers.get(CAUSALITY_HEADER));
+                        headers.get(CAUSALITY_HEADER)).withValue(NODE, node);
                 // Every successful reply carries a new causality token ct-<n> (a session
                 // must echo the last one it saw).
                 ServerCall<Q, R> tokened = new io.grpc.ForwardingServerCall
@@ -163,12 +181,38 @@ final class FakeServer implements AutoCloseable {
             }
             b.addService(ServerInterceptors.intercept(def.build(), recorder));
         }
-        this.server = b.build().start();
+        return b.build().start();
     }
 
     /** {@code 127.0.0.1:port}. */
     String endpoint() {
-        return "127.0.0.1:" + server.getPort();
+        return endpoints().get(0);
+    }
+
+    /** Every node, as {@link #endpoint()}. */
+    List<String> endpoints() {
+        return servers.stream().map(s -> "127.0.0.1:" + s.getPort()).toList();
+    }
+
+    /** What the default {@code GetServerInfo} reply announces (nothing at first). */
+    void announce(List<String> addresses) {
+        announced = List.copyOf(addresses);
+    }
+
+    /** One node takes no new connection; the calls it is serving still get their answer. */
+    void refuse(int node) {
+        servers.get(node).shutdown();
+    }
+
+    /** Stops one node; its connections break. */
+    void stop(int node) {
+        Server s = servers.get(node);
+        s.shutdownNow();
+        try {
+            s.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     List<Call> calls() {
@@ -232,6 +276,7 @@ final class FakeServer implements AutoCloseable {
         if (reply != null && reply.containsKey("transport")) {
             call.failed = true;
             obs.onError(Status.fromCode(Status.Code.valueOf((String) reply.get("transport")))
+                    .withDescription((String) reply.get("message"))
                     .asRuntimeException());
             return;
         }
@@ -259,7 +304,8 @@ final class FakeServer implements AutoCloseable {
     private Message defaultReply(String rpc, Message req, Message prototype) {
         return switch (rpc) {
             case "SessionService.GetServerInfo" -> ProtoJson.fill(prototype.newBuilderForType(),
-                    Map.of("serverVersion", "0.0.0-fake", "protocolVersion", "1.0"), toValue)
+                    Map.of("serverVersion", "0.0.0-fake", "protocolVersion", "1.0",
+                            "nodeAddresses", announced), toValue)
                     .build();
             case "TransactionService.Begin" -> ProtoJson.fill(prototype.newBuilderForType(),
                     Map.of("txnId", TXN_ID, "heartbeatIntervalMs", 1000), toValue).build();
@@ -408,11 +454,8 @@ final class FakeServer implements AutoCloseable {
 
     @Override
     public void close() {
-        server.shutdownNow();
-        try {
-            server.awaitTermination(5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        for (int node = 0; node < servers.size(); node++) {
+            stop(node);
         }
     }
 }

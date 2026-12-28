@@ -418,6 +418,72 @@ fn fr_shd_003_move_a_replica_to_an_empty_node_and_back() {
     assert!(d.lists(victim) && d.voter_nodes().len() == 4, "{d:?}");
 }
 
+/// Waits like the cluster, and cuts off `lost` at the first pause where `watch` is a caught-up
+/// learner (or already a voter) of range 2: right after the move's change was proposed, before
+/// it applied — the failure domain of a move lost at its worst moment. (One step delivers every
+/// queued message, so a joint change can enter and leave within one step.)
+struct LoseWhenVoter<'a> {
+    c: &'a Cluster,
+    holder: u64,
+    watch: u64,
+    lost: [u64; 2],
+}
+
+impl Waiter for LoseWhenVoter<'_> {
+    fn wait(&self, store: &RaftStore, ticket: &Ticket) -> Result<RangeAppliedState, ReplicaError> {
+        self.c.wait(store, ticket)
+    }
+
+    fn pause(&self) -> bool {
+        let store = self.c.store(self.holder);
+        let due = store.membership(2).is_some_and(|m| {
+            m.voters.contains(&self.watch)
+                || (m.learners.contains(&self.watch) && store.replica_caught_up(2, self.watch))
+        });
+        if due {
+            self.c.cut.borrow_mut().extend(self.lost);
+        }
+        // Enough steps for the joint change to be left; far fewer than a stuck move would use.
+        self.c.step();
+        self.c.steps.get() < 20_000
+    }
+}
+
+/// ADR-051 (PD-789, FR-MDC-001): a move is one joint change `[AddVoter(new), Remove(old)]`.
+/// The old and the new replica are cut off together as soon as the new one is a voter (a zone
+/// holding both, lost mid-move): the joint configuration still has a majority of the old and of
+/// the new voters, so the move completes and the range serves with two nodes. A promotion
+/// first (the M6 move) would leave two of four voters and the move could never end.
+#[test]
+fn adr_051_a_move_completes_when_its_old_and_new_replica_are_lost_together() {
+    let c = Cluster::new();
+    c.write(2, &[key(2, 1)], b"before");
+    let holder = c.holder(2).unwrap();
+    let victim = FIRST.iter().copied().find(|n| *n != holder).unwrap();
+    let waiter = LoseWhenVoter {
+        c: &c,
+        holder,
+        watch: 4,
+        lost: [victim, 4],
+    };
+    let moved = c.store(holder).move_replica(2, victim, 4, &waiter).unwrap();
+    assert!(moved.lists(4) && !moved.lists(victim), "{moved:?}");
+    assert!(
+        c.cut.borrow().contains(&victim),
+        "the old and new replica were never cut off"
+    );
+    let m = c.store(holder).membership(2).unwrap();
+    assert!(
+        m.voters_outgoing.is_empty(),
+        "joint configuration not left: {m:?}"
+    );
+    // Still cut off: the range serves with its two remaining nodes.
+    c.write(2, &[key(3, 1)], b"two nodes left");
+    let d = c.converge(2);
+    assert_eq!(d.voter_nodes().len(), 3, "{d:?}");
+    assert!(d.lists(4) && !d.lists(victim), "{d:?}");
+}
+
 /// FR-SHD-003 ("never below quorum"), PD-671: a promotion waits for the learner to catch up,
 /// and a removal that would leave the voters the leader hears from without a majority is
 /// refused before anything is proposed; a leftover learner is removed.
@@ -526,6 +592,8 @@ fn fr_rep_002_dead_node_replica_is_replaced_through_the_allocator() {
                 LivenessStatus::Live
             }),
             leaving: false,
+            short_of_space: false,
+            slow_disk: false,
             locality: Vec::new(),
             replicas: 1,
             leases: 0,
@@ -549,7 +617,9 @@ fn fr_rep_002_dead_node_replica_is_replaced_through_the_allocator() {
             Decision::Remove(n) => {
                 store.remove_replica(2, n, &c).unwrap();
             }
-            Decision::Move { from, to } => panic!("no rebalance expected: {from} -> {to}"),
+            d @ (Decision::Move { .. } | Decision::TransferLease(_)) => {
+                panic!("no rebalance expected: {d:?}")
+            }
         }
         c.write(2, &[key(3, 1)], b"during");
     }

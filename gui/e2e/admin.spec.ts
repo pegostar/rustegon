@@ -237,7 +237,7 @@ test('tc_gui_017_change_a_setting_and_restore_it', async ({ page, admin }) => {
   try {
     await signInAsAdmin(page, 'settings');
     // Runtime settings apply at once: no restart is offered (PD-230).
-    await page.getByRole('tab', { name: 'Access and security' }).click();
+    await page.getByRole('link', { name: 'Access and security' }).click();
     await page.getByLabel(label, { exact: true }).fill(changed);
     await page.getByRole('button', { name: 'Save changes (1)' }).click();
     await expect.poll(read).toBe(changed);

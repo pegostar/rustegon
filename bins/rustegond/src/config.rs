@@ -59,6 +59,7 @@ pub fn registry() -> Result<Registry> {
         .register::<CdcSettings>()?
         .register::<TtlSettings>()?
         .register::<XdcSettings>()?
+        .register::<UpgradeSettings>()?
         .register::<ImportSettings>()?
         .register::<ClusterSettings>()?
         .register::<RangeSettings>()?
@@ -453,6 +454,75 @@ impl Settings for XdcSettings {
     ];
 }
 
+/// `[upgrade]`: rolling upgrades (FR-OPS-004, PD-777; database-engine.md §8.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpgradeSettings {
+    /// Seconds every member must have run the new binary before the cluster version is
+    /// finalized automatically; 0 = never.
+    pub auto_finalize_after_secs: u64,
+    /// Test only: the `major.minor` this node claims to run instead of its own.
+    pub dev_binary_version: String,
+}
+
+impl Default for UpgradeSettings {
+    fn default() -> Self {
+        Self {
+            auto_finalize_after_secs: 86_400,
+            dev_binary_version: String::new(),
+        }
+    }
+}
+
+impl UpgradeSettings {
+    /// The wait before the automatic finalization; `None`: finalize by hand only.
+    #[must_use]
+    pub fn auto_finalize_after(&self) -> Option<Duration> {
+        (self.auto_finalize_after_secs > 0)
+            .then(|| Duration::from_secs(self.auto_finalize_after_secs))
+    }
+
+    /// The version this node runs: the binary's, or the test override.
+    ///
+    /// # Errors
+    /// `RGN-1001` for an override that is not `major.minor`.
+    pub fn binary(&self) -> rustegon_common::Result<rustegon_cluster::version::Version> {
+        let text = if self.dev_binary_version.is_empty() {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            &self.dev_binary_version
+        };
+        rustegon_cluster::version::Version::parse(text)
+    }
+}
+
+impl Settings for UpgradeSettings {
+    const SECTION: &'static str = "upgrade";
+    const FIELDS: &'static [FieldSpec] = &[
+        spec(
+            "auto_finalize_after_secs",
+            Kind::Integer {
+                min: 0,
+                max: 2_592_000,
+            },
+            "Rolling upgrade: seconds every member must have run the new version before the \
+             cluster version is finalized automatically, after which the previous version \
+             cannot come back (0..2592000, default 86400; 0 = only by `rustegon cluster \
+             finalize-upgrade`).",
+        ),
+        spec(
+            "dev_binary_version",
+            Kind::String,
+            "Tests only: the major.minor version this node claims to run instead of its own \
+             (default empty). Never set it on a node with data to keep.",
+        ),
+    ];
+
+    fn validate(&self) -> std::result::Result<(), String> {
+        self.binary().map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
 /// `[ttl]`: pacing of the `ttl_delete` job (FR-TTL-002, AC-TTL-001; indexing.md §5.4,
 /// database-engine.md §7; PD-390).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,7 +665,7 @@ impl Settings for ImportSettings {
                 min: MIB,
                 max: 64 << 30,
             },
-            "Bytes of entries one bulk import sorts in memory before spilling a run              (1 MiB..64 GiB, default 256 MiB).",
+            "Bytes of entries one bulk import sorts in memory before spilling a run (1 MiB..64 GiB, default 256 MiB).",
         ),
         spec(
             "max_staging_bytes",
@@ -603,7 +673,7 @@ impl Settings for ImportSettings {
                 min: MIB,
                 max: 1 << 50,
             },
-            "Disk bytes of staging and sideloaded files one bulk import may hold; beyond it              the import fails with RGN-5004 (default 256 GiB, at least sort_buffer).",
+            "Disk bytes of staging and sideloaded files one bulk import may hold; beyond it the import fails with RGN-5004 (default 256 GiB, at least sort_buffer).",
         ),
         spec(
             "max_duration_secs",
@@ -611,7 +681,7 @@ impl Settings for ImportSettings {
                 min: 60,
                 max: 7 * 86_400,
             },
-            "Longest bulk import, start to publish, in seconds; beyond it the import fails              with RGN-5006 (60..604800, default 21600).",
+            "Longest bulk import, start to publish, in seconds; beyond it the import fails with RGN-5006 (60..604800, default 21600).",
         ),
         spec(
             "target_file_size",
@@ -627,7 +697,7 @@ impl Settings for ImportSettings {
                 min: MIB,
                 max: 16 << 30,
             },
-            "Bytes of SST files ingested per replicated command (1 MiB..16 GiB, default              256 MiB, at least target_file_size).",
+            "Bytes of SST files ingested per replicated command (1 MiB..16 GiB, default 256 MiB, at least target_file_size).",
         ),
     ];
 
@@ -660,8 +730,9 @@ pub struct SecuritySettings {
     pub tls: bool,
     /// Directory of the default certificate files; default `<node.data_dir>/certs`.
     pub certs_dir: Option<PathBuf>,
-    /// 32-byte key (64 hex digits) sealing cursor continuation tokens (PD-053, PD-054);
-    /// default `<node.data_dir>/cursor-token.key`, created owner-only on first start.
+    /// File of a 32-byte key (64 hex digits) sealing cursor continuation tokens, created
+    /// owner-only if missing (PD-053, PD-054); must be the same on every node. Default: none,
+    /// the key is derived from the cluster secret (PD-804).
     pub cursor_token_key_file: Option<PathBuf>,
     /// First start without `--admin-password-file`: create `admin` with the turnkey password
     /// `admin`, to be changed at first login (ADR-036; written by `rustegon init --turnkey`).
@@ -677,14 +748,6 @@ impl SecuritySettings {
         self.certs_dir
             .clone()
             .unwrap_or_else(|| data_dir.join("certs"))
-    }
-
-    /// The continuation-token key file.
-    #[must_use]
-    pub fn cursor_token_key_file(&self, data_dir: &Path) -> PathBuf {
-        self.cursor_token_key_file
-            .clone()
-            .unwrap_or_else(|| data_dir.join(crate::token_key::DEFAULT_FILE))
     }
 }
 
@@ -704,7 +767,7 @@ impl Settings for SecuritySettings {
         spec(
             "cursor_token_key_file",
             Kind::Path,
-            "Key file sealing cursor continuation tokens (default <data_dir>/cursor-token.key).",
+            "Key file sealing cursor continuation tokens, the same on every node (default: none, a key derived from the cluster secret).",
         ),
         spec(
             "turnkey_admin",
@@ -1072,12 +1135,12 @@ impl Settings for RangeSettings {
         spec(
             "num_replicas",
             Kind::Integer { min: 0, max: 7 },
-            "Cluster mode: voters per range the allocator keeps, placing them on live nodes              with diverse localities and moving them off dead nodes (default 3; 0 = this node              moves no replica; range 1 stays on every member).",
+            "Cluster mode: voters per range the allocator keeps, placing them on live nodes with diverse localities and moving them off dead nodes (default 3; 0 = this node moves no replica; range 1 stays on every member).",
         ),
         spec(
             "constraints",
             Kind::StringList,
-            "Cluster mode: constraints on where replicas go, each +tier=value (required) or              -tier=value (prohibited), matched against cluster.localities (default none).",
+            "Cluster mode: constraints on where replicas go, each +tier=value (required) or -tier=value (prohibited), matched against cluster.localities (default none).",
         ),
     ];
 
@@ -1133,6 +1196,9 @@ pub struct ClusterSettings {
     /// The localities of the members (this node included), each `ID:tier=value;tier=value`
     /// (PD-673): the same list on every node, as `peers`, until gossip carries them.
     pub localities: Vec<String>,
+    /// Milliseconds the syncs of the Raft log may take (99th percentile over a minute) before
+    /// this node counts as slow and hands its leases over (ADR-055); 0: never.
+    pub slow_disk_ms: u64,
 }
 
 /// `cluster.bootstrap` (replication.md §2 "Cluster init and join", PD-380).
@@ -1163,6 +1229,7 @@ impl Default for ClusterSettings {
             time_until_store_dead_secs: rustegon_cluster::liveness::DEFAULT_TIME_UNTIL_STORE_DEAD
                 .as_secs(),
             localities: Vec::new(),
+            slow_disk_ms: DEFAULT_SLOW_DISK_MS,
         }
     }
 }
@@ -1260,6 +1327,12 @@ impl ClusterSettings {
         Ok(out)
     }
 
+    /// `slow_disk_ms` as a duration.
+    #[must_use]
+    pub fn slow_disk_limit(&self) -> Duration {
+        Duration::from_millis(self.slow_disk_ms)
+    }
+
     /// How this node runs its liveness (`rustegon_cluster::liveness`): the spec's heartbeat
     /// interval and expiry, `time_until_store_dead_secs`.
     #[must_use]
@@ -1304,7 +1377,7 @@ impl Settings for ClusterSettings {
                 min: 0,
                 max: MAX_CLOCK_OFFSET_MS,
             },
-            "Largest offset in milliseconds between the clocks of any two nodes, which the              deployment must guarantee (NTP/chrony/PTP): linearizable reads rely on it. At most              a quarter of raft.lease_duration_ms.",
+            "Largest offset in milliseconds between the clocks of any two nodes, which the deployment must guarantee (NTP/chrony/PTP): linearizable reads rely on it. At most a quarter of raft.lease_duration_ms.",
         ),
         spec(
             "bootstrap",
@@ -1319,12 +1392,20 @@ impl Settings for ClusterSettings {
                 min: 60,
                 max: 604_800,
             },
-            "Cluster mode: seconds a node's liveness record must have been expired before the              node counts as dead and its replicas are re-created elsewhere (default 300).",
+            "Cluster mode: seconds a node's liveness record must have been expired before the node counts as dead and its replicas are re-created elsewhere (default 300).",
         ),
         spec(
             "localities",
             Kind::StringList,
-            "Cluster mode: every member's locality, each ID:tier=value;tier=value (e.g.              2:region=eu;zone=b), the same list on every node; the allocator spreads replicas              over them and range.constraints match them (default none).",
+            "Cluster mode: every member's locality, each ID:tier=value;tier=value (e.g. 2:region=eu;zone=b), the same list on every node; the allocator spreads replicas over them and range.constraints match them (default none).",
+        ),
+        spec(
+            "slow_disk_ms",
+            Kind::Integer {
+                min: 0,
+                max: 60_000,
+            },
+            "Cluster mode: a node whose Raft log syncs stay above this many milliseconds (99th percentile) for a minute hands its leases over; it takes them back after a minute at half of it, not before 5 minutes (0: never).",
         ),
     ];
 
@@ -1352,6 +1433,8 @@ impl Settings for ClusterSettings {
 
 /// Default `cluster.max_clock_offset_ms`: 500 ms (consistency.md §6).
 pub const DEFAULT_MAX_CLOCK_OFFSET_MS: u64 = 500;
+/// Default `cluster.slow_disk_ms`: far above a healthy SSD (1 to 10 ms, ADR-055).
+pub const DEFAULT_SLOW_DISK_MS: u64 = 100;
 /// Largest `cluster.max_clock_offset_ms`: a quarter of the largest lease duration.
 const MAX_CLOCK_OFFSET_MS: i64 = 150_000;
 
@@ -1366,6 +1449,39 @@ mod tests {
     use rustegon_common::settings::Sources;
 
     use super::*;
+
+    /// NFR-USE-003: `docs/reference/settings.md`, which `rustegon config reference` prints, is
+    /// what the registry says. Bless with `RGN_FIXTURES_BLESS=1`.
+    #[test]
+    fn nfr_use_003_settings_reference_is_up_to_date() {
+        const HEAD: &str = "<!-- Generated by bins/rustegond/src/config.rs from the settings \
+            registry. Do not edit: RGN_FIXTURES_BLESS=1 cargo nextest run -p rustegond \
+            nfr_use_003 -->\n# Settings reference\n\nEvery setting of `rustegond`. A value comes \
+            from, in this order: a flag `--set section.key=value`, an environment variable \
+            `RUSTEGON__SECTION__KEY`, the file `rustegon.toml`, the default. *Change*: `restart` \
+            when the node must restart, `runtime` when the setting can be changed on a running \
+            cluster (`PATCH /api/v1/settings`, the console). A default of `—` means none: the \
+            description says what happens then.\n";
+        let registry = registry().unwrap();
+        let text = format!("{HEAD}{}", registry.reference());
+        for (section, field) in registry.specs() {
+            assert!(!field.doc.trim().is_empty(), "{section}.{}", field.name);
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/reference/settings.md");
+        if std::env::var("RGN_FIXTURES_BLESS").as_deref() == Ok("1") {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &text).unwrap();
+        }
+        let checked_in = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(
+            checked_in == text,
+            "{} is stale: run with RGN_FIXTURES_BLESS=1 and review the diff",
+            path.display()
+        );
+    }
 
     #[test]
     fn pd_570_range_section_defaults_ranges_and_durations() {
@@ -1605,6 +1721,18 @@ mod tests {
         assert_eq!(cluster.max_clock_offset_ms, 0);
     }
 
+    /// TC-CHAOS-009, ADR-055: a node is slow above 100 ms by default; 0 turns the rule off.
+    #[test]
+    fn tc_chaos_009_slow_disk_limit_default_and_range() {
+        let cluster: ClusterSettings = load(&[]).unwrap().section().unwrap();
+        assert_eq!(cluster.slow_disk_limit(), Duration::from_millis(100));
+        let off = load(&["cluster.slow_disk_ms=0"]).unwrap();
+        let off: ClusterSettings = off.section().unwrap();
+        assert_eq!(off.slow_disk_limit(), Duration::ZERO);
+        let err = load(&["cluster.slow_disk_ms=60001"]).unwrap_err();
+        assert!(err.message().contains("outside"), "{err}");
+    }
+
     /// FR-CDC-004 / FR-CDC-005 (PD-335, PD-338): resolved timestamps trail the clock by 3 s by
     /// default, 0 stays allowed on a single node and is refused in cluster mode; a subscription
     /// holds GC back for a day by default.
@@ -1648,6 +1776,38 @@ mod tests {
         assert_eq!(cdc.subscription_retention(), Duration::ZERO);
         let err = load(&["cdc.subscription_retention_secs=2592001"]).unwrap_err();
         assert!(err.message().contains("outside"), "{err}");
+    }
+
+    /// PD-777 (database-engine.md §8.1): `[upgrade]` defaults, overrides and refusals.
+    #[test]
+    fn tc_eng_005_upgrade_section_defaults_overrides_and_ranges() {
+        use rustegon_cluster::version::Version;
+
+        let upgrade: UpgradeSettings = load(&[]).unwrap().section().unwrap();
+        assert_eq!(
+            upgrade.auto_finalize_after(),
+            Some(Duration::from_hours(24))
+        );
+        assert_eq!(
+            upgrade.binary().unwrap(),
+            Version::parse(env!("CARGO_PKG_VERSION")).unwrap()
+        );
+        let set: UpgradeSettings = load(&[
+            "upgrade.auto_finalize_after_secs=0",
+            "upgrade.dev_binary_version=7.9",
+        ])
+        .unwrap()
+        .section()
+        .unwrap();
+        assert_eq!(set.auto_finalize_after(), None);
+        assert_eq!(set.binary().unwrap(), Version { major: 7, minor: 9 });
+        for flag in [
+            "upgrade.auto_finalize_after_secs=-1",
+            "upgrade.auto_finalize_after_secs=2592001",
+            "upgrade.dev_binary_version=next",
+        ] {
+            assert!(load(&[flag]).is_err(), "{flag}");
+        }
     }
 
     /// DEC-050 (3), ADR-049 points 6 and 11: `[xdc]` defaults (24 h, 1 s), overrides and

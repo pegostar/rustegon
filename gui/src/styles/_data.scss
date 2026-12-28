@@ -23,12 +23,9 @@
   height: 2.75rem;
   overflow: hidden;
   border-radius: 0.95rem;
-  color: var(--rg-on-accent);
-  background-color: #4338ca;
-  background-image: var(--rg-gradient-primary);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 35%),
-    var(--rg-glow);
+
+  @include icon-chip;
+
   animation: rg-pop var(--rg-dur-slow) var(--rg-ease-spring) backwards;
 
   // Glossy upper half: the "liquid" highlight.
@@ -403,9 +400,8 @@
     display: block;
     min-width: 0.4rem;
     height: 100%;
-    background-image: var(--rg-gradient-primary);
+    background-image: var(--rg-rim);
     border-radius: inherit;
-    box-shadow: var(--rg-glow);
     transition: width var(--rg-dur-slow) var(--rg-ease);
   }
 }

@@ -53,7 +53,7 @@ use std::{
     ops::Bound,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -317,6 +317,12 @@ impl Interrupt {
         self
     }
 
+    /// The flags that cancel the work, for waits below the executor (locks).
+    #[must_use]
+    pub fn cancel_flags(&self) -> Vec<Arc<AtomicBool>> {
+        self.cancel.clone()
+    }
+
     /// Checks the deadline and the cancellation flag.
     ///
     /// # Errors
@@ -339,6 +345,19 @@ impl Interrupt {
     }
 }
 
+/// Bytes of the rows the blocking stages of one execution hold between two batches
+/// (approximate; PD-814): a cursor left open keeps them until they are read.
+#[derive(Debug, Clone, Default)]
+pub struct HeldBytes(Arc<AtomicUsize>);
+
+impl HeldBytes {
+    /// The bytes held now.
+    #[must_use]
+    pub fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// Executor settings.
 #[derive(Clone)]
 pub struct ExecOptions {
@@ -348,6 +367,9 @@ pub struct ExecOptions {
     pub batch_bytes: usize,
     /// Memory of one blocking stage (approximate bytes).
     pub memory_limit: usize,
+    /// What this execution holds. A clone counts into the same total: the embedded engine
+    /// gives every execution its own.
+    pub held: HeldBytes,
     /// Deadline / cancellation.
     pub interrupt: Interrupt,
     /// Clock for `OPTIONS (max_time_ms = …)` (no clock: the option is not enforced).
@@ -388,6 +410,7 @@ impl std::fmt::Debug for ExecOptions {
             .field("batch_rows", &self.batch_rows)
             .field("batch_bytes", &self.batch_bytes)
             .field("memory_limit", &self.memory_limit)
+            .field("held", &self.held)
             .field("interrupt", &self.interrupt)
             .field("clock", &self.clock.is_some())
             .field("index_override", &self.index_override)
@@ -406,6 +429,7 @@ impl Default for ExecOptions {
             batch_rows: DEFAULT_BATCH_ROWS,
             batch_bytes: DEFAULT_BATCH_BYTES,
             memory_limit: DEFAULT_MEMORY_LIMIT,
+            held: HeldBytes::default(),
             interrupt: Interrupt::none(),
             clock: None,
             index_override: None,

@@ -621,6 +621,60 @@ fn tc_agg_008_stage_memory_limit_is_rgn_5004() {
     );
 }
 
+/// PD-814 (TC-CHAOS-019): what a blocking stage holds between two batches is known, falls as
+/// the rows go and is nothing at the end; the sort keys count too, and a `TopK` stops at its
+/// limit while it reads, not after it holds everything.
+#[test]
+fn pd_814_the_rows_a_stage_holds_are_counted() {
+    let mut p = Pair::new(34);
+    let docs: Vec<String> = (0..200)
+        .map(|i| format!(r#"{{"_id":{i},"n":{},"pad":"{i:0>1000}"}}"#, i % 7))
+        .collect();
+    p.load("m", &docs.iter().map(String::as_str).collect::<Vec<_>>());
+    let options = CursorOptions {
+        limits: CursorLimits {
+            batch_rows: 1,
+            ..CursorLimits::default()
+        },
+        exec: ExecOptions {
+            batch_rows: 10,
+            ..ExecOptions::default()
+        },
+        ..CursorOptions::default()
+    };
+    for (text, most) in [
+        ("FROM m ORDER BY pad", 190_000),
+        ("FROM m |> GROUP BY pad AGG c = count(*)", 190_000),
+        // It streams: nothing held.
+        ("FROM m", 0),
+    ] {
+        let mut cursor =
+            p.db.open_cursor(DB, text, &Params::new(), &options)
+                .unwrap();
+        cursor.next_batch().unwrap();
+        let first = cursor.held_bytes();
+        assert!(first >= most && first < 2 * most + 1, "{text}: {first}");
+        let mut last = first;
+        while !cursor.next_batch().unwrap().exhausted {
+            assert!(cursor.held_bytes() <= last, "{text}");
+            last = cursor.held_bytes();
+        }
+        assert_eq!(cursor.held_bytes(), 0, "{text}");
+    }
+    // 200 rows of 1 KB: they fit 300 KB without their keys, not with them.
+    let tight = ExecOptions {
+        memory_limit: 300_000,
+        ..ExecOptions::default()
+    };
+    let run = |text: &str| p.db.query_with(DB, text, &Params::new(), &tight);
+    run("FROM m ORDER BY n").unwrap();
+    for text in ["FROM m ORDER BY pad", "FROM m ORDER BY pad LIMIT 199"] {
+        let e = run(text).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::ResourceExhausted, "{text}");
+    }
+    run("FROM m ORDER BY pad LIMIT 100").unwrap();
+}
+
 // ---------------------------------------------------------------------------------------------
 // TC-AGG-010: spill to disk (FR-AGG-002, AC-AGG-002; query-language.md §7.1 "Memory")
 
@@ -946,45 +1000,97 @@ fn tc_agg_010_store_spill_directory() {
     );
 }
 
-/// A store encrypted at rest has no spill directory (its runs would hold user data in
-/// plaintext, PD-247): a stage beyond the limit fails with RGN-5004 even with the option.
+/// PD-247 (b), AC-AGG-002, FR-EAR-001: a store encrypted at rest spills too, with the results
+/// of no spill at all, and its run files show none of the data.
 #[test]
-fn tc_agg_010_no_spill_directory_is_rgn_5004() {
+fn tc_agg_010_encrypted_store_spills_ciphertext() {
     use rustegon_storage::encryption::{FileKekProvider, KekProvider, SecretKey};
-    let fs = Arc::new(SimFileSystem::new());
-    let kek: Arc<dyn KekProvider> =
-        Arc::new(FileKekProvider::from_key(SecretKey::from_bytes([9; 32])));
-    let db = EmbeddedDb::open_with_kek(
-        Arc::clone(&fs) as Arc<dyn FileSystem>,
-        Path::new("/store"),
-        Arc::new(SystemClock::new()),
-        Arc::new(SimRng::new(46)),
-        rustegon_storage::EngineOptions::default(),
-        Some(kek),
-    )
-    .unwrap();
-    db.create_database(DB, &DatabaseOptions::default()).unwrap();
-    let docs: Vec<String> = (0..200)
-        .map(|i| format!(r#"{{"_id":{i},"pad":"{}"}}"#, "x".repeat(40)))
-        .collect();
-    load(
-        &db,
-        "m",
-        &docs.iter().map(String::as_str).collect::<Vec<_>>(),
-    );
+    const DIR: &str = "/store/query-spill";
+    let open = |encrypted: bool| {
+        let fs = Arc::new(SimFileSystem::new());
+        let kek: Option<Arc<dyn KekProvider>> = encrypted.then(|| {
+            Arc::new(FileKekProvider::from_key(SecretKey::from_bytes([9; 32])))
+                as Arc<dyn KekProvider>
+        });
+        let db = EmbeddedDb::open_with_kek(
+            Arc::clone(&fs) as Arc<dyn FileSystem>,
+            Path::new("/store"),
+            Arc::new(SystemClock::new()),
+            Arc::new(SimRng::new(46)),
+            rustegon_storage::EngineOptions::default(),
+            kek,
+        )
+        .unwrap();
+        db.create_database(DB, &DatabaseOptions::default()).unwrap();
+        // Some rows larger than a block of a run file.
+        let docs: Vec<String> = (0..300)
+            .map(|i| {
+                let pad = "canary".repeat(if i % 100 == 7 { 30_000 } else { 10 });
+                format!(r#"{{"_id":{i},"k":{},"pad":"{pad}"}}"#, i * 7 % 300)
+            })
+            .collect();
+        load(
+            &db,
+            "m",
+            &docs.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        (fs, db)
+    };
     let tiny = ExecOptions {
         memory_limit: 2048,
         allow_disk_use: true,
         ..ExecOptions::default()
     };
-    for text in [
-        "FROM m OPTIONS (allow_disk_use = true) |> SORT pad",
-        "FROM m OPTIONS (allow_disk_use = true) |> GROUP BY _id AGG c = count(*)",
-    ] {
-        let err = db.query_with(DB, text, &Params::new(), &tiny).unwrap_err();
-        assert_eq!(err.code(), ErrorCode::ResourceExhausted, "{text}");
+    let (plain_fs, plain) = open(false);
+    let (cipher_fs, cipher) = open(true);
+    let queries = [
+        "FROM m |> SORT k",
+        "FROM m |> GROUP BY k AGG c = count(*), p = max(pad) |> SORT k",
+        "FROM m |> FACET a (SORT k |> LIMIT 3), b (GROUP BY k % 7 AS r AGG n = count(*))",
+    ];
+    for text in queries {
+        let of = |db: &EmbeddedDb, options: &ExecOptions| {
+            db.query_with(DB, text, &Params::new(), options)
+                .unwrap_or_else(|e| panic!("{text}: {e}"))
+                .rows
+        };
+        for db in [&plain, &cipher] {
+            let in_memory = of(db, &ExecOptions::default());
+            assert!(of(db, &tiny) == in_memory, "{text}");
+        }
     }
-    assert!(fs.read_dir(Path::new("/store/query-spill")).is_err());
+    // The run files while a merge reads them: the plaintext store shows what is looked for.
+    let shows_data = |fs: &SimFileSystem, db: &EmbeddedDb| {
+        let options = CursorOptions {
+            limits: CursorLimits {
+                batch_rows: 1,
+                ..CursorLimits::default()
+            },
+            // The merge goes on batch by batch: its files are there after the first.
+            exec: ExecOptions {
+                batch_rows: 10,
+                ..tiny.clone()
+            },
+            ..CursorOptions::default()
+        };
+        let mut cursor = db
+            .open_cursor(DB, "FROM m |> SORT k", &Params::new(), &options)
+            .unwrap();
+        cursor.next_batch().unwrap();
+        let files = fs.read_dir(Path::new(DIR)).unwrap();
+        assert!(files.len() > 1, "{files:?}");
+        let shown = files.iter().any(|path| {
+            let file = fs.open(path, OpenMode::Read).unwrap();
+            let mut bytes = vec![0; usize::try_from(file.size().unwrap()).unwrap()];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            bytes.windows(6).any(|w| w == b"canary")
+        });
+        drop(cursor);
+        assert_eq!(fs.read_dir(Path::new(DIR)).unwrap().len(), 0);
+        shown
+    };
+    assert!(shows_data(&plain_fs, &plain));
+    assert!(!shows_data(&cipher_fs, &cipher));
 }
 
 /// TC-AGG-011 (query-language.md §7.1 "Implicit group", PD-237): without `GROUP BY`, a `HAVING`

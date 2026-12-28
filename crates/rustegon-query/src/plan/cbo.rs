@@ -34,8 +34,9 @@
 //! **Fallback to the rule-based chooser** ([`RuleBasedChooser`]) when the costs would be
 //! meaningless or must not be applied: no statistics for the collection, statistics of another
 //! collection, statistics collected while the collection was empty (`row_count = 0`: a
-//! collection that grew since would be planned as if empty), or an index forced with
-//! `OPTIONS (index = '…')` (the user's choice wins; the estimate is still computed).
+//! collection that grew since would be planned as if empty), statistics of a collection smaller
+//! than [`CostConfig::min_pages`] (PD-803, same reason), a read by `_id` (PD-803), or an index
+//! forced with `OPTIONS (index = '…')` (the user's choice wins; the estimate is still computed).
 //!
 //! **Statistics are advisory.** They may be stale or come from another snapshot than the
 //! query's: they only influence which correct plan runs (query-engine.md §8).
@@ -82,6 +83,7 @@ impl<'s> CostBasedChooser<'s> {
         let stats = self.stats?;
         let coll = query.target.collection.as_ref()?;
         (stats.row_count > 0
+            && self.config.pages(to_f64(stats.total_bytes)) >= self.config.min_pages
             && stats.collection_id == coll.id
             && stats.database_id == coll.database_id)
             .then_some(stats)
@@ -187,7 +189,9 @@ impl AccessPathChooser for CostBasedChooser<'_> {
         let Some(stats) = self.usable(query) else {
             return RuleBasedChooser.choose(query, candidates);
         };
-        if matches!(query.options.index, IndexHint::Force(_)) {
+        // Reads by `_id` stay reads by `_id` (PD-803): statistics age, a point read does not.
+        let point = |c: &Candidate| matches!(c.access, AccessPath::PrimaryGet { .. });
+        if matches!(query.options.index, IndexHint::Force(_)) || candidates.iter().any(point) {
             return RuleBasedChooser.choose(query, candidates);
         }
         let costs: Vec<f64> = candidates

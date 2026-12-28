@@ -10,6 +10,7 @@
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { create, toJson, type MessageShape } from '@bufbuild/protobuf';
 import * as grpc from '@grpc/grpc-js';
@@ -279,6 +280,7 @@ function settingsView(s: ResolvedSettings): Record<string, unknown> {
     retryWrites: s.retryWrites,
     maxRetries: BigInt(s.maxRetries),
     connectionsPerEndpoint: BigInt(s.connectionsPerEndpoint),
+    discoverTopology: s.discoverTopology,
   };
 }
 
@@ -336,13 +338,35 @@ export async function runRetryScenario(file: string, name: string): Promise<void
   const defaults = asMap(root.defaults);
   const settings: YamlMap = { ...asMap(defaults.settings), ...(isMap(scenario.settings) ? scenario.settings : {}) };
   const backoff = asMap(defaults.backoff);
-  const fake = new FakeServer(isMap(scenario.server) ? scenario.server : undefined);
-  const endpoint = await fake.start();
+  const nodes = isMap(scenario.nodes) ? scenario.nodes : undefined;
+  // The choice of a node is random: a few rounds see each of them (retry.yaml `nodes`).
+  const rounds = nodes === undefined ? 1 : 'down' in nodes ? 3 : 8;
+  for (let round = 0; round < rounds; round++) {
+    await runScenarioOnce(name, scenario, settings, backoff, nodes ?? {});
+  }
+}
+
+/** Endpoints where nothing listens: ports that were free a moment ago. */
+export async function deadEndpoints(n: number): Promise<string[]> {
+  const servers = Array.from({ length: n }, () => net.createServer());
+  const ports = await Promise.all(servers.map((s) => new Promise<number>((resolve) => s.listen(0, '127.0.0.1', () => resolve((s.address() as net.AddressInfo).port)))));
+  await Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))));
+  return ports.map((port) => `127.0.0.1:${port}`);
+}
+
+async function runScenarioOnce(name: string, scenario: YamlMap, settings: YamlMap, backoff: YamlMap, nodes: YamlMap): Promise<void> {
+  const fake = new FakeServer(isMap(scenario.server) ? scenario.server : undefined, Number(nodes.up ?? 1));
+  let up = await fake.startNodes();
+  if (nodes.seeds !== undefined) {
+    fake.nodeAddresses = up;
+    up = up.slice(0, Number(nodes.seeds));
+  }
+  const endpoints = [...up, ...(await deadEndpoints(Number(nodes.down ?? 0)))];
   const expect = asMap(scenario.expect);
   const op: YamlMap = { ...asMap(scenario.operation), expect: expect.outcome ?? null, match: 'subset' };
   try {
     const client = new RustegonClient({
-      hosts: [endpoint],
+      hosts: endpoints,
       tls: false,
       ...(scenario.credential === 'scram' ? { user: SCRAM_USER, password: SCRAM_PASSWORD } : { apiKey: 'rgn_fake_key' }),
       retryReads: settings.retryReads as boolean,
@@ -351,9 +375,13 @@ export async function runRetryScenario(file: string, name: string): Promise<void
       operationTimeoutMs: Number(settings.operationTimeoutMs),
       database: 'fake',
       connectionsPerEndpoint: 1,
+      discoverTopology: settings.discoverTopology as boolean,
     });
     const run = new ConformanceRun({ client, database: 'fake', defaultCollection: 'c', substitute: (s) => s, testText: '' });
     try {
+      if (isMap(scenario.before)) {
+        await run.run([scenario.before], true).catch(() => undefined);
+      }
       await run.run([op], true);
     } catch (e) {
       if (e instanceof ConformanceFailure) {
@@ -378,6 +406,17 @@ export async function runRetryScenario(file: string, name: string): Promise<void
     const ids = [...new Set(calls.filter((c) => c.rpc === rpc).map((c) => c.requestId))];
     if (ids.length !== 1 || ids[0] === undefined || ids[0].length === 0) {
       throw new Error(`${name}: ${rpc} request ids ${ids.join(',')}`);
+    }
+  }
+  const nodesOf = (rpcs: string[]): number[] => calls.filter((c) => rpcs.includes(c.rpc)).map((c) => c.node);
+  const one = asList(expect.oneNode ?? []).map((x) => asString(x));
+  if (new Set(nodesOf(one)).size > 1) {
+    throw new Error(`${name}: ${one.join(', ')} went to nodes ${nodesOf(one).join(',')}`);
+  }
+  for (const rpc of asList(expect.otherNode ?? []).map((x) => asString(x))) {
+    const visited = nodesOf([rpc]);
+    if (visited.some((n, i) => i > 0 && n === visited[i - 1])) {
+      throw new Error(`${name}: ${rpc} tried again on the same node: ${visited.join(',')}`);
     }
   }
   if (expect.grpcTimeoutSent === true) {

@@ -20,7 +20,7 @@ pub mod spawn;
 
 pub use clock::{Clock, SystemClock};
 pub use fault::{FaultAction, FaultHook};
-pub use fs::{File, FileLock, FileSystem, OpenMode, StdFileSystem};
+pub use fs::{File, FileLock, FileSystem, OpenMode, StdFileSystem, VolumeSpace};
 pub use net::{Connection, Listener, Network, TokioNetwork};
 pub use rng::{OsRng, Rng};
 pub use spawn::{JoinHandle, Spawner, TaskError, TokioSpawner};

@@ -131,7 +131,7 @@ fn services(clock: Arc<dyn Clock>) -> Services {
         NodeIdentity {
             node_id: NODE_ID,
             features: vec!["example-flag".into()],
-            client_addresses: vec!["127.0.0.1:7700".into()],
+            client_addresses: vec!["127.0.0.1:7700".into()].into(),
         },
     )
 }

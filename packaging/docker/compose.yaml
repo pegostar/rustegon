@@ -7,6 +7,8 @@ services:
       RUSTEGON_MODE: single-node
       RUSTEGON_INITIAL_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
     secrets: [admin_password]
+    # A failed disk write ends the process with code 3; a restart recovers (docker.md).
+    restart: on-failure
     stop_grace_period: 90s
     read_only: true
     tmpfs: ["/tmp"]

@@ -79,6 +79,9 @@ pub struct StorageSettings {
     pub block_cache_size: u64,
     /// Active memtable size in bytes that triggers rotation and flush (storage-engine.md §3).
     pub memtable_size: u64,
+    /// Free bytes on the volume below which the node refuses client writes (NFR-REL-004,
+    /// ADR-054); 0: the smaller of 5 % of the volume and 10 GiB.
+    pub min_free_space: u64,
     /// Encryption at rest of SSTs and MANIFESTs (storage-engine.md §7): `none` (default) or
     /// `aes-256-gcm`, which requires `encryption_key_file`.
     pub encryption: String,
@@ -140,6 +143,7 @@ impl Default for StorageSettings {
             bottommost_zstd_level: DEFAULT_BOTTOMMOST_ZSTD_LEVEL,
             block_cache_size: DEFAULT_BLOCK_CACHE_SIZE,
             memtable_size: DEFAULT_MEMTABLE_SIZE,
+            min_free_space: 0,
             encryption: ENCRYPTION_NONE.to_owned(),
             encryption_key_file: String::new(),
             encryption_key_provider: KEY_PROVIDER_FILE.to_owned(),
@@ -197,6 +201,17 @@ impl Settings for StorageSettings {
             mutability: Mutability::Static,
             sensitivity: Sensitivity::Public,
             doc: "Memtable size in bytes that triggers a flush to an L0 SST.",
+        },
+        FieldSpec {
+            name: "min_free_space",
+            kind: Kind::Integer {
+                min: 0,
+                max: i64::MAX,
+            },
+            mutability: Mutability::Static,
+            sensitivity: Sensitivity::Public,
+            doc: "Free bytes on the volume below which client writes are refused with RGN-5003 \
+                  (0: the smaller of 5 % of the volume and 10 GiB).",
         },
         FieldSpec {
             name: "encryption",

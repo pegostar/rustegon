@@ -114,6 +114,7 @@ impl Fixture {
     fn new(seed: u64) -> Self {
         let cluster = Cluster::new(ClusterConfig {
             placement: false,
+            bit_flips: false,
             seed,
             nodes: NODES,
             ranges: 2,

@@ -79,6 +79,28 @@ components:
             type: string
           type: array
       type: object
+    AnalyzeResponse:
+      description: "`POST …/analyze` response."
+      properties:
+        bytes:
+          description: Their size in bytes.
+          format: int64
+          minimum: 0
+          type: integer
+        documents:
+          description: Documents read.
+          format: int64
+          minimum: 0
+          type: integer
+        measuredUnixMs:
+          description: "When the statistics were stored, milliseconds since the Unix epoch."
+          format: int64
+          type: integer
+      required:
+        - documents
+        - bytes
+        - measuredUnixMs
+      type: object
     ApiKeyJson:
       description: An API key (never its secret).
       properties:
@@ -438,6 +460,11 @@ components:
             - $ref: "#/components/schemas/IsolationName"
               description: Isolation (default serializable).
             - type: "null"
+        label:
+          description: Name shown when transactions are listed (at most 128 bytes).
+          type:
+            - string
+            - "null"
         priority:
           oneOf:
             - $ref: "#/components/schemas/PriorityName"
@@ -828,6 +855,37 @@ components:
         - nodeId
         - ranges
         - leaseCounts
+      type: object
+    ClusterVersionResponse:
+      description: "`GET /cluster/version` and `POST /cluster/version/finalize` (FR-OPS-004, PD-777)."
+      properties:
+        binaryVersion:
+          description: "The answering node's binary version."
+          type: string
+        blockedBy:
+          description: "The members that do not run the answering node's binary version."
+          items:
+            format: int64
+            minimum: 0
+            type: integer
+          type: array
+        clusterVersion:
+          description: "The cluster version, `major.minor`: what every node may rely on."
+          type: string
+        finalizable:
+          description: "The cluster version is below the answering node's and no member blocks a finalization."
+          type: boolean
+        nodes:
+          description: Every member that is not decommissioned.
+          items:
+            $ref: "#/components/schemas/NodeVersionJson"
+          type: array
+      required:
+        - clusterVersion
+        - binaryVersion
+        - finalizable
+        - blockedBy
+        - nodes
       type: object
     CollectionJson:
       description: A collection.
@@ -1717,6 +1775,78 @@ components:
         - failed
         - hidden
       type: string
+    IndexStatistics:
+      description: Size and use of an index.
+      properties:
+        bytes:
+          description: Bytes of keys and values when last measured; absent if never.
+          format: int64
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        entries:
+          description: Entries when last measured; absent if never.
+          format: int64
+          minimum: 0
+          type:
+            - integer
+            - "null"
+        entriesRead:
+          description: Entries read by both.
+          format: int64
+          minimum: 0
+          type: integer
+        lastUsedUnixMs:
+          description: "Last use, milliseconds since the Unix epoch; absent if not used since the nodes started."
+          format: int64
+          type:
+            - integer
+            - "null"
+        lookups:
+          description: Point lookups since each node started.
+          format: int64
+          minimum: 0
+          type: integer
+        name:
+          description: Index name.
+          type: string
+        scans:
+          description: Range scans since each node started.
+          format: int64
+          minimum: 0
+          type: integer
+      required:
+        - name
+        - lookups
+        - scans
+        - entriesRead
+      type: object
+    IndexStatsResponse:
+      description: "`GET …/index-stats` response."
+      properties:
+        indexes:
+          description: "Indexes, by name."
+          items:
+            $ref: "#/components/schemas/IndexStatistics"
+          type: array
+        measuredUnixMs:
+          description: "When the sizes were measured, milliseconds since the Unix epoch; absent if never."
+          format: int64
+          type:
+            - integer
+            - "null"
+        unreachableNodes:
+          description: "Nodes that did not answer: their use is missing."
+          items:
+            format: int64
+            minimum: 0
+            type: integer
+          type: array
+      required:
+        - indexes
+        - unreachableNodes
+      type: object
     InsertRequest:
       additionalProperties: false
       description: "`POST …/documents` body."
@@ -1761,6 +1891,15 @@ components:
       properties:
         killed:
           description: "`false` if the cursor was unknown or already closed."
+          type: boolean
+      required:
+        - killed
+      type: object
+    KillTransactionResponse:
+      description: "`POST /transactions/{id}/kill` response."
+      properties:
+        killed:
+          description: "False when its commit had started or it had ended: nothing was done."
           type: boolean
       required:
         - killed
@@ -1934,6 +2073,28 @@ components:
         - decommissioning
         - decommissioned
       type: string
+    NodeVersionJson:
+      description: "One member of `GET /cluster/version`."
+      properties:
+        nodeId:
+          description: Node id.
+          format: int64
+          minimum: 0
+          type: integer
+        sinceUnixMs:
+          description: Since when it runs that version.
+          format: int64
+          type:
+            - integer
+            - "null"
+        version:
+          description: "The `major.minor` version its binary runs; absent: it has not published one yet."
+          type:
+            - string
+            - "null"
+      required:
+        - nodeId
+      type: object
     PingResponse:
       description: "`GET /api/v1/ping` response (empty object, like gRPC `PingResponse`)."
       type: object
@@ -2653,6 +2814,94 @@ components:
       required:
         - subscriptions
       type: object
+    TransactionInfo:
+      description: An open transaction.
+      properties:
+        durationMs:
+          description: Milliseconds since the start.
+          format: int64
+          minimum: 0
+          type: integer
+        isolation:
+          $ref: "#/components/schemas/IsolationName"
+          description: Isolation level.
+        keysWritten:
+          description: Distinct keys written.
+          format: int64
+          minimum: 0
+          type: integer
+        label:
+          description: Label given when it began.
+          type:
+            - string
+            - "null"
+        nodeId:
+          description: Node that began it and holds it.
+          format: int64
+          minimum: 0
+          type: integer
+        ranges:
+          description: Distinct ranges written to.
+          format: int32
+          minimum: 0
+          type: integer
+        readTs:
+          $ref: "#/components/schemas/HlcJson"
+          description: Read timestamp.
+        startUnixMs:
+          description: "Start, milliseconds since the Unix epoch."
+          format: int64
+          type: integer
+        state:
+          $ref: "#/components/schemas/TransactionState"
+          description: "`active`, or `committing` once its commit started."
+        txnId:
+          description: Transaction id.
+          type: string
+        user:
+          description: Principal that began it.
+          type:
+            - string
+            - "null"
+        waitingOn:
+          description: Transaction whose lock it waits for.
+          type:
+            - string
+            - "null"
+        writeTs:
+          $ref: "#/components/schemas/HlcJson"
+          description: Provisional commit timestamp.
+      required:
+        - txnId
+        - nodeId
+        - isolation
+        - state
+        - startUnixMs
+        - durationMs
+        - readTs
+        - writeTs
+        - keysWritten
+        - ranges
+      type: object
+    TransactionList:
+      description: "`GET /transactions` response."
+      properties:
+        transactions:
+          description: "Open transactions, oldest first."
+          items:
+            $ref: "#/components/schemas/TransactionInfo"
+          type: array
+        unreachableNodes:
+          description: "Nodes that did not answer: their transactions are missing."
+          items:
+            format: int64
+            minimum: 0
+            type: integer
+          type: array
+      required:
+        - transactions
+        - unreachableNodes
+      type: object
     TransactionState:
       description: Transaction state.
       enum:
@@ -2784,6 +3033,9 @@ components:
           type:
             - array
             - "null"
+        unlock:
+          description: "End a lockout after failed logins, on every node."
+          type: boolean
         x509Subject:
           description: "X.509 subject (cannot change: it is the name)."
           type:
@@ -4223,6 +4475,70 @@ paths:
       summary: "Moves a range's lease, and its Raft leadership, to another voter (FR-MM-002, PD-521; rule\nof `UpdateSettings`, `cluster_manage`). On the current leaseholder only (RGN-3001 elsewhere,\n`details.leader` naming it). The holder stops serving the range before the move is\nproposed, so two nodes never serve it at once; the call waits until the move is applied\n(up to 10 s, then RGN-3002 `reason = lease_transfer_pending`). RGN-3002 `reason =\ntarget_not_ready` when the target is down or behind, `lease_change_pending` while another\nlease change of the range is in flight (both retryable); RGN-1001 for a target that is not\nanother voter of the range. Lease balancing (every node, every second) may move the lease\nagain later."
       tags:
         - admin
+  /api/v1/cluster/version:
+    get:
+      operationId: getClusterVersion
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterVersionResponse"
+          description: The versions.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "The cluster version of a rolling upgrade (FR-OPS-004, PD-777; rule of `GetSettings`,\n`cluster_view`), on any node, single node included: the version every node may rely on, the\nversion each member's binary runs, and the members that keep the answering node from\nfinalizing. While the cluster version is below the binaries', the previous version can\nstill be put back on any node."
+      tags:
+        - admin
+  /api/v1/cluster/version/finalize:
+    post:
+      operationId: finalizeClusterVersion
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClusterVersionResponse"
+          description: The versions after the finalization.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Finalizes a rolling upgrade at the answering node's binary version (FR-OPS-004, PD-777;\nrule of `UpdateSettings`, `cluster_manage`). **Not reversible**: afterwards a node on the\nprevious version no longer starts. RGN-2009 (`details.blocked_by`) while a member that is\nnot decommissioned runs another version or has not reported one; answers the current\nversions unchanged when there is nothing to finalize."
+      tags:
+        - admin
   "/api/v1/cursors/{cursor_id}":
     delete:
       operationId: killCursor
@@ -4678,6 +4994,50 @@ paths:
         - apiKey: []
         - sessionCookie: []
       summary: "Changes collection options (`SchemaService.AlterCollection`)."
+      tags:
+        - schema
+  "/api/v1/databases/{db}/collections/{coll}/analyze":
+    post:
+      operationId: analyzeCollection
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnalyzeResponse"
+          description: What was read.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Collects the statistics of a collection: index sizes, and what the optimizer plans with\n(`SchemaService.Analyze`). Reads the whole collection at a limited rate and answers at the\nend; `X-RGN-Timeout-Ms` bounds it."
       tags:
         - schema
   "/api/v1/databases/{db}/collections/{coll}/bulk":
@@ -5637,6 +5997,50 @@ paths:
       summary: "Imports a stream of documents all at once (`ImportService.Import`, FR-BLK-002): nothing is\nvisible until the end, then every document at one commit timestamp; any error leaves\nnothing behind."
       tags:
         - documents
+  "/api/v1/databases/{db}/collections/{coll}/index-stats":
+    get:
+      operationId: getIndexStats
+      parameters:
+        - description: Database.
+          in: path
+          name: db
+          required: true
+          schema:
+            type: string
+        - description: Collection.
+          in: path
+          name: coll
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IndexStatsResponse"
+          description: The indexes.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Size and use of the indexes of a collection (`SchemaService.IndexStats`)."
+      tags:
+        - schema
   "/api/v1/databases/{db}/collections/{coll}/indexes":
     get:
       operationId: listIndexes
@@ -6109,6 +6513,46 @@ paths:
       summary: "Runs a statement and returns its first batch (`QueryService.Execute`, module docs)."
       tags:
         - query
+  /api/v1/diagnostics/logs:
+    get:
+      operationId: getRecentLogs
+      parameters:
+        - description: "Most bytes to return (default 67108864, at most 1073741824)."
+          in: query
+          name: maxBytes
+          required: false
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/x-ndjson:
+              schema:
+                type: string
+          description: JSON log lines.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "The newest bytes of the answering node's JSON log files, whole lines, oldest first, for\nthe diagnostics bundle (FR-OPS-006, PD-781; rule of `UpdateSettings`, `cluster_manage`:\nlogs can quote statements). Secrets are never logged (`Redacted`), so nothing is removed\nhere. RGN-1001 for a `maxBytes` of 0 or above 1 GiB."
+      tags:
+        - admin
   /api/v1/dumps:
     get:
       operationId: listDumps
@@ -6953,6 +7397,37 @@ paths:
       tags:
         - changeStreams
   /api/v1/transactions:
+    get:
+      operationId: listTransactions
+      parameters:
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionList"
+          description: The open transactions.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Lists the open transactions of every node: the caller's, or everyone's with `txn_kill` on\n`cluster` (`TransactionService.List`)."
+      tags:
+        - transactions
     post:
       operationId: beginTransaction
       parameters:
@@ -7102,6 +7577,44 @@ paths:
         - apiKey: []
         - sessionCookie: []
       summary: "Keeps an idle transaction alive (`TransactionService.Heartbeat`)."
+      tags:
+        - transactions
+  "/api/v1/transactions/{txn_id}/kill":
+    post:
+      operationId: killTransaction
+      parameters:
+        - description: Transaction id.
+          in: path
+          name: txn_id
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/rgn-request-id"
+        - $ref: "#/components/parameters/traceparent"
+        - $ref: "#/components/parameters/x-rgn-timeout-ms"
+        - $ref: "#/components/parameters/rgn-txn-id"
+        - $ref: "#/components/parameters/rgn-causality-token"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KillTransactionResponse"
+          description: Whether it was killed.
+          headers:
+            rgn-causality-token:
+              $ref: "#/components/headers/rgn-causality-token"
+            rgn-node-id:
+              $ref: "#/components/headers/rgn-node-id"
+            rgn-server-time:
+              $ref: "#/components/headers/rgn-server-time"
+        default:
+          $ref: "#/components/responses/Error"
+      security:
+        - bearer: []
+        - apiKey: []
+        - sessionCookie: []
+      summary: "Kills an open transaction and releases its locks (`TransactionService.Kill`)."
       tags:
         - transactions
   "/api/v1/transactions/{txn_id}/rollback":

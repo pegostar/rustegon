@@ -311,6 +311,7 @@ public sealed class ConnectionStringTests
             ["retryWrites"] = s.RetryWrites,
             ["maxRetries"] = (long)s.MaxRetries,
             ["connectionsPerEndpoint"] = (long)s.ConnectionsPerEndpoint,
+            ["discoverTopology"] = s.DiscoverTopology,
         };
     }
 

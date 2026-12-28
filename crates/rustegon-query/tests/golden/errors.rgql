@@ -1,11 +1,11 @@
 === empty_input
 
 --- error
-RGN-1010 QuerySyntaxError: syntax error at line 1, column 1: found end of input, expected one of: FROM, INSERT, UPDATE, UPSERT, DELETE, EXPLAIN, CREATE, ALTER, DROP, SHOW, KILL, BEGIN, SAVEPOINT, ROLLBACK, RELEASE, COMMIT, INCREMENT, GET, REVERT, LIST
+RGN-1010 QuerySyntaxError: syntax error at line 1, column 1: found end of input, expected one of: FROM, INSERT, UPDATE, UPSERT, DELETE, EXPLAIN, CREATE, ALTER, DROP, ANALYZE, SHOW, KILL, BEGIN, SAVEPOINT, ROLLBACK, RELEASE, COMMIT, INCREMENT, GET, REVERT, LIST
 === unknown_statement
 SELECT * FROM t
 --- error
-RGN-1010 QuerySyntaxError: syntax error at line 1, column 1: found "SELECT", expected one of: FROM, INSERT, UPDATE, UPSERT, DELETE, EXPLAIN, CREATE, ALTER, DROP, SHOW, KILL, BEGIN, SAVEPOINT, ROLLBACK, RELEASE, COMMIT, INCREMENT, GET, REVERT, LIST
+RGN-1010 QuerySyntaxError: syntax error at line 1, column 1: found "SELECT", expected one of: FROM, INSERT, UPDATE, UPSERT, DELETE, EXPLAIN, CREATE, ALTER, DROP, ANALYZE, SHOW, KILL, BEGIN, SAVEPOINT, ROLLBACK, RELEASE, COMMIT, INCREMENT, GET, REVERT, LIST
 === missing_from_source
 FROM WHERE a = 1
 --- error

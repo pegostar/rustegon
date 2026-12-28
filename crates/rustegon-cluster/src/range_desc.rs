@@ -29,7 +29,7 @@ use rustegon_mvcc::{
     replica::LOCAL_RANGE_ID_MARKER,
 };
 use rustegon_raft::group::Membership;
-use rustegon_storage::{BatchOp, LsmEngine, WriteBatch};
+use rustegon_storage::{BatchOp, DbIterator, LsmEngine, WriteBatch};
 
 /// Format version written for a descriptor.
 pub const DESCRIPTOR_FORMAT_VERSION: u8 = 2;
@@ -546,7 +546,7 @@ impl MetaReader for LsmEngine {
         let storage = |e| ReplicaError::from(MvccError::from(e));
         let prefix = [NS_SYSTEM, META1_SUBTAG];
         let mut out = Vec::new();
-        let mut it = self.iterator(None).map_err(storage)?;
+        let mut it = prefix_iterator(self, &prefix)?;
         let from = meta1_seek_key(key);
         it.seek(&from).map_err(storage)?;
         while out.len() < limit && it.valid() && it.key().starts_with(&prefix) {
@@ -568,12 +568,28 @@ impl MetaReader for LsmEngine {
     }
 }
 
+/// An iterator over the keys of `engine` starting with `prefix` (not ending in `0xFF`). Bounded:
+/// it never loads a block that only holds other keys, so a node opens although a block of
+/// user data is corrupt (ADR-052).
+pub(crate) fn prefix_iterator(
+    engine: &LsmEngine,
+    prefix: &[u8],
+) -> Result<DbIterator, ReplicaError> {
+    let mut end = prefix.to_vec();
+    if let Some(last) = end.last_mut() {
+        *last += 1;
+    }
+    Ok(engine
+        .iterator_within(prefix, &end, None, None)
+        .map_err(MvccError::from)?)
+}
+
 /// The descriptors persisted in `engine` with their format version, in range id order.
 fn read_stored(engine: &LsmEngine) -> Result<Vec<(RangeDescriptor, u8)>, ReplicaError> {
     let storage = |e| ReplicaError::from(MvccError::from(e));
     let mut out = Vec::new();
-    let mut it = engine.iterator(None).map_err(storage)?;
     let area = [LOCAL_PREFIX, LOCAL_RANGE_ID_MARKER];
+    let mut it = prefix_iterator(engine, &area)?;
     it.seek(&area).map_err(storage)?;
     while it.valid() && it.key().starts_with(&area) {
         let id = it.key().get(2..10).and_then(|id| id.try_into().ok());
@@ -635,8 +651,8 @@ pub fn init_descriptors(
     }
     let persisted = !found.is_empty();
     if !persisted {
-        let mut it = engine.iterator(None).map_err(storage)?;
         let area = [LOCAL_PREFIX, LOCAL_RANGE_ID_MARKER];
+        let mut it = prefix_iterator(engine, &area)?;
         it.seek(&area).map_err(storage)?;
         if it.valid() && it.key().starts_with(&area) {
             found = vec![(RangeDescriptor::whole(FIRST_RANGE_ID), 0)];
@@ -678,7 +694,14 @@ pub fn init_descriptors(
     // through the generation rule, so that an entry range 1's log already made newer (this
     // store applied range 1 further than the other ranges) is never replaced, and the same on
     // every node, so that the replicas of range 1 start alike.
-    let meta = crate::meta1::resolve(engine, &descriptors)?;
+    let meta = match crate::meta1::resolve(engine, &descriptors) {
+        // Entries already there but in a corrupt block: range 1 rebuilds them from its leader
+        // (ADR-052); refusing to open would keep the node from ever doing it.
+        Err(ReplicaError::Mvcc(e)) if !rewrite && e.code() == ErrorCode::StorageCorruption => {
+            return Ok(descriptors);
+        }
+        meta => meta?,
+    };
     if !rewrite && meta.is_empty() {
         return Ok(descriptors);
     }

@@ -5,7 +5,8 @@ import { expect, signIn, test } from './fixtures';
 
 // TC-SEC-024 (ADR-036): on a turnkey node (`rustegon init --turnkey`, as the MSI/DEB/RPM first
 // install leaves it), signing in as admin / admin lands on the change-password screen, nothing
-// else is reachable before the change, and afterwards only the new password works.
+// else is reachable before the change, and afterwards only the new password works. The first
+// sign-in then continues on the first-run page (S02, PD-785 (a), FR-INS-004).
 test('tc_sec_024_turnkey_admin_admin_lands_on_change_password', async ({ page }) => {
   test.setTimeout(240_000);
   const node = await startRustegond([], { turnkey: true });
@@ -31,7 +32,12 @@ test('tc_sec_024_turnkey_admin_admin_lands_on_change_password', async ({ page })
     await page.getByLabel('New password', { exact: true }).fill(next);
     await page.getByLabel('Repeat the new password').fill(next);
     await page.getByRole('button', { name: 'Change password' }).click();
-    // Back to the page that was asked for before the detour.
+    // The first-run page shows what the installer configured, then goes back to the page that
+    // was asked for before the detour.
+    await expect(page).toHaveURL(/\/ui\/welcome\?returnUrl=%2Fdata$/);
+    await expect(page.getByRole('heading', { name: 'Your node is ready' })).toBeVisible();
+    await expect(page.getByText('127.0.0.1:', { exact: false }).first()).toBeVisible();
+    await page.getByRole('button', { name: 'Continue' }).click();
     await expect(page).toHaveURL(/\/ui\/data$/);
 
     await page.getByRole('button', { name: 'admin' }).click();

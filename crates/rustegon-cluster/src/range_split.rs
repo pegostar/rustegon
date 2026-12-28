@@ -276,7 +276,7 @@ pub fn read_split_offs(
     let from = split_off_key(left, 0);
     let prefix = &from[..from.len() - 8 - 1];
     let mut out = Vec::new();
-    let mut it = engine.iterator(None).map_err(storage)?;
+    let mut it = crate::range_desc::prefix_iterator(engine, prefix)?;
     it.seek(&from).map_err(storage)?;
     while it.valid() && it.key().starts_with(prefix) {
         let key = it.key().to_vec();

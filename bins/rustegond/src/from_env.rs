@@ -47,7 +47,8 @@ pub const MODE_ENV: &str = "RUSTEGON_MODE";
 pub const AUTO_INIT_ENV: &str = "RUSTEGON_AUTO_INIT";
 /// Certificate generation switch.
 pub const AUTO_TLS_ENV: &str = "RUSTEGON_AUTO_TLS";
-/// Address clients use for this node; added to the generated certificate.
+/// Address clients use for this node: `node.advertise` (DEC-067), and added to the generated
+/// certificate.
 pub const ADVERTISE_ENV: &str = "RUSTEGON_ADVERTISE_ADDR";
 /// Optional configuration file of the image.
 pub const CONFIG_FILE: &str = "/etc/rustegon/rustegon.toml";
@@ -146,6 +147,16 @@ pub fn layer(
         ("listen", "grpc", text("0.0.0.0:7700")),
         ("listen", "http", text("0.0.0.0:7780")),
     ];
+    if let Some(addr) = var(env, ADVERTISE_ENV) {
+        // The variable also takes a bare IPv6 address; the setting wants it in brackets.
+        let bare_v6 = addr.parse::<std::net::Ipv6Addr>().is_ok();
+        let addr = if bare_v6 {
+            format!("[{addr}]")
+        } else {
+            addr.to_owned()
+        };
+        defaults.push(("node", "advertise", text(&addr)));
+    }
     if mounted_certs {
         defaults.push(("security", "certs_dir", text(MOUNTED_CERTS_DIR)));
     }
@@ -364,6 +375,13 @@ mod tests {
         .unwrap();
         assert!(!plan.auto_init && !plan.auto_tls);
         assert_eq!(plan.hosts, ["db.example.com", "3f2a9c1d0b7e"]);
+        let advertise = |addr: &str| {
+            let (text, _) = layer(&env(&[(ADVERTISE_ENV, addr)]), None, false).unwrap();
+            let node: NodeSettings = load(&text, &[]).section().unwrap();
+            node.advertise
+        };
+        assert_eq!(advertise("db.example.com:7700"), "db.example.com:7700");
+        assert_eq!(advertise("fd00::1"), "[fd00::1]");
         let (_, plan) = layer(&env(&[("HOSTNAME", "bad host/x")]), None, false).unwrap();
         assert_eq!(plan.hosts, Vec::<String>::new());
     }

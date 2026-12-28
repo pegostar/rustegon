@@ -277,6 +277,7 @@ impl admin_service_server::AdminService for AdminGrpc {
                 disabled: r.disabled,
                 must_change_password: r.must_change_password,
                 x509_subject: r.x509_subject,
+                unlock: r.unlock,
             };
             let user = admin.update_user(&ctx, update).await?;
             Ok(UpdateUserResponse {

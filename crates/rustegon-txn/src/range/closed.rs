@@ -177,7 +177,7 @@ impl RangeEvaluator {
                     .propose(empty, crate::settle::request_deadline())
             })?;
         }
-        let _latch = self.write_latch();
+        let _latch = self.write_latch()?;
         let view = self.replica.proposer_view().ok_or_else(not_leader)?;
         // Step 1: nothing evaluated from now on lands at or below `ts`.
         self.ts_cache().raise_low_water(ts);

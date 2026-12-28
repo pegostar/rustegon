@@ -17,16 +17,19 @@ mod from_env;
 mod gui;
 #[cfg(feature = "heap-stats")]
 mod heap_stats;
+mod logs;
 mod maintenance;
 mod node;
 mod pitr;
 mod restore;
 mod schedules;
+mod sd_notify;
 mod service;
 mod signals;
 mod slow_io;
 mod tls;
 mod token_key;
+mod version;
 
 use std::{
     io::{self, Write as _},
@@ -88,6 +91,10 @@ pub(crate) struct Args {
     /// the installer; Windows only). Stop, shutdown and preshutdown drain like Ctrl-C.
     #[arg(long, conflicts_with_all = ["print_config", "stop_on_stdin_eof"])]
     service: bool,
+    /// Set the preshutdown timeout of the installed Windows service `Rustegon` to 90 s and exit
+    /// (run by the installer, elevated; Windows only).
+    #[arg(long, conflicts_with_all = ["service", "print_config", "stop_on_stdin_eof"])]
+    configure_service: bool,
 }
 
 /// How a supervisor (the Windows SCM) drives the node besides the console signals.
@@ -198,9 +205,18 @@ pub(crate) fn run(args: Args, supervisor: Supervisor) -> Result<()> {
     result
 }
 
+/// Exit code of a failed run: 3 when the store failed while serving (ADR-053), 2 otherwise.
+pub(crate) fn exit_code(e: &Error) -> u8 {
+    if node::is_store_failure(e) { 3 } else { 2 }
+}
+
 fn main() -> ExitCode {
+    // Before any thread exists (PD-815). A refusal changes nothing else: go on.
+    let _ = allocator::limit_arenas();
     let args = Args::parse();
-    let result = if args.service {
+    let result = if args.configure_service {
+        service::configure("Rustegon")
+    } else if args.service {
         service::run(args)
     } else {
         run(args, Supervisor::default())
@@ -209,7 +225,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rustegond: {e}");
-            ExitCode::from(2)
+            ExitCode::from(exit_code(&e))
         }
     }
 }

@@ -157,6 +157,8 @@ class ClientSettings:
     retry_writes: bool = True
     max_retries: int = 1
     connections_per_endpoint: int = 2
+    # Use the nodes the cluster announces, not only ``hosts`` (retry.yaml R10, DEC-067).
+    discover_topology: bool = True
     allow_password_change_only: bool = False
     # A user named by a connection string without a password (DIVERGENCES.md §2): kept so that
     # the client can say which credential is missing; the password is never stored here.
@@ -233,6 +235,7 @@ _KEYS: Final = {
         "retryWrites",
         "maxRetries",
         "connectionsPerEndpoint",
+        "discoverTopology",
     )
 }
 _MECHANISMS: Final = {"scram-sha-256": SCRAM_SHA_256, "x509": X509, "apikey": APIKEY, "api-key": APIKEY}
@@ -286,7 +289,7 @@ def _parse(uri: str) -> ClientSettings:
         hostlist = authority
     hosts: list[tuple[str, int]] = []
     for item in hostlist.split(","):
-        hosts.append(_host(item))
+        hosts.append(parse_host(item))
     database = None
     if slash and path:
         if "/" in path:
@@ -307,7 +310,7 @@ def _parse(uri: str) -> ClientSettings:
     return _settings(hosts, user, password, database, options)
 
 
-def _host(item: str) -> tuple[str, int]:
+def parse_host(item: str) -> tuple[str, int]:
     if not item:
         raise ValueError("empty host in the host list")
     if item.startswith("["):
@@ -404,7 +407,11 @@ def _settings(
             kw["write_concern"] = WriteConcern(o["writeConcern"].lower())
         except ValueError as e:
             raise ValueError("writeConcern is majority or all") from e
-    for key, name in (("retryReads", "retry_reads"), ("retryWrites", "retry_writes")):
+    for key, name in (
+        ("retryReads", "retry_reads"),
+        ("retryWrites", "retry_writes"),
+        ("discoverTopology", "discover_topology"),
+    ):
         if key in o:
             kw[name] = _bool(key, o[key])
     if "maxRetries" in o:

@@ -87,6 +87,11 @@ enum UserCommand {
         #[arg(long = "role", value_name = "GRANT", required = true)]
         roles: Vec<String>,
     },
+    /// End the lockout of a user after failed logins, on every node (`user_manage`).
+    Unlock {
+        /// User name.
+        name: String,
+    },
     /// Change a password: your own (default; needs the current one) or another user's
     /// (`user_manage`).
     Passwd {
@@ -402,6 +407,14 @@ fn user_command(
         }
         UserCommand::Revoke { name, roles } => {
             update_grants(client, &mut admin, &name, &roles, false)
+        }
+        UserCommand::Unlock { name } => {
+            client.call(admin.update_user(client.request(UpdateUserRequest {
+                name: name.clone(),
+                unlock: true,
+                ..UpdateUserRequest::default()
+            })))?;
+            out(&format!("unlocked user {name}"))
         }
         UserCommand::Passwd {
             name,

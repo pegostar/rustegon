@@ -150,7 +150,7 @@ pub fn read_all(engine: &LsmEngine) -> Result<Vec<(u64, Tombstone)>, ReplicaErro
     let first = tombstone_key(0);
     let prefix = &first[..first.len() - 8 - 1];
     let mut out = Vec::new();
-    let mut it = engine.iterator(None).map_err(storage)?;
+    let mut it = crate::range_desc::prefix_iterator(engine, prefix)?;
     it.seek(&first).map_err(storage)?;
     while it.valid() && it.key().starts_with(prefix) {
         let key = it.key().to_vec();

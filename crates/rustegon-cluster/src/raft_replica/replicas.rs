@@ -421,18 +421,21 @@ impl RaftStore {
         range_id: u64,
         change: Change,
     ) -> Result<(), ReplicaError> {
-        self.propose_change(range_id, change, false)
+        self.propose_change(range_id, &[change], false)
     }
 
     /// [`RaftStore::propose_replica_change`]; `for_merge`: a change of a left range whose right
     /// neighbour is frozen for a merge into it, made by the merge's roll forward to give the
     /// left range the frozen range's replicas (PD-674 (b), [`RaftStore::merge_ranges`]); the
-    /// `merging` refusal does not apply to it.
+    /// `merging` refusal does not apply to it. Several `changes` are one joint change
+    /// (ADR-051: a move's `[AddVoter(new), Remove(old)]`), checked against the configuration
+    /// they lead to and, since a joint configuration commits with a majority of both, against
+    /// the current one too.
     #[allow(clippy::too_many_lines)]
     fn propose_change(
         &self,
         range_id: u64,
-        change: Change,
+        changes: &[Change],
         for_merge: bool,
     ) -> Result<(), ReplicaError> {
         let mut inner = self.lock(range_id);
@@ -492,79 +495,84 @@ impl RaftStore {
                     .is_some_and(|(_, recent)| recent)
         };
         let invalid = |what: String| refused(range_id, "invalid", what);
-        match change {
-            Change::AddLearner(n) => {
-                if m.voters.contains(&n) || m.learners.contains(&n) {
-                    return Err(invalid(format!("node {n} holds a replica already")));
-                }
-                // A log still holding its first entry (range 1, a range of the static
-                // pre-split) would be replayed to the new replica from there, without the
-                // bootstrap configuration that is in no entry: a new replica must start from
-                // a snapshot. Ranges split off at runtime start their log past the split.
-                let first = inner
-                    .driver
-                    .log()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .first_index(range_id);
-                if first <= 1 {
-                    return Err(refused(
-                        range_id,
-                        "log_from_start",
-                        "its log starts at the first entry: no snapshot for a new replica",
-                    ));
-                }
-            }
-            Change::AddVoter(n) => {
-                if !m.learners.contains(&n) {
-                    return Err(invalid(format!("node {n} is not a learner")));
-                }
-                let caught_up = group
-                    .follower_progress(n)
-                    .is_some_and(|(matched, _)| matched >= range.state.applied_index);
-                if !caught_up {
-                    return Err(refused(
-                        range_id,
-                        "not_caught_up",
-                        format!("learner {n} did not catch up yet"),
-                    ));
-                }
-                let mut voters = m.voters.clone();
-                voters.push(n);
-                if !quorum_active(&voters, active) {
-                    return Err(refused(
-                        range_id,
-                        "quorum",
-                        format!("voters {voters:?} would have no active majority"),
-                    ));
-                }
-            }
-            Change::Remove(n) => {
-                if n == me {
-                    return Err(invalid("the leaseholder never removes itself".to_owned()));
-                }
-                if m.voters.contains(&n) {
-                    let voters: Vec<u64> = m.voters.iter().copied().filter(|v| *v != n).collect();
-                    if voters.is_empty() || !quorum_active(&voters, active) {
+        let no_quorum = |voters: &[u64]| {
+            refused(
+                range_id,
+                "quorum",
+                format!("voters {voters:?} would have no active majority"),
+            )
+        };
+        // The voters the changes lead to, one change after the other.
+        let mut voters = m.voters.clone();
+        let mut voters_change = false;
+        for &change in changes {
+            match change {
+                Change::AddLearner(n) => {
+                    if m.voters.contains(&n) || m.learners.contains(&n) {
+                        return Err(invalid(format!("node {n} holds a replica already")));
+                    }
+                    // A log still holding its first entry (range 1, a range of the static
+                    // pre-split) would be replayed to the new replica from there, without the
+                    // bootstrap configuration that is in no entry: a new replica must start from
+                    // a snapshot. Ranges split off at runtime start their log past the split.
+                    let first = inner
+                        .driver
+                        .log()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .first_index(range_id);
+                    if first <= 1 {
                         return Err(refused(
                             range_id,
-                            "quorum",
-                            format!("voters {voters:?} would have no active majority"),
+                            "log_from_start",
+                            "its log starts at the first entry: no snapshot for a new replica",
                         ));
                     }
-                } else if !m.learners.contains(&n) {
-                    return Err(invalid(format!("node {n} holds no replica")));
+                }
+                Change::AddVoter(n) => {
+                    if !m.learners.contains(&n) {
+                        return Err(invalid(format!("node {n} is not a learner")));
+                    }
+                    let caught_up = group
+                        .follower_progress(n)
+                        .is_some_and(|(matched, _)| matched >= range.state.applied_index);
+                    if !caught_up {
+                        return Err(refused(
+                            range_id,
+                            "not_caught_up",
+                            format!("learner {n} did not catch up yet"),
+                        ));
+                    }
+                    voters.push(n);
+                    voters_change = true;
+                }
+                Change::Remove(n) => {
+                    if n == me {
+                        return Err(invalid("the leaseholder never removes itself".to_owned()));
+                    }
+                    if voters.contains(&n) {
+                        voters.retain(|v| *v != n);
+                        voters_change = true;
+                    } else if !m.learners.contains(&n) {
+                        return Err(invalid(format!("node {n} holds no replica")));
+                    }
                 }
             }
+        }
+        if voters_change && (voters.is_empty() || !quorum_active(&voters, active)) {
+            return Err(no_quorum(&voters));
+        }
+        if changes.len() > 1 && !quorum_active(&m.voters, active) {
+            return Err(no_quorum(&m.voters));
         }
         let group = inner
             .driver
             .group_mut(range_id)
             .ok_or_else(|| not_leader(None))?;
         group
-            .propose_membership(&[change])
+            .propose_membership(changes)
             .map_err(|e| group_error(range_id, e))?;
-        info!(range_id, ?change, "replica change proposed");
+        info!(range_id, ?changes, "replica change proposed");
         self.settle(&mut inner);
         Ok(())
     }
@@ -690,11 +698,63 @@ impl RaftStore {
         waiter: &dyn Waiter,
         for_merge: bool,
     ) -> Result<RangeDescriptor, ReplicaError> {
+        self.learner_caught_up(range_id, node, waiter, for_merge)?;
+        self.propose_change(range_id, &[Change::AddVoter(node)], for_merge)?;
+        self.await_membership(range_id, "promoting a learner", waiter, |m| {
+            m.voters.contains(&node)
+        })?;
+        self.descriptor(range_id)
+            .ok_or_else(|| ReplicaError::NotLeader {
+                range_id,
+                leader: None,
+            })
+    }
+
+    /// Moves `range_id`'s voter on `from` to `to` (ADR-051): `to` added as a learner and caught
+    /// up, then one joint change `[AddVoter(to), Remove(from)]`, left by raft-rs by itself.
+    /// While it is joint, losing both `from` and `to` (one failure domain) still leaves a
+    /// majority of the old and of the new voters, so the move completes; with a promotion
+    /// first, the range would hold one voter more and lose its quorum (PD-789).
+    ///
+    /// # Errors
+    /// As [`RaftStore::add_replica`]; a leftover learner on `to` is the allocator's to remove.
+    pub fn move_replica(
+        &self,
+        range_id: u64,
+        from: u64,
+        to: u64,
+        waiter: &dyn Waiter,
+    ) -> Result<RangeDescriptor, ReplicaError> {
+        self.learner_caught_up(range_id, to, waiter, false)?;
+        self.propose_change(
+            range_id,
+            &[Change::AddVoter(to), Change::Remove(from)],
+            false,
+        )?;
+        self.await_membership(range_id, "moving a replica", waiter, |m| {
+            m.voters.contains(&to) && !m.contains(from)
+        })?;
+        self.descriptor(range_id)
+            .ok_or_else(|| ReplicaError::NotLeader {
+                range_id,
+                leader: None,
+            })
+    }
+
+    /// `node` holds a learner of `range_id` that matched the leader's applied index, added
+    /// first when it has none.
+    fn learner_caught_up(
+        &self,
+        range_id: u64,
+        node: u64,
+        waiter: &dyn Waiter,
+        for_merge: bool,
+    ) -> Result<(), ReplicaError> {
         if !self
             .membership(range_id)
             .is_some_and(|m| m.learners.contains(&node))
         {
-            self.propose_change(range_id, Change::AddLearner(node), for_merge)?;
+            self.propose_change(range_id, &[Change::AddLearner(node)], for_merge)?;
             self.await_membership(range_id, "adding a learner", waiter, |m| {
                 m.learners.contains(&node)
             })?;
@@ -710,15 +770,7 @@ impl RaftStore {
                 ));
             }
         }
-        self.propose_change(range_id, Change::AddVoter(node), for_merge)?;
-        self.await_membership(range_id, "promoting a learner", waiter, |m| {
-            m.voters.contains(&node)
-        })?;
-        self.descriptor(range_id)
-            .ok_or_else(|| ReplicaError::NotLeader {
-                range_id,
-                leader: None,
-            })
+        Ok(())
     }
 
     /// Removes `node`'s replica (voter or learner) of `range_id`; returns the descriptor
@@ -742,7 +794,7 @@ impl RaftStore {
         waiter: &dyn Waiter,
         for_merge: bool,
     ) -> Result<RangeDescriptor, ReplicaError> {
-        self.propose_change(range_id, Change::Remove(node), for_merge)?;
+        self.propose_change(range_id, &[Change::Remove(node)], for_merge)?;
         self.await_membership(range_id, "removing a replica", waiter, |m| {
             !m.voters.contains(&node) && !m.learners.contains(&node)
         })?;

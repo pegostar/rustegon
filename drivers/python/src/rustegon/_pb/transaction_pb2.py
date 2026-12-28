@@ -22,39 +22,50 @@ _runtime_version.ValidateProtobufRuntimeVersion(
 _sym_db = _symbol_database.Default()
 
 
+from rustegon._pb import backup_pb2 as rustegon_dot_v1_dot_backup__pb2
 from rustegon._pb import common_pb2 as rustegon_dot_v1_dot_common__pb2
 from rustegon._pb import query_ast_pb2 as rustegon_dot_v1_dot_query__ast__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1drustegon/v1/transaction.proto\x12\x0brustegon.v1\x1a\x18rustegon/v1/common.proto\x1a\x1brustegon/v1/query_ast.proto\"\x92\x02\n\x0c\x42\x65ginRequest\x12,\n\tisolation\x18\x01 \x01(\x0e\x32\x19.rustegon.v1.AstIsolation\x12\x11\n\tread_only\x18\x02 \x01(\x08\x12*\n\x08priority\x18\x03 \x01(\x0e\x32\x18.rustegon.v1.AstPriority\x12\x31\n\x0b\x63onsistency\x18\x04 \x01(\x0b\x32\x1c.rustegon.v1.ReadConsistency\x12\x1c\n\x0fidle_timeout_ms\x18\x05 \x01(\rH\x00\x88\x01\x01\x12\x30\n\rwrite_concern\x18\x06 \x01(\x0e\x32\x19.rustegon.v1.WriteConcernB\x12\n\x10_idle_timeout_ms\">\n\rBeginResponse\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\x12\x1d\n\x15heartbeat_interval_ms\x18\x02 \x01(\r\"\x1f\n\rCommitRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"\x10\n\x0e\x43ommitResponse\"!\n\x0fRollbackRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"\x12\n\x10RollbackResponse\"\x1f\n\rStatusRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"j\n\x0eStatusResponse\x12,\n\x05state\x18\x01 \x01(\x0e\x32\x1d.rustegon.v1.TransactionState\x12\x19\n\x0c\x61\x62ort_reason\x18\x02 \x01(\tH\x00\x88\x01\x01\x42\x0f\n\r_abort_reason\"\"\n\x10HeartbeatRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"*\n\x11HeartbeatResponse\x12\x15\n\rexpires_in_ms\x18\x01 \x01(\r*\xb5\x01\n\x10TransactionState\x12!\n\x1dTRANSACTION_STATE_UNSPECIFIED\x10\x00\x12\x1c\n\x18TRANSACTION_STATE_ACTIVE\x10\x01\x12 \n\x1cTRANSACTION_STATE_COMMITTING\x10\x02\x12\x1f\n\x1bTRANSACTION_STATE_COMMITTED\x10\x03\x12\x1d\n\x19TRANSACTION_STATE_ABORTED\x10\x04\x32\xef\x02\n\x12TransactionService\x12>\n\x05\x42\x65gin\x12\x19.rustegon.v1.BeginRequest\x1a\x1a.rustegon.v1.BeginResponse\x12\x41\n\x06\x43ommit\x12\x1a.rustegon.v1.CommitRequest\x1a\x1b.rustegon.v1.CommitResponse\x12G\n\x08Rollback\x12\x1c.rustegon.v1.RollbackRequest\x1a\x1d.rustegon.v1.RollbackResponse\x12\x41\n\x06Status\x12\x1a.rustegon.v1.StatusRequest\x1a\x1b.rustegon.v1.StatusResponse\x12J\n\tHeartbeat\x12\x1d.rustegon.v1.HeartbeatRequest\x1a\x1e.rustegon.v1.HeartbeatResponseb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1drustegon/v1/transaction.proto\x12\x0brustegon.v1\x1a\x18rustegon/v1/backup.proto\x1a\x18rustegon/v1/common.proto\x1a\x1brustegon/v1/query_ast.proto\"\xb0\x02\n\x0c\x42\x65ginRequest\x12,\n\tisolation\x18\x01 \x01(\x0e\x32\x19.rustegon.v1.AstIsolation\x12\x11\n\tread_only\x18\x02 \x01(\x08\x12*\n\x08priority\x18\x03 \x01(\x0e\x32\x18.rustegon.v1.AstPriority\x12\x31\n\x0b\x63onsistency\x18\x04 \x01(\x0b\x32\x1c.rustegon.v1.ReadConsistency\x12\x1c\n\x0fidle_timeout_ms\x18\x05 \x01(\rH\x00\x88\x01\x01\x12\x30\n\rwrite_concern\x18\x06 \x01(\x0e\x32\x19.rustegon.v1.WriteConcern\x12\x12\n\x05label\x18\x07 \x01(\tH\x01\x88\x01\x01\x42\x12\n\x10_idle_timeout_msB\x08\n\x06_label\">\n\rBeginResponse\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\x12\x1d\n\x15heartbeat_interval_ms\x18\x02 \x01(\r\"\x1f\n\rCommitRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"\x10\n\x0e\x43ommitResponse\"!\n\x0fRollbackRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"\x12\n\x10RollbackResponse\"\x1f\n\rStatusRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"j\n\x0eStatusResponse\x12,\n\x05state\x18\x01 \x01(\x0e\x32\x1d.rustegon.v1.TransactionState\x12\x19\n\x0c\x61\x62ort_reason\x18\x02 \x01(\tH\x00\x88\x01\x01\x42\x0f\n\r_abort_reason\"\"\n\x10HeartbeatRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"*\n\x11HeartbeatResponse\x12\x15\n\rexpires_in_ms\x18\x01 \x01(\r\"\r\n\x0bListRequest\"\x9b\x03\n\x0fTransactionInfo\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\x12\x12\n\x05label\x18\x02 \x01(\tH\x00\x88\x01\x01\x12\x11\n\x04user\x18\x03 \x01(\tH\x01\x88\x01\x01\x12\x0f\n\x07node_id\x18\x04 \x01(\x04\x12,\n\tisolation\x18\x05 \x01(\x0e\x32\x19.rustegon.v1.AstIsolation\x12,\n\x05state\x18\x06 \x01(\x0e\x32\x1d.rustegon.v1.TransactionState\x12\x15\n\rstart_unix_ms\x18\x07 \x01(\x03\x12\x13\n\x0b\x64uration_ms\x18\x08 \x01(\x04\x12*\n\x07read_ts\x18\t \x01(\x0b\x32\x19.rustegon.v1.HlcTimestamp\x12+\n\x08write_ts\x18\n \x01(\x0b\x32\x19.rustegon.v1.HlcTimestamp\x12\x14\n\x0ckeys_written\x18\x0b \x01(\x04\x12\x0e\n\x06ranges\x18\x0c \x01(\r\x12\x17\n\nwaiting_on\x18\r \x01(\tH\x02\x88\x01\x01\x42\x08\n\x06_labelB\x07\n\x05_userB\r\n\x0b_waiting_on\"]\n\x0cListResponse\x12\x32\n\x0ctransactions\x18\x01 \x03(\x0b\x32\x1c.rustegon.v1.TransactionInfo\x12\x19\n\x11unreachable_nodes\x18\x02 \x03(\x04\"\x1d\n\x0bKillRequest\x12\x0e\n\x06txn_id\x18\x01 \x01(\t\"\x1e\n\x0cKillResponse\x12\x0e\n\x06killed\x18\x01 \x01(\x08*\xb5\x01\n\x10TransactionState\x12!\n\x1dTRANSACTION_STATE_UNSPECIFIED\x10\x00\x12\x1c\n\x18TRANSACTION_STATE_ACTIVE\x10\x01\x12 \n\x1cTRANSACTION_STATE_COMMITTING\x10\x02\x12\x1f\n\x1bTRANSACTION_STATE_COMMITTED\x10\x03\x12\x1d\n\x19TRANSACTION_STATE_ABORTED\x10\x04\x32\xe9\x03\n\x12TransactionService\x12>\n\x05\x42\x65gin\x12\x19.rustegon.v1.BeginRequest\x1a\x1a.rustegon.v1.BeginResponse\x12\x41\n\x06\x43ommit\x12\x1a.rustegon.v1.CommitRequest\x1a\x1b.rustegon.v1.CommitResponse\x12G\n\x08Rollback\x12\x1c.rustegon.v1.RollbackRequest\x1a\x1d.rustegon.v1.RollbackResponse\x12\x41\n\x06Status\x12\x1a.rustegon.v1.StatusRequest\x1a\x1b.rustegon.v1.StatusResponse\x12J\n\tHeartbeat\x12\x1d.rustegon.v1.HeartbeatRequest\x1a\x1e.rustegon.v1.HeartbeatResponse\x12;\n\x04List\x12\x18.rustegon.v1.ListRequest\x1a\x19.rustegon.v1.ListResponse\x12;\n\x04Kill\x12\x18.rustegon.v1.KillRequest\x1a\x19.rustegon.v1.KillResponseb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'rustegon._pb.transaction_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_TRANSACTIONSTATE']._serialized_start=770
-  _globals['_TRANSACTIONSTATE']._serialized_end=951
-  _globals['_BEGINREQUEST']._serialized_start=102
-  _globals['_BEGINREQUEST']._serialized_end=376
-  _globals['_BEGINRESPONSE']._serialized_start=378
-  _globals['_BEGINRESPONSE']._serialized_end=440
-  _globals['_COMMITREQUEST']._serialized_start=442
-  _globals['_COMMITREQUEST']._serialized_end=473
-  _globals['_COMMITRESPONSE']._serialized_start=475
-  _globals['_COMMITRESPONSE']._serialized_end=491
-  _globals['_ROLLBACKREQUEST']._serialized_start=493
-  _globals['_ROLLBACKREQUEST']._serialized_end=526
-  _globals['_ROLLBACKRESPONSE']._serialized_start=528
-  _globals['_ROLLBACKRESPONSE']._serialized_end=546
-  _globals['_STATUSREQUEST']._serialized_start=548
-  _globals['_STATUSREQUEST']._serialized_end=579
-  _globals['_STATUSRESPONSE']._serialized_start=581
-  _globals['_STATUSRESPONSE']._serialized_end=687
-  _globals['_HEARTBEATREQUEST']._serialized_start=689
-  _globals['_HEARTBEATREQUEST']._serialized_end=723
-  _globals['_HEARTBEATRESPONSE']._serialized_start=725
-  _globals['_HEARTBEATRESPONSE']._serialized_end=767
-  _globals['_TRANSACTIONSERVICE']._serialized_start=954
-  _globals['_TRANSACTIONSERVICE']._serialized_end=1321
+  _globals['_TRANSACTIONSTATE']._serialized_start=1413
+  _globals['_TRANSACTIONSTATE']._serialized_end=1594
+  _globals['_BEGINREQUEST']._serialized_start=128
+  _globals['_BEGINREQUEST']._serialized_end=432
+  _globals['_BEGINRESPONSE']._serialized_start=434
+  _globals['_BEGINRESPONSE']._serialized_end=496
+  _globals['_COMMITREQUEST']._serialized_start=498
+  _globals['_COMMITREQUEST']._serialized_end=529
+  _globals['_COMMITRESPONSE']._serialized_start=531
+  _globals['_COMMITRESPONSE']._serialized_end=547
+  _globals['_ROLLBACKREQUEST']._serialized_start=549
+  _globals['_ROLLBACKREQUEST']._serialized_end=582
+  _globals['_ROLLBACKRESPONSE']._serialized_start=584
+  _globals['_ROLLBACKRESPONSE']._serialized_end=602
+  _globals['_STATUSREQUEST']._serialized_start=604
+  _globals['_STATUSREQUEST']._serialized_end=635
+  _globals['_STATUSRESPONSE']._serialized_start=637
+  _globals['_STATUSRESPONSE']._serialized_end=743
+  _globals['_HEARTBEATREQUEST']._serialized_start=745
+  _globals['_HEARTBEATREQUEST']._serialized_end=779
+  _globals['_HEARTBEATRESPONSE']._serialized_start=781
+  _globals['_HEARTBEATRESPONSE']._serialized_end=823
+  _globals['_LISTREQUEST']._serialized_start=825
+  _globals['_LISTREQUEST']._serialized_end=838
+  _globals['_TRANSACTIONINFO']._serialized_start=841
+  _globals['_TRANSACTIONINFO']._serialized_end=1252
+  _globals['_LISTRESPONSE']._serialized_start=1254
+  _globals['_LISTRESPONSE']._serialized_end=1347
+  _globals['_KILLREQUEST']._serialized_start=1349
+  _globals['_KILLREQUEST']._serialized_end=1378
+  _globals['_KILLRESPONSE']._serialized_start=1380
+  _globals['_KILLRESPONSE']._serialized_end=1410
+  _globals['_TRANSACTIONSERVICE']._serialized_start=1597
+  _globals['_TRANSACTIONSERVICE']._serialized_end=2086
 # @@protoc_insertion_point(module_scope)

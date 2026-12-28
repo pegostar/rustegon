@@ -40,10 +40,12 @@ type Transaction struct {
 	exec      *executor
 	defaultDB string
 	id        string
-	state     atomic.Int32
-	closed    atomic.Bool
-	stopBeat  context.CancelFunc
-	beatDone  sync.WaitGroup
+	// node coordinates the transaction: only it can serve its operations (R9).
+	node     *node
+	state    atomic.Int32
+	closed   atomic.Bool
+	stopBeat context.CancelFunc
+	beatDone sync.WaitGroup
 }
 
 // ID returns the server transaction id.
@@ -57,7 +59,7 @@ func (t *Transaction) checkActive() error {
 }
 
 func beginTransaction(ctx context.Context, x *executor, defaultDB string, o opOptions) (*Transaction, error) {
-	req := &pb.BeginRequest{ReadOnly: o.readOnly, WriteConcern: x.concern(o.writeConcern)}
+	req := &pb.BeginRequest{ReadOnly: o.readOnly, WriteConcern: x.concern(o.writeConcern), Label: o.label}
 	switch o.isolation {
 	case Serializable:
 		req.Isolation = pb.AstIsolation_AST_ISOLATION_SERIALIZABLE
@@ -76,14 +78,14 @@ func beginTransaction(ctx context.Context, x *executor, defaultDB string, o opOp
 		req.Consistency = c
 	}
 	var r *pb.BeginResponse
-	err := x.unary(ctx, callSpec{kind: opNoRetry}, func(ctx context.Context, cc grpc.ClientConnInterface, co ...grpc.CallOption) (err error) {
+	n, err := x.unaryOn(ctx, callSpec{kind: opNoRetry}, func(ctx context.Context, cc grpc.ClientConnInterface, co ...grpc.CallOption) (err error) {
 		r, err = pb.NewTransactionServiceClient(cc).Begin(ctx, req, co...)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	t := &Transaction{exec: x, defaultDB: defaultDB, id: r.GetTxnId()}
+	t := &Transaction{exec: x, defaultDB: defaultDB, id: r.GetTxnId(), node: n}
 	if iv := time.Duration(r.GetHeartbeatIntervalMs()) * time.Millisecond; iv > 0 {
 		hctx, cancel := context.WithCancel(context.Background())
 		t.stopBeat = cancel
@@ -126,7 +128,7 @@ func (t *Transaction) leave(state int32) {
 }
 
 func (t *Transaction) call(ctx context.Context, f func(context.Context, pb.TransactionServiceClient, ...grpc.CallOption) error) error {
-	return t.exec.unary(ctx, callSpec{kind: opNoRetry}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) error {
+	return t.exec.unary(ctx, callSpec{kind: opNoRetry, node: t.node}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) error {
 		return f(ctx, pb.NewTransactionServiceClient(cc), o...)
 	})
 }
@@ -200,8 +202,9 @@ func (t *Transaction) Rollback(ctx context.Context) error {
 // Resolve asks the server whether the transaction committed (after RGN-2006).
 func (t *Transaction) Resolve(ctx context.Context) (TransactionOutcome, error) {
 	var r *pb.StatusResponse
-	err := t.call(ctx, func(ctx context.Context, c pb.TransactionServiceClient, o ...grpc.CallOption) (err error) {
-		r, err = c.Status(ctx, &pb.StatusRequest{TxnId: t.id}, o...)
+	// With its node gone the others answer from the transaction's record.
+	err := t.exec.unary(ctx, callSpec{kind: opNoRetry, node: t.node, fallback: true}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) (err error) {
+		r, err = pb.NewTransactionServiceClient(cc).Status(ctx, &pb.StatusRequest{TxnId: t.id}, o...)
 		return err
 	})
 	if err != nil {

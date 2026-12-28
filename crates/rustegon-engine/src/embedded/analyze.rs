@@ -4,18 +4,19 @@
 //! The statistics job in the embedded test API (M3 wave 2 lane G; query-engine.md §2, §2.1,
 //! §8; FR-IDX-004 index sizes).
 //!
-//! [`EmbeddedDb::analyze`] runs in two transactions:
-//! 1. a **read-only** SERIALIZABLE transaction (one snapshot; it takes no write intents, so
-//!    writers are never blocked by it) reads the collection's indexes, every document (fed to
-//!    [`StatsCollector`]), every index span (entry count and bytes) and the previous record;
+//! [`EmbeddedDb::analyze`], or its steps for a caller that waits between them
+//! ([`EmbeddedDb::start_analyze`]; PD-803, DEC-064):
+//! 1. short **read-only** transactions (they take no write intents, so writers are never blocked)
+//!    read the documents page by page, fed to [`StatsCollector`], then every index span (entry
+//!    count and bytes). No transaction or page grows with the collection, so neither
+//!    `txn.max_duration` nor memory bounds its size; in exchange the pages are not one snapshot:
+//!    what is written meanwhile may or may not count. Without writers the numbers are exact;
 //! 2. a small write transaction stores the new record under `0x02 't' collection_id` (stats
-//!    format 1).
+//!    format 1), if the collection is still the one that was read.
 //!
-//! The two steps are not atomic on purpose: statistics are advisory and a concurrent `analyze`
-//! simply wins last. A previous record that does not decode (corrupt, or a future format) is
-//! treated as absent and overwritten — statistics are derived data and can always be
-//! recollected. The read loads the collection in one scan, bounded like the synchronous index
-//! build; the resumable, throttled job belongs to the jobs framework (later milestone).
+//! Statistics are advisory and a concurrent `analyze` simply wins last. A previous record that
+//! does not decode (corrupt, or a future format) is treated as absent and overwritten:
+//! statistics are derived data. A run lives in memory: interrupted, it starts again.
 //!
 //! **Planner statistics** (M3 wave 3 lane J; FR-QL-001, *Provisional (PD-040)*): the query
 //! engine's cost-based chooser reads statistics from a process-wide cache ([`StatsCache`]),
@@ -26,22 +27,25 @@
 //!   then planned by the rules); a failed load leaves the cache empty and is retried by the next
 //!   query;
 //! - refreshed write-through: [`EmbeddedDb::analyze`] puts its record into a loaded cache after
-//!   the record committed; [`EmbeddedDb::reload_statistics`] drops the cache (next query
-//!   reloads);
+//!   the record committed; [`EmbeddedDb::refresh_statistics`], called periodically by the
+//!   server, reads what other nodes stored; [`EmbeddedDb::reload_statistics`] drops the cache
+//!   (next query reloads);
 //! - correctness under MVCC does not depend on it: the statistics may be older or newer than
 //!   the query's snapshot, or lost to a race between two `analyze` calls; they only choose
 //!   among plans that all return the same rows.
 //!
-//! [`EmbeddedDb::index_stats`] exposes FR-IDX-004 for one index: sizes from the stored record
-//! and the executor's in-memory usage counters.
+//! [`EmbeddedDb::collection_index_stats`] exposes FR-IDX-004: sizes from the stored record and
+//! the executor's in-memory usage counters, added up over the cluster;
+//! [`EmbeddedDb::index_stats`] is one index as this node knows it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use rustegon_catalog::{
-    IndexState,
+    CollectionDescriptor, IndexDescriptor, IndexState,
     index::ops::{list_indexes, require_index},
 };
 use rustegon_common::{Error, ErrorCode};
@@ -49,12 +53,12 @@ use rustegon_doc::{
     keyspace::{Family, family_prefix, is_document_key},
     rdoc,
 };
-use rustegon_index::index_span;
+use rustegon_index::{BuildConfig, index_span, scan_after};
 use rustegon_query::stats::{
     CollectionStats, IndexSize, IndexUsage, STATS_CHANGE_THRESHOLD, StatsCollector, StatsConfig,
     decode_stats, encode_stats, significant_change, stats_key, stats_prefix,
 };
-use rustegon_txn::{AccessMode, TxnError, TxnOptions};
+use rustegon_txn::{AccessMode, Txn, TxnOptions};
 
 use super::{
     Body, EmbeddedDb, MAX_ATTEMPTS, NANOS_PER_MILLI, catalog, existing_collection, prefix_end,
@@ -73,8 +77,51 @@ pub struct AnalyzeOutcome {
     pub invalidate_plans: bool,
 }
 
+/// A collection of statistics under way ([`EmbeddedDb::start_analyze`]).
+#[derive(Debug)]
+pub struct AnalyzeRun {
+    database: String,
+    collection: CollectionDescriptor,
+    collector: StatsCollector,
+    /// What is left to read: the documents (`None`), then each index.
+    spans: VecDeque<(Option<u32>, Vec<u8>, Vec<u8>)>,
+    /// The last key read of the first span.
+    cursor: Option<Vec<u8>>,
+    sizes: Vec<IndexSize>,
+}
+
+fn read_only() -> TxnOptions {
+    TxnOptions {
+        access: AccessMode::ReadOnly,
+        ..TxnOptions::default()
+    }
+}
+
+/// The collection, `RGN-1030` if missing.
+fn collection_of(txn: &mut Txn, database: &str, collection: &str) -> Body<CollectionDescriptor> {
+    Ok(
+        req!(existing_collection(txn, database, collection)?).ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                format!("collection not found: {collection}"),
+            )
+            .with_detail("kind", "collection")
+            .with_detail("name", collection)
+        }),
+    )
+}
+
+/// The collection's indexes that are not being dropped, by name.
+fn live_indexes(txn: &mut Txn, coll: &CollectionDescriptor) -> Body<Vec<IndexDescriptor>> {
+    let mut indexes = req!(catalog(txn, |r| list_indexes(r, coll.id))?);
+    indexes.retain(|i| i.state != IndexState::Dropping);
+    indexes.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Ok(indexes))
+}
+
 impl EmbeddedDb {
-    /// Collects and stores the statistics of `database.collection` (module docs).
+    /// Collects and stores the statistics of `database.collection` (module docs), without the
+    /// pauses of [`EmbeddedDb::step_analyze`].
     ///
     /// # Errors
     /// `RGN-1001` (invalid `config`), `RGN-1030` (database or collection missing), `RGN-5002`
@@ -85,22 +132,126 @@ impl EmbeddedDb {
         collection: &str,
         config: &StatsConfig,
     ) -> Result<AnalyzeOutcome, Error> {
+        let mut run = self.start_analyze(database, collection, config)?;
+        while self.step_analyze(&mut run)?.is_some() {}
+        self.finish_analyze(run)
+    }
+
+    /// Starts collecting the statistics of `database.collection`: drive it with
+    /// [`EmbeddedDb::step_analyze`], then store them with [`EmbeddedDb::finish_analyze`].
+    ///
+    /// # Errors
+    /// As [`EmbeddedDb::analyze`].
+    pub fn start_analyze(
+        &self,
+        database: &str,
+        collection: &str,
+        config: &StatsConfig,
+    ) -> Result<AnalyzeRun, Error> {
         config
             .validate()
             .map_err(|m| Error::new(ErrorCode::InvalidArgument, m))?;
-        let read_only = TxnOptions {
-            access: AccessMode::ReadOnly,
-            ..TxnOptions::default()
-        };
-        let (collected, _) = self.coord.run(&read_only, MAX_ATTEMPTS, |txn| {
-            collect(txn, database, collection, config)
+        let (found, _) = self.coord.run(&read_only(), MAX_ATTEMPTS, |txn| {
+            let coll = req!(collection_of(txn, database, collection)?);
+            let indexes = req!(live_indexes(txn, &coll)?);
+            Ok(Ok::<_, Error>((coll, indexes)))
         })?;
-        let (stats, previous) = collected?;
-        let bytes = encode_stats(&stats)?;
-        let key = stats_key(stats.collection_id);
-        self.run(|txn| {
-            txn.put(&key, bytes.clone())?;
-            Ok(Ok(()))
+        let (coll, indexes) = found?;
+        let paths: Vec<String> = indexes
+            .iter()
+            .flat_map(|i| i.fields.iter().map(|f| f.path.clone()))
+            .collect();
+        let start = family_prefix(coll.database_id, coll.id, Family::Document);
+        let end = prefix_end(&start)
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "document span without end"))?;
+        let mut spans = VecDeque::from([(None, start, end)]);
+        for ix in &indexes {
+            let (start, end) = index_span(ix)?;
+            spans.push_back((Some(ix.id), start, end));
+        }
+        Ok(AnalyzeRun {
+            database: database.to_owned(),
+            collector: StatsCollector::new(config.clone(), coll.database_id, coll.id, &paths),
+            collection: coll,
+            spans,
+            cursor: None,
+            sizes: Vec::with_capacity(indexes.len()),
+        })
+    }
+
+    /// Reads one page (one transaction). `Some`: more to read, after this pause, which keeps
+    /// the run to the I/O rate of an index build; `None`: everything was read.
+    ///
+    /// # Errors
+    /// `RGN-5002` (undecodable document), transaction errors. The step can be retried.
+    pub fn step_analyze(&self, run: &mut AnalyzeRun) -> Result<Option<Duration>, Error> {
+        let Some((index, start, end)) = run.spans.front() else {
+            return Ok(None);
+        };
+        let pace = BuildConfig::default();
+        let (rows, _) = self.coord.run(&read_only(), MAX_ATTEMPTS, |txn| {
+            scan_after(txn, start, run.cursor.as_deref(), end, pace.batch_docs)
+        })?;
+        // Decoded before anything is counted: a failed step leaves the run as it was.
+        let hashed = run.collection.shard_key.shard_hash();
+        let mut docs = Vec::new();
+        if index.is_none() {
+            // Counter keys share the document span (data-model.md §3.2).
+            for (_, bytes) in rows.iter().filter(|(k, _)| is_document_key(k, hashed)) {
+                docs.push((rdoc::decode(bytes)?, bytes.len()));
+            }
+        }
+        for (doc, len) in &docs {
+            run.collector.add_document(doc, *len);
+        }
+        let entries = rows.len() as u64;
+        let bytes: u64 = rows.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
+        if let Some(index_id) = *index {
+            match run.sizes.last_mut().filter(|s| s.index_id == index_id) {
+                Some(size) => {
+                    size.entries += entries;
+                    size.bytes += bytes;
+                }
+                None => run.sizes.push(IndexSize {
+                    index_id,
+                    entries,
+                    bytes,
+                }),
+            }
+        }
+        run.cursor = None;
+        if rows.len() < pace.batch_docs {
+            run.spans.pop_front();
+        } else {
+            run.cursor = rows.into_iter().next_back().map(|(key, _)| key);
+        }
+        Ok((!run.spans.is_empty()).then(|| pace.pause_after(entries, bytes)))
+    }
+
+    /// Stores the statistics `run` collected.
+    ///
+    /// # Errors
+    /// `RGN-1030` if the collection was dropped meanwhile, transaction errors.
+    pub fn finish_analyze(&self, run: AnalyzeRun) -> Result<AnalyzeOutcome, Error> {
+        let (database, coll) = (run.database, run.collection);
+        let mut collected = run.collector.finish(0);
+        collected.indexes = run.sizes;
+        let key = stats_key(coll.id);
+        let (stats, previous) = self.run(|txn| {
+            let now = req!(collection_of(txn, &database, &coll.name)?);
+            if now.id != coll.id {
+                return Ok(Err(Error::new(
+                    ErrorCode::NotFound,
+                    format!("collection {} was dropped meanwhile", coll.name),
+                )
+                .with_detail("kind", "collection")));
+            }
+            let previous = txn.get(&key)?.and_then(|b| decode_stats(&b).ok());
+            let millis = version_ts(txn).wall / NANOS_PER_MILLI;
+            let mut stats = collected.clone();
+            stats.collected_at_ms = i64::try_from(millis).unwrap_or(i64::MAX);
+            txn.put(&key, req!(encode_stats(&stats)))?;
+            Ok(Ok((stats, previous)))
         })?;
         self.stats_cache.put(&stats);
         let invalidate_plans = previous
@@ -149,6 +300,24 @@ pub struct IndexStats {
     pub bytes: Option<u64>,
     /// Usage since the node started (ops = lookups + scans, entries read, last use).
     pub usage: IndexUsage,
+}
+
+/// FR-IDX-004 statistics of a collection's indexes ([`EmbeddedDb::collection_index_stats`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionIndexStats {
+    /// When the sizes were measured, ms since the epoch (`None`: never analyzed).
+    pub measured_at_ms: Option<i64>,
+    /// By name; the usage is the sum over the members that answered.
+    pub indexes: Vec<IndexStats>,
+    /// Members that did not answer: their usage is missing.
+    pub unreachable: Vec<u64>,
+}
+
+/// `(entries, bytes)` of index `id` in a record.
+fn size_of(stats: Option<&CollectionStats>, id: u32) -> (Option<u64>, Option<u64>) {
+    stats
+        .and_then(|s| s.indexes.iter().find(|i| i.index_id == id))
+        .map_or((None, None), |i| (Some(i.entries), Some(i.bytes)))
 }
 
 /// Process-wide cache of the stored statistics records (module docs, "Planner statistics").
@@ -201,15 +370,33 @@ impl EmbeddedDb {
         if self.stats_cache.loaded() {
             return;
         }
-        let read_only = TxnOptions {
-            access: AccessMode::ReadOnly,
-            ..TxnOptions::default()
-        };
+        if let Ok(map) = self.stored_statistics() {
+            let mut guard = self.stats_cache.lock();
+            if guard.is_none() {
+                *guard = Some(Arc::new(map));
+            }
+        }
+    }
+
+    /// Reads the stored records again into a cache that is in use, so that this node plans
+    /// with what another one collected (module docs).
+    ///
+    /// # Errors
+    /// Transaction errors; the cache is then left as it is.
+    pub fn refresh_statistics(&self) -> Result<(), Error> {
+        if self.stats_cache.loaded() {
+            // A local `analyze` that commits in between shows at the next refresh.
+            let map = self.stored_statistics()?;
+            *self.stats_cache.lock() = Some(Arc::new(map));
+        }
+        Ok(())
+    }
+
+    fn stored_statistics(&self) -> Result<BTreeMap<u32, Arc<CollectionStats>>, Error> {
         let prefix = stats_prefix();
-        let Some(end) = prefix_end(&prefix) else {
-            return;
-        };
-        let loaded = self.coord.run(&read_only, MAX_ATTEMPTS, |txn| {
+        let end = prefix_end(&prefix)
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "statistics span without end"))?;
+        let (map, _) = self.coord.run(&read_only(), MAX_ATTEMPTS, |txn| {
             let mut map = BTreeMap::new();
             for (_, bytes) in txn.scan(&prefix, &end, usize::MAX)? {
                 // An undecodable record is skipped (module docs).
@@ -218,13 +405,8 @@ impl EmbeddedDb {
                 }
             }
             Ok(map)
-        });
-        if let Ok((map, _)) = loaded {
-            let mut guard = self.stats_cache.lock();
-            if guard.is_none() {
-                *guard = Some(Arc::new(map));
-            }
-        }
+        })?;
+        Ok(map)
     }
 
     /// Drops the planner's statistics cache; the next query reloads every stored record.
@@ -244,88 +426,61 @@ impl EmbeddedDb {
         index: &str,
     ) -> Result<IndexStats, Error> {
         let ix = self.run(|txn| {
-            let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
-                return Ok(Err(Error::new(
-                    ErrorCode::NotFound,
-                    format!("collection not found: {collection}"),
-                )
-                .with_detail("kind", "collection")
-                .with_detail("name", collection)));
-            };
+            let coll = req!(collection_of(txn, database, collection)?);
             catalog(txn, |r| require_index(r, &coll, index))
         })?;
         self.load_statistics();
-        let size = self.stats_cache.get(ix.collection_id).and_then(|s| {
-            s.indexes
-                .iter()
-                .find(|i| i.index_id == ix.id)
-                .map(|i| (i.entries, i.bytes))
-        });
+        let stats = self.stats_cache.get(ix.collection_id);
+        let (entries, bytes) = size_of(stats.as_deref(), ix.id);
         Ok(IndexStats {
             index_id: ix.id,
             name: ix.name,
-            entries: size.map(|s| s.0),
-            bytes: size.map(|s| s.1),
-            usage: self.usage.get(ix.id),
-        })
-    }
-}
-
-/// The read-only body of [`EmbeddedDb::analyze`].
-fn collect(
-    txn: &mut rustegon_txn::Txn,
-    database: &str,
-    collection: &str,
-    config: &StatsConfig,
-) -> Body<(CollectionStats, Option<CollectionStats>)> {
-    let Some(coll) = req!(existing_collection(txn, database, collection)?) else {
-        return Ok(Err(Error::new(
-            ErrorCode::NotFound,
-            format!("collection not found: {collection}"),
-        )
-        .with_detail("kind", "collection")
-        .with_detail("name", collection)));
-    };
-    let indexes: Vec<_> = req!(catalog(txn, |r| list_indexes(r, coll.id))?)
-        .into_iter()
-        .filter(|i| i.state != IndexState::Dropping)
-        .collect();
-    let paths: Vec<String> = indexes
-        .iter()
-        .flat_map(|i| i.fields.iter().map(|f| f.path.clone()))
-        .collect();
-    let mut collector = StatsCollector::new(config.clone(), coll.database_id, coll.id, &paths);
-    let start = family_prefix(coll.database_id, coll.id, Family::Document);
-    let Some(end) = prefix_end(&start) else {
-        return Err(TxnError::Internal("document span without end".into()));
-    };
-    for (key, bytes) in txn.scan(&start, &end, usize::MAX)? {
-        // Counter keys share the document span (data-model.md §3.2).
-        if !is_document_key(&key, coll.shard_key.shard_hash()) {
-            continue;
-        }
-        let doc = req!(rdoc::decode(&bytes).map_err(Error::from));
-        collector.add_document(&doc, bytes.len());
-    }
-    let mut sizes = Vec::with_capacity(indexes.len());
-    for ix in &indexes {
-        let (s, e) = req!(index_span(ix));
-        let (mut entries, mut bytes) = (0u64, 0u64);
-        for (k, v) in txn.scan(&s, &e, usize::MAX)? {
-            entries += 1;
-            bytes += (k.len() + v.len()) as u64;
-        }
-        sizes.push(IndexSize {
-            index_id: ix.id,
             entries,
             bytes,
-        });
+            usage: self.open_txns.usage.get(ix.id),
+        })
     }
-    let previous = txn
-        .get(&stats_key(coll.id))?
-        .and_then(|b| decode_stats(&b).ok());
-    let millis = version_ts(txn).wall / NANOS_PER_MILLI;
-    let mut stats = collector.finish(i64::try_from(millis).unwrap_or(i64::MAX));
-    stats.indexes = sizes;
-    Ok(Ok((stats, previous)))
+
+    /// FR-IDX-004: the indexes of `database.collection` with their size at the last `analyze`
+    /// and their use since each member started. Blocking, at most 2 s for a member that does
+    /// not answer.
+    ///
+    /// # Errors
+    /// `RGN-1030` (database or collection missing), transaction errors.
+    pub fn collection_index_stats(
+        &self,
+        database: &str,
+        collection: &str,
+    ) -> Result<CollectionIndexStats, Error> {
+        // The stored record, not the cache: another node may have just written it.
+        let (read, _) = self.coord.run(&read_only(), MAX_ATTEMPTS, |txn| {
+            let coll = req!(collection_of(txn, database, collection)?);
+            let indexes = req!(live_indexes(txn, &coll)?);
+            let stats = txn.get(&stats_key(coll.id))?;
+            let stats = stats.and_then(|b| decode_stats(&b).ok());
+            Ok(Ok::<_, Error>((indexes, stats)))
+        })?;
+        let (indexes, stats) = read?;
+        let ids: Vec<u32> = indexes.iter().map(|i| i.id).collect();
+        let (usage, unreachable) = self.cluster_index_usage(&ids);
+        let indexes = indexes
+            .into_iter()
+            .zip(usage)
+            .map(|(ix, usage)| {
+                let (entries, bytes) = size_of(stats.as_ref(), ix.id);
+                IndexStats {
+                    index_id: ix.id,
+                    name: ix.name,
+                    entries,
+                    bytes,
+                    usage,
+                }
+            })
+            .collect();
+        Ok(CollectionIndexStats {
+            measured_at_ms: stats.map(|s| s.collected_at_ms),
+            indexes,
+            unreachable,
+        })
+    }
 }

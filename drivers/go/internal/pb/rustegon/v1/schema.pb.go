@@ -2050,6 +2050,344 @@ func (x *RemoveValidatorResponse) GetRemoved() bool {
 	return false
 }
 
+// Request of SchemaService.IndexStats.
+type IndexStatsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Collection.
+	Collection    string `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IndexStatsRequest) Reset() {
+	*x = IndexStatsRequest{}
+	mi := &file_rustegon_v1_schema_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IndexStatsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IndexStatsRequest) ProtoMessage() {}
+
+func (x *IndexStatsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_schema_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IndexStatsRequest.ProtoReflect.Descriptor instead.
+func (*IndexStatsRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_schema_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *IndexStatsRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *IndexStatsRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+// Size and use of an index.
+type IndexStatistics struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Index name.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Entries when last measured; absent if never.
+	Entries *uint64 `protobuf:"varint,2,opt,name=entries,proto3,oneof" json:"entries,omitempty"`
+	// Bytes of keys and values when last measured; absent if never.
+	Bytes *uint64 `protobuf:"varint,3,opt,name=bytes,proto3,oneof" json:"bytes,omitempty"`
+	// Point lookups since each node started.
+	Lookups uint64 `protobuf:"varint,4,opt,name=lookups,proto3" json:"lookups,omitempty"`
+	// Range scans since each node started.
+	Scans uint64 `protobuf:"varint,5,opt,name=scans,proto3" json:"scans,omitempty"`
+	// Entries read by both.
+	EntriesRead uint64 `protobuf:"varint,6,opt,name=entries_read,json=entriesRead,proto3" json:"entries_read,omitempty"`
+	// Last use, milliseconds since the Unix epoch; absent if not used since the nodes started.
+	LastUsedUnixMs *int64 `protobuf:"varint,7,opt,name=last_used_unix_ms,json=lastUsedUnixMs,proto3,oneof" json:"last_used_unix_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *IndexStatistics) Reset() {
+	*x = IndexStatistics{}
+	mi := &file_rustegon_v1_schema_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IndexStatistics) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IndexStatistics) ProtoMessage() {}
+
+func (x *IndexStatistics) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_schema_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IndexStatistics.ProtoReflect.Descriptor instead.
+func (*IndexStatistics) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_schema_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *IndexStatistics) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *IndexStatistics) GetEntries() uint64 {
+	if x != nil && x.Entries != nil {
+		return *x.Entries
+	}
+	return 0
+}
+
+func (x *IndexStatistics) GetBytes() uint64 {
+	if x != nil && x.Bytes != nil {
+		return *x.Bytes
+	}
+	return 0
+}
+
+func (x *IndexStatistics) GetLookups() uint64 {
+	if x != nil {
+		return x.Lookups
+	}
+	return 0
+}
+
+func (x *IndexStatistics) GetScans() uint64 {
+	if x != nil {
+		return x.Scans
+	}
+	return 0
+}
+
+func (x *IndexStatistics) GetEntriesRead() uint64 {
+	if x != nil {
+		return x.EntriesRead
+	}
+	return 0
+}
+
+func (x *IndexStatistics) GetLastUsedUnixMs() int64 {
+	if x != nil && x.LastUsedUnixMs != nil {
+		return *x.LastUsedUnixMs
+	}
+	return 0
+}
+
+// Response of SchemaService.IndexStats.
+type IndexStatsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Indexes, by name.
+	Indexes []*IndexStatistics `protobuf:"bytes,1,rep,name=indexes,proto3" json:"indexes,omitempty"`
+	// When the sizes were measured (Analyze), milliseconds since the Unix epoch; absent if never.
+	MeasuredUnixMs *int64 `protobuf:"varint,2,opt,name=measured_unix_ms,json=measuredUnixMs,proto3,oneof" json:"measured_unix_ms,omitempty"`
+	// Nodes that did not answer: their use is missing.
+	UnreachableNodes []uint64 `protobuf:"varint,3,rep,packed,name=unreachable_nodes,json=unreachableNodes,proto3" json:"unreachable_nodes,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *IndexStatsResponse) Reset() {
+	*x = IndexStatsResponse{}
+	mi := &file_rustegon_v1_schema_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IndexStatsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IndexStatsResponse) ProtoMessage() {}
+
+func (x *IndexStatsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_schema_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IndexStatsResponse.ProtoReflect.Descriptor instead.
+func (*IndexStatsResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_schema_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *IndexStatsResponse) GetIndexes() []*IndexStatistics {
+	if x != nil {
+		return x.Indexes
+	}
+	return nil
+}
+
+func (x *IndexStatsResponse) GetMeasuredUnixMs() int64 {
+	if x != nil && x.MeasuredUnixMs != nil {
+		return *x.MeasuredUnixMs
+	}
+	return 0
+}
+
+func (x *IndexStatsResponse) GetUnreachableNodes() []uint64 {
+	if x != nil {
+		return x.UnreachableNodes
+	}
+	return nil
+}
+
+// Request of SchemaService.Analyze.
+type AnalyzeRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Database.
+	Database string `protobuf:"bytes,1,opt,name=database,proto3" json:"database,omitempty"`
+	// Collection.
+	Collection    string `protobuf:"bytes,2,opt,name=collection,proto3" json:"collection,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AnalyzeRequest) Reset() {
+	*x = AnalyzeRequest{}
+	mi := &file_rustegon_v1_schema_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AnalyzeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AnalyzeRequest) ProtoMessage() {}
+
+func (x *AnalyzeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_schema_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AnalyzeRequest.ProtoReflect.Descriptor instead.
+func (*AnalyzeRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_schema_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *AnalyzeRequest) GetDatabase() string {
+	if x != nil {
+		return x.Database
+	}
+	return ""
+}
+
+func (x *AnalyzeRequest) GetCollection() string {
+	if x != nil {
+		return x.Collection
+	}
+	return ""
+}
+
+// Response of SchemaService.Analyze.
+type AnalyzeResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Documents read.
+	Documents uint64 `protobuf:"varint,1,opt,name=documents,proto3" json:"documents,omitempty"`
+	// Their size in bytes.
+	Bytes uint64 `protobuf:"varint,2,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	// When the statistics were stored, milliseconds since the Unix epoch.
+	MeasuredUnixMs int64 `protobuf:"varint,3,opt,name=measured_unix_ms,json=measuredUnixMs,proto3" json:"measured_unix_ms,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *AnalyzeResponse) Reset() {
+	*x = AnalyzeResponse{}
+	mi := &file_rustegon_v1_schema_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AnalyzeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AnalyzeResponse) ProtoMessage() {}
+
+func (x *AnalyzeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_schema_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AnalyzeResponse.ProtoReflect.Descriptor instead.
+func (*AnalyzeResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_schema_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *AnalyzeResponse) GetDocuments() uint64 {
+	if x != nil {
+		return x.Documents
+	}
+	return 0
+}
+
+func (x *AnalyzeResponse) GetBytes() uint64 {
+	if x != nil {
+		return x.Bytes
+	}
+	return 0
+}
+
+func (x *AnalyzeResponse) GetMeasuredUnixMs() int64 {
+	if x != nil {
+		return x.MeasuredUnixMs
+	}
+	return 0
+}
+
 var File_rustegon_v1_schema_proto protoreflect.FileDescriptor
 
 const file_rustegon_v1_schema_proto_rawDesc = "" +
@@ -2197,7 +2535,38 @@ const file_rustegon_v1_schema_proto_rawDesc = "" +
 	"collection\x18\x02 \x01(\tR\n" +
 	"collection\"3\n" +
 	"\x17RemoveValidatorResponse\x12\x18\n" +
-	"\aremoved\x18\x01 \x01(\bR\aremoved*\x89\x01\n" +
+	"\aremoved\x18\x01 \x01(\bR\aremoved\"O\n" +
+	"\x11IndexStatsRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\tR\n" +
+	"collection\"\x8e\x02\n" +
+	"\x0fIndexStatistics\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
+	"\aentries\x18\x02 \x01(\x04H\x00R\aentries\x88\x01\x01\x12\x19\n" +
+	"\x05bytes\x18\x03 \x01(\x04H\x01R\x05bytes\x88\x01\x01\x12\x18\n" +
+	"\alookups\x18\x04 \x01(\x04R\alookups\x12\x14\n" +
+	"\x05scans\x18\x05 \x01(\x04R\x05scans\x12!\n" +
+	"\fentries_read\x18\x06 \x01(\x04R\ventriesRead\x12.\n" +
+	"\x11last_used_unix_ms\x18\a \x01(\x03H\x02R\x0elastUsedUnixMs\x88\x01\x01B\n" +
+	"\n" +
+	"\b_entriesB\b\n" +
+	"\x06_bytesB\x14\n" +
+	"\x12_last_used_unix_ms\"\xbd\x01\n" +
+	"\x12IndexStatsResponse\x126\n" +
+	"\aindexes\x18\x01 \x03(\v2\x1c.rustegon.v1.IndexStatisticsR\aindexes\x12-\n" +
+	"\x10measured_unix_ms\x18\x02 \x01(\x03H\x00R\x0emeasuredUnixMs\x88\x01\x01\x12+\n" +
+	"\x11unreachable_nodes\x18\x03 \x03(\x04R\x10unreachableNodesB\x13\n" +
+	"\x11_measured_unix_ms\"L\n" +
+	"\x0eAnalyzeRequest\x12\x1a\n" +
+	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x1e\n" +
+	"\n" +
+	"collection\x18\x02 \x01(\tR\n" +
+	"collection\"o\n" +
+	"\x0fAnalyzeResponse\x12\x1c\n" +
+	"\tdocuments\x18\x01 \x01(\x04R\tdocuments\x12\x14\n" +
+	"\x05bytes\x18\x02 \x01(\x04R\x05bytes\x12(\n" +
+	"\x10measured_unix_ms\x18\x03 \x01(\x03R\x0emeasuredUnixMs*\x89\x01\n" +
 	"\x0fValidationLevel\x12 \n" +
 	"\x1cVALIDATION_LEVEL_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14VALIDATION_LEVEL_OFF\x10\x01\x12\x1b\n" +
@@ -2213,8 +2582,7 @@ const file_rustegon_v1_schema_proto_rawDesc = "" +
 	"\x14INDEX_STATE_BUILDING\x10\x01\x12\x15\n" +
 	"\x11INDEX_STATE_READY\x10\x02\x12\x16\n" +
 	"\x12INDEX_STATE_FAILED\x10\x03\x12\x16\n" +
-	"\x12INDEX_STATE_HIDDEN\x10\x042\xc6\n" +
-	"\n" +
+	"\x12INDEX_STATE_HIDDEN\x10\x042\xdb\v\n" +
 	"\rSchemaService\x12Y\n" +
 	"\x0eCreateDatabase\x12\".rustegon.v1.CreateDatabaseRequest\x1a#.rustegon.v1.CreateDatabaseResponse\x12S\n" +
 	"\fDropDatabase\x12 .rustegon.v1.DropDatabaseRequest\x1a!.rustegon.v1.DropDatabaseResponse\x12V\n" +
@@ -2227,7 +2595,10 @@ const file_rustegon_v1_schema_proto_rawDesc = "" +
 	"\vCreateIndex\x12\x1f.rustegon.v1.CreateIndexRequest\x1a .rustegon.v1.CreateIndexResponse\x12J\n" +
 	"\tDropIndex\x12\x1d.rustegon.v1.DropIndexRequest\x1a\x1e.rustegon.v1.DropIndexResponse\x12P\n" +
 	"\vListIndexes\x12\x1f.rustegon.v1.ListIndexesRequest\x1a .rustegon.v1.ListIndexesResponse\x12e\n" +
-	"\x12IndexBuildProgress\x12&.rustegon.v1.IndexBuildProgressRequest\x1a'.rustegon.v1.IndexBuildProgressResponse\x12S\n" +
+	"\x12IndexBuildProgress\x12&.rustegon.v1.IndexBuildProgressRequest\x1a'.rustegon.v1.IndexBuildProgressResponse\x12M\n" +
+	"\n" +
+	"IndexStats\x12\x1e.rustegon.v1.IndexStatsRequest\x1a\x1f.rustegon.v1.IndexStatsResponse\x12D\n" +
+	"\aAnalyze\x12\x1b.rustegon.v1.AnalyzeRequest\x1a\x1c.rustegon.v1.AnalyzeResponse\x12S\n" +
 	"\fGetValidator\x12 .rustegon.v1.GetValidatorRequest\x1a!.rustegon.v1.GetValidatorResponse\x12S\n" +
 	"\fSetValidator\x12 .rustegon.v1.SetValidatorRequest\x1a!.rustegon.v1.SetValidatorResponse\x12\\\n" +
 	"\x0fRemoveValidator\x12#.rustegon.v1.RemoveValidatorRequest\x1a$.rustegon.v1.RemoveValidatorResponseB\xb7\x01\n" +
@@ -2246,7 +2617,7 @@ func file_rustegon_v1_schema_proto_rawDescGZIP() []byte {
 }
 
 var file_rustegon_v1_schema_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_rustegon_v1_schema_proto_msgTypes = make([]protoimpl.MessageInfo, 39)
+var file_rustegon_v1_schema_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
 var file_rustegon_v1_schema_proto_goTypes = []any{
 	(ValidationLevel)(0),               // 0: rustegon.v1.ValidationLevel
 	(ValidationAction)(0),              // 1: rustegon.v1.ValidationAction
@@ -2285,75 +2656,85 @@ var file_rustegon_v1_schema_proto_goTypes = []any{
 	(*SetValidatorResponse)(nil),       // 34: rustegon.v1.SetValidatorResponse
 	(*RemoveValidatorRequest)(nil),     // 35: rustegon.v1.RemoveValidatorRequest
 	(*RemoveValidatorResponse)(nil),    // 36: rustegon.v1.RemoveValidatorResponse
-	nil,                                // 37: rustegon.v1.CreateDatabaseRequest.OptionsEntry
-	nil,                                // 38: rustegon.v1.DatabaseInfo.OptionsEntry
-	nil,                                // 39: rustegon.v1.CreateCollectionRequest.OptionsEntry
-	nil,                                // 40: rustegon.v1.AlterCollectionRequest.SetOptionsEntry
-	nil,                                // 41: rustegon.v1.CollectionInfo.OptionsEntry
-	(*AstCreateIndex)(nil),             // 42: rustegon.v1.AstCreateIndex
-	(*Value)(nil),                      // 43: rustegon.v1.Value
+	(*IndexStatsRequest)(nil),          // 37: rustegon.v1.IndexStatsRequest
+	(*IndexStatistics)(nil),            // 38: rustegon.v1.IndexStatistics
+	(*IndexStatsResponse)(nil),         // 39: rustegon.v1.IndexStatsResponse
+	(*AnalyzeRequest)(nil),             // 40: rustegon.v1.AnalyzeRequest
+	(*AnalyzeResponse)(nil),            // 41: rustegon.v1.AnalyzeResponse
+	nil,                                // 42: rustegon.v1.CreateDatabaseRequest.OptionsEntry
+	nil,                                // 43: rustegon.v1.DatabaseInfo.OptionsEntry
+	nil,                                // 44: rustegon.v1.CreateCollectionRequest.OptionsEntry
+	nil,                                // 45: rustegon.v1.AlterCollectionRequest.SetOptionsEntry
+	nil,                                // 46: rustegon.v1.CollectionInfo.OptionsEntry
+	(*AstCreateIndex)(nil),             // 47: rustegon.v1.AstCreateIndex
+	(*Value)(nil),                      // 48: rustegon.v1.Value
 }
 var file_rustegon_v1_schema_proto_depIdxs = []int32{
-	37, // 0: rustegon.v1.CreateDatabaseRequest.options:type_name -> rustegon.v1.CreateDatabaseRequest.OptionsEntry
-	38, // 1: rustegon.v1.DatabaseInfo.options:type_name -> rustegon.v1.DatabaseInfo.OptionsEntry
+	42, // 0: rustegon.v1.CreateDatabaseRequest.options:type_name -> rustegon.v1.CreateDatabaseRequest.OptionsEntry
+	43, // 1: rustegon.v1.DatabaseInfo.options:type_name -> rustegon.v1.DatabaseInfo.OptionsEntry
 	8,  // 2: rustegon.v1.ListDatabasesResponse.databases:type_name -> rustegon.v1.DatabaseInfo
 	0,  // 3: rustegon.v1.Validator.level:type_name -> rustegon.v1.ValidationLevel
 	1,  // 4: rustegon.v1.Validator.action:type_name -> rustegon.v1.ValidationAction
-	39, // 5: rustegon.v1.CreateCollectionRequest.options:type_name -> rustegon.v1.CreateCollectionRequest.OptionsEntry
+	44, // 5: rustegon.v1.CreateCollectionRequest.options:type_name -> rustegon.v1.CreateCollectionRequest.OptionsEntry
 	10, // 6: rustegon.v1.CreateCollectionRequest.validator:type_name -> rustegon.v1.Validator
-	40, // 7: rustegon.v1.AlterCollectionRequest.set_options:type_name -> rustegon.v1.AlterCollectionRequest.SetOptionsEntry
-	41, // 8: rustegon.v1.CollectionInfo.options:type_name -> rustegon.v1.CollectionInfo.OptionsEntry
+	45, // 7: rustegon.v1.AlterCollectionRequest.set_options:type_name -> rustegon.v1.AlterCollectionRequest.SetOptionsEntry
+	46, // 8: rustegon.v1.CollectionInfo.options:type_name -> rustegon.v1.CollectionInfo.OptionsEntry
 	10, // 9: rustegon.v1.CollectionInfo.validator:type_name -> rustegon.v1.Validator
 	17, // 10: rustegon.v1.GetCollectionResponse.collection:type_name -> rustegon.v1.CollectionInfo
 	17, // 11: rustegon.v1.ListCollectionsResponse.collections:type_name -> rustegon.v1.CollectionInfo
-	42, // 12: rustegon.v1.IndexInfo.definition:type_name -> rustegon.v1.AstCreateIndex
+	47, // 12: rustegon.v1.IndexInfo.definition:type_name -> rustegon.v1.AstCreateIndex
 	2,  // 13: rustegon.v1.IndexInfo.state:type_name -> rustegon.v1.IndexState
-	42, // 14: rustegon.v1.CreateIndexRequest.definition:type_name -> rustegon.v1.AstCreateIndex
+	47, // 14: rustegon.v1.CreateIndexRequest.definition:type_name -> rustegon.v1.AstCreateIndex
 	22, // 15: rustegon.v1.CreateIndexResponse.index:type_name -> rustegon.v1.IndexInfo
 	22, // 16: rustegon.v1.ListIndexesResponse.indexes:type_name -> rustegon.v1.IndexInfo
 	2,  // 17: rustegon.v1.IndexBuildProgressResponse.state:type_name -> rustegon.v1.IndexState
 	10, // 18: rustegon.v1.GetValidatorResponse.validator:type_name -> rustegon.v1.Validator
 	10, // 19: rustegon.v1.SetValidatorRequest.validator:type_name -> rustegon.v1.Validator
-	43, // 20: rustegon.v1.CreateDatabaseRequest.OptionsEntry.value:type_name -> rustegon.v1.Value
-	43, // 21: rustegon.v1.DatabaseInfo.OptionsEntry.value:type_name -> rustegon.v1.Value
-	43, // 22: rustegon.v1.CreateCollectionRequest.OptionsEntry.value:type_name -> rustegon.v1.Value
-	43, // 23: rustegon.v1.AlterCollectionRequest.SetOptionsEntry.value:type_name -> rustegon.v1.Value
-	43, // 24: rustegon.v1.CollectionInfo.OptionsEntry.value:type_name -> rustegon.v1.Value
-	3,  // 25: rustegon.v1.SchemaService.CreateDatabase:input_type -> rustegon.v1.CreateDatabaseRequest
-	5,  // 26: rustegon.v1.SchemaService.DropDatabase:input_type -> rustegon.v1.DropDatabaseRequest
-	7,  // 27: rustegon.v1.SchemaService.ListDatabases:input_type -> rustegon.v1.ListDatabasesRequest
-	11, // 28: rustegon.v1.SchemaService.CreateCollection:input_type -> rustegon.v1.CreateCollectionRequest
-	13, // 29: rustegon.v1.SchemaService.DropCollection:input_type -> rustegon.v1.DropCollectionRequest
-	15, // 30: rustegon.v1.SchemaService.AlterCollection:input_type -> rustegon.v1.AlterCollectionRequest
-	18, // 31: rustegon.v1.SchemaService.GetCollection:input_type -> rustegon.v1.GetCollectionRequest
-	20, // 32: rustegon.v1.SchemaService.ListCollections:input_type -> rustegon.v1.ListCollectionsRequest
-	23, // 33: rustegon.v1.SchemaService.CreateIndex:input_type -> rustegon.v1.CreateIndexRequest
-	25, // 34: rustegon.v1.SchemaService.DropIndex:input_type -> rustegon.v1.DropIndexRequest
-	27, // 35: rustegon.v1.SchemaService.ListIndexes:input_type -> rustegon.v1.ListIndexesRequest
-	29, // 36: rustegon.v1.SchemaService.IndexBuildProgress:input_type -> rustegon.v1.IndexBuildProgressRequest
-	31, // 37: rustegon.v1.SchemaService.GetValidator:input_type -> rustegon.v1.GetValidatorRequest
-	33, // 38: rustegon.v1.SchemaService.SetValidator:input_type -> rustegon.v1.SetValidatorRequest
-	35, // 39: rustegon.v1.SchemaService.RemoveValidator:input_type -> rustegon.v1.RemoveValidatorRequest
-	4,  // 40: rustegon.v1.SchemaService.CreateDatabase:output_type -> rustegon.v1.CreateDatabaseResponse
-	6,  // 41: rustegon.v1.SchemaService.DropDatabase:output_type -> rustegon.v1.DropDatabaseResponse
-	9,  // 42: rustegon.v1.SchemaService.ListDatabases:output_type -> rustegon.v1.ListDatabasesResponse
-	12, // 43: rustegon.v1.SchemaService.CreateCollection:output_type -> rustegon.v1.CreateCollectionResponse
-	14, // 44: rustegon.v1.SchemaService.DropCollection:output_type -> rustegon.v1.DropCollectionResponse
-	16, // 45: rustegon.v1.SchemaService.AlterCollection:output_type -> rustegon.v1.AlterCollectionResponse
-	19, // 46: rustegon.v1.SchemaService.GetCollection:output_type -> rustegon.v1.GetCollectionResponse
-	21, // 47: rustegon.v1.SchemaService.ListCollections:output_type -> rustegon.v1.ListCollectionsResponse
-	24, // 48: rustegon.v1.SchemaService.CreateIndex:output_type -> rustegon.v1.CreateIndexResponse
-	26, // 49: rustegon.v1.SchemaService.DropIndex:output_type -> rustegon.v1.DropIndexResponse
-	28, // 50: rustegon.v1.SchemaService.ListIndexes:output_type -> rustegon.v1.ListIndexesResponse
-	30, // 51: rustegon.v1.SchemaService.IndexBuildProgress:output_type -> rustegon.v1.IndexBuildProgressResponse
-	32, // 52: rustegon.v1.SchemaService.GetValidator:output_type -> rustegon.v1.GetValidatorResponse
-	34, // 53: rustegon.v1.SchemaService.SetValidator:output_type -> rustegon.v1.SetValidatorResponse
-	36, // 54: rustegon.v1.SchemaService.RemoveValidator:output_type -> rustegon.v1.RemoveValidatorResponse
-	40, // [40:55] is the sub-list for method output_type
-	25, // [25:40] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	38, // 20: rustegon.v1.IndexStatsResponse.indexes:type_name -> rustegon.v1.IndexStatistics
+	48, // 21: rustegon.v1.CreateDatabaseRequest.OptionsEntry.value:type_name -> rustegon.v1.Value
+	48, // 22: rustegon.v1.DatabaseInfo.OptionsEntry.value:type_name -> rustegon.v1.Value
+	48, // 23: rustegon.v1.CreateCollectionRequest.OptionsEntry.value:type_name -> rustegon.v1.Value
+	48, // 24: rustegon.v1.AlterCollectionRequest.SetOptionsEntry.value:type_name -> rustegon.v1.Value
+	48, // 25: rustegon.v1.CollectionInfo.OptionsEntry.value:type_name -> rustegon.v1.Value
+	3,  // 26: rustegon.v1.SchemaService.CreateDatabase:input_type -> rustegon.v1.CreateDatabaseRequest
+	5,  // 27: rustegon.v1.SchemaService.DropDatabase:input_type -> rustegon.v1.DropDatabaseRequest
+	7,  // 28: rustegon.v1.SchemaService.ListDatabases:input_type -> rustegon.v1.ListDatabasesRequest
+	11, // 29: rustegon.v1.SchemaService.CreateCollection:input_type -> rustegon.v1.CreateCollectionRequest
+	13, // 30: rustegon.v1.SchemaService.DropCollection:input_type -> rustegon.v1.DropCollectionRequest
+	15, // 31: rustegon.v1.SchemaService.AlterCollection:input_type -> rustegon.v1.AlterCollectionRequest
+	18, // 32: rustegon.v1.SchemaService.GetCollection:input_type -> rustegon.v1.GetCollectionRequest
+	20, // 33: rustegon.v1.SchemaService.ListCollections:input_type -> rustegon.v1.ListCollectionsRequest
+	23, // 34: rustegon.v1.SchemaService.CreateIndex:input_type -> rustegon.v1.CreateIndexRequest
+	25, // 35: rustegon.v1.SchemaService.DropIndex:input_type -> rustegon.v1.DropIndexRequest
+	27, // 36: rustegon.v1.SchemaService.ListIndexes:input_type -> rustegon.v1.ListIndexesRequest
+	29, // 37: rustegon.v1.SchemaService.IndexBuildProgress:input_type -> rustegon.v1.IndexBuildProgressRequest
+	37, // 38: rustegon.v1.SchemaService.IndexStats:input_type -> rustegon.v1.IndexStatsRequest
+	40, // 39: rustegon.v1.SchemaService.Analyze:input_type -> rustegon.v1.AnalyzeRequest
+	31, // 40: rustegon.v1.SchemaService.GetValidator:input_type -> rustegon.v1.GetValidatorRequest
+	33, // 41: rustegon.v1.SchemaService.SetValidator:input_type -> rustegon.v1.SetValidatorRequest
+	35, // 42: rustegon.v1.SchemaService.RemoveValidator:input_type -> rustegon.v1.RemoveValidatorRequest
+	4,  // 43: rustegon.v1.SchemaService.CreateDatabase:output_type -> rustegon.v1.CreateDatabaseResponse
+	6,  // 44: rustegon.v1.SchemaService.DropDatabase:output_type -> rustegon.v1.DropDatabaseResponse
+	9,  // 45: rustegon.v1.SchemaService.ListDatabases:output_type -> rustegon.v1.ListDatabasesResponse
+	12, // 46: rustegon.v1.SchemaService.CreateCollection:output_type -> rustegon.v1.CreateCollectionResponse
+	14, // 47: rustegon.v1.SchemaService.DropCollection:output_type -> rustegon.v1.DropCollectionResponse
+	16, // 48: rustegon.v1.SchemaService.AlterCollection:output_type -> rustegon.v1.AlterCollectionResponse
+	19, // 49: rustegon.v1.SchemaService.GetCollection:output_type -> rustegon.v1.GetCollectionResponse
+	21, // 50: rustegon.v1.SchemaService.ListCollections:output_type -> rustegon.v1.ListCollectionsResponse
+	24, // 51: rustegon.v1.SchemaService.CreateIndex:output_type -> rustegon.v1.CreateIndexResponse
+	26, // 52: rustegon.v1.SchemaService.DropIndex:output_type -> rustegon.v1.DropIndexResponse
+	28, // 53: rustegon.v1.SchemaService.ListIndexes:output_type -> rustegon.v1.ListIndexesResponse
+	30, // 54: rustegon.v1.SchemaService.IndexBuildProgress:output_type -> rustegon.v1.IndexBuildProgressResponse
+	39, // 55: rustegon.v1.SchemaService.IndexStats:output_type -> rustegon.v1.IndexStatsResponse
+	41, // 56: rustegon.v1.SchemaService.Analyze:output_type -> rustegon.v1.AnalyzeResponse
+	32, // 57: rustegon.v1.SchemaService.GetValidator:output_type -> rustegon.v1.GetValidatorResponse
+	34, // 58: rustegon.v1.SchemaService.SetValidator:output_type -> rustegon.v1.SetValidatorResponse
+	36, // 59: rustegon.v1.SchemaService.RemoveValidator:output_type -> rustegon.v1.RemoveValidatorResponse
+	43, // [43:60] is the sub-list for method output_type
+	26, // [26:43] is the sub-list for method input_type
+	26, // [26:26] is the sub-list for extension type_name
+	26, // [26:26] is the sub-list for extension extendee
+	0,  // [0:26] is the sub-list for field type_name
 }
 
 func init() { file_rustegon_v1_schema_proto_init() }
@@ -2368,13 +2749,15 @@ func file_rustegon_v1_schema_proto_init() {
 	file_rustegon_v1_schema_proto_msgTypes[19].OneofWrappers = []any{}
 	file_rustegon_v1_schema_proto_msgTypes[27].OneofWrappers = []any{}
 	file_rustegon_v1_schema_proto_msgTypes[29].OneofWrappers = []any{}
+	file_rustegon_v1_schema_proto_msgTypes[35].OneofWrappers = []any{}
+	file_rustegon_v1_schema_proto_msgTypes[36].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rustegon_v1_schema_proto_rawDesc), len(file_rustegon_v1_schema_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   39,
+			NumMessages:   44,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

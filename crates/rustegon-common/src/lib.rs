@@ -9,6 +9,7 @@ pub mod logging;
 pub mod pki;
 pub mod redacted;
 pub mod settings;
+pub mod trace;
 
 pub use error::{Error, ErrorCode, GrpcCode, Result, Retryable};
 pub use redacted::Redacted;

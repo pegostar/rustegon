@@ -37,8 +37,9 @@ internal sealed class RustegonTransaction : ITransaction
     private int _state;
     private int _disposed;
 
-    private RustegonTransaction(OperationExecutor executor, string? defaultDatabase, string id, TimeSpan heartbeatInterval)
+    private RustegonTransaction(OperationExecutor executor, string? defaultDatabase, string id, Node node, TimeSpan heartbeatInterval)
     {
+        Node = node;
         _executor = executor;
         _defaultDatabase = defaultDatabase;
         TransactionId = id;
@@ -49,6 +50,9 @@ internal sealed class RustegonTransaction : ITransaction
     }
 
     public string TransactionId { get; }
+
+    /// <summary>The node that coordinates the transaction: only it can serve its operations (retry.yaml R9).</summary>
+    internal Node Node { get; }
 
     /// <summary>Starts a transaction (<c>TransactionService.Begin</c>; transaction control is never retried alone, PD-097).</summary>
     internal static async Task<RustegonTransaction> BeginAsync(OperationExecutor executor, string? defaultDatabase, TransactionOptions? options, CancellationToken cancellationToken)
@@ -66,6 +70,11 @@ internal sealed class RustegonTransaction : ITransaction
             WriteConcern = executor.Concern(options?.WriteConcern),
         };
 
+        if (options?.Label is { } label)
+        {
+            request.Label = label;
+        }
+
         // Follower and bounded-staleness reads exist only for read-only transactions (the server
         // refuses them otherwise, consistency.md): the consistency is sent for those only.
         if (request.ReadOnly)
@@ -73,11 +82,11 @@ internal sealed class RustegonTransaction : ITransaction
             request.Consistency = executor.Consistency(options?.ReadConsistency, options?.MaxStaleness);
         }
 
-        V1.BeginResponse response = await executor.UnaryAsync(
+        (V1.BeginResponse response, Node node) = await executor.UnaryLocatedAsync(
             (invoker, o) => new V1.TransactionService.TransactionServiceClient(invoker).BeginAsync(request, o),
             new CallSpec(OperationKind.NoRetry),
             cancellationToken).ConfigureAwait(false);
-        return new RustegonTransaction(executor, defaultDatabase, response.TxnId, TimeSpan.FromMilliseconds(response.HeartbeatIntervalMs));
+        return new RustegonTransaction(executor, defaultDatabase, response.TxnId, node, TimeSpan.FromMilliseconds(response.HeartbeatIntervalMs));
     }
 
     /// <summary>The id for an operation of this transaction (a disposed transaction is a caller bug).</summary>
@@ -144,8 +153,10 @@ internal sealed class RustegonTransaction : ITransaction
 
     public async Task<TransactionOutcome> ResolveAsync(CancellationToken cancellationToken = default)
     {
-        V1.StatusResponse status = await Call(
+        // With its node gone the others answer from the transaction's record.
+        V1.StatusResponse status = await _executor.UnaryAsync(
             (invoker, o) => new V1.TransactionService.TransactionServiceClient(invoker).StatusAsync(new V1.StatusRequest { TxnId = TransactionId }, o),
+            new CallSpec(OperationKind.NoRetry, First: Node),
             cancellationToken).ConfigureAwait(false);
         return status.State switch
         {
@@ -214,7 +225,7 @@ internal sealed class RustegonTransaction : ITransaction
         _defaultDatabase ?? throw new InvalidOperationException("The client has no DefaultDatabase: name the collection \"db.coll\" or use GetDatabase(name).");
 
     private Task<TResponse> Call<TResponse>(Func<Grpc.Core.CallInvoker, Grpc.Core.CallOptions, Grpc.Core.AsyncUnaryCall<TResponse>> call, CancellationToken cancellationToken) =>
-        _executor.UnaryAsync(call, new CallSpec(OperationKind.NoRetry), cancellationToken);
+        _executor.UnaryAsync(call, new CallSpec(OperationKind.NoRetry, Only: Node), cancellationToken);
 
     private void Leave(int state)
     {

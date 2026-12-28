@@ -15,7 +15,7 @@ import java.util.Optional;
  *
  * <p>Defaults: plain text (ADR-034; an X.509 credential without TLS settings gets TLS with the
  * JDK trust store), 2 connections per endpoint, connect timeout
- * 10 s, operation timeout 30 s, retryable reads and writes retried, server-default read
+ * 10 s, operation timeout 30 s, retryable reads and writes retried, announced nodes used, server-default read
  * consistency and write concern, no default database, no credential (anonymous: only
  * {@code SessionService} calls work).
  */
@@ -42,6 +42,7 @@ public final class RustegonClientSettings {
     private final boolean retryReads;
     private final boolean retryWrites;
     private final int maxRetries;
+    private final boolean discoverTopology;
     private final String applicationName;
     private final boolean allowPasswordChangeOnly;
 
@@ -62,6 +63,7 @@ public final class RustegonClientSettings {
         this.retryReads = b.retryReads;
         this.retryWrites = b.retryWrites;
         this.maxRetries = b.maxRetries;
+        this.discoverTopology = b.discoverTopology;
         this.applicationName = b.applicationName;
         this.allowPasswordChangeOnly = b.allowPasswordChangeOnly;
     }
@@ -206,6 +208,16 @@ public final class RustegonClientSettings {
     }
 
     /**
+     * Whether the nodes the cluster announces are used too, not only {@link #endpoints()}
+     * (DEC-067).
+     *
+     * @return the flag (default {@code true})
+     */
+    public boolean discoverTopology() {
+        return discoverTopology;
+    }
+
+    /**
      * Application name reported to the server ({@code client_info}).
      *
      * @return the name, empty when not set
@@ -230,7 +242,7 @@ public final class RustegonClientSettings {
                 + ", connectionsPerEndpoint=" + connectionsPerEndpoint + ", connectTimeout="
                 + connectTimeout + ", defaultOperationTimeout=" + defaultOperationTimeout
                 + ", retryReads=" + retryReads + ", retryWrites=" + retryWrites + ", maxRetries="
-                + maxRetries + "]";
+                + maxRetries + ", discoverTopology=" + discoverTopology + "]";
     }
 
     /** Builder of {@link RustegonClientSettings}. Not thread-safe. */
@@ -250,6 +262,7 @@ public final class RustegonClientSettings {
         private boolean retryReads = true;
         private boolean retryWrites = true;
         private int maxRetries = DEFAULT_MAX_RETRIES;
+        private boolean discoverTopology = true;
         private String applicationName;
         private boolean allowPasswordChangeOnly;
 
@@ -414,6 +427,17 @@ public final class RustegonClientSettings {
                 throw new IllegalArgumentException("maxRetries must be 0-10");
             }
             this.maxRetries = retries;
+            return this;
+        }
+
+        /**
+         * Whether to use the nodes the cluster announces too, or only the endpoints given here.
+         *
+         * @param discover the flag
+         * @return this builder
+         */
+        public Builder discoverTopology(boolean discover) {
+            this.discoverTopology = discover;
             return this;
         }
 

@@ -262,6 +262,61 @@ async fn tc_sec_006_lockout_returns_4007_before_credential_check() {
     h.stop().await;
 }
 
+/// TC-SEC-006, FR-SEC-006: an administrator unlocks an account through `UpdateUser`. The lock is
+/// per node and the unlock a record of its time: it ends the lock wherever it is held, not a
+/// later one, and changes nothing else of the user.
+#[tokio::test]
+async fn tc_sec_006_an_administrator_unlocks_an_account() {
+    let h = Harness::start(flags(&["lockout.max_failures=3"])).await;
+    let conn = h.channel().await;
+    let session = conn
+        .login(ADMIN, ADMIN_PASSWORD, Binding::Plus)
+        .await
+        .unwrap()
+        .session_token;
+    let token = format!("Bearer {session}");
+    let mut admin = AdminServiceClient::new(conn.channel.clone());
+    admin
+        .create_user(authed(
+            CreateUserRequest {
+                name: "bob".into(),
+                password: Some(OTHER_PASSWORD.into()),
+                ..CreateUserRequest::default()
+            },
+            &token,
+        ))
+        .await
+        .unwrap();
+    let unlock = |name: &str| {
+        let request = UpdateUserRequest {
+            name: name.into(),
+            unlock: true,
+            ..UpdateUserRequest::default()
+        };
+        authed(request, &token)
+    };
+    for round in 0..2 {
+        h.clock.advance(Duration::from_secs(1));
+        for _ in 0..3 {
+            let e = conn.login("bob", ADMIN_PASSWORD, Binding::Plus).await;
+            assert_eq!(code_of(&e.unwrap_err()), 4001, "round {round}");
+        }
+        // Round 1: the unlock of round 0 does not cover the new lock.
+        let e = conn.login("bob", OTHER_PASSWORD, Binding::Plus).await;
+        assert_eq!(code_of(&e.unwrap_err()), 4007, "round {round}");
+        admin.update_user(unlock("bob")).await.unwrap();
+        // Only the record can have ended it: `UpdateUser` leaves this node's tracker alone.
+        assert!(h.security.lockout().is_locked("bob"));
+        conn.login("bob", OTHER_PASSWORD, Binding::Plus)
+            .await
+            .unwrap();
+    }
+    assert!(h.audited("account_unlocked", "success"));
+    let e = admin.update_user(unlock("ghost")).await.unwrap_err();
+    assert_eq!(code_of(&e), 1030);
+    h.stop().await;
+}
+
 /// TC-SEC-005: authentication attempts per source IP are rate limited with RGN-4003 and
 /// `ErrorDetail.retry_after_ms`.
 #[tokio::test]

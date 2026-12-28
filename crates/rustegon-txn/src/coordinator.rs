@@ -58,6 +58,8 @@ pub(crate) struct Core {
     pub(crate) schema: std::sync::OnceLock<Arc<crate::schema_lease::SchemaLeaseCache>>,
     /// The write fence (ADR-049 point 7; installed once by the engine).
     pub(crate) fence: std::sync::OnceLock<Arc<dyn crate::txn::WriteFence>>,
+    /// The open transactions of this node (`crate::admin`; installed once by the engine).
+    pub(crate) admin: std::sync::OnceLock<Arc<dyn crate::TxnAdmin>>,
 }
 
 impl Core {
@@ -108,8 +110,7 @@ impl Core {
     /// it takes a fresh HLC timestamp, above `ts`.
     fn close_ranges(&self, ts: Timestamp) {
         for range in self.local_ranges() {
-            let _latch = range.write_latch();
-            range.ts_cache().raise_low_water(ts);
+            range.exclusive(|| range.ts_cache().raise_low_water(ts));
         }
     }
 
@@ -188,6 +189,7 @@ impl TxnCoordinator {
                 deferred: crate::gc::DeferredQueue::default(),
                 schema: std::sync::OnceLock::new(),
                 fence: std::sync::OnceLock::new(),
+                admin: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -203,6 +205,12 @@ impl TxnCoordinator {
     /// it ([`crate::Txn::bypass_write_fence`]). A second call is ignored.
     pub fn set_write_fence(&self, fence: Arc<dyn crate::txn::WriteFence>) {
         let _ = self.core.fence.set(fence);
+    }
+
+    /// Installs what answers other members about the open transactions of this node
+    /// (`crate::admin`). A second call is ignored.
+    pub fn set_txn_admin(&self, admin: Arc<dyn crate::TxnAdmin>) {
+        let _ = self.core.admin.set(admin);
     }
 
     /// The schema lease cache, if installed.
@@ -627,6 +635,32 @@ impl TxnCoordinator {
         wire::encode_response(self.core.hlc.now(), &outcome)
     }
 
+    /// The node-level requests about what runs on this node (`crate::admin`); `None` for the
+    /// others.
+    fn serve_admin(&self, request: &RangeRequest) -> Option<RangeResponse> {
+        let admin = self.core.admin.get();
+        Some(match request {
+            RangeRequest::ListTxns => {
+                RangeResponse::Txns(admin.map(|a| a.list()).unwrap_or_default())
+            }
+            RangeRequest::KillTxn { txn_id, only } => {
+                RangeResponse::Kill(admin.map_or(crate::KillOutcome::Unknown, |a| {
+                    a.kill(txn_id, only.as_deref())
+                }))
+            }
+            RangeRequest::IndexUse(ids) => {
+                RangeResponse::IndexUse(admin.map(|a| a.index_use(ids)).unwrap_or_default())
+            }
+            RangeRequest::ListQueries => {
+                RangeResponse::Queries(admin.map(|a| a.queries()).unwrap_or_default())
+            }
+            RangeRequest::KillQuery(number) => {
+                RangeResponse::QueryStopped(admin.is_some_and(|a| a.kill_query(*number)))
+            }
+            _ => return None,
+        })
+    }
+
     fn serve_decoded(&self, frame: &[u8]) -> std::result::Result<RangeResponse, Error> {
         let frame = wire::decode_request(frame)?;
         // Received-timestamp rule (§2): what this node evaluates is ordered after the sender.
@@ -638,6 +672,9 @@ impl TxnCoordinator {
                 None => self.core.hlc.now(),
             };
             return Ok(RangeResponse::Drained(h));
+        }
+        if let Some(answer) = self.serve_admin(&frame.request) {
+            return Ok(answer);
         }
         let mismatch = |why: &str| {
             Error::new(

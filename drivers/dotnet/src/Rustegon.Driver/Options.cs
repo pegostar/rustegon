@@ -246,6 +246,9 @@ public sealed class TransactionOptions
     /// <summary>Read-only transaction.</summary>
     public bool ReadOnly { get; set; }
 
+    /// <summary>Name shown by <c>SHOW TRANSACTIONS</c>, at most 128 bytes; null = none.</summary>
+    public string? Label { get; set; }
+
     /// <summary>How long <c>WithTransactionAsync</c> keeps retrying (default 120 s, transactions.md §5).</summary>
     public TimeSpan MaxRetryTime { get; set; } = TimeSpan.FromMinutes(2);
 

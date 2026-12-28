@@ -180,12 +180,13 @@ impl EmbeddedDb {
 
     pub(super) fn exec_options(&self, options: &ExecOptions) -> ExecOptions {
         let mut opts = options.clone();
+        opts.held = rustegon_query::HeldBytes::default();
         if opts.clock.is_none() {
             opts.clock = Some(std::sync::Arc::clone(&self.clock));
         }
         // Spilling still needs the statement's or the request's `allow_disk_use`.
         if opts.spill.is_none() {
-            opts.spill.clone_from(&self.spill);
+            opts.spill = Some(self.spill.clone());
         }
         if opts.rng.is_none() {
             opts.rng = Some(std::sync::Arc::clone(&self.rng));
@@ -197,6 +198,20 @@ impl EmbeddedDb {
 /// Executes the (non-DDL) statement `stmt` in `txn`: the one execution path of implicit,
 /// explicit and interactive transactions.
 pub(super) fn execute_in(
+    db: &EmbeddedDb,
+    txn: &mut Txn,
+    database: &str,
+    stmt: &Statement,
+    params: &Params,
+    opts: &ExecOptions,
+) -> ExecResult<QueryResult> {
+    rustegon_txn::with_cancel(opts.interrupt.cancel_flags(), || {
+        execute_cancellable(db, txn, database, stmt, params, opts)
+    })
+}
+
+/// [`execute_in`], whose lock waits see the statement's cancel flags.
+fn execute_cancellable(
     db: &EmbeddedDb,
     txn: &mut Txn,
     database: &str,
@@ -716,7 +731,7 @@ impl QueryStore for QueryTxn<'_> {
     }
 
     fn index_usage(&self) -> Option<&IndexUsageRegistry> {
-        Some(&self.db.usage)
+        Some(&self.db.open_txns.usage)
     }
 }
 

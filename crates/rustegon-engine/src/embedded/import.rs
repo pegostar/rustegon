@@ -733,6 +733,7 @@ impl EmbeddedDb {
                 rustegon_query::partial::bind_partial(text)?;
             }
         }
+        self.check_disk_space()?;
         let started = self.clock.monotonic();
         let job_id = self.rng.next_u64();
         let reserved = self.run(|txn| reserve(txn, database, collection, target, job_id))?;
@@ -1371,6 +1372,7 @@ impl Running {
     /// errors of a spill (a duplicate, I/O, the staging quota) surface at the next one or in
     /// `finish`.
     fn spill(&mut self, db: &Arc<EmbeddedDb>) -> Result<(), Error> {
+        db.check_disk_space()?;
         self.join_spill()?;
         let entries = std::mem::take(&mut self.buffer);
         self.buffered = 0;
@@ -1453,6 +1455,7 @@ impl Running {
     }
 
     fn ingest(&mut self, db: &EmbeddedDb, ops: Vec<IngestSst>) -> Result<(), Error> {
+        db.check_disk_space()?;
         // Set before proposing: a failed proposal may still have been logged.
         self.ingested = true;
         db.replica

@@ -26,6 +26,11 @@ export const routes: Routes = [
     children: [
       { path: '', pathMatch: 'full', redirectTo: 'dashboard' },
       {
+        path: 'welcome',
+        title: () => $localize`:@@title.welcome:Welcome · Rustegon`,
+        loadComponent: () => import('./features/welcome/welcome.page').then((m) => m.WelcomePage),
+      },
+      {
         path: 'dashboard',
         title: () => $localize`:@@title.dashboard:Dashboard · Rustegon`,
         loadComponent: () =>
@@ -64,6 +69,12 @@ export const routes: Routes = [
         path: 'backup',
         canActivate: [privilegeGuard('backup', 'cluster')],
         loadChildren: () => import('./features/backup/backup.routes').then((m) => m.BACKUP_ROUTES),
+      },
+      {
+        path: 'cluster',
+        canActivate: [privilegeGuard('cluster_view', 'cluster')],
+        loadChildren: () =>
+          import('./features/cluster/cluster.routes').then((m) => m.CLUSTER_ROUTES),
       },
       {
         path: 'settings',

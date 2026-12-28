@@ -16,13 +16,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::AbortReason;
 
 /// Every abort reason, in the order of [`TxnStatsSnapshot::aborts`].
-pub const ABORT_REASONS: [AbortReason; 6] = [
+pub const ABORT_REASONS: [AbortReason; 7] = [
     AbortReason::Rollback,
     AbortReason::Conflict,
     AbortReason::Deadlock,
     AbortReason::TimeoutPushed,
     AbortReason::MaxDuration,
     AbortReason::TooLarge,
+    AbortReason::Killed,
 ];
 
 /// Why a transaction had to restart.

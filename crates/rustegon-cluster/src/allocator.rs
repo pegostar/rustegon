@@ -27,6 +27,17 @@
 //!    (at least two leases fewer than the leaseholder: lease balancing will hand it this
 //!    range's lease) is never the one moved away, or rule 6's move could be undone before the
 //!    lease follows it;
+//!
+//!    **5b.** *hand the lease over first* (PD-790): when no voter is a lease target (lease
+//!    balancing has no move for the range, as in rule 6) and the leaseholder itself is the voter
+//!    with two replicas more than the best target (same conditions), it transfers the lease
+//!    to the voter with the fewest leases, if that one holds fewer than it; the new
+//!    leaseholder's rule 5 then makes the move. Without it a node that leases every range it
+//!    could give away keeps its replicas for ever once lease counts are balanced. *Why it
+//!    ends*: with fewer leases on the voter the transfer never raises `Σ leases²`, so lease
+//!    balancing does not undo it, and the move it opens lowers `Σ replicas²`. *Known limit*:
+//!    when no voter holds fewer leases than the leaseholder the rule stays quiet, and a
+//!    difference of two replicas can remain (PD-790);
 //! 6. *rebalance by lease count* (PD-746, owner's choice (a)): when no voter of the range is a
 //!    lease target, so lease balancing (`lease_balance`, which hands a lease only to a voter
 //!    two leases behind) has no move for it, and some eligible node holds at least two leases
@@ -41,7 +52,8 @@
 //!    rule 6 are at most as many as lease transfers, and rule 5's moves between them are
 //!    finite (replica counts converge).
 //!
-//! **Targets** are live nodes only (never suspect, dead, draining or decommissioning), not
+//! **Targets** are live nodes only (never suspect, dead, draining, decommissioning or short of
+//! disk space, ADR-054), not
 //! holding a replica of the range, satisfying every constraint; the best maximizes locality
 //! diversity against the voters that stay, then has the fewest replicas, then the lowest id.
 //!
@@ -51,7 +63,7 @@
 //! Raft's own view of its followers before it proposes (`propose_replica_change`).
 //!
 //! Not yet (PD-673): zone configs per database/collection (one cluster-wide `num_replicas`
-//! and constraint list), lease preferences, disk fullness, QPS/CPU load convergence (leases
+//! and constraint list), lease preferences, moving replicas off a full disk, QPS/CPU load convergence (leases
 //! are balanced by count, `lease_balance`).
 
 use crate::liveness::LivenessStatus;
@@ -66,6 +78,11 @@ pub struct NodeInfo {
     /// Decommissioning or decommissioned (liveness record): receives no replica and its
     /// voters are replaced (FR-OPS-005, PD-701). A drain alone keeps the node's replicas.
     pub leaving: bool,
+    /// Short of disk space (`space` record, ADR-054): receives neither replicas nor leases and
+    /// keeps the replicas it has.
+    pub short_of_space: bool,
+    /// Its log syncs slowly (`slow` record, ADR-055): receives no lease; replicas as any node.
+    pub slow_disk: bool,
     /// Its locality, ordered tiers (`region=eu`, `zone=a`, …).
     pub locality: Vec<(String, String)>,
     /// Replicas it holds (all ranges), as this node knows.
@@ -77,6 +94,10 @@ pub struct NodeInfo {
 impl NodeInfo {
     fn live(&self) -> bool {
         self.status == Some(LivenessStatus::Live)
+    }
+
+    fn takes_replicas(&self) -> bool {
+        self.live() && !self.leaving && !self.short_of_space
     }
 }
 
@@ -196,6 +217,8 @@ pub enum Decision {
         /// The node getting it.
         to: u64,
     },
+    /// Hand the range's lease to the voter on the node (rule 5b).
+    TransferLease(u64),
 }
 
 /// Locality diversity of two nodes: the fraction of tiers below their longest common prefix
@@ -258,8 +281,7 @@ pub fn plan(range: &RangeReplicas, nodes: &[NodeInfo], options: &AllocatorOption
         nodes
             .iter()
             .filter(|n| {
-                n.live()
-                    && !n.leaving
+                n.takes_replicas()
                     && fits(n)
                     && !range.voters.contains(&n.node_id)
                     && !range.learners.contains(&n.node_id)
@@ -366,15 +388,23 @@ pub fn plan(range: &RangeReplicas, nodes: &[NodeInfo], options: &AllocatorOption
     }
     let eligible: Vec<&NodeInfo> = nodes
         .iter()
-        .filter(|n| n.live() && !n.leaving && fits(n))
+        .filter(|n| n.takes_replicas() && fits(n))
         .collect();
     if eligible.is_empty() {
         return Decision::Keep;
     }
     #[allow(clippy::cast_precision_loss)]
     let mean = eligible.iter().map(|n| n.replicas).sum::<usize>() as f64 / eligible.len() as f64;
+    let moves_by_count = |from: &NodeInfo, to: &NodeInfo, staying: &[&NodeInfo]| {
+        #[allow(clippy::cast_precision_loss)]
+        let outside = from.replicas as f64 > mean * (1.0 + options.rebalance_threshold)
+            || (to.replicas as f64) < mean * (1.0 - options.rebalance_threshold);
+        // Never trade diversity for count.
+        let keeps_spread = spread(to, staying) >= spread(from, staying);
+        to.replicas + 2 <= from.replicas && outside && keeps_spread
+    };
     let holder_leases = node(range.leaseholder).map_or(0, |n| n.leases);
-    let lease_target = |n: &NodeInfo| n.leases + 2 <= holder_leases;
+    let lease_target = |n: &NodeInfo| n.leases + 2 <= holder_leases && !n.slow_disk;
     if let Some(from) = voters_info
         .iter()
         .copied()
@@ -386,33 +416,47 @@ pub fn plan(range: &RangeReplicas, nodes: &[NodeInfo], options: &AllocatorOption
             .copied()
             .filter(|n| n.node_id != from.node_id)
             .collect();
-        if let Some(to) = target(&staying) {
-            #[allow(clippy::cast_precision_loss)]
-            let outside = from.replicas as f64 > mean * (1.0 + options.rebalance_threshold)
-                || (to.replicas as f64) < mean * (1.0 - options.rebalance_threshold);
-            // Never trade diversity for count.
-            let keeps_spread = spread(to, &staying) >= spread(from, &staying);
-            if to.replicas + 2 <= from.replicas && outside && keeps_spread {
-                return Decision::Move {
-                    from: from.node_id,
-                    to: to.node_id,
-                };
-            }
+        if let Some(to) = target(&staying)
+            && moves_by_count(from, to, &staying)
+        {
+            return Decision::Move {
+                from: from.node_id,
+                to: to.node_id,
+            };
         }
     }
 
-    // 6. Rebalance by lease count, when lease balancing has no move for this range.
+    // Rules 5b and 6 only when lease balancing has no move for this range.
     if voters_info
         .iter()
         .any(|n| n.node_id != range.leaseholder && lease_target(n))
     {
         return Decision::Keep;
     }
+
+    // 5b. The leaseholder is the one to move away: its lease goes first.
+    if let Some(holder) = node(range.leaseholder) {
+        let staying: Vec<&NodeInfo> = voters_info
+            .iter()
+            .copied()
+            .filter(|n| n.node_id != holder.node_id)
+            .collect();
+        let heir = staying
+            .iter()
+            .filter(|n| n.leases < holder.leases && !n.short_of_space && !n.slow_disk)
+            .min_by_key(|n| (n.leases, n.node_id));
+        if let (Some(to), Some(heir)) = (target(&staying), heir)
+            && moves_by_count(holder, to, &staying)
+        {
+            return Decision::TransferLease(heir.node_id);
+        }
+    }
+
+    // 6. Rebalance by lease count.
     let Some(to) = nodes
         .iter()
         .filter(|n| {
-            n.live()
-                && !n.leaving
+            n.takes_replicas()
                 && fits(n)
                 && lease_target(n)
                 && !range.voters.contains(&n.node_id)
@@ -466,6 +510,8 @@ mod tests {
             node_id: id,
             status: Some(status),
             leaving: false,
+            short_of_space: false,
+            slow_disk: false,
             locality: vec![("zone".into(), zone.into())],
             replicas,
         }
@@ -516,6 +562,61 @@ mod tests {
         ];
         let d = plan(&range(&[1, 2], 1), &nodes, &AllocatorOptions::default());
         assert_eq!(d, Decision::Keep);
+    }
+
+    /// NFR-REL-004, ADR-054 point 3: neither a replica nor a lease goes to a node short of
+    /// disk space, and its own replicas stay.
+    #[test]
+    fn nfr_rel_004_nothing_is_placed_on_a_node_short_of_space() {
+        let mut nodes = vec![
+            node(1, Live, 9, "a"),
+            node(2, Live, 9, "b"),
+            node(3, Live, 9, "c"),
+            node(4, Live, 0, "d"),
+        ];
+        let options = AllocatorOptions::default();
+        let (two, three) = (range(&[1, 2], 1), range(&[1, 2, 3], 1));
+        assert_eq!(plan(&two, &nodes, &options), Decision::Add(4));
+        assert_ne!(plan(&three, &nodes, &options), Decision::Keep);
+        nodes[3].short_of_space = true;
+        assert_eq!(plan(&two, &nodes, &options), Decision::Add(3));
+        assert_eq!(plan(&three, &nodes, &options), Decision::Keep);
+        nodes[3].short_of_space = false;
+        nodes[2].short_of_space = true;
+        let (d, stays) = (plan(&three, &nodes, &options), 3);
+        assert!(!matches!(d, Decision::Remove(_)), "{d:?} drops {stays}");
+    }
+
+    /// TC-CHAOS-009, ADR-055 points 3 and 4: no lease goes to a node with a slow disk and no
+    /// replica is moved to it to take one; a missing replica is still placed there.
+    #[test]
+    fn tc_chaos_009_a_slow_node_takes_replicas_but_no_lease() {
+        let options = AllocatorOptions::default();
+        // Rule 6 would move a replica to node 4 so that it can take leases.
+        let mut nodes: Vec<NodeInfo> = (1..=4).map(|i| node(i, Live, 3, "a")).collect();
+        for n in &mut nodes[..3] {
+            n.leases = 4;
+        }
+        let three = range(&[1, 2, 3], 1);
+        let to_four = |d: &Decision| matches!(d, Decision::Move { to: 4, .. });
+        assert!(to_four(&plan(&three, &nodes, &options)));
+        nodes[3].slow_disk = true;
+        assert_eq!(plan(&three, &nodes, &options), Decision::Keep);
+        let two = range(&[1, 2], 1);
+        nodes[2].slow_disk = true;
+        assert!(matches!(plan(&two, &nodes, &options), Decision::Add(_)));
+
+        // Rule 5b hands the lease to the voter with the fewest, but not to a slow one.
+        let mut nodes: Vec<NodeInfo> = (1..=4).map(|i| node(i, Live, 1, "a")).collect();
+        (nodes[0].replicas, nodes[3].replicas) = (12, 0);
+        for (n, leases) in nodes.iter_mut().zip([3, 2, 2, 3]) {
+            n.leases = leases;
+        }
+        assert_eq!(plan(&three, &nodes, &options), Decision::TransferLease(2));
+        nodes[1].slow_disk = true;
+        assert_eq!(plan(&three, &nodes, &options), Decision::TransferLease(3));
+        nodes[2].slow_disk = true;
+        assert_eq!(plan(&three, &nodes, &options), Decision::Keep);
     }
 
     #[test]
@@ -692,6 +793,9 @@ mod tests {
                     let after: Vec<u64> = voters.iter().copied().filter(|x| *x != v).collect();
                     prop_assert!(check_after(&after));
                 }
+                Decision::TransferLease(t) => {
+                    prop_assert!(live(t) && t != leaseholder && voters.contains(&t));
+                }
                 Decision::Move { from, to } => {
                     prop_assert!(live(to) && from != leaseholder);
                     let mut after = voters.clone();
@@ -719,6 +823,8 @@ mod tests {
                     node_id: id,
                     status: Some(Live),
                     leaving: false,
+                    short_of_space: false,
+                    slow_disk: false,
                     locality: Vec::new(),
                     replicas: self.ranges.iter().filter(|(v, _)| v.contains(&id)).count(),
                     leases: self.ranges.iter().filter(|(_, h)| *h == id).count(),
@@ -730,10 +836,17 @@ mod tests {
             self.infos().iter().map(|n| n.leases).collect()
         }
 
+        fn replicas(&self) -> Vec<usize> {
+            self.infos().iter().map(|n| n.replicas).collect()
+        }
+
         /// One allocator decision (the first range that has one), carried out at once.
         fn allocate(&mut self) -> Option<Decision> {
             let infos = self.infos();
             for (i, (voters, holder)) in self.ranges.iter().enumerate() {
+                if voters.len() == self.nodes.len() {
+                    continue; // range 1 (PD-672)
+                }
                 let range = RangeReplicas {
                     range_id: i as u64,
                     voters: voters.clone(),
@@ -746,6 +859,11 @@ mod tests {
                     let voters = &mut self.ranges[i].0;
                     voters.retain(|v| *v != from);
                     voters.push(to);
+                    return Some(d);
+                }
+                if let Decision::TransferLease(to) = d {
+                    assert!(voters.contains(&to) && to != *holder, "{d:?}");
+                    self.ranges[i].1 = to;
                     return Some(d);
                 }
                 assert_eq!(d, Decision::Keep, "range {i}");
@@ -839,6 +957,33 @@ mod tests {
         assert!(leases.iter().all(|&n| n == 3), "{leases:?}");
     }
 
+    /// The placement `tc_shd_005` was stuck at on 2026-12-21 (`gate-live-1.log`, replayed from
+    /// the nodes' logs): node 5 holds two replicas more than node 3, but leases both ranges it
+    /// could give to it, and the leases {2,2,2,2,3} are balanced (AC-SHD-001, PD-790).
+    #[test]
+    fn pd_790_a_leaseholder_with_too_many_replicas_hands_its_lease_over_and_moves() {
+        let mut m = Model {
+            nodes: vec![1, 2, 3, 4, 5],
+            ranges: vec![
+                (vec![1, 2, 3, 4, 5], 5), // range 1: on every node, never moved
+                (vec![1, 2, 5], 5),
+                (vec![2, 3, 5], 2),
+                (vec![2, 3, 5], 2),
+                (vec![3, 4, 5], 3),
+                (vec![1, 3, 5], 1),
+                (vec![1, 2, 4], 1),
+                (vec![1, 4, 5], 5),
+                (vec![1, 2, 4], 4),
+                (vec![3, 4, 5], 3),
+                (vec![1, 2, 4], 4),
+            ],
+        };
+        assert_eq!(m.replicas(), [7, 7, 6, 7, 8]);
+        assert!(!m.balance(), "lease balancing has nothing to do");
+        m.settle();
+        assert_eq!(m.replicas(), [7, 7, 7, 7, 7], "{m:?}");
+    }
+
     /// Rule 5 never moves away a voter that is a lease target (it would undo rule 6's move
     /// before the lease follows it).
     #[test]
@@ -885,6 +1030,26 @@ mod tests {
                 leases.iter().max().unwrap() - leases.iter().min().unwrap() <= 1,
                 "{leases:?} {m:?}"
             );
+            // Replica counts too (PD-790), but for rule 5b's known limit: a node two replicas
+            // above another leases every range it could give it, and no voter of those ranges
+            // holds fewer leases than it.
+            let replicas = m.replicas();
+            for (over, under) in (0..n).flat_map(|a| (0..n).map(move |b| (a, b))) {
+                if replicas[over] < replicas[under] + 2 {
+                    continue;
+                }
+                let (over_id, under_id) = (m.nodes[over], m.nodes[under]);
+                for (voters, holder) in &m.ranges {
+                    if !voters.contains(&over_id) || voters.contains(&under_id) {
+                        continue;
+                    }
+                    prop_assert_eq!(*holder, over_id, "{:?} {:?}", replicas, m);
+                    let fewer = voters.iter().any(|v| {
+                        leases[usize::try_from(*v - 1).unwrap()] < leases[over]
+                    });
+                    prop_assert!(!fewer, "{replicas:?} {m:?}");
+                }
+            }
         }
     }
 }

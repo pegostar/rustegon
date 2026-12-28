@@ -88,6 +88,66 @@ internal static class ErrorMapper
         _ => false,
     };
 
+    /// <summary>
+    /// True when no connection could be opened, so nothing was sent (retry.yaml R9): the dial or the
+    /// TLS handshake failed. Grpc.Net says so in two ways: its own dial attaches the dial's
+    /// <see cref="System.Net.Sockets.SocketException"/> or <see cref="System.TimeoutException"/> as it
+    /// is, and a dial of the HTTP layer is an <see cref="System.Net.Http.HttpRequestException"/> whose
+    /// <c>HttpRequestError</c> names the phase. The failure of an open connection is always wrapped
+    /// (<see cref="System.IO.IOException"/>, <c>HttpProtocolException</c>); anything else counts as sent.
+    /// </summary>
+    internal static bool NeverConnected(RpcException ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        Exception? debug = ex.Status.DebugException;
+        if (TryGetDetail(ex) is not null)
+        {
+            return false;
+        }
+
+        if (ex.StatusCode == StatusCode.Cancelled)
+        {
+            return HasConnectTimeout(debug);
+        }
+
+        if (ex.StatusCode == StatusCode.Unavailable && debug is System.Net.Sockets.SocketException or System.TimeoutException)
+        {
+            return true;
+        }
+
+        for (Exception? e = debug; e is not null; e = e.InnerException)
+        {
+            if (IsDialFailure(e))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsDialFailure(Exception e) => e switch
+    {
+        System.Security.Authentication.AuthenticationException => true,
+        System.Net.Http.HttpRequestException h => h.HttpRequestError is System.Net.Http.HttpRequestError.NameResolutionError
+            or System.Net.Http.HttpRequestError.ConnectionError or System.Net.Http.HttpRequestError.SecureConnectionError,
+        System.Net.Sockets.SocketException s => s.SocketErrorCode is System.Net.Sockets.SocketError.ConnectionRefused
+            or System.Net.Sockets.SocketError.HostNotFound or System.Net.Sockets.SocketError.HostUnreachable
+            or System.Net.Sockets.SocketError.NetworkUnreachable or System.Net.Sockets.SocketError.AddressNotAvailable,
+        _ => false,
+    };
+
+    /// <summary><see cref="NeverConnected(RpcException)"/> of a mapped failure.</summary>
+    internal static bool NeverConnected(RustegonException e) => e.InnerException is RpcException rpc && NeverConnected(rpc);
+
+    /// <summary>
+    /// Whether a write that was sent and failed with <paramref name="e"/> may still have been applied
+    /// (R9): the answer was lost, or the server itself does not know.
+    /// </summary>
+    internal static bool MayHaveBeenApplied(RustegonException e) =>
+        e.Code is Errors.ErrorCodes.Unavailable or Errors.ErrorCodes.CommitOutcomeUnknown
+        || (e.InnerException is RpcException rpc && TryGetDetail(rpc) is null);
+
     private static bool HasConnectTimeout(Exception? e)
     {
         for (; e is not null; e = e.InnerException)
@@ -107,27 +167,7 @@ internal static class ErrorMapper
     /// unreachable host, TLS handshake failure, connect timeout). A <c>Commit</c> failing this way
     /// may have been applied: its outcome is unknown (PD-119, as Java PD-122).
     /// </summary>
-    internal static bool MayHaveReachedServer(RpcException ex)
-    {
-        ArgumentNullException.ThrowIfNull(ex);
-        if (TryGetDetail(ex) is not null || (ex.StatusCode == StatusCode.Cancelled && HasConnectTimeout(ex.Status.DebugException)))
-        {
-            return false;
-        }
-
-        for (Exception? e = ex.Status.DebugException; e is not null; e = e.InnerException)
-        {
-            if (e is System.Security.Authentication.AuthenticationException
-                || (e is System.Net.Sockets.SocketException s && s.SocketErrorCode is System.Net.Sockets.SocketError.ConnectionRefused
-                    or System.Net.Sockets.SocketError.HostNotFound or System.Net.Sockets.SocketError.HostUnreachable
-                    or System.Net.Sockets.SocketError.NetworkUnreachable or System.Net.Sockets.SocketError.AddressNotAvailable))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    internal static bool MayHaveReachedServer(RpcException ex) => !NeverConnected(ex) && TryGetDetail(ex) is null;
 
     /// <summary>The error of an <c>ErrorDetail</c>.</summary>
     internal static RustegonError FromDetail(ErrorDetail d)

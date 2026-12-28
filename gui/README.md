@@ -60,7 +60,7 @@ Italian text to`src/locale/messages.it.json`; `npm run lint` fails on a missing 
 with `cols: GridColumn<T>[] = [{ key: 'name', header: '…', cell?: (r) => string, width?: '200px' }]`;
 virtual scrolling, `role=grid`, arrow keys / Home / End / PageUp / PageDown, Enter or click activates.
 
-## Design system ("liquid glass", ADR-033)
+## Design system ("liquid glass", ADR-033, amended by ADR-050 "light rim")
 
 Bootstrap 5.3 markup with ng-bootstrap 21 widgets, skinned by `src/styles/` (no Angular
 Material). Light and dark are Bootstrap color modes (`data-bs-theme` on `<html>`, set by
@@ -73,8 +73,8 @@ class. Partials, in load order: `_bootstrap` (variables + the partials in use), 
 **Tokens** (never raw colors in components): text `--rg-text`, `--rg-text-muted`,
 `--rg-accent-text`; status `--rg-success|warning|danger|info` (+ `-soft` tints); surfaces
 `--rg-glass-fill-subtle|fill|fill-strong|solid`, `--rg-hairline`, `--rg-field-border`,
-`--rg-hover`, `--rg-accent-soft|softer`; gradients `--rg-gradient-primary|danger`,
-`--rg-heading-gradient`; shape and depth `--rg-radius-sm|radius|radius-lg|radius-xl|radius-pill`,
+`--rg-hover`, `--rg-accent-soft|softer`; accent rim `--rg-rim`, `--rg-rim-danger` (ADR-050: the accent is a gradient border on neutral glass, never a fill; mixins `rim-surface` and `icon-chip` in `_glass`),
+shape and depth `--rg-radius-sm|radius|radius-lg|radius-xl|radius-pill`,
 `--rg-shadow-sm|md|lg`, `--rg-glow`, `--rg-blur`; motion `--rg-dur-fast|dur|dur-slow`,
 `--rg-ease`; density `--rg-space`, `--rg-control-h`; type (for `font:`)
 `--rg-font-headline-small|title-large|title-medium|title-small|body-small|label-medium`.
@@ -106,7 +106,7 @@ class. Partials, in load order: `_bootstrap` (variables + the partials in use), 
 </div>
 ```
 
-`main h1` is drawn with the heading gradient automatically (`.rg-gradient-text` elsewhere).
+`main h1` is drawn in the plain text color (ADR-050 removed the gradient title).
 
 | Need                  | Use                                                                                                                                                                                      |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

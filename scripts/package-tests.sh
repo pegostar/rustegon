@@ -44,6 +44,7 @@ inner() {
     rm -f /etc/dpkg/dpkg.cfg.d/excludes
     install() { dpkg -i "$1"; }
     upgrade() { dpkg -i "$1"; }
+    again() { dpkg -i "$1"; }
     remove() { dpkg -r rustegon; dpkg -P rustegon; }
     installed_version() { dpkg-query -W -f='${Version}' rustegon; }
   else
@@ -51,6 +52,8 @@ inner() {
     # dnf skips the OpenPGP check for a local file with a warning (PD-205). No network needed.
     install() { dnf install -y --disablerepo='*' "$1"; }
     upgrade() { dnf install -y --disablerepo='*' "$1"; }
+    # The installed version again: `dnf install` would do nothing, a reinstall runs %post as an upgrade.
+    again() { dnf reinstall -y --disablerepo='*' "$1"; }
     remove() { dnf remove -y --disablerepo='*' rustegon; }
     installed_version() { rpm -q --qf '%{VERSION}' rustegon; }
   fi
@@ -160,6 +163,17 @@ inner() {
   shell_as "$new_pw" 'CREATE DATABASE shop_up' || fail "login after the upgrade"
   stop
 
+  step "TC-INS-005: an upgrade the node cannot take is said at install time (PD-778)"
+  cp -p /var/lib/rustegon/cluster-version /tmp/cluster-version
+  # A node left at a cluster version two minors above the package's.
+  awk -F. '{ printf "%d.%d\n", $1, $2 + 2 }' /tmp/cluster-version > /var/lib/rustegon/cluster-version
+  again "$pkg_up" 2>&1 | tee /tmp/refused.out
+  grep -q 'cannot take over the node' /tmp/refused.out || fail "upgrade check silent: $(cat /tmp/refused.out)"
+  grep -q 'one minor version at a time' /tmp/refused.out || fail "no reason given: $(cat /tmp/refused.out)"
+  cp -p /tmp/cluster-version /var/lib/rustegon/cluster-version
+  again "$pkg_up" 2>&1 | tee /tmp/accepted.out
+  ! grep -q 'cannot take over the node' /tmp/accepted.out || fail "upgrade refused a node it can take"
+
   step "TC-INS-013: remove keeps configuration and data"
   remove
   [[ ! -e /usr/bin/rustegond && ! -e /usr/bin/rustegon ]] || fail "binaries left after remove"
@@ -218,7 +232,7 @@ if [[ "${1:-}" == --msi ]]; then
   # TC-INS-015 (ADR-036, PD-207…PD-209): the turnkey parts.
   svc="$(grep '<ServiceInstall' "$wxs" || true)"
   for attr in 'Name="Rustegon"' 'Account="NT SERVICE\Rustegon"' 'Start="auto"' \
-      'Arguments="--service --config &quot;[DATAROOT]rustegon.toml&quot;"'; do
+      'Arguments="--service --config &quot;[DATADIR]rustegon.toml&quot;"'; do
     [[ "$svc" == *"$attr"* ]] || fail "ServiceInstall lacks $attr: $svc"
   done
   ctl="$(grep '<ServiceControl' "$wxs" || true)"
@@ -229,18 +243,18 @@ if [[ "${1:-}" == --msi ]]; then
   grep -aq 'Wix4ServiceConfig' "$msi" || fail "no service failure actions"
   init="$(grep '<CustomAction Id="TurnkeyInit"' "$wxs" || true)"
   for attr in 'Execute="deferred"' 'Impersonate="no"' 'init --turnkey' \
-      '--data-dir &quot;[DATAROOT]data&quot;' '--config &quot;[DATAROOT]rustegon.toml&quot;' \
-      '--log-dir &quot;[DATAROOT]logs&quot;'; do
+      '--data-dir &quot;[DATADIR]data&quot;' '--config &quot;[DATADIR]rustegon.toml&quot;' \
+      '--log-dir &quot;[DATADIR]logs&quot;'; do
     [[ "$init" == *"$attr"* ]] || fail "TurnkeyInit lacks $attr: $init"
   done
   # PD-224: the existing-configuration test runs as LocalSystem inside the action (AppSearch runs
   # as the installing user, who cannot read the protected ProgramData), and the rollback deletes
   # only a configuration this installation wrote (the msi-init marker).
-  [[ "$init" == *'Directory="DATAROOT"'* && "$init" == *'if exist rustegon.toml ('*') else (type nul&gt;msi-init&amp;&amp;'* ]] \
+  [[ "$init" == *'Directory="DATADIR"'* && "$init" == *'if exist rustegon.toml ('*') else (type nul&gt;msi-init&amp;&amp;'* ]] \
     || fail "TurnkeyInit does not skip an existing configuration: $init"
   ! grep -q 'RUSTEGON_CONFIG_FOUND\|<FileSearch' "$wxs" || fail "configuration searched as the installing user"
   rollback="$(grep -A2 '<CustomAction Id="TurnkeyInitRollback"' "$wxs" | tr -d '\n')"
-  [[ "$rollback" == *'Execute="rollback"'* && "$rollback" == *'Directory="DATAROOT"'* && "$rollback" == *'if exist msi-init (del /q rustegon.toml msi-init)'* ]] \
+  [[ "$rollback" == *'Execute="rollback"'* && "$rollback" == *'Directory="DATADIR"'* && "$rollback" == *'if exist msi-init (del /q rustegon.toml msi-init)'* ]] \
     || fail "the init rollback is not limited to the configuration it wrote: $rollback"
   grep -A2 '<CustomAction Id="TurnkeyInitCommit"' "$wxs" | grep -q 'Execute="commit"' || fail "no marker cleanup on commit"
   for ca in TurnkeyInit TurnkeyInitRollback TurnkeyInitCommit; do
@@ -259,6 +273,49 @@ if [[ "${1:-}" == --msi ]]; then
   grep -aqF 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-2543126537-3050816147-2030542042-337991617-3549228777)' "$msi" \
     || fail "no protected ProgramData ACL for the service account"
   ! grep -qi 'Scope="perUser"' "$wxs" || fail "not a per-machine package"
+
+  # TC-INS-001…003 tables (windows.md §11, DEC-055): the silent properties and their actions.
+  has() { [[ "$1" == *"$2"* ]] || fail "$3 lacks $2: $1"; }
+  line() { grep -A3 "$1" "$wxs" | tr -d '\n' || true; }
+  grep -q '<Property Id="START_SERVICE" Value="1" />' "$wxs" || fail "START_SERVICE does not default to 1"
+  for p in INSTALLDIR:InstallDir DATADIR:DataDir; do
+    search="$(line "<Property Id=\"${p%%:*}\">")"
+    has "$search" "Key=\"Software\\Rustegon\" Name=\"${p#*:}\" Root=\"HKLM\" Bitness=\"always64\"" "${p%%:*} search"
+    grep -q "Name=\"${p#*:}\" Root=\"HKLM\" Type=\"string\" Value=\"\[${p%%:*}\]\"" "$wxs" || fail "${p%%:*} is not remembered"
+  done
+  has "$(grep '<ServiceControl Id="RustegonService"' "$wxs")" 'Stop="both" Remove="uninstall"' "RustegonService"
+  ! grep '<ServiceControl Id="RustegonService"' "$wxs" | grep -q 'Start=' || fail "the service starts whatever START_SERVICE says"
+  has "$(grep '<Component Id="ServiceStart"' "$wxs")" 'Condition="START_SERVICE = &quot;1&quot;"' "ServiceStart"
+  for ca in UpgradeCheck ConfigureService FirewallReset FirewallAdd FirewallRemove; do
+    has "$(grep "<CustomAction Id=\"$ca\"" "$wxs")" 'Impersonate="no" Execute="deferred"' "$ca"
+  done
+  has "$(grep '<CustomAction Id="UpgradeCheck"' "$wxs")" 'rustegon.exe&quot; upgrade check --data-dir &quot;[DATADIR]data&quot;' "UpgradeCheck"
+  ! grep '<CustomAction Id="UpgradeCheck"' "$wxs" | grep -q 'Return="ignore"' || fail "a refused upgrade does not fail the installation"
+  has "$(grep '<CustomAction Id="ConfigureService"' "$wxs")" 'rustegond.exe&quot; --configure-service' "ConfigureService"
+  has "$(grep '<CustomAction Id="FirewallAdd"' "$wxs")" 'firewall add rule name=Rustegon dir=in action=allow protocol=TCP localport=7700,7780 profile=domain,private' "FirewallAdd"
+  has "$(grep '<CustomAction Id="FirewallAddRollback"' "$wxs")" 'Execute="rollback"' "FirewallAddRollback"
+  for ca in FirewallAddRollback FirewallReset FirewallAdd; do
+    has "$(grep "<Custom Action=\"$ca\"" "$wxs")" 'Condition="OPEN_FIREWALL = &quot;1&quot; AND NOT REMOVE"' "$ca"
+  done
+  has "$(grep '<Custom Action="FirewallRemove"' "$wxs")" 'Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"' "FirewallRemove (an upgrade keeps the rule)"
+  # REMOVE_DATA: a commit action (nothing deleted when the uninstall rolls back), never during an
+  # upgrade, and only a folder holding rustegon.toml.
+  remove="$(grep '<CustomAction Id="RemoveData"' "$wxs")"
+  for attr in 'Execute="commit"' 'Directory="DATADIR"' 'if exist rustegon.toml (cd \ &amp;&amp; rd /s /q &quot;[DATADIR]&quot;)'; do
+    has "$remove" "$attr" "RemoveData"
+  done
+  has "$(grep '<Custom Action="RemoveData"' "$wxs")" 'Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND REMOVE_DATA = &quot;1&quot;"' "RemoveData"
+  # The order, from the table itself (the decompiler names the major upgrade schedule wrongly):
+  # the old product removed inside the transaction, the check after the new files, the
+  # preshutdown setting after the service exists, all before the service starts.
+  powershell -NoProfile -Command "\$i = New-Object -ComObject WindowsInstaller.Installer; \$d = \$i.GetType().InvokeMember('OpenDatabase','InvokeMethod',\$null,\$i,@('$msi_w',0)); \$v = \$d.GetType().InvokeMember('OpenView','InvokeMethod',\$null,\$d,@('SELECT Action, Sequence FROM InstallExecuteSequence')); \$v.GetType().InvokeMember('Execute','InvokeMethod',\$null,\$v,\$null) | Out-Null; while (\$r = \$v.GetType().InvokeMember('Fetch','InvokeMethod',\$null,\$v,\$null)) { \$r.GetType().InvokeMember('StringData','GetProperty',\$null,\$r,1) + ' ' + \$r.GetType().InvokeMember('IntegerData','GetProperty',\$null,\$r,2) }" \
+    | tr -d '\r' > "$work/sequence.txt" || fail "cannot read InstallExecuteSequence"
+  seq_of() { awk -v a="$1" '$1 == a { print $2 }' "$work/sequence.txt"; }
+  before() { local x y; x="$(seq_of "$1")"; y="$(seq_of "$2")"; [[ -n "$x" && -n "$y" ]] && (( x < y )) || fail "$1 ($x) is not before $2 ($y)"; }
+  before InstallInitialize RemoveExistingProducts; before RemoveExistingProducts InstallFiles
+  before InstallFiles UpgradeCheck; before UpgradeCheck StartServices
+  before InstallServices ConfigureService; before ConfigureService StartServices
+  before StopServices FirewallRemove
 
   step "TC-INS-011: administrative image (no install)"
   target_w="$(cygpath -w "$work/image")"
@@ -279,6 +336,10 @@ fi
 
 # ---------------------------------------------------------------------------------------------
 # Default: DEB and RPM in containers (pinned images).
+# AC-INS-002: Ubuntu 22.04 and 24.04, Debian 12, RHEL 9 (Rocky); 26.04 and Fedora as the newest.
+UBUNTU_2204=ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+DEBIAN_12=debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+ROCKY_9=rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
 UBUNTU_2404=ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5
 UBUNTU_2604=ubuntu:26.04@sha256:065aa8626841f16057b78b027b464cd59c4fac36c204c72dcbf48d66f5fa8a96
 FEDORA_45=fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
@@ -313,6 +374,9 @@ run_in() {
     bash /src/scripts/package-tests.sh --inner "$kind" "/src/$pkg" \
     "/src/dist/build/package-tests/upgrade.$kind" "$pkg_version" "$up_version"
 }
+run_in "$UBUNTU_2204" deb "$deb"
+run_in "$DEBIAN_12" deb "$deb"
+run_in "$ROCKY_9" rpm "$rpm"
 run_in "$UBUNTU_2404" deb "$deb"
 run_in "$UBUNTU_2604" deb "$deb"
 run_in "$FEDORA_45" rpm "$rpm"

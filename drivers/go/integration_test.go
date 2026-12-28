@@ -198,9 +198,11 @@ func TestTCDrvGo026ConcurrencyStress(t *testing.T) {
 	if err != nil || len(all) != workers*each {
 		t.Fatalf("%d documents, %v", len(all), err)
 	}
-	for _, sl := range c.pool.slots {
-		if sl.inFlight.Load() != 0 {
-			t.Fatal("in-flight counter leaked")
+	for _, n := range c.pool.current() {
+		for _, sl := range n.slots {
+			if sl.inFlight.Load() != 0 {
+				t.Fatal("in-flight counter leaked")
+			}
 		}
 	}
 }

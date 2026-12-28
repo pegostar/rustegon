@@ -134,7 +134,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, UNIX_EPOCH},
@@ -143,7 +143,9 @@ use std::{
 use rustegon_common::{Error, ErrorCode};
 use rustegon_mvcc::{
     GcThreshold, Hlc, MvccError, ProposerView, RangeAppliedState, Replica, ReplicaCommand,
-    ReplicaError, Timestamp, replica::read_applied_state,
+    ReplicaError, Timestamp,
+    key::LOCAL_PREFIX,
+    replica::{LOCAL_RANGE_ID_MARKER, read_applied_state},
 };
 use rustegon_raft::{
     LogBatch, SnapshotData, SnapshotSource, SnapshotStatus,
@@ -153,7 +155,7 @@ use rustegon_raft::{
     },
 };
 use rustegon_sim_api::{Clock, File, FileSystem, Rng, fault_point};
-use rustegon_storage::{LsmEngine, SeqNo, ingest::MemFile};
+use rustegon_storage::{CorruptSpan, LsmEngine, SeqNo, ingest::MemFile};
 use tracing::{debug, error, info};
 
 use crate::{
@@ -164,7 +166,7 @@ use crate::{
     meta1,
     raft_apply::{apply_committed, read_membership},
     raft_snapshot,
-    range_desc::{self, RangeDescriptor},
+    range_desc::{self, RangeDescriptor, Span},
     range_split::{self, Trigger},
     replica_tombstone,
     replication_lag::{FollowerLag, LagHistory},
@@ -635,10 +637,15 @@ pub struct RaftStore {
     workers: Vec<Worker>,
     /// The node's HLC, merged with every applied state ([`RaftStore::with_hlc`]).
     hlc: Option<Arc<Hlc>>,
+    /// Why a worker failed ([`Inner::failed`]), and why the log store did ([`RaftStore::failure`]).
+    failure: OnceLock<String>,
+    log_failure: Arc<OnceLock<String>>,
     /// Ranges reopened after a snapshot failed to install (PD-310 (c)).
     installs_failed: AtomicU64,
     /// Epoch leases this store's ranges fell back to v1 (ADR-045 point 7, PD-684).
     epoch_fallbacks: AtomicU64,
+    /// Commands and leases this store appended as a leader ([`RaftStore::proposals`]).
+    proposals: AtomicU64,
     /// How the store runs its leases; `None`: no leases ([`RaftStore::with_leases`]).
     leases: Option<LeaseOptions>,
     /// The node's liveness view: epoch leases on every range that does not hold the liveness
@@ -1104,7 +1111,10 @@ impl RaftStore {
             generations: Arc::new(Mutex::new(BTreeMap::new())),
         });
         let workers = vec![Self::new_worker(&log, &snapshots, 0)];
+        let log_failure = locked(&log).failure();
         let store = Self {
+            failure: OnceLock::new(),
+            log_failure,
             engine,
             snapshots,
             transport,
@@ -1113,6 +1123,7 @@ impl RaftStore {
             hlc: None,
             installs_failed: AtomicU64::new(0),
             epoch_fallbacks: AtomicU64::new(0),
+            proposals: AtomicU64::new(0),
             leases: None,
             liveness: None,
             epoch_increments: Mutex::new(std::collections::BTreeSet::new()),
@@ -1420,12 +1431,14 @@ impl RaftStore {
                     if let Err(e) = self.reopen_closed(driver, applier.ranges) {
                         error!(error = %e, "reopening a range failed; the store must be reopened");
                         *failed = true;
+                        let _ = self.failure.set(format!("reopening a range failed: {e}"));
                     }
                 }
                 Ok(_) => {}
                 Err(e) => {
                     error!(error = %e, "raft pass failed; the store must be reopened");
                     *failed = true;
+                    let _ = self.failure.set(format!("raft pass failed: {e}"));
                 }
             }
         }
@@ -1645,7 +1658,7 @@ impl RaftStore {
                 Self::hand_leadership_to(inner, range_id, to);
             }
             if let Some(lease) = next {
-                Self::propose_lease(inner, range_id, &lease, now);
+                self.propose_lease(inner, range_id, &lease, now);
             }
         }
     }
@@ -1665,6 +1678,7 @@ impl RaftStore {
     /// lease is what makes a holder); remembers it as the range's lease proposal in flight.
     /// Returns its log index. A refusal is logged: whoever leads at the next tick tries again.
     fn propose_lease(
+        &self,
         inner: &mut Inner,
         range_id: u64,
         lease: &Lease,
@@ -1684,6 +1698,7 @@ impl RaftStore {
         let range = inner.ranges.get_mut(&range_id)?;
         match proposed {
             Ok((index, term)) => {
+                self.proposals.fetch_add(1, Ordering::Relaxed);
                 range.waiting.insert(index, Slot::Pending);
                 range.lease_pending = Some(Ticket {
                     range_id,
@@ -1761,7 +1776,7 @@ impl RaftStore {
         // From here on this replica proposes no command and serves no read under its lease,
         // whether the entry survives or not. A refused proposal changed nothing: the next
         // round of passes publishes the lease again.
-        if let Some(index) = Self::propose_lease(inner, range_id, &next, start)
+        if let Some(index) = self.propose_lease(inner, range_id, &next, start)
             && let Some(range) = inner.ranges.get_mut(&range_id)
         {
             range.relinquished = Some(index);
@@ -2201,19 +2216,141 @@ impl RaftStore {
         if let Err(e) = inner.driver.tick() {
             error!(error = %e, "raft tick failed; the store must be reopened");
             inner.failed = true;
+            let _ = self.failure.set(format!("raft tick failed: {e}"));
         }
+        let spans = self.engine.corrupt_spans().unwrap_or_else(|e| {
+            error!(error = %e, "reading the record of corrupt blocks failed");
+            Vec::new()
+        });
+        self.quarantine(&mut inner, &spans);
         self.maintain_leases(&mut inner);
         self.settle(&mut inner);
         drop(inner);
         self.run_pending();
+        if worker == 0 && !spans.is_empty() {
+            self.give_up_unowned();
+        }
     }
 
-    /// Delivers a peer's message (the transport calls this).
+    /// Takes every range of the worker whose keys may be in a corrupt block out of service
+    /// (NFR-REL-003, ADR-052): poisoned, it serves nothing and asks its leader for a snapshot,
+    /// as after a failed apply (module docs, "Failures"). A range with one voter has nowhere
+    /// to rebuild from: its reads of the block go on failing with `RGN-5002`.
+    fn quarantine(&self, inner: &mut Inner, spans: &[CorruptSpan]) {
+        if spans.is_empty() {
+            return;
+        }
+        for (&range_id, range) in &mut inner.ranges {
+            let voters = inner
+                .driver
+                .group(range_id)
+                .map_or(0, |g| g.membership().voters.len());
+            if range.poisoned || range.uninit || voters < 2 {
+                continue;
+            }
+            let Some(Ok(owned)) = self.descriptor(range_id).map(|d| d.spans()) else {
+                continue;
+            };
+            let hit = spans.iter().find(|s| {
+                owned
+                    .iter()
+                    .any(|(start, end)| s.start < *end && *start < s.end)
+            });
+            if let Some(block) = hit {
+                error!(
+                    range_id,
+                    file = block.file,
+                    offset = block.offset,
+                    "corrupt block: the replica leaves service and rebuilds from its leader"
+                );
+                range.poisoned = true;
+            }
+        }
+    }
+
+    /// Declares the keys of corrupt blocks that no range of this store owns as nobody's
+    /// (ADR-052): leftovers between two ranges, which no snapshot would ever cover.
+    ///
+    /// The owners are the persisted descriptors, written in one batch with the data they
+    /// describe (split, snapshot install), and read after `seqno`: a range that owned a key at
+    /// `seqno` is among them, or was removed with its keys since.
+    fn give_up_unowned(&self) {
+        let seqno = self.engine.last_seqno();
+        let given_up = || -> Result<(), ReplicaError> {
+            let descriptors = range_desc::read_descriptors(&self.engine)?;
+            if descriptors.is_empty() {
+                return Ok(());
+            }
+            for span in self.engine.corrupt_spans().map_err(MvccError::from)? {
+                for (start, end) in unowned(&(span.start, span.end), &descriptors)? {
+                    let part = CorruptSpan { start, end, ..span };
+                    self.engine.disown(&part, seqno);
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = given_up() {
+            error!(error = %e, "corrupt block: its owners are unknown, nothing is given up");
+        }
+    }
+
+    /// Ranges of this store out of service after a failure, waiting for a snapshot (metric
+    /// `rustegon_ranges_quarantined`); not the new replicas waiting for their first one.
+    #[must_use]
+    pub fn quarantined_ranges(&self) -> u64 {
+        self.sum_workers(|inner| {
+            inner
+                .ranges
+                .values()
+                .filter(|r| r.poisoned && !r.uninit)
+                .count() as u64
+        })
+    }
+
+    /// Delivers a peer's message.
     pub fn step(&self, range_id: u64, message: PeerMessage) {
-        let mut inner = self.lock(range_id);
-        self.create_for(&mut inner, range_id, &message);
-        Self::heard(&mut inner, range_id, &message);
-        if message.is_vote_request() && Self::withholds_votes(&inner, range_id) {
+        self.step_all(vec![(range_id, message)]);
+    }
+
+    /// Delivers messages of a peer in their order (the transport calls this): those of one
+    /// worker share a round of passes, hence a log sync (PD-812, replication.md §2 "Group
+    /// commit"). Nothing is answered before that sync, as for a single message.
+    pub fn step_all(&self, mut messages: Vec<(u64, PeerMessage)>) {
+        while let Some((first, _)) = messages.first() {
+            let worker = self.worker_of(*first);
+            let mut later = Vec::new();
+            let mut inner = self.lock_worker(worker);
+            for (range_id, message) in messages {
+                // A split among the messages before may be about to open the range, on this
+                // worker; a snapshot replaces what they appended.
+                let alone = message.is_snapshot();
+                if alone || !inner.ranges.contains_key(&range_id) {
+                    self.settle(&mut inner);
+                }
+                if self.worker_of(range_id) != worker {
+                    later.push((range_id, message));
+                    continue;
+                }
+                self.take(&mut inner, range_id, message);
+                if alone {
+                    self.settle(&mut inner);
+                }
+            }
+            self.settle(&mut inner);
+            drop(inner);
+            self.run_pending();
+            messages = later;
+        }
+    }
+
+    /// Hands `message` to its group, whose work the caller settles.
+    fn take(&self, inner: &mut Inner, range_id: u64, message: PeerMessage) {
+        if self.lacks_space_for(&message) {
+            return;
+        }
+        self.create_for(inner, range_id, &message);
+        Self::heard(inner, range_id, &message);
+        if message.is_vote_request() && Self::withholds_votes(inner, range_id) {
             debug!(
                 range_id,
                 from = message.from(),
@@ -2223,9 +2360,20 @@ impl RaftStore {
             // A message this replica cannot take says nothing about its own state.
             error!(range_id, error = %e, "raft message refused");
         }
-        self.settle(&mut inner);
-        drop(inner);
-        self.run_pending();
+    }
+
+    /// Whether `message` is dropped because the volume is almost full (NFR-REL-004, ADR-054
+    /// point 4): the replica falls behind, as if the network had lost the message, instead of
+    /// failing on a full disk. Nothing was acknowledged, so the leader sends it again; the
+    /// heartbeats still taken keep this node from campaigning.
+    fn lacks_space_for(&self, message: &PeerMessage) -> bool {
+        message.carries_data() && !self.takes_data()
+    }
+
+    /// Whether this store takes log entries and snapshots from its leaders.
+    #[must_use]
+    pub fn takes_data(&self) -> bool {
+        self.engine.disk_space() < rustegon_storage::DiskSpace::Critical
     }
 
     /// Whether the replica of `range_id` is one created for a leader's message that holds no
@@ -2256,6 +2404,9 @@ impl RaftStore {
     /// raft-rs installed the snapshot or refused it (stale, say): the step and every pass it
     /// causes run here, under the lock.
     pub fn step_staged(&self, range_id: u64, message: PeerMessage, data: Arc<dyn File>) {
+        if self.lacks_space_for(&message) {
+            return;
+        }
         let Some((head, _)) = message.snapshot_parts() else {
             error!(range_id, "staged data for a message that is not a snapshot");
             return;
@@ -2468,6 +2619,7 @@ impl RaftStore {
         let (index, term) = group
             .propose(payload)
             .map_err(|e| group_error(range_id, e))?;
+        self.proposals.fetch_add(1, Ordering::Relaxed);
         let range = inner.ranges.get_mut(&range_id).ok_or_else(unknown)?;
         // An older ticket for this index (its entry was dropped) now sees this entry's term.
         range.waiting.insert(index, Slot::Pending);
@@ -3304,6 +3456,25 @@ impl RaftStore {
         Self::check(&self.lock(range_id), range_id).is_ok()
     }
 
+    /// Whether every range this node holds is in service (readiness probe, AC-OPS-003): no
+    /// worker failed and no range waits to be rebuilt. A new replica waiting for its first
+    /// snapshot does not count: rebalancing would take nodes out of service.
+    #[must_use]
+    pub fn all_healthy(&self) -> bool {
+        self.failure().is_none() && self.quarantined_ranges() == 0
+    }
+
+    /// Why the store can no longer be trusted, once a critical write failed: the Raft log, the
+    /// engine's MANIFEST or a Raft pass. Nothing repairs it but a restart, so its owner stops
+    /// the process (ADR-053). Takes no lock: a write in progress does not delay the answer.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        // The write that failed first explains the pass that failed on it.
+        let own = [&*self.log_failure, &self.failure];
+        let own = || own.into_iter().find_map(OnceLock::get);
+        self.engine.failure().or_else(|| own().map(String::as_str))
+    }
+
     /// Snapshots this store installed since it was created.
     #[must_use]
     pub fn snapshots_installed(&self) -> u64 {
@@ -3361,6 +3532,25 @@ impl RaftStore {
                 )))
             }
         }
+    }
+
+    /// Commands and leases this store proposed as the leader of their range, i.e. appended to
+    /// its log, whatever became of them (FR-OPS-001). Membership changes are not counted.
+    #[must_use]
+    pub fn proposals(&self) -> u64 {
+        self.proposals.load(Ordering::Relaxed)
+    }
+
+    /// Ranges whose Raft group this store leads now (FR-OPS-001).
+    #[must_use]
+    pub fn leader_ranges(&self) -> u64 {
+        self.sum_workers(|inner| {
+            let led = inner
+                .ranges
+                .keys()
+                .filter(|id| inner.driver.group(**id).is_some_and(RaftGroup::is_leader));
+            led.count() as u64
+        })
     }
 
     /// Fallbacks of an epoch lease to a v1 one proposed by this store (ADR-045 point 7, the
@@ -3734,6 +3924,35 @@ impl RaftReplica {
     }
 }
 
+/// The parts of `span` that no range of `owners` owns, in key order. The range-id-local area is
+/// never among them: it also holds the marks of removed replicas (`replica_tombstone`), which
+/// belong to no range of the store and must not be lost silently (PD-741).
+fn unowned(span: &Span, owners: &[RangeDescriptor]) -> Result<Vec<Span>, ReplicaError> {
+    let mut owned: Vec<Span> = vec![(
+        vec![LOCAL_PREFIX, LOCAL_RANGE_ID_MARKER],
+        vec![LOCAL_PREFIX, LOCAL_RANGE_ID_MARKER + 1],
+    )];
+    for d in owners {
+        owned.extend(d.spans()?);
+    }
+    owned.sort();
+    let (mut at, end) = (span.0.clone(), &span.1);
+    let mut out = Vec::new();
+    for (start, stop) in owned {
+        if at >= *end {
+            break;
+        }
+        if start > at {
+            out.push((at.clone(), start.min(end.clone())));
+        }
+        at = at.max(stop);
+    }
+    if at < *end {
+        out.push((at, end.clone()));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -3743,6 +3962,7 @@ mod tests {
     use rustegon_mvcc::Timestamp;
     use rustegon_raft::{LogStore, LogStoreOptions};
     use rustegon_sim::SimFileSystem;
+    use rustegon_sim_api::OpenMode;
     use rustegon_storage::{EngineOptions, WriteBatch};
 
     use super::*;
@@ -3764,6 +3984,14 @@ mod tests {
     }
 
     fn open_on(net: &Arc<Net>, id: u64, fs: &Arc<SimFileSystem>) -> Arc<RaftStore> {
+        try_open_on(net, id, fs).unwrap()
+    }
+
+    fn try_open_on(
+        net: &Arc<Net>,
+        id: u64,
+        fs: &Arc<SimFileSystem>,
+    ) -> Result<Arc<RaftStore>, ReplicaError> {
         let engine = LsmEngine::open(fs.clone(), Path::new("/lsm"), EngineOptions::default());
         let log = LogStore::open(
             fs.clone(),
@@ -3790,8 +4018,7 @@ mod tests {
                 // Small: a node left behind by a few entries needs a snapshot.
                 log_retention_entries: 5,
             })
-            .unwrap();
-        store
+            .map(|()| store)
     }
 
     /// Ticks every node, then delivers every queued message (snapshots reported delivered,
@@ -3914,6 +4141,370 @@ mod tests {
         assert_eq!(
             stores[&f].applied_state(RANGE),
             stores[&l].applied_state(RANGE)
+        );
+    }
+
+    /// Three stores with 40 documents of 4 KiB each, flushed to one SST per store.
+    fn flushed_stores(
+        net: &Arc<Net>,
+    ) -> (
+        BTreeMap<u64, Arc<SimFileSystem>>,
+        BTreeMap<u64, Arc<RaftStore>>,
+    ) {
+        let disks: BTreeMap<u64, Arc<SimFileSystem>> = (1..=3)
+            .map(|id| (id, Arc::new(SimFileSystem::new())))
+            .collect();
+        let stores: BTreeMap<u64, Arc<RaftStore>> = disks
+            .iter()
+            .map(|(&id, fs)| (id, open_on(net, id, fs)))
+            .collect();
+        run_until(&stores, net, || leader_of(&stores).is_some());
+        let l = leader_of(&stores).unwrap();
+        let mut end = 0;
+        for k in 0..40u8 {
+            let mut batch = WriteBatch::new();
+            // Incompressible enough that the documents fill many blocks.
+            #[allow(clippy::cast_possible_truncation)] // any byte will do
+            let value: Vec<u8> = (0..4096u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ k)
+                .collect();
+            batch.put(&[0x03, b'k', k], value);
+            let cmd = ReplicaCommand::new(Timestamp::new(u64::from(k) + 1, 0), batch);
+            end = stores[&l].start(RANGE, &cmd).unwrap().index();
+        }
+        run_until(&stores, net, || {
+            stores
+                .values()
+                .all(|s| s.applied_state(RANGE).applied_index >= end)
+        });
+        for store in stores.values() {
+            store.engine().flush().unwrap();
+        }
+        (disks, stores)
+    }
+
+    fn leader_of(stores: &BTreeMap<u64, Arc<RaftStore>>) -> Option<u64> {
+        stores
+            .iter()
+            .find(|(_, s)| s.leads_applied(RANGE))
+            .map(|(id, _)| *id)
+    }
+
+    /// Flips a bit in the middle of the largest SST of `fs` (a data block); returns its path.
+    fn damage(fs: &SimFileSystem) -> (PathBuf, Vec<u8>) {
+        let (path, mut bytes) = fs
+            .read_dir(Path::new("/lsm"))
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "sst"))
+            .map(|p| {
+                let file = fs.open(&p, OpenMode::Read).unwrap();
+                let mut bytes = vec![0; usize::try_from(file.size().unwrap()).unwrap()];
+                file.read_exact_at(&mut bytes, 0).unwrap();
+                (p, bytes)
+            })
+            .max_by_key(|(_, b)| b.len())
+            .unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x04;
+        let mut file = fs.open(&path, OpenMode::Truncate).unwrap();
+        file.append(&bytes).unwrap();
+        file.sync_data().unwrap();
+        (path, bytes)
+    }
+
+    fn scan(store: &RaftStore) -> Result<usize, rustegon_storage::StorageError> {
+        let mut it = store.engine().iterator(None)?;
+        it.seek(&[0x03])?;
+        let mut n = 0;
+        while it.valid() {
+            n += 1;
+            it.next()?;
+        }
+        Ok(n)
+    }
+
+    /// NFR-REL-003, ADR-052: a replica that meets a corrupt block, follower or leader, takes
+    /// no part in serving until it rebuilt itself from a healthy leader's snapshot; then it
+    /// reads complete data, and its compactions get rid of the damaged file.
+    #[test]
+    fn nfr_rel_003_corrupt_replica_rebuilds_itself_from_a_snapshot() {
+        for damage_the_leader in [false, true] {
+            let net = Arc::new(Net::default());
+            let (disks, stores) = flushed_stores(&net);
+            let l = leader_of(&stores).unwrap();
+            let victim = if damage_the_leader {
+                l
+            } else {
+                *stores.keys().find(|id| **id != l).unwrap()
+            };
+            let (path, _) = damage(&disks[&victim]);
+            assert!(stores[&victim].is_healthy(RANGE), "not known before a read");
+            assert!(scan(&stores[&victim]).unwrap_err().is_corruption());
+            stores[&victim].tick();
+            assert!(!stores[&victim].is_healthy(RANGE), "quarantined");
+            assert_eq!(stores[&victim].quarantined_ranges(), 1);
+            // Whichever range it is (AC-OPS-003): this one is not range 1.
+            assert!(stores[&victim].is_healthy(1) && !stores[&victim].all_healthy());
+
+            run_until(&stores, &net, || {
+                stores[&victim].is_healthy(RANGE) && leader_of(&stores).is_some()
+            });
+            assert_eq!(stores[&victim].snapshots_installed(), 1);
+            assert_eq!(stores[&victim].quarantined_ranges(), 0);
+            assert!(stores[&victim].all_healthy());
+            let l = leader_of(&stores).unwrap();
+            assert_ne!(l, victim, "a corrupt leader handed its leadership over");
+            assert_eq!(user_data(&stores[&victim]).len(), 40);
+            assert_eq!(user_data(&stores[&victim]), user_data(&stores[&l]));
+            // It stays healthy, and compaction drops the damaged file.
+            for _ in 0..50 {
+                stores[&victim].tick();
+            }
+            assert!(stores[&victim].is_healthy(RANGE));
+            for k in 0..6 {
+                put(&stores[&l], 100 + k);
+                run_until(&stores, &net, || {
+                    user_data(&stores[&victim]).len() == 41 + usize::from(k)
+                });
+                stores[&victim].engine().flush().unwrap();
+            }
+            assert!(stores[&victim].engine().compact().unwrap() > 0);
+            assert!(
+                !disks[&victim]
+                    .read_dir(Path::new("/lsm"))
+                    .unwrap()
+                    .contains(&path)
+            );
+            assert_eq!(user_data(&stores[&victim]).len(), 46);
+        }
+    }
+
+    /// Flips a bit of the footer of `path`: the file does not open any more.
+    fn damage_footer(fs: &SimFileSystem, path: &Path) {
+        let file = fs.open(path, OpenMode::Read).unwrap();
+        let mut bytes = vec![0; usize::try_from(file.size().unwrap()).unwrap()];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        *bytes.last_mut().unwrap() ^= 0x04;
+        let mut file = fs.open(path, OpenMode::Truncate).unwrap();
+        file.append(&bytes).unwrap();
+        file.sync_data().unwrap();
+    }
+
+    fn sst_paths(fs: &SimFileSystem) -> Vec<PathBuf> {
+        let mut paths = fs.read_dir(Path::new("/lsm")).unwrap();
+        paths.retain(|p| p.extension().is_some_and(|e| e == "sst"));
+        paths.sort();
+        paths
+    }
+
+    /// ADR-053 point 5: a node restarts over an SST of user data that does not open. The range
+    /// rebuilds itself as for a corrupt block, and the file is compacted away.
+    #[test]
+    fn nfr_rel_003_a_replica_rebuilds_itself_from_a_damaged_file() {
+        let net = Arc::new(Net::default());
+        let (disks, mut stores) = flushed_stores(&net);
+        let l = leader_of(&stores).unwrap();
+        let victim = *stores.keys().find(|id| **id != l).unwrap();
+        stores.remove(&victim);
+        // Several files, so that the last one holds user data only.
+        let compaction = rustegon_storage::compaction::CompactionOptions {
+            l0_trigger: 1,
+            target_file_size_base: 32 << 10,
+            ..Default::default()
+        };
+        let engine = LsmEngine::open(
+            disks[&victim].clone(),
+            Path::new("/lsm"),
+            EngineOptions {
+                compaction,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(engine.compact().unwrap() > 0);
+        drop(engine);
+        let files = sst_paths(&disks[&victim]);
+        assert!(files.len() > 2, "{files:?}");
+        let damaged = files.last().unwrap();
+        damage_footer(&disks[&victim], damaged);
+
+        stores.insert(victim, open_on(&net, victim, &disks[&victim]));
+        assert!(scan(&stores[&victim]).unwrap_err().is_corruption());
+        stores[&victim].tick();
+        assert_eq!(stores[&victim].quarantined_ranges(), 1);
+        run_until(&stores, &net, || {
+            stores[&victim].is_healthy(RANGE) && leader_of(&stores).is_some()
+        });
+        assert_eq!(stores[&victim].snapshots_installed(), 1);
+        let l = leader_of(&stores).unwrap();
+        assert_eq!(user_data(&stores[&victim]).len(), 40);
+        assert_eq!(user_data(&stores[&victim]), user_data(&stores[&l]));
+        assert_eq!(stores[&victim].engine().corrupt_spans().unwrap(), []);
+    }
+
+    /// ADR-053 point 6: the damaged file holds the node's own keys, which no leader has. The
+    /// range does not open, and the error names the file for the operator.
+    #[test]
+    fn nfr_rel_003_a_damaged_file_with_the_nodes_own_keys_stops_the_open() {
+        let net = Arc::new(Net::default());
+        let (disks, mut stores) = flushed_stores(&net);
+        stores.remove(&1);
+        let files = sst_paths(&disks[&1]);
+        assert_eq!(files.len(), 1);
+        damage_footer(&disks[&1], &files[0]);
+        let Err(e) = try_open_on(&net, 1, &disks[&1]) else {
+            panic!("opened over a damaged file");
+        };
+        let name = files[0].file_name().unwrap().to_str().unwrap();
+        assert!(e.to_string().contains(name), "{e}");
+    }
+
+    /// NFR-REL-004, ADR-054 point 4: a follower whose volume is almost full takes no entry and
+    /// does not campaign; the group commits without it, and it catches up once it has space.
+    #[test]
+    fn nfr_rel_004_a_follower_without_space_falls_behind_and_catches_up() {
+        let net = Arc::new(Net::default());
+        let (_disks, stores) = flushed_stores(&net);
+        let l = leader_of(&stores).unwrap();
+        let full = *stores.keys().find(|id| **id != l).unwrap();
+        let other = *stores.keys().find(|id| **id != l && **id != full).unwrap();
+        let applied = |id: u64| stores[&id].applied_state(RANGE).applied_index;
+        let engine = stores[&full].engine();
+        engine.note_disk_space(1, 100);
+        let (before, term) = (applied(full), stores[&l].applied_state(RANGE).applied_term);
+        // Past the log retention: it will need a snapshot, which is refused too meanwhile.
+        for k in 0..20 {
+            let end = put(&stores[&l], k).index();
+            run_until(&stores, &net, || applied(l) >= end && applied(other) >= end);
+        }
+        for _ in 0..100 {
+            run_until(&stores, &net, || true);
+        }
+        assert_eq!(applied(full), before, "nothing written");
+        assert_eq!(leader_of(&stores), Some(l));
+        assert_eq!(stores[&l].applied_state(RANGE).applied_term, term);
+        assert!(stores[&full].failure().is_none() && stores[&full].is_healthy(RANGE));
+
+        engine.note_disk_space(100, 50);
+        run_until(&stores, &net, || applied(full) >= applied(l));
+        assert_eq!(user_data(&stores[&full]), user_data(&stores[&l]));
+    }
+
+    /// PD-812 (replication.md §2 "Group commit"): messages that waited together cost the
+    /// follower one round of passes, not a log sync each, and leave it where one at a time
+    /// would.
+    #[test]
+    fn pd_812_messages_delivered_together_share_their_log_sync() {
+        let net = Arc::new(Net::default());
+        let (disks, stores) = flushed_stores(&net);
+        let l = leader_of(&stores).unwrap();
+        let slow = *stores.keys().find(|id| **id != l).unwrap();
+        // Once around, so that the leader streams its appends to every follower.
+        let first = put(&stores[&l], 0).index();
+        let applied = |id: u64| stores[&id].applied_state(RANGE).applied_index;
+        run_until(&stores, &net, || {
+            stores.keys().all(|id| applied(*id) >= first)
+        });
+        let mut waiting = Vec::new();
+        for k in 1..=20 {
+            put(&stores[&l], k);
+            loop {
+                let Some(message) = net.0.lock().unwrap().pop_front() else {
+                    break;
+                };
+                if message.to() == slow {
+                    waiting.push((RANGE, message));
+                } else {
+                    stores[&message.to()].step(RANGE, message);
+                }
+            }
+        }
+        assert!(waiting.len() >= 20, "{} messages", waiting.len());
+        let before = disks[&slow].op_count();
+        stores[&slow].step_all(waiting);
+        let writes = disks[&slow].op_count() - before;
+        // An append and a sync per pass; the commit index may take a second one.
+        assert!(writes <= 6, "{writes} file operations");
+        run_until(&stores, &net, || applied(slow) >= applied(l));
+        assert_eq!(user_data(&stores[&slow]), user_data(&stores[&l]));
+    }
+
+    /// ADR-053 point 1: a failed sync of the Raft log is reported with its cause, by the store
+    /// it happened to only.
+    #[test]
+    fn nfr_rel_003_a_failed_log_sync_is_reported() {
+        let net = Arc::new(Net::default());
+        let (disks, stores) = flushed_stores(&net);
+        let l = leader_of(&stores).unwrap();
+        let victim = *stores.keys().find(|id| **id != l).unwrap();
+        assert!(stores.values().all(|s| s.failure().is_none()));
+        disks[&victim].fail_next_syncs(1);
+        put(&stores[&l], 1);
+        run_until(&stores, &net, || stores[&victim].failure().is_some());
+        let cause = stores[&victim].failure().unwrap();
+        assert!(cause.contains("Raft log"), "{cause}");
+        assert_eq!(stores.values().filter(|s| s.failure().is_some()).count(), 1);
+        assert!(!stores[&victim].all_healthy());
+    }
+
+    /// ADR-052 point 3: with every copy corrupt nothing is rebuilt from a damaged one, and
+    /// nothing is discarded: the range is unavailable and the files are as they were.
+    #[test]
+    fn nfr_rel_003_with_every_copy_corrupt_no_file_is_touched() {
+        let net = Arc::new(Net::default());
+        let (disks, stores) = flushed_stores(&net);
+        let damaged: BTreeMap<u64, (PathBuf, Vec<u8>)> =
+            disks.iter().map(|(&id, fs)| (id, damage(fs))).collect();
+        for store in stores.values() {
+            assert!(scan(store).unwrap_err().is_corruption());
+        }
+        let mut rounds = 0;
+        run_until(&stores, &net, || {
+            rounds += 1;
+            rounds > 300
+        });
+        for (id, store) in &stores {
+            assert!(!store.is_healthy(RANGE));
+            assert_eq!(store.snapshots_installed(), 0);
+            let (path, bytes) = &damaged[id];
+            let file = disks[id].open(path, OpenMode::Read).unwrap();
+            let mut now = vec![0; bytes.len()];
+            file.read_exact_at(&mut now, 0).unwrap();
+            assert!(now == *bytes, "the damaged file of node {id} changed");
+        }
+    }
+
+    /// The parts of a corrupt span no range of the store owns, except where the marks of
+    /// removed replicas live (PD-741): only those may be given up.
+    #[test]
+    fn nfr_rel_003_only_unowned_keys_outside_the_range_id_area_are_given_up() {
+        let area = |b: u8| vec![LOCAL_PREFIX, b];
+        let owned = [RangeDescriptor::bounded(
+            5,
+            vec![0x03, 0x20],
+            vec![0x03, 0x40],
+        )];
+        let of = |start: Vec<u8>, end: Vec<u8>| unowned(&(start, end), &owned).unwrap();
+        assert_eq!(of(vec![0x03, 0x21], vec![0x03, 0x30]), []);
+        assert_eq!(
+            of(vec![0x03, 0x10], vec![0x03, 0x50]),
+            [
+                (vec![0x03, 0x10], vec![0x03, 0x20]),
+                (vec![0x03, 0x40], vec![0x03, 0x50])
+            ]
+        );
+        // The whole range-id-local area is kept, whatever range the key is of.
+        assert_eq!(
+            of(area(LOCAL_RANGE_ID_MARKER), area(LOCAL_RANGE_ID_MARKER + 1)),
+            []
+        );
+        assert_eq!(
+            of(area(LOCAL_RANGE_ID_MARKER), area(LOCAL_RANGE_ID_MARKER + 2)),
+            [(
+                area(LOCAL_RANGE_ID_MARKER + 1),
+                area(LOCAL_RANGE_ID_MARKER + 2)
+            )]
         );
     }
 

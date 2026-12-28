@@ -196,6 +196,16 @@ pub const RPC_ACCESS: &[RpcAccess] = &[
         "/rustegon.v1.TransactionService/Heartbeat",
         Access::Authenticated,
     ),
+    // The caller's own transactions; everyone's with `txn_kill` on `cluster` (DEC-063), which
+    // the service looks at.
+    rule(
+        "/rustegon.v1.TransactionService/List",
+        Access::Authenticated,
+    ),
+    rule(
+        "/rustegon.v1.TransactionService/Kill",
+        Access::Authenticated,
+    ),
     // SchemaService (schema.proto).
     rule(
         "/rustegon.v1.SchemaService/CreateDatabase",
@@ -241,6 +251,14 @@ pub const RPC_ACCESS: &[RpcAccess] = &[
     rule(
         "/rustegon.v1.SchemaService/IndexBuildProgress",
         coll(&[Action::Find]),
+    ),
+    rule(
+        "/rustegon.v1.SchemaService/IndexStats",
+        coll(&[Action::Find]),
+    ),
+    rule(
+        "/rustegon.v1.SchemaService/Analyze",
+        coll(&[Action::CreateIndex]),
     ),
     rule(
         "/rustegon.v1.SchemaService/GetValidator",

@@ -20,7 +20,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -61,6 +61,8 @@ pub struct SharedState {
     pub status: Status,
     /// Provisional commit timestamp; readers push it forward (timestamp push, §5.1).
     pub write_ts: Timestamp,
+    /// Read timestamp of the current epoch.
+    pub read_ts: Timestamp,
     /// Current epoch.
     pub epoch: u32,
     /// Numeric priority (§5.3).
@@ -73,6 +75,10 @@ pub struct SharedState {
     /// proposed, never cleared. Closing a timestamp (`TxnCoordinator::close_timestamp`) waits
     /// only for such transactions: one without intents writes above the closed timestamp.
     pub has_intents: bool,
+    /// Distinct keys written, for the listing (`crate::admin`).
+    pub keys_written: u64,
+    /// The ranges its writes went to, for the listing.
+    pub ranges: BTreeSet<u64>,
 }
 
 /// A live transaction as seen by others.
@@ -97,11 +103,14 @@ impl TxnShared {
             state: Mutex::new(SharedState {
                 status: Status::Pending,
                 write_ts: start_ts,
+                read_ts: start_ts,
                 epoch: 0,
                 priority,
                 last_heartbeat: now,
                 waiting_on: None,
                 has_intents: false,
+                keys_written: 0,
+                ranges: BTreeSet::new(),
             }),
             changed: Condvar::new(),
         }
@@ -131,6 +140,17 @@ impl TxnShared {
             Status::Aborted(_) => true,
             _ => false,
         }
+    }
+
+    /// Aborts the transaction for an administrator if it is still pending; returns whether this
+    /// call did (unlike [`TxnShared::abort_if_pending`]).
+    pub fn kill(&self) -> bool {
+        let mut st = self.lock();
+        let pending = st.status == Status::Pending;
+        if pending {
+            self.set_status(&mut st, Status::Aborted(AbortReason::Killed));
+        }
+        pending
     }
 
     /// Blocks up to `slice` while the transaction is still pending or committing.

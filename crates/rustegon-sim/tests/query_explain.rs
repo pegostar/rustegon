@@ -16,7 +16,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use common::{DB, TestClock, js, load, open_on, q, rows_of};
 use rustegon_doc::{Document, Value};
 use rustegon_engine::embedded::EmbeddedDb;
-use rustegon_query::{ExecOptions, Params, stats::StatsConfig};
+use rustegon_query::{
+    ExecOptions, Params,
+    stats::{CostConfig, StatsConfig},
+};
 use rustegon_sim::SimFileSystem;
 use rustegon_sim_api::Clock;
 
@@ -46,6 +49,11 @@ fn store(clock: &Arc<TestClock>) -> EmbeddedDb {
 fn explain_with(db: &EmbeddedDb, text: &str, clock: &Arc<TestClock>) -> Document {
     let opts = ExecOptions {
         clock: Some(Arc::clone(clock) as Arc<dyn Clock>),
+        // The collection is far below the size at which costs apply (PD-803).
+        cost: CostConfig {
+            min_pages: 0.0,
+            ..CostConfig::default()
+        },
         ..ExecOptions::default()
     };
     let r = db.query_with(DB, text, &Params::new(), &opts).unwrap();

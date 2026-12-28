@@ -44,7 +44,7 @@ tests:
 
   - id: TC-DRV-CONF-CLIENT-008
     description: "Retry, timeout, re-authentication and withTransaction scenarios of retry.yaml on the in-process fake server (PD-073)."
-    covers: [Behavior.RetryReads, Behavior.RetryWrites, Behavior.TransactionRetry, Behavior.CommitOutcomeResolution, Behavior.SessionReauthentication, Behavior.OperationTimeout]
+    covers: [Behavior.RetryReads, Behavior.RetryWrites, Behavior.MultiEndpoint, Behavior.TopologyDiscovery, Behavior.TransactionRetry, Behavior.CommitOutcomeResolution, Behavior.SessionReauthentication, Behavior.OperationTimeout]
     operations:
       - {object: runner, name: runRetryScenarios, args: {file: "retry.yaml"}}
 

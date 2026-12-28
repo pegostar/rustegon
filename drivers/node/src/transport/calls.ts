@@ -206,6 +206,21 @@ export function errorFromServiceError(e: grpc.ServiceError): RustegonError {
   return errorFromTransport(statusName(e.code), message, e);
 }
 
+/** Whether the server answered with an ErrorDetail (else the failure is the transport's or the driver's). */
+export function hasErrorDetail(e: RustegonError): boolean {
+  return isServiceError(e.cause) && errorDetailOf(e.cause.metadata) !== undefined;
+}
+
+/**
+ * Whether a call failed because its channel had no connection, so that nothing was sent. grpc-js
+ * has no status of its own for it: its channel answers UNAVAILABLE with one of these two texts
+ * when it has no connection to put the call on, and never for a call already on one
+ * (`Connection dropped`, `read ECONNRESET`…). Every other text counts as sent.
+ */
+export function neverConnected(e: RustegonError): boolean {
+  return isServiceError(e.cause) && e.cause.code === grpc.status.UNAVAILABLE && !hasErrorDetail(e) && /^(No connection established|Name resolution failed)/.test(e.cause.details);
+}
+
 /** The packed ErrorDetail of a `google.rpc.Status` trailer, or undefined (absent or corrupt). */
 export function errorDetailOf(metadata: grpc.Metadata | undefined) {
   const raw = metadata?.get(STATUS_DETAILS_HEADER)[0];

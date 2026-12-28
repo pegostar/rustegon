@@ -132,6 +132,8 @@ export interface TransactionOptions {
   readOnly?: boolean;
   /** `withTransaction` retries until this much time has passed (default 2 min, transactions.md §5). */
   maxRetryTimeMs?: number;
+  /** Name shown by `SHOW TRANSACTIONS`, at most 128 bytes (else RGN-1001). */
+  label?: string;
   writeConcern?: WriteConcern;
   /** Sent for read-only transactions only (followers serve read-only transactions). */
   readConsistency?: ReadConsistency;

@@ -31,7 +31,9 @@ internal enum OperationKind
 /// <param name="Kind">Retry class.</param>
 /// <param name="Timeout">Deadline of the whole operation (all attempts); null = the client default.</param>
 /// <param name="Session">Session whose causality token is sent and updated, or null.</param>
-internal readonly record struct CallSpec(OperationKind Kind, TimeSpan? Timeout = null, ClientSession? Session = null);
+/// <param name="Only">The node that holds the operation's transaction or cursor: no other can serve it (R9).</param>
+/// <param name="First">The node that knows most about it: any other when that one cannot be reached (R9).</param>
+internal readonly record struct CallSpec(OperationKind Kind, TimeSpan? Timeout = null, ClientSession? Session = null, Node? Only = null, Node? First = null);
 
 /// <summary>A long-lived streaming call being opened by <see cref="OperationExecutor.OpenStreamAsync"/>.</summary>
 /// <param name="Call">The call (disposed by the executor when the open fails).</param>
@@ -53,7 +55,10 @@ internal sealed record StreamOpen(IDisposable Call, Task<Metadata> Accepted, Fun
 /// <item>R4: the deadline belongs to the operation, not to an attempt; once it has passed (or a
 /// backoff would pass it) nothing is retried;</item>
 /// <item>R5: RGN-4005 on a session credential re-authenticates once and resends once, outside the
-/// retry budget; a second RGN-4005 is surfaced.</item>
+/// retry budget; a second RGN-4005 is surfaced;</item>
+/// <item>R9: a node that cannot be reached is left aside and the call goes on elsewhere; a retry
+/// prefers another node, except of a write that may have been applied, which stays on its own;</item>
+/// <item>R10: after a successful call, at most once a minute, the nodes the cluster announces are added.</item>
 /// </list>
 /// R3 (no retry of GetMore / of a stream that delivered data) is the callers' choice of
 /// <see cref="OperationKind.NoRetry"/> and of <see cref="ServerStreamAsync"/>.
@@ -66,6 +71,12 @@ internal sealed class OperationExecutor
     /// <summary>Backoff cap.</summary>
     internal static readonly TimeSpan BackoffCap = TimeSpan.FromSeconds(1);
 
+    /// <summary>How often the nodes of the cluster are asked for (R10).</summary>
+    private static readonly TimeSpan DiscoveryPeriod = TimeSpan.FromSeconds(60);
+
+    /// <summary>How long a call waits for that answer (R10).</summary>
+    private static readonly TimeSpan DiscoveryTimeout = TimeSpan.FromSeconds(5);
+
     /// <summary>The header carrying <c>google.rpc.Status</c> with the server's <c>ErrorDetail</c> (protocol.md §7).</summary>
     private const string StatusDetailsHeader = "grpc-status-details-bin";
 
@@ -73,6 +84,9 @@ internal sealed class OperationExecutor
     private readonly SessionAuthenticator _auth;
     private readonly RustegonClientSettings _settings;
     private int _closed;
+
+    // Environment.TickCount64 from which the next discovery is due.
+    private long _discoveryDue;
 
     internal OperationExecutor(ChannelPool pool, SessionAuthenticator auth, RustegonClientSettings settings)
     {
@@ -83,9 +97,6 @@ internal sealed class OperationExecutor
 
     /// <summary>The client settings (read-only use).</summary>
     internal RustegonClientSettings Settings => _settings;
-
-    /// <summary>The authenticator (eager login of <c>RustegonClient.ConnectAsync</c>).</summary>
-    internal SessionAuthenticator Authenticator => _auth;
 
     /// <summary>The channel pool (driver internal; the stress tests read its counters).</summary>
     internal ChannelPool Pool => _pool;
@@ -117,6 +128,51 @@ internal sealed class OperationExecutor
         }
     }
 
+    /// <summary>Logs in now, on the first node that can be reached.</summary>
+    internal Task LoginAsync(CancellationToken cancellationToken) =>
+        // An attempt authenticates before its call; here there is nothing to call.
+        UnaryAsync(
+            (_, _) => new AsyncUnaryCall<bool>(Task.FromResult(true), Task.FromResult(new Metadata()), () => Status.DefaultSuccess, () => [], () => { }),
+            new CallSpec(OperationKind.NoRetry),
+            cancellationToken);
+
+    /// <summary>
+    /// Asks a node for the addresses the cluster announces, when it is time to (R10). It never
+    /// fails the call it follows. Not a background task: the client would need one that outlives
+    /// its calls, for one short call a minute.
+    /// </summary>
+    private async Task DiscoverAsync(CancellationToken cancellationToken)
+    {
+        // Who moves the due time does the discovery: the others, its own call included, go on.
+        long now = Environment.TickCount64;
+        long due = Volatile.Read(ref _discoveryDue);
+        if (!_settings.DiscoverTopology || now < due
+            || Interlocked.CompareExchange(ref _discoveryDue, now + (long)DiscoveryPeriod.TotalMilliseconds, due) != due)
+        {
+            return;
+        }
+
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            limit.CancelAfter(DiscoveryTimeout);
+            V1.GetServerInfoResponse info = await UnaryAsync(
+                (invoker, o) => new V1.SessionService.SessionServiceClient(invoker).GetServerInfoAsync(new V1.GetServerInfoRequest(), o),
+                new CallSpec(OperationKind.NoRetry),
+                limit.Token).ConfigureAwait(false);
+            if (info.NodeAddresses.Count > 0)
+            {
+                _pool.Announced(info.NodeAddresses);
+            }
+        }
+#pragma warning disable CA1031 // The caller's operation succeeded: whatever goes wrong here is not its failure.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            // The nodes already known stay in use.
+        }
+    }
+
     /// <summary>Runs a unary call with the retry policy (Ping, GetServerInfo and older call sites: reads).</summary>
     internal Task<TResponse> UnaryAsync<TResponse>(
         Func<CallInvoker, CallOptions, AsyncUnaryCall<TResponse>> call,
@@ -129,23 +185,33 @@ internal sealed class OperationExecutor
     internal async Task<TResponse> UnaryAsync<TResponse>(
         Func<CallInvoker, CallOptions, AsyncUnaryCall<TResponse>> call,
         CallSpec spec,
+        CancellationToken cancellationToken) => (await UnaryLocatedAsync(call, spec, cancellationToken).ConfigureAwait(false)).Response;
+
+    /// <summary>
+    /// <see cref="UnaryAsync{TResponse}(Func{CallInvoker, CallOptions, AsyncUnaryCall{TResponse}}, CallSpec, CancellationToken)"/>,
+    /// also returning the node that answered: what the call opened lives there (R9).
+    /// </summary>
+    internal async Task<(TResponse Response, Node Node)> UnaryLocatedAsync<TResponse>(
+        Func<CallInvoker, CallOptions, AsyncUnaryCall<TResponse>> call,
+        CallSpec spec,
         CancellationToken cancellationToken)
     {
         ThrowIfClosed();
         var attempt = new Attempts(this, spec);
-        ChannelPool.Slot? failed = null;
         while (true)
         {
-            ChannelPool.Lease lease = _pool.Acquire(failed);
+            ChannelPool.Lease lease = attempt.Acquire();
             string? authorization = null;
             RustegonException failure;
             try
             {
-                authorization = await _auth.GetAuthorizationAsync(lease.Invoker, cancellationToken).ConfigureAwait(false);
+                authorization = await _auth.GetAuthorizationAsync(lease.Slot, cancellationToken).ConfigureAwait(false);
                 using AsyncUnaryCall<TResponse> pending = call(lease.Invoker, attempt.Options(authorization, cancellationToken));
                 TResponse response = await pending.ResponseAsync.ConfigureAwait(false);
                 spec.Session?.Observe(pending.GetTrailers());
-                return response;
+                Node node = attempt.Succeeded();
+                await DiscoverAsync(cancellationToken).ConfigureAwait(false);
+                return (response, node);
             }
             catch (RpcException e) when (e.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
             {
@@ -165,11 +231,9 @@ internal sealed class OperationExecutor
                 lease.Dispose();
             }
 
-            failed = lease.Slot;
-
-            if (!await attempt.RetryAsync(failure, authorization, cancellationToken).ConfigureAwait(false))
+            if (await attempt.RetryAsync(failure, authorization, cancellationToken).ConfigureAwait(false) is { } error)
             {
-                throw failure;
+                throw error;
             }
         }
     }
@@ -177,25 +241,24 @@ internal sealed class OperationExecutor
     /// <summary>
     /// Runs a server-streaming call and reads every message. A failure before the first message
     /// follows the retry policy; once a message has arrived the stream is never retried (R3), so
-    /// no row can be delivered twice.
+    /// no row can be delivered twice. Also returns the node that answered, which holds the cursor.
     /// </summary>
-    internal async Task<List<TResponse>> ServerStreamAsync<TResponse>(
+    internal async Task<(List<TResponse> Messages, Node Node)> ServerStreamAsync<TResponse>(
         Func<CallInvoker, CallOptions, AsyncServerStreamingCall<TResponse>> call,
         CallSpec spec,
         CancellationToken cancellationToken)
     {
         ThrowIfClosed();
         var attempt = new Attempts(this, spec);
-        ChannelPool.Slot? failed = null;
         while (true)
         {
-            ChannelPool.Lease lease = _pool.Acquire(failed);
+            ChannelPool.Lease lease = attempt.Acquire();
             string? authorization = null;
             var messages = new List<TResponse>();
             RustegonException failure;
             try
             {
-                authorization = await _auth.GetAuthorizationAsync(lease.Invoker, cancellationToken).ConfigureAwait(false);
+                authorization = await _auth.GetAuthorizationAsync(lease.Slot, cancellationToken).ConfigureAwait(false);
                 using AsyncServerStreamingCall<TResponse> pending = call(lease.Invoker, attempt.Options(authorization, cancellationToken));
                 while (await pending.ResponseStream.MoveNext(cancellationToken).ConfigureAwait(false))
                 {
@@ -203,7 +266,9 @@ internal sealed class OperationExecutor
                 }
 
                 spec.Session?.Observe(pending.GetTrailers());
-                return messages;
+                Node node = attempt.Succeeded();
+                await DiscoverAsync(cancellationToken).ConfigureAwait(false);
+                return (messages, node);
             }
             catch (RpcException e) when (e.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
             {
@@ -222,21 +287,26 @@ internal sealed class OperationExecutor
                 lease.Dispose();
             }
 
-            failed = lease.Slot;
-
-            if (messages.Count > 0 || !await attempt.RetryAsync(failure, authorization, cancellationToken).ConfigureAwait(false))
+            if (messages.Count > 0)
             {
                 throw failure;
+            }
+
+            if (await attempt.RetryAsync(failure, authorization, cancellationToken).ConfigureAwait(false) is { } error)
+            {
+                throw error;
             }
         }
     }
 
     /// <summary>
     /// Runs a client-streaming call once: never retried, whatever <paramref name="spec"/> says,
-    /// because the input has been consumed (FR-BLK-002). <paramref name="write"/> sends the
-    /// messages; the stream is then completed and the response awaited. If writing fails (a
-    /// local error or a server that already failed the call), the call is cancelled on dispose
-    /// and the server's status, when it has one, wins over the local write error.
+    /// because the input has been consumed (FR-BLK-002). Only a node that cannot be reached is
+    /// left for another one: <paramref name="write"/>, which sends the messages, then failed at its
+    /// first <c>WriteAsync</c>, so it must consume no input before it. The stream is then completed
+    /// and the response awaited. If writing fails (a local error or a server that already failed the
+    /// call), the call is cancelled on dispose and the server's status, when it has one, wins over
+    /// the local write error.
     /// </summary>
     internal async Task<TResponse> ClientStreamAsync<TRequest, TResponse>(
         Func<CallInvoker, CallOptions, AsyncClientStreamingCall<TRequest, TResponse>> call,
@@ -245,35 +315,54 @@ internal sealed class OperationExecutor
         CancellationToken cancellationToken)
     {
         ThrowIfClosed();
-        var attempt = new Attempts(this, spec);
-        using ChannelPool.Lease lease = _pool.Acquire();
-        try
+        var attempt = new Attempts(this, spec with { Kind = OperationKind.NoRetry }, reauthenticate: false);
+        while (true)
         {
-            string? authorization = await _auth.GetAuthorizationAsync(lease.Invoker, cancellationToken).ConfigureAwait(false);
-            using AsyncClientStreamingCall<TRequest, TResponse> pending = call(lease.Invoker, attempt.Options(authorization, cancellationToken));
+            ChannelPool.Lease lease = attempt.Acquire();
+            RustegonException failure;
             try
             {
-                await write(pending.RequestStream).ConfigureAwait(false);
+                string? authorization = await _auth.GetAuthorizationAsync(lease.Slot, cancellationToken).ConfigureAwait(false);
+                using AsyncClientStreamingCall<TRequest, TResponse> pending = call(lease.Invoker, attempt.Options(authorization, cancellationToken));
+                try
+                {
+                    await write(pending.RequestStream).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is RpcException or InvalidOperationException)
+                {
+                    // The server ended the call while we were writing: its status is the real error.
+                    await pending.ResponseAsync.ConfigureAwait(false);
+                    throw;
+                }
+
+                await pending.RequestStream.CompleteAsync().ConfigureAwait(false);
+                TResponse response = await pending.ResponseAsync.ConfigureAwait(false);
+                spec.Session?.Observe(pending.GetTrailers());
+                attempt.Succeeded();
+                await DiscoverAsync(cancellationToken).ConfigureAwait(false);
+                return response;
             }
-            catch (Exception e) when (e is RpcException or InvalidOperationException)
+            catch (RpcException e) when (e.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
             {
-                // The server ended the call while we were writing: its status is the real error.
-                await pending.ResponseAsync.ConfigureAwait(false);
-                throw;
+                throw new OperationCanceledException("The operation was cancelled.", e, cancellationToken);
+            }
+            catch (RpcException e)
+            {
+                failure = ErrorMapper.FromRpcException(e);
+            }
+            catch (RustegonException e)
+            {
+                failure = e;
+            }
+            finally
+            {
+                lease.Dispose();
             }
 
-            await pending.RequestStream.CompleteAsync().ConfigureAwait(false);
-            TResponse response = await pending.ResponseAsync.ConfigureAwait(false);
-            spec.Session?.Observe(pending.GetTrailers());
-            return response;
-        }
-        catch (RpcException e) when (e.StatusCode == StatusCode.Cancelled && cancellationToken.IsCancellationRequested)
-        {
-            throw new OperationCanceledException("The operation was cancelled.", e, cancellationToken);
-        }
-        catch (RpcException e)
-        {
-            throw ErrorMapper.FromRpcException(e);
+            if (await attempt.RetryAsync(failure, null, cancellationToken).ConfigureAwait(false) is { } error)
+            {
+                throw error;
+            }
         }
     }
 
@@ -291,16 +380,15 @@ internal sealed class OperationExecutor
     {
         ThrowIfClosed();
         var attempt = new Attempts(this, spec);
-        ChannelPool.Slot? failed = null;
         while (true)
         {
-            ChannelPool.Lease lease = _pool.Acquire(failed);
+            ChannelPool.Lease lease = attempt.Acquire();
             string? authorization = null;
             StreamOpen? open = null;
             RustegonException failure;
             try
             {
-                authorization = await _auth.GetAuthorizationAsync(lease.Invoker, cancellationToken).ConfigureAwait(false);
+                authorization = await _auth.GetAuthorizationAsync(lease.Slot, cancellationToken).ConfigureAwait(false);
                 open = start(lease.Invoker, attempt.Options(authorization, CancellationToken.None, deadline: false));
                 Metadata headers = await open.Accepted.WaitAsync(cancellationToken).ConfigureAwait(false);
 
@@ -314,6 +402,8 @@ internal sealed class OperationExecutor
                     await open.Read().WaitAsync(cancellationToken).ConfigureAwait(false);
                 }
 
+                attempt.Succeeded();
+                await DiscoverAsync(cancellationToken).ConfigureAwait(false);
                 return;
             }
             catch (OperationCanceledException)
@@ -335,10 +425,9 @@ internal sealed class OperationExecutor
             }
 
             open?.Call.Dispose();
-            failed = lease.Slot;
-            if (!await attempt.RetryAsync(failure, authorization, cancellationToken).ConfigureAwait(false))
+            if (await attempt.RetryAsync(failure, authorization, cancellationToken).ConfigureAwait(false) is { } error)
             {
-                throw failure;
+                throw error;
             }
         }
     }
@@ -421,20 +510,59 @@ internal sealed class OperationExecutor
         // (protocol.md §5.1) instead of executing twice.
         private readonly string _requestId = RustegonInterceptor.NewRequestId();
         private readonly DateTime _deadline;
+
+        // Nodes this operation could not reach.
+        private readonly List<Node> _unreached = [];
         private int _retries;
         private bool _reauthenticated;
 
-        internal Attempts(OperationExecutor executor, CallSpec spec)
+        // The node the next attempt must go to (R9).
+        private Node? _only;
+
+        // The channel of the last attempt, and whether the next one prefers another node.
+        private ChannelPool.Slot? _last;
+        private bool _otherNode;
+
+        // The request itself left (as far as this driver knows): false while the login before it runs.
+        private bool _sent;
+
+        // The first failure of a write that may have been applied: only its node can tell (R9).
+        private RustegonException? _unknown;
+
+        /// <param name="executor">The executor.</param>
+        /// <param name="spec">The operation.</param>
+        /// <param name="reauthenticate">false: RGN-4005 is surfaced, the call cannot be resent.</param>
+        internal Attempts(OperationExecutor executor, CallSpec spec, bool reauthenticate = true)
         {
             _executor = executor;
             _spec = spec;
+            _only = spec.Only ?? spec.First;
+            _reauthenticated = !reauthenticate;
             _deadline = DateTime.UtcNow + (spec.Timeout ?? executor._settings.DefaultOperationTimeout);
+        }
+
+        /// <summary>A channel for the next attempt.</summary>
+        internal ChannelPool.Lease Acquire()
+        {
+            _sent = false;
+            ChannelPool.Lease lease = _executor._pool.Acquire(_only, _unreached, _last, _otherNode);
+            _last = lease.Slot;
+            return lease;
+        }
+
+        /// <summary>Notes that the node of the attempt answered, and returns it.</summary>
+        internal Node Succeeded()
+        {
+            Node node = _last!.Node;
+            node.Reached();
+            return node;
         }
 
         // deadline false = a long-lived stream: DateTime.MaxValue means no deadline to gRPC and
         // keeps the interceptor from adding the default one.
         internal CallOptions Options(string? authorization, CancellationToken cancellationToken, bool deadline = true)
         {
+            _sent = true;
             var headers = new Metadata { { RustegonInterceptor.RequestIdHeader, _requestId } };
             if (authorization is not null)
             {
@@ -449,20 +577,50 @@ internal sealed class OperationExecutor
             return new CallOptions(headers, deadline ? _deadline : DateTime.MaxValue, cancellationToken);
         }
 
-        /// <summary>Whether to resend after <paramref name="failure"/> (after the backoff wait).</summary>
-        internal async Task<bool> RetryAsync(RustegonException failure, string? authorization, CancellationToken cancellationToken)
+        /// <summary>null to resend now (after the backoff wait), else the error to surface.</summary>
+        internal async Task<RustegonException?> RetryAsync(RustegonException failure, string? authorization, CancellationToken cancellationToken)
         {
+            Node node = _last!.Node;
+            bool unreached = ErrorMapper.NeverConnected(failure);
+            if (unreached)
+            {
+                node.Eject(Environment.TickCount64);
+                if (_unknown is not null)
+                {
+                    // The only node that knew whether the write was applied is gone.
+                    return _unknown;
+                }
+
+                _unreached.Add(node);
+                if (_spec.Only is null && _executor._pool.HasOthers(_unreached) && DateTime.UtcNow < _deadline)
+                {
+                    // Nothing was sent: not a retry, whatever the operation.
+                    _only = null;
+                    return null;
+                }
+
+                _unreached.Clear();
+            }
+            else if (failure.Code == ErrorCodes.NodeDraining)
+            {
+                node.Eject(Environment.TickCount64);
+            }
+            else if (_sent)
+            {
+                node.Reached();
+            }
+
             if (failure.Code == ErrorCodes.SessionExpired)
             {
                 // R5: an expired session is cured by a new login, once, outside the budget.
                 if (_reauthenticated || !_executor._auth.UsesSessions)
                 {
-                    return false;
+                    return failure;
                 }
 
                 _reauthenticated = true;
                 _executor._auth.Invalidate(authorization);
-                return true;
+                return null;
             }
 
             RustegonClientSettings s = _executor._settings;
@@ -474,7 +632,7 @@ internal sealed class OperationExecutor
             };
             if (!failure.IsRetryable || !allowed || _retries >= s.MaxRetries)
             {
-                return false;
+                return failure;
             }
 
             _retries++;
@@ -486,11 +644,19 @@ internal sealed class OperationExecutor
 
             if (DateTime.UtcNow + delay >= _deadline)
             {
-                return false;
+                return failure;
             }
 
+            if (_spec.Kind == OperationKind.Write && _sent && !unreached && ErrorMapper.MayHaveBeenApplied(failure))
+            {
+                // Only this node remembers the request id: another one would apply the write again.
+                _only = node;
+                _unknown ??= failure;
+            }
+
+            _otherNode = _only is null;
             await DelayAtLeastAsync(delay, cancellationToken).ConfigureAwait(false);
-            return true;
+            return null;
         }
     }
 }

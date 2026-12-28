@@ -209,7 +209,7 @@ available on a saved client (`object: <client>`, with `collection`) and on a tra
 | client | `getServerInfo` | — | `{serverVersion, protocolVersion, features}` |
 | client | `listDatabaseNames` / `createDatabase` / `dropDatabase` | `name`, `ifNotExists?` / `ifExists?` | `[names]` / `{created}` / `{dropped}` |
 | client | `startSession` | `causalConsistency?` | saved session |
-| client | `beginTransaction` | `options?: {isolation: serializable\|snapshot\|read_committed, readOnly?, maxRetryTimeMs?}` | saved transaction |
+| client | `beginTransaction` | `options?: {isolation: serializable\|snapshot\|read_committed, readOnly?, maxRetryTimeMs?, label?}` | saved transaction |
 | client | `withTransaction` | `options?`, `callback: [operations]` | `null` (the callback returns nothing) |
 | client | `manualTransaction` | `options?`, `steps: [operations]` — begin, run the steps, close | `null` |
 | client | `changePassword` | `currentPassword`, `newPassword` | `null` |
@@ -333,7 +333,7 @@ transport fallback applies); `checkValueVectors` / `checkDocumentVectors` / `che
 ## 8. Fake server (retry.yaml, PD-073)
 
 The retry policy is tested against an in-process fake gRPC server per driver, scripted by
-`retry.yaml` (its header defines the contract and rules R1–R6). Default `ok` replies of RPCs a
+`retry.yaml` (its header defines the contract and rules R1–R10; a scenario with `nodes` needs several listeners). Default `ok` replies of RPCs a
 scenario does not script: `SessionService.GetServerInfo` → `{serverVersion: "0.0.0-fake",
 protocolVersion: "1.0", features: []}`; `TransactionService.Begin` →
 `{txnId: "0190f3a4-7b1c-7cc1-8a9e-1d2c3b4a5f60", heartbeatIntervalMs: 1000}`; `Commit`,

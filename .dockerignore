@@ -12,6 +12,8 @@ gui/playwright-report
 bench
 decisions
 docs
+# Compiled into `rustegon` (`config reference`).
+!docs/reference/settings.md
 drivers
 fuzz
 dist

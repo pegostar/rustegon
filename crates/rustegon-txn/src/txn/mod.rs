@@ -214,7 +214,11 @@ impl Txn {
         }
         self.read_ts = ts;
         // Read-only: it commits (is serialized) at what it read, not at its start.
-        self.shared.lock().write_ts = ts;
+        {
+            let mut st = self.shared.lock();
+            st.write_ts = ts;
+            st.read_ts = ts;
+        }
         self.uncertainty = Uncertainty::new(ts, std::time::Duration::ZERO);
         self.stale_reads = true;
         Ok(())
@@ -310,6 +314,12 @@ impl Txn {
     #[must_use]
     pub fn id(&self) -> TxnId {
         self.shared.id
+    }
+
+    /// The live state other threads see (`crate::registry`).
+    #[must_use]
+    pub fn live(&self) -> &Arc<TxnShared> {
+        &self.shared
     }
 
     /// Isolation level.
@@ -541,6 +551,7 @@ impl Txn {
             st.priority = st.priority.max(priority);
             st.write_ts = st.write_ts.max(now);
             self.read_ts = st.write_ts;
+            st.read_ts = self.read_ts;
         }
         self.epoch = epoch;
         self.restarts = restarts;

@@ -227,7 +227,7 @@ impl AuthService {
         };
         let user = first.user().to_owned();
         sec.rate_limit(LimitClass::Authentication, Some(&user), ip)?;
-        if let Err(locked) = sec.lockout().check(&user) {
+        if let Err(locked) = sec.check_lockout(ctx, &user).await {
             self.login_failure(
                 sec,
                 ctx,

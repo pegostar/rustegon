@@ -28,7 +28,7 @@ pub mod maintain;
 pub mod scan;
 
 pub use crate::{
-    build::{BuildConfig, BuildProgress, BuildStep, IndexBuild},
+    build::{BuildConfig, BuildProgress, BuildStep, IndexBuild, scan_after},
     entry::EntryValue,
     keygen::{
         DocEntries, NoPartialFilter, PartialFilter, index_entries, key_directions, path_values,

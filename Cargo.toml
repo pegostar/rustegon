@@ -100,9 +100,10 @@ slog = "2.8"
 stringprep = "0.1"
 subtle = "2.6"
 tempfile = "3.27"
-# `cargo xtask dist` only (PD-154): the archive writers of the release archives. Never a
-# dependency of a shipped crate; flate2 on its pure-Rust backend, zip without its optional
-# compressors and encryption.
+# The archive writers of the release archives (`cargo xtask dist`, PD-154) and, for zip and
+# flate2, of `rustegon debug zip` (PD-781: the only shipped crate that uses them is
+# `rustegon-cli`); flate2 on its pure-Rust backend, zip without its optional compressors and
+# encryption.
 flate2 = "1.1"
 tar = { version = "0.4", default-features = false }
 zip = { version = "9.5", default-features = false, features = ["deflate-flate2"] }

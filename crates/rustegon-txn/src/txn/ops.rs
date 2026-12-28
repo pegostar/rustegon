@@ -395,7 +395,7 @@ impl Txn {
                         &RangeRequest::Write(prepared.req.clone()),
                         &self.core.config,
                     );
-                    self.after_write(&prepared, resp)?
+                    self.after_write(&prepared, range.range_id(), resp)?
                 }
                 Err(step) => step,
             };
@@ -482,7 +482,7 @@ impl Txn {
             // timestamp is taken under the latch: every commit applied before it merged its
             // timestamp into the HLC, so the read sees the latest committed value.
             let local = std::sync::Arc::clone(local);
-            let (_latch, lease_start) = local.write_latch_floor();
+            let (_latch, lease_start) = local.write_latch_floor()?;
             let read_ts = self.statement_read_ts();
             let mut read = self.read_request(key, &[], read_ts, None, 0);
             read.local = false;
@@ -498,7 +498,8 @@ impl Txn {
             return Ok(match self.prepare_write(key, &new, strict)? {
                 Ok(prepared) => {
                     let resp = local.write_locked(&prepared.req, &self.core.config);
-                    self.after_write(&prepared, resp)?.map(|()| current)
+                    self.after_write(&prepared, range.range_id(), resp)?
+                        .map(|()| current)
                 }
                 Err(step) => step.map(|()| current),
             });
@@ -525,7 +526,8 @@ impl Txn {
                     &RangeRequest::Write(prepared.req.clone()),
                     &self.core.config,
                 );
-                self.after_write(&prepared, resp)?.map(|()| current)
+                self.after_write(&prepared, range.range_id(), resp)?
+                    .map(|()| current)
             }
             Err(step) => step.map(|()| current),
         })
@@ -789,6 +791,7 @@ impl Txn {
     fn after_write(
         &mut self,
         prepared: &PreparedWrite,
+        range_id: u64,
         resp: Result<RangeResponse>,
     ) -> Result<Step<()>> {
         match resp {
@@ -799,6 +802,8 @@ impl Txn {
                 self.core.hlc.update(ts);
                 let mut st = self.shared.lock();
                 st.write_ts = st.write_ts.max(ts);
+                st.keys_written = self.writes.len() as u64;
+                st.ranges.insert(range_id);
                 Ok(Step::Done(()))
             }
             // Possibly logged: tracked for cleanup, as a failed proposal always was.

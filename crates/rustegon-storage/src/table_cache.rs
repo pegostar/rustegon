@@ -10,16 +10,17 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
 };
 
 use rustegon_sim_api::{FileSystem, OpenMode};
 
 use crate::{
-    error::Result,
+    corrupt::Hidden,
+    error::{Result, StorageError},
     sst::{SstReader, SstReaderOptions},
-    version::sst_file_name,
+    version::{FileMeta, sst_file_name},
 };
 
 /// Open readers of one store's SSTs.
@@ -66,11 +67,39 @@ impl TableCache {
         }
         // Opened without the lock (it does I/O). Two racing opens are harmless: the first
         // inserted reader wins and the other is dropped.
-        let file = self
-            .fs
-            .open(&self.dir.join(sst_file_name(number)), OpenMode::Read)?;
-        let reader = SstReader::open_numbered(file, number, self.options.clone())?;
+        let reader = open_sst(self.fs.as_ref(), &self.dir, number, &self.options)?;
         Ok(self.lock().entry(number).or_insert(reader).clone())
+    }
+
+    /// The reader of live file `file`; records it when its metadata is damaged (ADR-053).
+    ///
+    /// Once recorded, a file is never opened again: the range tombstones of its version were
+    /// collected without it ([`crate::ReadView::hidden`]), so reading it after all, should it
+    /// open, could bring back what they deleted.
+    pub(crate) fn reader(&self, file: &FileMeta) -> Result<SstReader> {
+        if self.is_damaged(file) {
+            return Err(StorageError::corruption(format!(
+                "{}: damaged metadata",
+                sst_file_name(file.number)
+            )));
+        }
+        self.get(file.number).inspect_err(|e| {
+            if let Some(corrupt) = self.options.corrupt.as_ref().filter(|_| e.is_corruption()) {
+                corrupt.add_file(file);
+            }
+        })
+    }
+
+    /// Whether the metadata of `file` is known to be damaged.
+    pub(crate) fn is_damaged(&self, file: &FileMeta) -> bool {
+        let corrupt = self.options.corrupt.as_ref();
+        corrupt.is_some_and(|c| c.has_file(file.number))
+    }
+
+    /// Whether a reader with `hidden` leaves out `file`: damaged, and not needed.
+    pub(crate) fn skips(&self, file: &FileMeta, hidden: &Hidden) -> bool {
+        let corrupt = self.options.corrupt.as_ref();
+        corrupt.is_some_and(|c| c.hides_file(hidden, file))
     }
 
     /// Forgets file `number` (after it was deleted); open clones keep working.
@@ -80,5 +109,27 @@ impl TableCache {
 
     fn lock(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<u64, SstReader>> {
         self.readers.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Opens SST `number` of `dir`. Damaged metadata is read a second time before it is an error, as
+/// a block is (ADR-052), and the error names the file.
+pub(crate) fn open_sst(
+    fs: &dyn FileSystem,
+    dir: &Path,
+    number: u64,
+    options: &SstReaderOptions,
+) -> Result<SstReader> {
+    let name = sst_file_name(number);
+    let open = || {
+        let file = fs.open(&dir.join(&name), OpenMode::Read)?;
+        SstReader::open_numbered(file, number, options.clone())
+    };
+    match open() {
+        Err(e) if e.is_corruption() => open().map_err(|e| match e {
+            StorageError::Corruption(what) => StorageError::corruption(format!("{name}: {what}")),
+            other => other,
+        }),
+        opened => opened,
     }
 }

@@ -89,6 +89,7 @@ type opOptions struct {
 	validator    *Validator
 	isolation    IsolationLevel
 	readOnly     bool
+	label        *string
 	maxRetryTime *time.Duration
 	causal       *bool
 	importTarget ImportTarget
@@ -173,6 +174,9 @@ func Isolation(level IsolationLevel) OpOption { return func(o *opOptions) { o.is
 
 // ReadOnly declares a read-only transaction.
 func ReadOnly() OpOption { return func(o *opOptions) { o.readOnly = true } }
+
+// Label names a transaction: SHOW TRANSACTIONS shows it. At most 128 bytes (RGN-1001 beyond).
+func Label(label string) OpOption { return func(o *opOptions) { o.label = &label } }
 
 // MaxRetryTime bounds the retries of WithTransaction (default 2 minutes).
 func MaxRetryTime(d time.Duration) OpOption { return func(o *opOptions) { o.maxRetryTime = &d } }

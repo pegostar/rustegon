@@ -18,6 +18,10 @@
   changed at first login), then starts the service. Upgrades keep the configuration and data
   and restart the service; uninstall stops and removes the service and the program files and
   keeps C:\ProgramData\Rustegon (windows.md §5, data-loss rule).
+
+  The 1.0 additions (windows.md §11, DEC-055): the public properties INSTALLDIR, DATADIR (both
+  remembered in HKLM\Software\Rustegon), START_SERVICE, OPEN_FIREWALL and REMOVE_DATA; the
+  upgrade check one minor version at a time; the 90 s preshutdown timeout.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
@@ -29,7 +33,10 @@
     <SummaryInformation Description="Rustegon $(var.Version)" />
     <!-- Dev builds of one semver share major.minor.patch (MSI ignores the fourth field), so
          same-version upgrades must be allowed for each build to replace the previous one. -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes"
+    <!-- afterInstallInitialize: the old product is removed inside this installation's
+         transaction, so a failed upgrade (the upgrade check below) rolls back to the previous
+         binaries and restarts its service (windows.md §11). -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A newer version of Rustegon is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Property Id="ARPCOMMENTS" Value="Rustegon $(var.Version) (unsigned development build)" />
@@ -45,14 +52,27 @@
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
               Value="Rustegon is running. Open the console at http://localhost:7780/ui/ (Start menu: Rustegon Console), sign in as admin / admin, you will be asked to change the password." />
 
+    <!-- windows.md §11 silent properties. START_SERVICE=0 leaves the service stopped;
+         OPEN_FIREWALL=1 adds the inbound rule; REMOVE_DATA=1 (uninstall only) deletes DATADIR. -->
+    <Property Id="START_SERVICE" Value="1" />
+    <!-- INSTALLDIR and DATADIR are remembered: an upgrade and the uninstall use the folders of
+         the installed node, whatever the command line says (moving a node is not an upgrade).
+         HKLM is readable by the installing user, so AppSearch finds them. -->
+    <Property Id="INSTALLDIR">
+      <RegistrySearch Root="HKLM" Key="Software\Rustegon" Name="InstallDir" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="DATADIR">
+      <RegistrySearch Root="HKLM" Key="Software\Rustegon" Name="DataDir" Type="raw" Bitness="always64" />
+    </Property>
+
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="Rustegon">
+      <Directory Id="INSTALLDIR" Name="Rustegon">
         <Directory Id="BINFOLDER" Name="bin" />
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="CommonAppDataFolder">
-      <Directory Id="DATAROOT" Name="Rustegon">
-        <Directory Id="DATADIR" Name="data" />
+      <Directory Id="DATADIR" Name="Rustegon">
+        <Directory Id="STOREDIR" Name="data" />
         <Directory Id="LOGDIR" Name="logs" />
       </Directory>
     </StandardDirectory>
@@ -68,17 +88,32 @@
                         Description="Rustegon distributed ACID document database (single node)."
                         Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes"
                         Account="NT SERVICE\Rustegon"
-                        Arguments="--service --config &quot;[DATAROOT]rustegon.toml&quot;">
+                        Arguments="--service --config &quot;[DATADIR]rustegon.toml&quot;">
           <!-- windows.md §1: restart after 1 min twice, then none (util: the MSI's own
                MsiServiceConfigFailureActions is documented as unreliable). -->
           <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart"
                               ThirdFailureActionType="none" RestartServiceDelayInSeconds="60"
                               ResetPeriodInDays="1" />
         </ServiceInstall>
-        <!-- Started on install and upgrade (the old product's removal stopped it), stopped on
-             upgrade and uninstall, removed on uninstall. -->
-        <ServiceControl Id="RustegonService" Name="Rustegon" Start="install" Stop="both"
+        <!-- Stopped on upgrade and uninstall, removed on uninstall; started by the component
+             below unless START_SERVICE=0. -->
+        <ServiceControl Id="RustegonService" Name="Rustegon" Stop="both"
                         Remove="uninstall" Wait="yes" />
+      </Component>
+      <!-- Started on install and upgrade (the old product's removal stopped it). -->
+      <Component Id="ServiceStart" Directory="BINFOLDER" Condition="START_SERVICE = &quot;1&quot;"
+                 Guid="6B1D4F2E-8A3C-4E5D-9F70-1C2B3A4D5E61">
+        <ServiceControl Id="RustegonStart" Name="Rustegon" Start="install" Wait="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Rustegon" Name="StartService" Type="integer"
+                       Value="1" KeyPath="yes" />
+      </Component>
+      <!-- The remembered folders (the property searches above). -->
+      <Component Id="Remembered" Directory="INSTALLDIR"
+                 Guid="2F8E6A1B-4C7D-4E90-8B3A-5D6C7E8F9A02">
+        <RegistryValue Root="HKLM" Key="Software\Rustegon" Name="InstallDir" Type="string"
+                       Value="[INSTALLDIR]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Rustegon" Name="DataDir" Type="string"
+                       Value="[DATADIR]" />
       </Component>
       <Component Directory="BINFOLDER">
         <File Source="$(var.StageDir)\rustegon.exe" />
@@ -86,22 +121,22 @@
         <Environment Id="PathBin" Name="PATH" Value="[BINFOLDER]" Part="last" Action="set"
                      System="yes" Permanent="no" />
       </Component>
-      <Component Directory="INSTALLFOLDER">
+      <Component Directory="INSTALLDIR">
         <File Source="$(var.StageDir)\README.md" />
       </Component>
-      <Component Directory="INSTALLFOLDER">
+      <Component Directory="INSTALLDIR">
         <File Source="$(var.StageDir)\LICENSE" />
       </Component>
-      <Component Directory="INSTALLFOLDER">
+      <Component Directory="INSTALLDIR">
         <File Source="$(var.StageDir)\NOTICE" />
       </Component>
-      <Component Directory="INSTALLFOLDER">
+      <Component Directory="INSTALLDIR">
         <File Source="$(var.StageDir)\THIRD-PARTY-LICENSES.txt" />
       </Component>
-      <Component Directory="INSTALLFOLDER">
+      <Component Directory="INSTALLDIR">
         <File Source="$(var.StageDir)\rustegon.toml" Name="rustegon.toml.sample" />
       </Component>
-      <Component Directory="INSTALLFOLDER">
+      <Component Directory="INSTALLDIR">
         <File Id="RustegonIco" Source="rustegon.ico" />
       </Component>
 
@@ -109,13 +144,13 @@
            ACL (no inheritance from ProgramData, whose Users entries would expose them):
            SYSTEM and Administrators full control, NT SERVICE\Rustegon (its SID, computed from
            the service name) modify. Permanent: uninstall never removes them. -->
-      <Component Id="DataRoot" Directory="DATAROOT" Permanent="yes"
+      <Component Id="DataRoot" Directory="DATADIR" Permanent="yes"
                  Guid="5C2E8C41-7E51-4E4E-9B9A-6B0E1F3A2D10">
         <CreateFolder>
           <PermissionEx Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-2543126537-3050816147-2030542042-337991617-3549228777)" />
         </CreateFolder>
       </Component>
-      <Component Id="DataDir" Directory="DATADIR" Permanent="yes"
+      <Component Id="DataDir" Directory="STOREDIR" Permanent="yes"
                  Guid="0E7B5E7A-3C2B-4C55-8C0F-2F7C9B1D4E21">
         <CreateFolder />
       </Component>
@@ -125,9 +160,9 @@
       </Component>
 
       <!-- Start menu: "Rustegon Console" opens the console in the default browser. -->
-      <!-- The component lives in INSTALLFOLDER (a per-machine key path, ICE38); only the
+      <!-- The component lives in INSTALLDIR (a per-machine key path, ICE38); only the
            .url file goes to the all-users Start menu. -->
-      <Component Id="ConsoleShortcut" Directory="INSTALLFOLDER"
+      <Component Id="ConsoleShortcut" Directory="INSTALLDIR"
                  Guid="3D8C2B19-6E4F-4B7A-A1C5-8F9E0D2B3C43">
         <IniFile Id="ConsoleUrl" Action="addLine" Name="Rustegon Console.url"
                  Directory="ProgramMenuFolder"
@@ -152,18 +187,57 @@
          rollback deletes the configuration only when this installation wrote it, as recorded by
          the marker msi-init (written before init, removed on commit; a stale one
          next to an existing configuration is removed by the skip branch). -->
-    <!-- Run in DATAROOT so the test and the marker are relative: the Target column is limited
+    <!-- Run in DATADIR so the test and the marker are relative: the Target column is limited
          to 255 characters (ICE03). The ports are init's defaults (7700, 7780). -->
-    <CustomAction Id="TurnkeyInit" Directory="DATAROOT" Execute="deferred" Impersonate="no"
+    <CustomAction Id="TurnkeyInit" Directory="DATADIR" Execute="deferred" Impersonate="no"
                   Return="check"
-                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /c if exist rustegon.toml (del /q msi-init 2&gt;nul&amp;exit 0) else (type nul&gt;msi-init&amp;&amp;&quot;[BINFOLDER]rustegon.exe&quot; init --turnkey --data-dir &quot;[DATAROOT]data&quot; --config &quot;[DATAROOT]rustegon.toml&quot; --log-dir &quot;[DATAROOT]logs&quot;)" />
-    <CustomAction Id="TurnkeyInitRollback" Directory="DATAROOT" Execute="rollback"
+                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /c if exist rustegon.toml (del /q msi-init 2&gt;nul&amp;exit 0) else (type nul&gt;msi-init&amp;&amp;&quot;[BINFOLDER]rustegon.exe&quot; init --turnkey --data-dir &quot;[DATADIR]data&quot; --config &quot;[DATADIR]rustegon.toml&quot; --log-dir &quot;[DATADIR]logs&quot;)" />
+    <CustomAction Id="TurnkeyInitRollback" Directory="DATADIR" Execute="rollback"
                   Impersonate="no" Return="ignore"
                   ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /c if exist msi-init (del /q rustegon.toml msi-init)" />
-    <CustomAction Id="TurnkeyInitCommit" Directory="DATAROOT" Execute="commit"
+    <CustomAction Id="TurnkeyInitCommit" Directory="DATADIR" Execute="commit"
                   Impersonate="no" Return="ignore"
                   ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /c del /q msi-init 2&gt;nul" />
+    <!-- windows.md §11: one minor version at a time. After the new files, before the service
+         starts, on every install (a folder without the cluster-version marker passes); a refusal
+         fails the installation, which rolls back to the previous product (afterInstallInitialize). -->
+    <CustomAction Id="UpgradeCheck" Directory="BINFOLDER" Execute="deferred" Impersonate="no"
+                  Return="check"
+                  ExeCommand="&quot;[BINFOLDER]rustegon.exe&quot; upgrade check --data-dir &quot;[DATADIR]data&quot;" />
+    <!-- windows.md §3/§11: the preshutdown timeout (Windows' default is 10 s), set by the node's
+         own binary: the MSI's MsiServiceConfig table is documented as unreliable (WIX1149). -->
+    <CustomAction Id="ConfigureService" Directory="BINFOLDER" Execute="deferred" Impersonate="no"
+                  Return="check"
+                  ExeCommand="&quot;[BINFOLDER]rustegond.exe&quot; --configure-service" />
+    <!-- OPEN_FIREWALL=1: one inbound rule `Rustegon` for 7700 and 7780 (Domain, Private). The
+         reset avoids a duplicate on a reinstall; an upgrade keeps the rule (removed only by a real
+         uninstall); a failed installation removes it again. -->
+    <CustomAction Id="FirewallReset" Directory="BINFOLDER" Execute="deferred" Impersonate="no"
+                  Return="ignore"
+                  ExeCommand="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule name=Rustegon" />
+    <CustomAction Id="FirewallAddRollback" Directory="BINFOLDER" Execute="rollback"
+                  Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule name=Rustegon" />
+    <CustomAction Id="FirewallAdd" Directory="BINFOLDER" Execute="deferred" Impersonate="no"
+                  Return="check"
+                  ExeCommand="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall add rule name=Rustegon dir=in action=allow protocol=TCP localport=7700,7780 profile=domain,private" />
+    <CustomAction Id="FirewallRemove" Directory="BINFOLDER" Execute="deferred" Impersonate="no"
+                  Return="ignore"
+                  ExeCommand="&quot;[System64Folder]netsh.exe&quot; advfirewall firewall delete rule name=Rustegon" />
+    <!-- REMOVE_DATA=1 at a real uninstall: deletes DATADIR once the uninstall has committed (a
+         commit action: nothing deleted if it rolls back), and only a folder holding
+         rustegon.toml (a guard against a wrong DATADIR). Run in DATADIR, then leave it. -->
+    <CustomAction Id="RemoveData" Directory="DATADIR" Execute="commit" Impersonate="no"
+                  Return="ignore"
+                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /c if exist rustegon.toml (cd \ &amp;&amp; rd /s /q &quot;[DATADIR]&quot;)" />
     <InstallExecuteSequence>
+      <Custom Action="UpgradeCheck" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="ConfigureService" After="InstallServices" Condition="NOT REMOVE" />
+      <Custom Action="FirewallAddRollback" After="ConfigureService" Condition="OPEN_FIREWALL = &quot;1&quot; AND NOT REMOVE" />
+      <Custom Action="FirewallReset" After="FirewallAddRollback" Condition="OPEN_FIREWALL = &quot;1&quot; AND NOT REMOVE" />
+      <Custom Action="FirewallAdd" After="FirewallReset" Condition="OPEN_FIREWALL = &quot;1&quot; AND NOT REMOVE" />
+      <Custom Action="FirewallRemove" After="StopServices" Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveData" After="RemoveFiles" Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND REMOVE_DATA = &quot;1&quot;" />
       <Custom Action="TurnkeyInitRollback" Before="TurnkeyInit" Condition="NOT Installed AND NOT REMOVE" />
       <Custom Action="TurnkeyInit" Before="StartServices" Condition="NOT Installed AND NOT REMOVE" />
       <Custom Action="TurnkeyInitCommit" After="TurnkeyInit" Condition="NOT Installed AND NOT REMOVE" />
