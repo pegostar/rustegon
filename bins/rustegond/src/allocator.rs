@@ -10,10 +10,11 @@
 //! core and each keeps what it freed, so a node under sorts and scans grew to several times its
 //! configured bounds and was killed for memory (TC-CHAOS-019).
 
-#[cfg(windows)]
-pub(crate) use mimalloc::MiMalloc as NodeAlloc;
 #[cfg(not(windows))]
 pub(crate) use std::alloc::System as NodeAlloc;
+
+#[cfg(windows)]
+pub(crate) use mimalloc::MiMalloc as NodeAlloc;
 
 // With `heap-stats` the counting allocator of `heap_stats` is the global one and forwards here.
 #[cfg(not(feature = "heap-stats"))]

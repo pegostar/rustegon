@@ -3,10 +3,9 @@
 
 //! Binding of read queries (query-language.md §3 `query`, §5).
 
-use rustegon_common::Error;
-
 use std::cmp::Ordering;
 
+use rustegon_common::Error;
 use rustegon_doc::{Value, compare::compare_values};
 
 use super::{
