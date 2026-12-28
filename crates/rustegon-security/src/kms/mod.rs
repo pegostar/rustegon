@@ -23,7 +23,6 @@ pub mod vault;
 use std::{path::Path, sync::Arc};
 
 use bytes::Bytes;
-
 use rustegon_common::{Error, ErrorCode};
 use rustegon_net::{
     TlsMinVersion,

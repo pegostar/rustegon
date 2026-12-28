@@ -743,8 +743,10 @@ impl super::EmbeddedDb {
         before: &StreamRecord,
         after: &StreamRecord,
     ) -> Result<(), Error> {
-        use rustegon_doc::keyenc::{Direction, decode_element};
-        use rustegon_doc::keyspace::{ShardHash, is_document_key};
+        use rustegon_doc::{
+            keyenc::{Direction, decode_element},
+            keyspace::{ShardHash, is_document_key},
+        };
 
         let bad =
             |what: &str| Error::new(ErrorCode::StorageCorruption, format!("XDC step: {what}"));

@@ -43,12 +43,12 @@
 //! re-reads the record and refuses one a pusher on another node already made `ABORTED`
 //! (PD-553): a transaction is staged only while its record says it is running.
 
+use std::collections::BTreeMap;
+
 use rustegon_common::Error;
 use rustegon_mvcc::{
     IntentResolution, ReplicaError, Timestamp, TxnStatus as RecordStatus, value::InFlightWrite,
 };
-
-use std::collections::BTreeMap;
 
 use super::{RangeKeys, Txn, commit::CommitFailure, ops::unexpected};
 use crate::{

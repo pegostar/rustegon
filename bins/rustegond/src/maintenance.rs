@@ -69,7 +69,10 @@ use std::{
 
 use rustegon_engine::{EmbeddedDb, embedded::TtlSweepOutcome};
 use rustegon_sim_api::{Clock, FileSystem};
-use tokio::{sync::Notify, sync::watch, task::JoinHandle};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+};
 
 /// Period of the flush loop's check for immutable memtables.
 pub const FLUSH_POLL: Duration = Duration::from_millis(100);

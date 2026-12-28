@@ -23,18 +23,17 @@
 //!   (PD-672): it stays on every member of the Raft configuration, which the membership API
 //!   (`DELETE /cluster/members/{id}`) changes.
 
+use rustegon_catalog::{CatalogRead, Mutation};
 use rustegon_cluster::{
     liveness::{
-        LivenessRecord, NodeLiveness, NodeMembership, drain_record, membership_record,
-        undrain_record,
+        LivenessRecord, NodeLiveness, NodeMembership, drain_record, liveness_key,
+        membership_record, undrain_record,
     },
     range_desc::{FIRST_RANGE_ID, MetaReader},
 };
 use rustegon_common::Error;
 
 use super::EmbeddedDb;
-use rustegon_catalog::{CatalogRead, Mutation};
-use rustegon_cluster::liveness::liveness_key;
 
 /// What a drain round of this node did ([`EmbeddedDb::drain_step`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
