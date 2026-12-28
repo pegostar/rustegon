@@ -79,6 +79,16 @@ jobs:
       RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
+      # TEMPORARY: find out why docs/reference/settings.md is missing on the runner.
+      - name: Debug docs
+        run: |
+          echo "Commit: $(git rev-parse HEAD)"
+          echo "--- tracked files matching settings.md (any case)"
+          git ls-files -s | grep -i 'settings\.md' || echo "NOT TRACKED in this commit"
+          echo "--- docs entry in the commit"
+          git ls-tree HEAD | grep -i 'docs' || echo "no docs entry"
+          echo "--- docs on disk"
+          ls -la docs docs/reference || true
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --all-features --no-deps
