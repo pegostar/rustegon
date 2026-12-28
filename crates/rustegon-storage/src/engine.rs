@@ -31,8 +31,8 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -40,12 +40,13 @@ use bytes::Bytes;
 use rustegon_sim_api::FileSystem;
 
 use crate::{
-    admission::{AdmissionOptions, WriteCondition, write_condition},
+    admission::{AdmissionOptions, DiskSpace, WriteCondition, write_condition},
     checkpoint::{CheckpointInfo, CheckpointSource, create_checkpoint},
     compaction::{
         CompactionFilter, CompactionOptions, delete_obsolete_files, install_compaction,
         pick_compaction, run_compaction,
     },
+    corrupt::{CompactionRepair, CorruptBlocks, CorruptSpan, files_of},
     encryption::KeyManager,
     error::{Result, StorageError},
     flush::flush_memtable,
@@ -274,6 +275,14 @@ pub struct LsmEngine {
     visible: AtomicU64,
     /// [`Self::set_flush_barrier`].
     flush_barrier: Mutex<Option<FlushBarrier>>,
+    /// Corrupt blocks met by any reader or compaction since the open (`corrupt.rs`).
+    corrupt: Arc<CorruptBlocks>,
+    /// [`Self::failure`], shared with the version set.
+    failure: Arc<OnceLock<String>>,
+    /// [`Self::disk_space`], free bytes and limit.
+    space: Mutex<(DiskSpace, u64, u64)>,
+    /// The first of `space`, for the write path.
+    space_state: AtomicU8,
 }
 
 impl LsmEngine {
@@ -300,6 +309,8 @@ impl LsmEngine {
             .encryption
             .clone_from(&options.encryption);
         options.reader.encryption.clone_from(&options.encryption);
+        let corrupt = Arc::new(CorruptBlocks::default());
+        options.reader.corrupt = Some(Arc::clone(&corrupt));
         let keys = options.encryption.clone();
         let set = if store_exists(fs.as_ref(), dir)? {
             VersionSet::open_with(Arc::clone(&fs), dir, keys)?
@@ -310,6 +321,7 @@ impl LsmEngine {
         delete_obsolete_files(fs.as_ref(), &set, &BTreeSet::new())?;
         let last = set.last_seqno();
         let version = set.current();
+        let failure = set.failure();
         let tables = Arc::new(TableCache::new(
             Arc::clone(&fs),
             dir.to_path_buf(),
@@ -336,7 +348,57 @@ impl LsmEngine {
             counters: EngineCounters::default(),
             visible: AtomicU64::new(last),
             flush_barrier: Mutex::new(None),
+            corrupt,
+            failure,
+            space: Mutex::default(),
+            space_state: AtomicU8::new(0),
         })
+    }
+
+    /// Why a MANIFEST write failed, once one did: the engine refuses every flush and compaction
+    /// until it is opened again, and its owner stops the process (ADR-053). A failed flush or
+    /// compaction before its MANIFEST record is not reported: the next attempt starts over.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
+    }
+
+    /// Where the store's volume stands (ADR-054), as its owner last said. The engine itself
+    /// refuses nothing: the layers above know a client's write from the node's own.
+    #[must_use]
+    pub fn disk_space(&self) -> DiskSpace {
+        match self.space_state.load(Ordering::Relaxed) {
+            0 => DiskSpace::Enough,
+            1 => DiskSpace::Low,
+            _ => DiskSpace::Critical,
+        }
+    }
+
+    /// Refuses a client's write while the volume is short of space.
+    ///
+    /// # Errors
+    /// `RGN-5003`, retryable: nothing was written.
+    pub fn check_disk_space(&self) -> std::result::Result<(), rustegon_common::Error> {
+        if self.disk_space() == DiskSpace::Enough {
+            return Ok(());
+        }
+        Err(rustegon_common::Error::new(
+            rustegon_common::ErrorCode::DiskFull,
+            "the volume of the data directory is short of space (storage.min_free_space): \
+             writes are refused, reads go on; add space or drop a collection",
+        )
+        .with_detail("reason", "min_free_space"))
+    }
+
+    /// Takes note of `free` bytes left on the volume against `limit`; returns the state before
+    /// and the new one.
+    pub fn note_disk_space(&self, free: u64, limit: u64) -> (DiskSpace, DiskSpace) {
+        let mut space = lock(&self.space);
+        let before = space.0;
+        let now = before.next(free, limit);
+        *space = (now, free, limit);
+        self.space_state.store(now as u8, Ordering::Relaxed);
+        (before, now)
     }
 
     /// Applies `batch` atomically and returns the seqno of its last operation (the previous
@@ -515,18 +577,63 @@ impl LsmEngine {
         Ok(runs)
     }
 
+    /// The corrupt blocks whose keys a read of the newest state still needs (NFR-REL-003,
+    /// ADR-052): empty for a healthy store, and again once a newer range tombstone covers their
+    /// keys, i.e. once the owner restored them. A block is known only after something read it.
+    ///
+    /// # Errors
+    /// I/O and corruption errors opening the SSTs.
+    pub fn corrupt_spans(&self) -> Result<Vec<CorruptSpan>> {
+        if self.corrupt.is_empty() {
+            return Ok(Vec::new());
+        }
+        let up_to = self.visible.load(Ordering::Acquire);
+        self.view().corrupt_spans(&self.corrupt, up_to)
+    }
+
+    /// Declares that `span`, a part of a [`Self::corrupt_spans`] result, held only keys that
+    /// belong to nobody, as of `seqno` (a [`Self::last_seqno`] read before the owner looked):
+    /// nothing would ever restore them, so reads and compactions stop needing that block for
+    /// them (ADR-052). It affects no readable entry, no other block and no later write.
+    pub fn disown(&self, span: &CorruptSpan, seqno: SeqNo) {
+        self.corrupt.disown(span, seqno);
+    }
+
+    /// What the next compaction may do about corrupt blocks, and the files it must leave alone:
+    /// those with a corrupt block some reader may still need.
+    fn repair(&self) -> Result<(CompactionRepair, BTreeSet<u64>)> {
+        let mut repair = CompactionRepair {
+            blocks: Some(Arc::clone(&self.corrupt)),
+            hidden: None,
+        };
+        if self.corrupt.is_empty() {
+            return Ok((repair, BTreeSet::new()));
+        }
+        // `visible` before the snapshots: a snapshot taken later reads at or above it, so every
+        // reader from here on sees the tombstones up to this seqno.
+        let visible = self.visible.load(Ordering::Acquire);
+        let oldest = lock(&self.snapshots).keys().next().copied();
+        let up_to = oldest.map_or(visible, |s| s.min(visible));
+        let view = self.view();
+        let blocked = files_of(&view.corrupt_spans(&self.corrupt, up_to)?);
+        repair.hidden = Some(view.hidden(up_to, None)?);
+        Ok((repair, blocked))
+    }
+
     /// Picks and runs one compaction; `false` when there was nothing to do.
     ///
     /// # Errors
     /// As [`Self::compact`].
     pub fn compact_once(&self) -> Result<bool> {
+        let (repair, mut avoid) = self.repair()?;
         let compaction = {
             let mut versions = checked(&self.versions)?;
             let current = versions.set.current();
-            let Some(c) = pick_compaction(&current, &self.options.compaction, &versions.busy)
-            else {
+            avoid.extend(&versions.busy);
+            let Some(mut c) = pick_compaction(&current, &self.options.compaction, &avoid) else {
                 return Ok(false);
             };
+            c.repair = repair;
             versions.busy.extend(c.inputs.iter().map(|(_, f)| f.number));
             versions.running.push((c.output_level, hull(&c.inputs)));
             c
@@ -1062,6 +1169,8 @@ impl LsmEngine {
         }
         m.immutable_memtables = immutable;
         m.snapshots = lock(&self.snapshots).values().sum();
+        m.corrupt_blocks = self.corrupt.total();
+        (_, m.free_space, m.min_free_space) = *lock(&self.space);
         m.block_cache = self.options.reader.block_cache.as_ref().map(|c| c.stats());
         m
     }

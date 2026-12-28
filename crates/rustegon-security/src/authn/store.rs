@@ -16,8 +16,11 @@
 //! API key         0x02 'k' key_id(12 ASCII base62)            -> API key record (api_key_format 1)
 //! session         0x02 'e' 0x01 blake3(token)(32)             -> session record (session_format 1)
 //! session by user 0x02 'e' 0x02 user(UTF-8, no NUL) 0x00 blake3(token)(32) -> empty
+//! unlock          0x02 'e' 0x03 user(UTF-8, no NUL)           -> unlock record (below)
 //! authn secret    0x02 'e' 0x00                               -> realm record (realm_format 1)
 //! ```
+//! - The unlock record v1 (FR-SEC-006) is 9 bytes: `version u8 (= 1) ‖ unlocked_at u64 BE`, the
+//!   wall clock of the last administrator unlock in nanoseconds since the Unix epoch.
 //! - The sub-namespace bytes `'u'`, `'k'`, `'e'` are owned by `rustegon-security::authn`
 //!   (database-engine.md §2.5 lists the bytes taken by other modules).
 //! - User names never contain NUL ([`crate::authn::users::validate_user_name`]), so the
@@ -46,6 +49,8 @@ const REALM: u8 = 0x00;
 const SESSION_BY_HASH: u8 = 0x01;
 /// Session sub-key: by-user index.
 const SESSION_BY_USER: u8 = 0x02;
+/// Session sub-key: unlock records.
+const UNLOCK: u8 = 0x03;
 
 /// A transaction over the system keyspace: snapshot reads (with read-your-writes) plus writes.
 ///
@@ -112,6 +117,14 @@ pub fn session_user_prefix(user: &str) -> Vec<u8> {
     k.extend_from_slice(&[NS_SYSTEM, SUB_SESSION, SESSION_BY_USER]);
     k.extend_from_slice(user.as_bytes());
     k.push(0x00);
+    k
+}
+
+/// Key of the unlock record of `user`.
+#[must_use]
+pub fn unlock_key(user: &str) -> Vec<u8> {
+    let mut k = vec![NS_SYSTEM, SUB_SESSION, UNLOCK];
+    k.extend_from_slice(user.as_bytes());
     k
 }
 

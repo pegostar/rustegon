@@ -201,20 +201,35 @@ impl EmbeddedDb {
     /// timeout capped by `txn.max_duration`; module docs).
     #[must_use]
     pub fn begin(self: &Arc<Self>, options: &TxnOptions) -> Transaction {
+        self.begin_as(options, None, None)
+    }
+
+    /// [`EmbeddedDb::begin`] for principal `user`, with the client's `label`: what
+    /// [`EmbeddedDb::list_transactions`] shows, and who may kill it.
+    #[must_use]
+    pub fn begin_as(
+        self: &Arc<Self>,
+        options: &TxnOptions,
+        user: Option<String>,
+        label: Option<String>,
+    ) -> Transaction {
         // Statistics are advisory and read outside the transaction (PD-040): load them now so
         // that the transaction's statements never wait for it.
         self.load_statistics();
         let txn = self.coord.begin(options.clone());
-        let id = txn.id();
+        let (id, live) = (txn.id(), Arc::clone(txn.live()));
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                txn,
+                status: TransactionStatus::Active,
+            }),
+            cancel: CancelHandle::new(),
+        });
+        self.open_txns
+            .insert(&shared, live, options.isolation, user, label);
         Transaction {
             db: Arc::clone(self),
-            shared: Arc::new(Shared {
-                inner: Mutex::new(Inner {
-                    txn,
-                    status: TransactionStatus::Active,
-                }),
-                cancel: CancelHandle::new(),
-            }),
+            shared,
             id,
         }
     }
@@ -537,6 +552,7 @@ impl Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
+        self.db.open_txns.remove(&self.id);
         // Drop = rollback (module docs). Cursors may keep `Shared` alive: they then find the
         // transaction aborted.
         let mut inner = self.shared.lock();
@@ -550,6 +566,17 @@ impl Shared {
     /// The cancel flag (for the interrupt of the transaction's cursors).
     pub(super) fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.cancel.flag()
+    }
+
+    /// Cancels the transaction and, unless a call holds it, removes its locks; `false` while
+    /// one does (it stops within one operator batch and removes them itself).
+    pub(super) fn kill(&self) -> bool {
+        self.cancel.cancel();
+        let Some(mut inner) = self.try_lock() else {
+            return false;
+        };
+        inner.apply_cancel(&self.cancel);
+        true
     }
 
     /// Locks the transaction. A panic while it was held may have left the [`Txn`] mid-way:
@@ -630,9 +657,9 @@ impl Inner {
 
     /// Whether a transaction-layer error concerns only the statement that hit it: an API
     /// misuse (`RGN-1001`: write in a read-only transaction, unknown savepoint) that left the
-    /// transaction active.
+    /// transaction active; a statement cancelled while it waited for a lock (PD-805).
     fn statement_level(&self, t: &TxnError) -> bool {
-        matches!(t, TxnError::InvalidArgument(_)) && self.txn.is_active()
+        matches!(t, TxnError::InvalidArgument(_) | TxnError::Cancelled) && self.txn.is_active()
     }
 
     /// Rolls back the current statement (its savepoint); a failure poisons the transaction.

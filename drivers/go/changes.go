@@ -15,6 +15,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 
 	pb "github.com/pegostar/rustegon/drivers/go/internal/pb/rustegon/v1"
 	"github.com/pegostar/rustegon/drivers/go/rdoc"
@@ -115,24 +116,25 @@ type headerRecv[T any] interface {
 // committed afterwards is delivered. The open follows the retry policy of spec. The call carries
 // the usual headers and no deadline, and it outlives ctx, which only bounds the open: the
 // returned cancel ends it.
-func openStream[T any, S headerRecv[T]](ctx context.Context, x *executor, spec callSpec, open func(context.Context, grpc.ClientConnInterface) (S, error)) (S, context.CancelFunc, error) {
+func openStream[T any, S headerRecv[T]](ctx context.Context, x *executor, spec callSpec, open func(context.Context, grpc.ClientConnInterface, ...grpc.CallOption) (S, error)) (S, context.CancelFunc, error) {
 	var none S
 	if err := x.checkOpen(); err != nil {
 		return none, nil, err
 	}
 	a := x.newAttempts(spec)
-	var failed *slot
 	for {
-		s := x.pool.acquire(failed)
+		s := a.acquire()
 		var stream S
 		var cancel context.CancelFunc
-		authorization, err := x.auth.authorization(ctx, s.conn)
+		var carrier peer.Peer
+		authorization, err := x.auth.authorization(ctx, s)
+		loggedIn := err == nil
 		if err == nil {
 			var sctx context.Context
 			if sctx, err = a.outgoing(context.WithoutCancel(ctx), authorization); err == nil {
 				sctx, cancel = context.WithCancel(sctx)
 				stop := context.AfterFunc(ctx, cancel)
-				if stream, err = open(sctx, s.conn); err == nil {
+				if stream, err = open(sctx, s.conn, grpc.Peer(&carrier)); err == nil {
 					var md metadata.MD
 					// A refused call ends without headers (trailers-only): grpc-go then
 					// returns no metadata and no error here, and Recv has the status.
@@ -152,11 +154,11 @@ func openStream[T any, S headerRecv[T]](ctx context.Context, x *executor, spec c
 		}
 		s.inFlight.Add(-1)
 		if err == nil {
+			s.node.reached()
+			x.discover(ctx)
 			return stream, cancel, nil
 		}
-		err = mapError(ctx, err)
-		failed = s
-		if !a.retry(ctx, err, authorization) {
+		if err = a.failed(ctx, mapCallError(ctx, err, &carrier), s, authorization, loggedIn); err != nil {
 			return none, nil, err
 		}
 	}
@@ -194,8 +196,8 @@ func watch(ctx context.Context, x *executor, database, collection string, opts [
 		ResolvedIntervalMs:       millis(o.resolvedInterval),
 	}
 	// Opening is idempotent (nothing was delivered yet), so it is retried like a read.
-	stream, cancel, err := openStream(ctx, x, callSpec{kind: opRead}, func(ctx context.Context, cc grpc.ClientConnInterface) (grpc.ServerStreamingClient[pb.WatchResponse], error) {
-		return pb.NewChangeStreamServiceClient(cc).Watch(ctx, req)
+	stream, cancel, err := openStream(ctx, x, callSpec{kind: opRead}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) (grpc.ServerStreamingClient[pb.WatchResponse], error) {
+		return pb.NewChangeStreamServiceClient(cc).Watch(ctx, req, o...)
 	})
 	if err != nil {
 		return nil, err
@@ -394,8 +396,8 @@ func (c *Client) Consume(ctx context.Context, name string) (*SubscriptionConsume
 		return nil, argumentError("empty subscription name")
 	}
 	start := &pb.ConsumeRequest{Msg: &pb.ConsumeRequest_Start{Start: &pb.ConsumeStart{Name: name}}}
-	stream, cancel, err := openStream(ctx, c.exec, callSpec{kind: opNoRetry}, func(ctx context.Context, cc grpc.ClientConnInterface) (grpc.BidiStreamingClient[pb.ConsumeRequest, pb.ConsumeResponse], error) {
-		stream, err := pb.NewChangeStreamServiceClient(cc).Consume(ctx)
+	stream, cancel, err := openStream(ctx, c.exec, callSpec{kind: opNoRetry}, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) (grpc.BidiStreamingClient[pb.ConsumeRequest, pb.ConsumeResponse], error) {
+		stream, err := pb.NewChangeStreamServiceClient(cc).Consume(ctx, o...)
 		if err != nil {
 			return nil, err
 		}

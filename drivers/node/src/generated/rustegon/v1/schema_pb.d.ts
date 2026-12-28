@@ -926,6 +926,190 @@ export declare type RemoveValidatorResponse = Message<"rustegon.v1.RemoveValidat
 export declare const RemoveValidatorResponseSchema: GenMessage<RemoveValidatorResponse>;
 
 /**
+ * Request of SchemaService.IndexStats.
+ *
+ * @generated from message rustegon.v1.IndexStatsRequest
+ */
+export declare type IndexStatsRequest = Message<"rustegon.v1.IndexStatsRequest"> & {
+  /**
+   * Database.
+   *
+   * @generated from field: string database = 1;
+   */
+  database: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: string collection = 2;
+   */
+  collection: string;
+};
+
+/**
+ * Describes the message rustegon.v1.IndexStatsRequest.
+ * Use `create(IndexStatsRequestSchema)` to create a new message.
+ */
+export declare const IndexStatsRequestSchema: GenMessage<IndexStatsRequest>;
+
+/**
+ * Size and use of an index.
+ *
+ * @generated from message rustegon.v1.IndexStatistics
+ */
+export declare type IndexStatistics = Message<"rustegon.v1.IndexStatistics"> & {
+  /**
+   * Index name.
+   *
+   * @generated from field: string name = 1;
+   */
+  name: string;
+
+  /**
+   * Entries when last measured; absent if never.
+   *
+   * @generated from field: optional uint64 entries = 2;
+   */
+  entries?: bigint | undefined;
+
+  /**
+   * Bytes of keys and values when last measured; absent if never.
+   *
+   * @generated from field: optional uint64 bytes = 3;
+   */
+  bytes?: bigint | undefined;
+
+  /**
+   * Point lookups since each node started.
+   *
+   * @generated from field: uint64 lookups = 4;
+   */
+  lookups: bigint;
+
+  /**
+   * Range scans since each node started.
+   *
+   * @generated from field: uint64 scans = 5;
+   */
+  scans: bigint;
+
+  /**
+   * Entries read by both.
+   *
+   * @generated from field: uint64 entries_read = 6;
+   */
+  entriesRead: bigint;
+
+  /**
+   * Last use, milliseconds since the Unix epoch; absent if not used since the nodes started.
+   *
+   * @generated from field: optional int64 last_used_unix_ms = 7;
+   */
+  lastUsedUnixMs?: bigint | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.IndexStatistics.
+ * Use `create(IndexStatisticsSchema)` to create a new message.
+ */
+export declare const IndexStatisticsSchema: GenMessage<IndexStatistics>;
+
+/**
+ * Response of SchemaService.IndexStats.
+ *
+ * @generated from message rustegon.v1.IndexStatsResponse
+ */
+export declare type IndexStatsResponse = Message<"rustegon.v1.IndexStatsResponse"> & {
+  /**
+   * Indexes, by name.
+   *
+   * @generated from field: repeated rustegon.v1.IndexStatistics indexes = 1;
+   */
+  indexes: IndexStatistics[];
+
+  /**
+   * When the sizes were measured (Analyze), milliseconds since the Unix epoch; absent if never.
+   *
+   * @generated from field: optional int64 measured_unix_ms = 2;
+   */
+  measuredUnixMs?: bigint | undefined;
+
+  /**
+   * Nodes that did not answer: their use is missing.
+   *
+   * @generated from field: repeated uint64 unreachable_nodes = 3;
+   */
+  unreachableNodes: bigint[];
+};
+
+/**
+ * Describes the message rustegon.v1.IndexStatsResponse.
+ * Use `create(IndexStatsResponseSchema)` to create a new message.
+ */
+export declare const IndexStatsResponseSchema: GenMessage<IndexStatsResponse>;
+
+/**
+ * Request of SchemaService.Analyze.
+ *
+ * @generated from message rustegon.v1.AnalyzeRequest
+ */
+export declare type AnalyzeRequest = Message<"rustegon.v1.AnalyzeRequest"> & {
+  /**
+   * Database.
+   *
+   * @generated from field: string database = 1;
+   */
+  database: string;
+
+  /**
+   * Collection.
+   *
+   * @generated from field: string collection = 2;
+   */
+  collection: string;
+};
+
+/**
+ * Describes the message rustegon.v1.AnalyzeRequest.
+ * Use `create(AnalyzeRequestSchema)` to create a new message.
+ */
+export declare const AnalyzeRequestSchema: GenMessage<AnalyzeRequest>;
+
+/**
+ * Response of SchemaService.Analyze.
+ *
+ * @generated from message rustegon.v1.AnalyzeResponse
+ */
+export declare type AnalyzeResponse = Message<"rustegon.v1.AnalyzeResponse"> & {
+  /**
+   * Documents read.
+   *
+   * @generated from field: uint64 documents = 1;
+   */
+  documents: bigint;
+
+  /**
+   * Their size in bytes.
+   *
+   * @generated from field: uint64 bytes = 2;
+   */
+  bytes: bigint;
+
+  /**
+   * When the statistics were stored, milliseconds since the Unix epoch.
+   *
+   * @generated from field: int64 measured_unix_ms = 3;
+   */
+  measuredUnixMs: bigint;
+};
+
+/**
+ * Describes the message rustegon.v1.AnalyzeResponse.
+ * Use `create(AnalyzeResponseSchema)` to create a new message.
+ */
+export declare const AnalyzeResponseSchema: GenMessage<AnalyzeResponse>;
+
+/**
  * Validation level (data-model.md §5).
  *
  * @generated from enum rustegon.v1.ValidationLevel
@@ -1173,6 +1357,27 @@ export declare const SchemaService: GenService<{
     methodKind: "unary";
     input: typeof IndexBuildProgressRequestSchema;
     output: typeof IndexBuildProgressResponseSchema;
+  },
+  /**
+   * Size and use of the indexes of a collection.
+   *
+   * @generated from rpc rustegon.v1.SchemaService.IndexStats
+   */
+  indexStats: {
+    methodKind: "unary";
+    input: typeof IndexStatsRequestSchema;
+    output: typeof IndexStatsResponseSchema;
+  },
+  /**
+   * Collects the statistics of a collection: index sizes, and what the optimizer plans with. It
+   * reads the whole collection at a limited rate; the request timeout bounds it.
+   *
+   * @generated from rpc rustegon.v1.SchemaService.Analyze
+   */
+  analyze: {
+    methodKind: "unary";
+    input: typeof AnalyzeRequestSchema;
+    output: typeof AnalyzeResponseSchema;
   },
   /**
    * Reads the validator of a collection.

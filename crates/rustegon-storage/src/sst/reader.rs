@@ -33,10 +33,12 @@ use super::{
 };
 use crate::{
     cache::{BlockCache, Priority},
+    corrupt::{CorruptBlocks, Hidden, IndexSpan},
     encryption::{FileCipher, KeyManager},
     error::{Result, StorageError},
     key::{ParsedKey, SeqNo, ValueKind, seek_key},
     range_del::RangeTombstone,
+    version::FileMeta,
 };
 
 /// Reader configuration.
@@ -50,6 +52,9 @@ pub struct SstReaderOptions {
     /// The store's encryption context, consulted by [`SstReader::open_numbered`]; `None`
     /// opens every file as plaintext (an encrypted file then fails with `KeyUnavailable`).
     pub encryption: Option<Arc<KeyManager>>,
+    /// Where the readers of [`SstReader::open_numbered`] record corrupt blocks (ADR-052); set
+    /// by the engine.
+    pub corrupt: Option<Arc<CorruptBlocks>>,
 }
 
 impl Default for SstReaderOptions {
@@ -58,6 +63,7 @@ impl Default for SstReaderOptions {
             prefix_extractor: default_extractor(),
             block_cache: None,
             encryption: None,
+            corrupt: None,
         }
     }
 }
@@ -86,20 +92,88 @@ struct ReaderCore {
     cache: Option<(Arc<BlockCache>, u64)>,
     /// The file's DEK context; `None` for a plaintext file.
     cipher: Option<Arc<FileCipher>>,
+    /// The store's record of corrupt blocks and this file's number in it.
+    corrupt: Option<(Arc<CorruptBlocks>, u64)>,
 }
 
 impl ReaderCore {
+    /// Reads and verifies a block from the file, past the cache.
+    fn read(&self, handle: BlockHandle) -> Result<Block> {
+        Block::new(read_block(
+            self.file.as_ref(),
+            handle,
+            self.data_end,
+            self.cipher.as_deref(),
+        )?)
+    }
+
+    /// Records the corrupt block at `offset`.
+    fn report(&self, offset: u64) {
+        if let Some((blocks, file)) = &self.corrupt
+            && let Ok(Some(span)) = self.block_span(offset)
+        {
+            blocks.add(*file, offset, span);
+        }
+    }
+
+    /// The span of user keys of the index partition or data block at `offset`, or a larger one
+    /// when the partition naming it is corrupt too; `None` when the index does not name it. Only used once a block is known corrupt:
+    /// it walks the index.
+    fn block_span(&self, offset: u64) -> Result<Option<IndexSpan>> {
+        let user_key = |key: &[u8]| -> Result<Vec<u8>> {
+            Ok(ParsedKey::parse(key)
+                .map_err(|e| StorageError::corruption(format!("index separator: {e}")))?
+                .user_key
+                .to_vec())
+        };
+        let mut after = None;
+        // What the unreadable partitions cover: the block may be one of theirs (the block cache
+        // can hold a partition whose copy on disk is damaged).
+        let mut unreadable: Option<IndexSpan> = None;
+        let mut top = self.top_index.cursor(KeyOrder::Internal);
+        top.seek_to_first()?;
+        while top.valid() {
+            let handle = BlockHandle::decode(top.value_bytes())?;
+            let last = user_key(top.key())?;
+            if handle.offset == offset {
+                return Ok(Some(IndexSpan { after, last }));
+            }
+            if let Ok(block) = self.read(handle) {
+                let mut partition = block.cursor(KeyOrder::Internal);
+                partition.seek_to_first()?;
+                while partition.valid() {
+                    let last = user_key(partition.key())?;
+                    if BlockHandle::decode(partition.value_bytes())?.offset == offset {
+                        return Ok(Some(IndexSpan { after, last }));
+                    }
+                    after = Some(last);
+                    partition.next()?;
+                }
+            } else {
+                let wider = unreadable.get_or_insert_with(|| IndexSpan {
+                    after: after.clone(),
+                    last: Vec::new(),
+                });
+                wider.last.clone_from(&last);
+            }
+            after = Some(last);
+            top.next()?;
+        }
+        Ok(unreadable)
+    }
+
     /// Reads the block whose encoded handle is an index entry value, through the cache if any.
     /// `priority` is [`Priority::High`] for index partitions and `Low` for data blocks.
     fn child_block(&self, handle_bytes: &[u8], priority: Priority) -> Result<Block> {
         let handle = BlockHandle::decode(handle_bytes)?;
-        let read = || {
-            Block::new(read_block(
-                self.file.as_ref(),
-                handle,
-                self.data_end,
-                self.cipher.as_deref(),
-            )?)
+        // A second read tells a damaged block from a transfer gone wrong once (ADR-052).
+        let read = || match self.read(handle) {
+            Err(e) if e.is_corruption() => self.read(handle).inspect_err(|e| {
+                if e.is_corruption() {
+                    self.report(handle.offset);
+                }
+            }),
+            other => other,
         };
         let Some((cache, id)) = &self.cache else {
             return read();
@@ -128,7 +202,7 @@ impl SstReader {
     /// [`StorageError::Corruption`] for a damaged or foreign file,
     /// [`StorageError::KeyUnavailable`] for an encrypted one, I/O errors otherwise.
     pub fn open(file: Box<dyn File>, options: SstReaderOptions) -> Result<Self> {
-        Self::open_with_cipher(file, options, None)
+        Self::open_with_cipher(file, options, None, None)
     }
 
     /// Opens and validates SST `file_number`, decrypting it with its DEK from
@@ -145,13 +219,14 @@ impl SstReader {
             Some(keys) => keys.file_cipher(file_number)?,
             None => None,
         };
-        Self::open_with_cipher(file, options, cipher)
+        Self::open_with_cipher(file, options, cipher, Some(file_number))
     }
 
     fn open_with_cipher(
         file: Box<dyn File>,
         options: SstReaderOptions,
         cipher: Option<Arc<FileCipher>>,
+        number: Option<u64>,
     ) -> Result<Self> {
         let size = file.size()?;
         let data_end = size
@@ -211,6 +286,7 @@ impl SstReader {
                     (c, id)
                 }),
                 cipher,
+                corrupt: options.corrupt.zip(number),
             }),
         })
     }
@@ -302,6 +378,7 @@ impl SstReader {
             core: Arc::clone(&self.core),
             partition: None,
             data: None,
+            hidden: None,
         }
     }
 }
@@ -316,9 +393,42 @@ pub struct SstIterator {
     top: BlockIter,
     partition: Option<BlockIter>,
     data: Option<BlockIter>,
+    /// The range tombstones the reader sees, and the file's bounds: a corrupt block they hide
+    /// reads as empty (`corrupt.rs`).
+    hidden: Option<(Arc<Hidden>, Arc<FileMeta>)>,
+}
+
+/// The block of an index entry as a cursor; empty for a corrupt block that `hidden` hides.
+fn load(
+    core: &ReaderCore,
+    hidden: Option<&(Arc<Hidden>, Arc<FileMeta>)>,
+    handle_bytes: &[u8],
+    priority: Priority,
+) -> Result<BlockIter> {
+    match core.child_block(handle_bytes, priority) {
+        Err(e) if e.is_corruption() => {
+            let offset = BlockHandle::decode(handle_bytes)?.offset;
+            match (hidden, &core.corrupt, core.block_span(offset)?) {
+                (Some((hidden, file)), Some((blocks, _)), Some(span))
+                    if blocks.hides(hidden, file, offset, &span) =>
+                {
+                    // A block without entries: its restart count, zero.
+                    Ok(Block::new(Bytes::from_static(&[0; 4]))?.cursor(KeyOrder::Internal))
+                }
+                _ => Err(e),
+            }
+        }
+        block => Ok(block?.cursor(KeyOrder::Internal)),
+    }
 }
 
 impl SstIterator {
+    /// The iterator of a reader that sees the range tombstones `hidden`, over `file`.
+    pub(crate) fn hidden_by(mut self, hidden: &Arc<Hidden>, file: &Arc<FileMeta>) -> Self {
+        self.hidden = Some((Arc::clone(hidden), Arc::clone(file)));
+        self
+    }
+
     /// Whether the iterator is positioned on an entry.
     #[must_use]
     pub fn valid(&self) -> bool {
@@ -396,16 +506,20 @@ impl SstIterator {
         self.data = None;
         self.top.seek_to_last()?;
         if self.top.valid() {
-            let mut partition = self
-                .core
-                .child_block(self.top.value_bytes(), Priority::High)?
-                .cursor(KeyOrder::Internal);
+            let mut partition = load(
+                &self.core,
+                self.hidden.as_ref(),
+                self.top.value_bytes(),
+                Priority::High,
+            )?;
             partition.seek_to_last()?;
             if partition.valid() {
-                let mut data = self
-                    .core
-                    .child_block(partition.value_bytes(), Priority::Low)?
-                    .cursor(KeyOrder::Internal);
+                let mut data = load(
+                    &self.core,
+                    self.hidden.as_ref(),
+                    partition.value_bytes(),
+                    Priority::Low,
+                )?;
                 data.seek_to_last()?;
                 self.data = Some(data);
             }
@@ -423,10 +537,12 @@ impl SstIterator {
                     partition.prev()?;
                 }
                 if partition.valid() {
-                    let mut data = self
-                        .core
-                        .child_block(partition.value_bytes(), Priority::Low)?
-                        .cursor(KeyOrder::Internal);
+                    let mut data = load(
+                        &self.core,
+                        self.hidden.as_ref(),
+                        partition.value_bytes(),
+                        Priority::Low,
+                    )?;
                     data.seek_to_last()?;
                     self.data = Some(data);
                     continue;
@@ -438,10 +554,12 @@ impl SstIterator {
             if !self.top.valid() {
                 return Ok(());
             }
-            let mut partition = self
-                .core
-                .child_block(self.top.value_bytes(), Priority::High)?
-                .cursor(KeyOrder::Internal);
+            let mut partition = load(
+                &self.core,
+                self.hidden.as_ref(),
+                self.top.value_bytes(),
+                Priority::High,
+            )?;
             partition.seek_to_last()?;
             self.partition = Some(partition);
         }
@@ -462,16 +580,20 @@ impl SstIterator {
         self.data = None;
         seek_or_first(&mut self.top, target)?;
         if self.top.valid() {
-            let mut partition = self
-                .core
-                .child_block(self.top.value_bytes(), Priority::High)?
-                .cursor(KeyOrder::Internal);
+            let mut partition = load(
+                &self.core,
+                self.hidden.as_ref(),
+                self.top.value_bytes(),
+                Priority::High,
+            )?;
             seek_or_first(&mut partition, target)?;
             if partition.valid() {
-                let mut data = self
-                    .core
-                    .child_block(partition.value_bytes(), Priority::Low)?
-                    .cursor(KeyOrder::Internal);
+                let mut data = load(
+                    &self.core,
+                    self.hidden.as_ref(),
+                    partition.value_bytes(),
+                    Priority::Low,
+                )?;
                 seek_or_first(&mut data, target)?;
                 self.data = Some(data);
             }
@@ -489,10 +611,12 @@ impl SstIterator {
                     partition.next()?;
                 }
                 if partition.valid() {
-                    let mut data = self
-                        .core
-                        .child_block(partition.value_bytes(), Priority::Low)?
-                        .cursor(KeyOrder::Internal);
+                    let mut data = load(
+                        &self.core,
+                        self.hidden.as_ref(),
+                        partition.value_bytes(),
+                        Priority::Low,
+                    )?;
                     data.seek_to_first()?;
                     self.data = Some(data);
                     continue;
@@ -505,10 +629,12 @@ impl SstIterator {
             if !self.top.valid() {
                 return Ok(());
             }
-            let mut partition = self
-                .core
-                .child_block(self.top.value_bytes(), Priority::High)?
-                .cursor(KeyOrder::Internal);
+            let mut partition = load(
+                &self.core,
+                self.hidden.as_ref(),
+                self.top.value_bytes(),
+                Priority::High,
+            )?;
             partition.seek_to_first()?;
             self.partition = Some(partition);
         }

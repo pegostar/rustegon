@@ -30,6 +30,26 @@
   }
 }
 
+// Accent rim (ADR-050): the mark of a primary action or of an active/selected control. Neutral
+// fill in the padding box, the gradient only in the border box; never the only signal of a state.
+@mixin rim-surface($rim: var(--rg-rim), $fill: var(--rg-glass-fill-strong)) {
+  color: var(--rg-text);
+  background:
+    linear-gradient($fill, $fill) padding-box,
+    $rim border-box;
+  border: 1.5px solid transparent;
+}
+
+// Neutral glass chip for decorative icons (page titles, empty states, plan nodes).
+@mixin icon-chip($color: var(--rg-accent-text)) {
+  color: $color;
+  background: var(--rg-glass-fill-strong);
+  border: 1px solid var(--rg-glass-edge);
+  box-shadow:
+    inset 0 1px 0 var(--rg-glass-highlight),
+    var(--rg-shadow-sm);
+}
+
 // Light sweep across the surface on hover (CSS only; reduced motion turns it off).
 @mixin sheen($alpha: 22%) {
   background-image:

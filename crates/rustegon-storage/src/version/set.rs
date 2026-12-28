@@ -350,8 +350,8 @@ pub struct VersionSet {
     manifest: LogWriter,
     manifest_number: u64,
     counters: Counters,
-    /// Set after a failed MANIFEST write: the durable state is unknown (§13, fsync failure).
-    failed: bool,
+    /// The cause of a failed MANIFEST write: the durable state is unknown (§13, fsync failure).
+    failure: Arc<OnceLock<String>>,
     /// The store's encryption context; `None` for a plaintext store.
     encryption: Option<Arc<KeyManager>>,
 }
@@ -425,14 +425,22 @@ impl VersionSet {
             }
             None => None,
         };
+        // Damage names the file for the operator (ADR-053 point 6).
+        let named = |e| match e {
+            StorageError::Corruption(what) => {
+                StorageError::corruption(format!("{}: {what}", manifest_file_name(old_number)))
+            }
+            other => other,
+        };
         let log = read_log(
             fs.open(&old_path, OpenMode::Read)?.as_ref(),
             old_cipher.as_deref(),
-        )?;
+        )
+        .map_err(named)?;
         let mut version = Version::default();
         let mut counters = Counters::default();
         for record in &log.records {
-            let edit = VersionEdit::decode(record)?;
+            let edit = VersionEdit::decode(record).map_err(named)?;
             version = version
                 .apply(&edit)
                 .map_err(|e| StorageError::corruption(format!("MANIFEST replay: {e}")))?;
@@ -511,7 +519,7 @@ impl VersionSet {
             manifest,
             manifest_number: number,
             counters,
-            failed: false,
+            failure: Arc::default(),
             encryption,
         })
     }
@@ -520,6 +528,13 @@ impl VersionSet {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Set with the cause once a MANIFEST write failed: the set is unusable until reopened, and
+    /// the process stops (ADR-053). A handle, so that asking never waits for a flush.
+    #[must_use]
+    pub fn failure(&self) -> Arc<OnceLock<String>> {
+        Arc::clone(&self.failure)
     }
 
     /// The store's encryption context, if the set was opened with one.
@@ -568,7 +583,7 @@ impl VersionSet {
     /// nothing is written) or the set failed before; I/O errors from the MANIFEST write, after
     /// which the set refuses all further edits because the durable state is unknown.
     pub fn log_and_apply(&mut self, mut edit: VersionEdit) -> Result<()> {
-        if self.failed {
+        if self.failure.get().is_some() {
             return Err(StorageError::InvalidArgument(
                 "version set is unusable after a failed MANIFEST write".into(),
             ));
@@ -581,7 +596,10 @@ impl VersionSet {
         counters.absorb(&edit);
         edit.next_file_number = Some(counters.next_file_number);
         if let Err(e) = self.manifest.add_record(&edit.encode()) {
-            self.failed = true;
+            // Set only here: the check above refuses every later edit.
+            let _ = self
+                .failure
+                .set(format!("writing the MANIFEST failed: {e}"));
             return Err(e);
         }
         self.counters = counters;

@@ -250,7 +250,7 @@ internal static class ScramVectors
 /// <summary>
 /// <c>runRetryScenarios</c> (README §8, retry.yaml, PD-073): each scenario runs its operation
 /// through the driver against <see cref="FakeGrpcServer"/> and checks the outcome, the number of
-/// calls per RPC, request-id reuse, the deadline header and the backoff gaps.
+/// calls per RPC, request-id reuse, the nodes called, the deadline header and the backoff gaps.
 /// </summary>
 internal static class RetryScenarios
 {
@@ -263,6 +263,18 @@ internal static class RetryScenarios
     {
         var root = (Dictionary<string, object?>)ConformanceYaml.Load(Path.Combine(TestPaths.Conformance, file))!;
         Dictionary<string, object?> scenario = Scenarios(file).Single(s => (string)s["name"]! == name);
+        var nodes = scenario.GetValueOrDefault("nodes") as Dictionary<string, object?>;
+
+        // With several nodes the driver's choice is random: a few rounds see each of them.
+        int rounds = nodes is null ? 1 : nodes.ContainsKey("down") ? 3 : 8;
+        for (int i = 0; i < rounds; i++)
+        {
+            await RoundAsync(root, scenario, name, nodes ?? []);
+        }
+    }
+
+    private static async Task RoundAsync(Dictionary<string, object?> root, Dictionary<string, object?> scenario, string name, Dictionary<string, object?> nodes)
+    {
         var defaults = (Dictionary<string, object?>)root["defaults"]!;
         var settings = new Dictionary<string, object?>((Dictionary<string, object?>)defaults["settings"]!);
         foreach ((string k, object? v) in scenario.GetValueOrDefault("settings") as Dictionary<string, object?> ?? [])
@@ -271,7 +283,11 @@ internal static class RetryScenarios
         }
 
         var backoff = (Dictionary<string, object?>)defaults["backoff"]!;
-        var fake = new FakeGrpcServer(scenario.GetValueOrDefault("server") as Dictionary<string, object?>);
+        int up = (int)(nodes.GetValueOrDefault("up") as long? ?? 1);
+        int down = (int)(nodes.GetValueOrDefault("down") as long? ?? 0);
+        using var addresses = new FakeNodes(up + down);
+        string[] live = addresses.Addresses[..up];
+        using var fake = new FakeGrpcServer(scenario.GetValueOrDefault("server") as Dictionary<string, object?>);
         var s = new RustegonClientSettings
         {
             Tls = new TlsSettings { Enabled = false },
@@ -284,8 +300,24 @@ internal static class RetryScenarios
             DefaultOperationTimeout = TimeSpan.FromMilliseconds((long)settings["operationTimeoutMs"]!),
             DefaultDatabase = "fake",
             ConnectionsPerEndpoint = 1,
+            DiscoverTopology = (bool)settings["discoverTopology"]!,
         };
-        s.Endpoints.Add("fake.invalid:7700");
+        foreach (string address in addresses.Addresses[up..])
+        {
+            fake.Down[address] = true;
+            s.Endpoints.Add(address);
+        }
+
+        if (nodes.GetValueOrDefault("seeds") is long seeds)
+        {
+            fake.Announced.AddRange(live);
+            live = live[..(int)seeds];
+        }
+
+        foreach (string address in live)
+        {
+            s.Endpoints.Add(address);
+        }
 
         var expect = (Dictionary<string, object?>)scenario["expect"]!;
         var op = new Dictionary<string, object?>((Dictionary<string, object?>)scenario["operation"]!)
@@ -296,6 +328,18 @@ internal static class RetryScenarios
         await using (var client = new RustegonClient(s, fake))
         {
             await using var run = new ConformanceRun(client, "fake", "c", x => x, string.Empty);
+            if (scenario.GetValueOrDefault("before") is Dictionary<string, object?> before)
+            {
+                try
+                {
+                    await run.RunAsync([before], topLevel: true);
+                }
+                catch (ConformanceFailure)
+                {
+                    // Whatever its outcome (retry.yaml header).
+                }
+            }
+
             try
             {
                 await run.RunAsync([op], topLevel: true);
@@ -316,6 +360,15 @@ internal static class RetryScenarios
         {
             string?[] ids = [.. calls.Where(c => c.Rpc == rpc).Select(c => c.RequestId).Distinct()];
             Assert.True(ids is [{ Length: > 0 }], $"{name}: {rpc} request ids {string.Join(",", ids)}");
+        }
+
+        List<object?> one = expect.GetValueOrDefault("oneNode") as List<object?> ?? [];
+        string[] served = [.. calls.Where(c => one.Contains(c.Rpc)).Select(c => c.Node)];
+        Assert.True(served.Distinct().Count() <= 1, $"{name}: {string.Join(", ", one)} went to nodes {string.Join(", ", served)}");
+        foreach (string rpc in (expect.GetValueOrDefault("otherNode") as List<object?> ?? []).Cast<string>())
+        {
+            string[] tried = [.. calls.Where(c => c.Rpc == rpc).Select(c => c.Node)];
+            Assert.True(tried.Zip(tried.Skip(1)).All(p => p.First != p.Second), $"{name}: {rpc} tried again on the same node: {string.Join(", ", tried)}");
         }
 
         if (expect.GetValueOrDefault("grpcTimeoutSent") is true)

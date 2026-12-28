@@ -888,6 +888,7 @@ internal sealed class ConformanceRun : IAsyncDisposable
             };
         }
 
+        options.Label = o.GetValueOrDefault("label") as string;
         if (o.GetValueOrDefault("maxRetryTimeMs") is long ms)
         {
             options.MaxRetryTime = TimeSpan.FromMilliseconds(ms);

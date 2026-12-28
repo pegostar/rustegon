@@ -43,51 +43,69 @@
   min-height: 2rem;
 }
 
-// Primary: the signature gradient with a soft glow.
-.btn-primary {
-  --rg-sheen-base: var(--rg-gradient-primary);
-  --bs-btn-color: var(--rg-on-accent);
-  --bs-btn-bg: #4338ca;
+// Primary and danger (ADR-050): neutral glass with the accent rim and a soft glow, no fill.
+// The Bootstrap color variables go transparent so only the rim-surface layers paint.
+.btn-primary,
+.btn-danger {
+  --bs-btn-color: var(--rg-text);
+  --bs-btn-bg: transparent;
   --bs-btn-border-color: transparent;
-  --bs-btn-hover-color: var(--rg-on-accent);
-  --bs-btn-hover-bg: #4338ca;
+  --bs-btn-hover-color: var(--rg-text);
+  --bs-btn-hover-bg: transparent;
   --bs-btn-hover-border-color: transparent;
-  --bs-btn-active-color: var(--rg-on-accent);
-  --bs-btn-active-bg: #3730a3;
+  --bs-btn-active-color: var(--rg-text);
+  --bs-btn-active-bg: transparent;
   --bs-btn-active-border-color: transparent;
-  --bs-btn-disabled-color: var(--rg-on-accent);
-  --bs-btn-disabled-bg: #4338ca;
+  --bs-btn-disabled-color: var(--rg-text-muted);
+  --bs-btn-disabled-bg: transparent;
   --bs-btn-disabled-border-color: transparent;
 
+  font-weight: 650;
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 28%),
+    inset 0 1px 0 var(--rg-glass-highlight),
     var(--rg-glow);
+  backdrop-filter: blur(8px) saturate(var(--rg-saturate));
+
+  &,
+  &:hover,
+  &:active,
+  &:disabled,
+  &.disabled {
+    @include rim-surface;
+  }
 
   &:hover:not(:disabled, .disabled) {
-    filter: saturate(1.15) brightness(1.06);
     transform: translateY(-1px);
     box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 32%),
-      0 10px 28px -8px rgb(109 40 217 / 65%);
+      inset 0 1px 0 var(--rg-glass-highlight),
+      0 12px 28px -10px rgb(99 102 241 / 60%);
   }
 }
 
 .btn-danger {
-  --rg-sheen-base: var(--rg-gradient-danger);
-  --bs-btn-color: #fff;
-  --bs-btn-bg: #b91c1c;
-  --bs-btn-border-color: transparent;
-  --bs-btn-hover-color: #fff;
-  --bs-btn-hover-bg: #b91c1c;
-  --bs-btn-hover-border-color: transparent;
-  --bs-btn-active-bg: #991b1b;
-  --bs-btn-active-border-color: transparent;
-  --bs-btn-disabled-bg: #b91c1c;
-  --bs-btn-disabled-border-color: transparent;
+  --bs-btn-color: var(--rg-danger);
+  --bs-btn-hover-color: var(--rg-danger);
+  --bs-btn-active-color: var(--rg-danger);
 
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 22%),
-    0 6px 20px -8px rgb(185 28 28 / 60%);
+    inset 0 1px 0 var(--rg-glass-highlight),
+    0 8px 22px -10px rgb(185 28 28 / 45%);
+
+  &,
+  &:hover,
+  &:active,
+  &:disabled,
+  &.disabled {
+    @include rim-surface(var(--rg-rim-danger));
+
+    color: var(--rg-danger);
+  }
+
+  &:hover:not(:disabled, .disabled) {
+    box-shadow:
+      inset 0 1px 0 var(--rg-glass-highlight),
+      0 12px 28px -10px rgb(185 28 28 / 55%);
+  }
 }
 
 // Secondary family: glass pills. `.btn-glass` is the canonical name.
@@ -128,10 +146,7 @@
   .btn-check:checked + &,
   &.active,
   &[aria-pressed='true'] {
-    color: var(--rg-on-accent);
-    background-color: #4338ca;
-    background-image: var(--rg-gradient-primary);
-    border-color: transparent;
+    @include rim-surface;
   }
 }
 
@@ -231,10 +246,9 @@
   }
 
   > .btn:has(input:checked) {
-    color: var(--rg-on-accent);
-    background-color: #4338ca;
-    background-image: var(--rg-gradient-primary);
-    box-shadow: var(--rg-glow);
+    @include rim-surface;
+
+    box-shadow: var(--rg-shadow-sm);
   }
 
   > .btn:has(input:focus-visible) {
@@ -317,10 +331,34 @@ textarea.form-control {
   background-color: var(--rg-field-bg);
   border-color: var(--rg-field-border);
 
+  // Checked (ADR-050): neutral fill, accent border and an accent-colored glyph instead of a fill.
   &:checked {
-    background-color: #4338ca;
-    border-color: transparent;
-    box-shadow: var(--rg-glow);
+    background-color: var(--rg-glass-fill-strong);
+    border-color: var(--rg-accent);
+  }
+
+  &:checked[type='checkbox'] {
+    --bs-form-check-bg-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3e%3cpath fill='none' stroke='%234f46e5' stroke-linecap='round' stroke-linejoin='round' stroke-width='3' d='m6 10 3 3 6-6'/%3e%3c/svg%3e");
+  }
+
+  &:checked[type='radio'] {
+    --bs-form-check-bg-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 8 8'%3e%3ccircle r='2' fill='%234f46e5'/%3e%3c/svg%3e");
+  }
+
+  .form-switch &:checked {
+    --bs-form-switch-bg: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 8 8'%3e%3ccircle r='3' fill='%234f46e5'/%3e%3c/svg%3e");
+  }
+
+  [data-bs-theme='dark'] &:checked[type='checkbox'] {
+    --bs-form-check-bg-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3e%3cpath fill='none' stroke='%23a5b4fc' stroke-linecap='round' stroke-linejoin='round' stroke-width='3' d='m6 10 3 3 6-6'/%3e%3c/svg%3e");
+  }
+
+  [data-bs-theme='dark'] &:checked[type='radio'] {
+    --bs-form-check-bg-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 8 8'%3e%3ccircle r='2' fill='%23a5b4fc'/%3e%3c/svg%3e");
+  }
+
+  [data-bs-theme='dark'] .form-switch &:checked {
+    --bs-form-switch-bg: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 8 8'%3e%3ccircle r='3' fill='%23a5b4fc'/%3e%3c/svg%3e");
   }
 }
 
@@ -597,8 +635,8 @@ textarea.form-control {
   --bs-nav-link-color: var(--rg-text-muted);
   --bs-nav-link-hover-color: var(--rg-text);
   --bs-nav-pills-border-radius: var(--rg-radius-pill);
-  --bs-nav-pills-link-active-color: var(--rg-on-accent);
-  --bs-nav-pills-link-active-bg: #4338ca;
+  --bs-nav-pills-link-active-color: var(--rg-text);
+  --bs-nav-pills-link-active-bg: transparent;
 
   gap: 0.25rem;
 }
@@ -622,10 +660,9 @@ textarea.form-control {
     }
 
     &.active {
-      color: var(--rg-on-accent);
-      background-color: #4338ca;
-      background-image: var(--rg-gradient-primary);
-      box-shadow: var(--rg-glow);
+      @include rim-surface;
+
+      box-shadow: var(--rg-shadow-sm);
     }
   }
 }
@@ -634,8 +671,9 @@ textarea.form-control {
   font-weight: 600;
 
   &.active {
-    background-image: var(--rg-gradient-primary);
-    box-shadow: var(--rg-glow);
+    @include rim-surface;
+
+    box-shadow: var(--rg-shadow-sm);
   }
 }
 
@@ -654,8 +692,8 @@ textarea.form-control {
   --bs-pagination-hover-color: var(--rg-text);
   --bs-pagination-hover-bg: var(--rg-hover);
   --bs-pagination-hover-border-color: var(--rg-accent);
-  --bs-pagination-active-color: var(--rg-on-accent);
-  --bs-pagination-active-bg: #4338ca;
+  --bs-pagination-active-color: var(--rg-text);
+  --bs-pagination-active-bg: transparent;
   --bs-pagination-active-border-color: transparent;
   --bs-pagination-disabled-color: var(--rg-text-muted);
   --bs-pagination-disabled-bg: var(--rg-glass-fill-subtle);
@@ -669,7 +707,7 @@ textarea.form-control {
   }
 
   .active > .page-link {
-    background-image: var(--rg-gradient-primary);
+    @include rim-surface;
   }
 }
 
@@ -681,24 +719,28 @@ textarea.form-control {
   --bs-list-group-action-color: var(--rg-text);
   --bs-list-group-action-hover-color: var(--rg-text);
   --bs-list-group-action-hover-bg: var(--rg-hover);
-  --bs-list-group-active-color: var(--rg-on-accent);
-  --bs-list-group-active-bg: #4338ca;
+  --bs-list-group-active-color: var(--rg-text);
+  --bs-list-group-active-bg: transparent;
   --bs-list-group-active-border-color: transparent;
 
   backdrop-filter: blur(var(--rg-blur)) saturate(var(--rg-saturate));
+
+  .list-group-item.active {
+    @include rim-surface;
+  }
 }
 
 // ---------- Progress & spinners ----------
 .progress {
   --bs-progress-bg: var(--rg-glass-fill-strong);
   --bs-progress-border-radius: var(--rg-radius-pill);
-  --bs-progress-bar-bg: #4338ca;
+  --bs-progress-bar-bg: var(--rg-accent);
 
   box-shadow: inset 0 1px 2px rgb(15 23 42 / 12%);
 }
 
 .progress-bar {
-  background-image: var(--rg-gradient-primary);
+  background-image: var(--rg-rim);
 }
 
 .spinner-border,

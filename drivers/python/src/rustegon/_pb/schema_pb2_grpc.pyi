@@ -63,6 +63,12 @@ class SchemaServiceStub:
     """Lists the indexes of a collection."""
     IndexBuildProgress: _grpc.UnaryUnaryMultiCallable[_schema_pb2.IndexBuildProgressRequest, _schema_pb2.IndexBuildProgressResponse]
     """Progress of an index build."""
+    IndexStats: _grpc.UnaryUnaryMultiCallable[_schema_pb2.IndexStatsRequest, _schema_pb2.IndexStatsResponse]
+    """Size and use of the indexes of a collection."""
+    Analyze: _grpc.UnaryUnaryMultiCallable[_schema_pb2.AnalyzeRequest, _schema_pb2.AnalyzeResponse]
+    """Collects the statistics of a collection: index sizes, and what the optimizer plans with. It
+    reads the whole collection at a limited rate; the request timeout bounds it.
+    """
     GetValidator: _grpc.UnaryUnaryMultiCallable[_schema_pb2.GetValidatorRequest, _schema_pb2.GetValidatorResponse]
     """Reads the validator of a collection."""
     SetValidator: _grpc.UnaryUnaryMultiCallable[_schema_pb2.SetValidatorRequest, _schema_pb2.SetValidatorResponse]
@@ -103,6 +109,12 @@ class SchemaServiceAsyncStub(SchemaServiceStub):
     """Lists the indexes of a collection."""
     IndexBuildProgress: _aio.UnaryUnaryMultiCallable[_schema_pb2.IndexBuildProgressRequest, _schema_pb2.IndexBuildProgressResponse]  # type: ignore[assignment]
     """Progress of an index build."""
+    IndexStats: _aio.UnaryUnaryMultiCallable[_schema_pb2.IndexStatsRequest, _schema_pb2.IndexStatsResponse]  # type: ignore[assignment]
+    """Size and use of the indexes of a collection."""
+    Analyze: _aio.UnaryUnaryMultiCallable[_schema_pb2.AnalyzeRequest, _schema_pb2.AnalyzeResponse]  # type: ignore[assignment]
+    """Collects the statistics of a collection: index sizes, and what the optimizer plans with. It
+    reads the whole collection at a limited rate; the request timeout bounds it.
+    """
     GetValidator: _aio.UnaryUnaryMultiCallable[_schema_pb2.GetValidatorRequest, _schema_pb2.GetValidatorResponse]  # type: ignore[assignment]
     """Reads the validator of a collection."""
     SetValidator: _aio.UnaryUnaryMultiCallable[_schema_pb2.SetValidatorRequest, _schema_pb2.SetValidatorResponse]  # type: ignore[assignment]
@@ -212,6 +224,24 @@ class SchemaServiceServicer(metaclass=_abc_1.ABCMeta):
         context: _ServicerContext,
     ) -> _typing.Union[_schema_pb2.IndexBuildProgressResponse, _abc.Awaitable[_schema_pb2.IndexBuildProgressResponse]]:
         """Progress of an index build."""
+
+    @_abc_1.abstractmethod
+    def IndexStats(
+        self,
+        request: _schema_pb2.IndexStatsRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_schema_pb2.IndexStatsResponse, _abc.Awaitable[_schema_pb2.IndexStatsResponse]]:
+        """Size and use of the indexes of a collection."""
+
+    @_abc_1.abstractmethod
+    def Analyze(
+        self,
+        request: _schema_pb2.AnalyzeRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_schema_pb2.AnalyzeResponse, _abc.Awaitable[_schema_pb2.AnalyzeResponse]]:
+        """Collects the statistics of a collection: index sizes, and what the optimizer plans with. It
+        reads the whole collection at a limited rate; the request timeout bounds it.
+        """
 
     @_abc_1.abstractmethod
     def GetValidator(

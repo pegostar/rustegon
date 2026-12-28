@@ -35,6 +35,10 @@ use crate::{
     uncertainty::Uncertainty,
 };
 
+/// First byte of the keys of user data (`rustegon_doc::keyspace::NS_USER`, which this crate does
+/// not depend on; `rustegon-engine` checks that they agree).
+pub const USER_NAMESPACE: u8 = 0x03;
+
 /// A registered point read or scan part (module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadRequest {
@@ -322,6 +326,26 @@ pub enum RangeRequest {
         /// The schema keys it wrote.
         keys: Vec<Vec<u8>>,
     },
+    /// The open transactions of the receiving node (`crate::admin`); answers
+    /// [`RangeResponse::Txns`]. Node-level, as [`RangeRequest::SchemaDrain`].
+    ListTxns,
+    /// Kills a transaction of the receiving node (`crate::admin`); answers
+    /// [`RangeResponse::Kill`]. Node-level.
+    KillTxn {
+        /// The transaction.
+        txn_id: TxnId,
+        /// Only if this principal began it.
+        only: Option<String>,
+    },
+    /// The use the receiving node made of these indexes (`crate::admin`, FR-IDX-004); answers
+    /// [`RangeResponse::IndexUse`]. Node-level.
+    IndexUse(Vec<u32>),
+    /// The queries running on the receiving node (`crate::admin`, PD-805); answers
+    /// [`RangeResponse::Queries`]. Node-level.
+    ListQueries,
+    /// Stops a query of the receiving node; answers [`RangeResponse::QueryStopped`].
+    /// Node-level.
+    KillQuery(u64),
 }
 
 /// The answer to a [`RangeRequest`].
@@ -406,6 +430,16 @@ pub enum RangeResponse {
     /// [`RangeRequest::SchemaDrain`] done: the receiver's HLC when it retired the keys, at or
     /// above which none of its transactions acting under them can commit.
     Drained(Timestamp),
+    /// The open transactions of the node ([`RangeRequest::ListTxns`]).
+    Txns(Vec<crate::TxnInfo>),
+    /// What became of a [`RangeRequest::KillTxn`].
+    Kill(crate::KillOutcome),
+    /// The indexes of a [`RangeRequest::IndexUse`] the node used.
+    IndexUse(Vec<crate::IndexUse>),
+    /// The queries running on the node ([`RangeRequest::ListQueries`]).
+    Queries(Vec<crate::QueryInfo>),
+    /// Whether the node ran the query of a [`RangeRequest::KillQuery`].
+    QueryStopped(bool),
     /// Done, nothing to report.
     Done,
 }
@@ -471,7 +505,12 @@ impl RangeRequest {
             | Self::AwaitVoters { .. }
             | Self::MetaScan { .. }
             | Self::MetaPut { .. }
-            | Self::SchemaDrain { .. } => Vec::new(),
+            | Self::SchemaDrain { .. }
+            | Self::ListTxns
+            | Self::KillTxn { .. }
+            | Self::IndexUse(_)
+            | Self::ListQueries
+            | Self::KillQuery(_) => Vec::new(),
         }
     }
 
@@ -523,6 +562,15 @@ impl RangeEvaluator {
             RangeRequest::Write(w) => self.load().record(&w.key),
             RangeRequest::FastWrite { key, .. } => self.load().record(key),
             _ => {}
+        }
+        // A volume short of space takes no client data (ADR-054); records, resolutions and
+        // system keys go on, so that open transactions end and space can be freed.
+        if let RangeRequest::Write(WriteRequest { key, .. }) | RangeRequest::FastWrite { key, .. } =
+            req
+            && key.first() == Some(&USER_NAMESPACE)
+        {
+            let space = self.replica().engine().check_disk_space();
+            space.map_err(|e| TxnError::Refused(Box::new(e)))?;
         }
         // Busy time for the CPU rule of the load split (`crate::load`, PD-711).
         let response = self
@@ -650,7 +698,7 @@ impl RangeEvaluator {
         resolution: &IntentResolution,
         delete_record: Option<&Vec<u8>>,
     ) -> Result<RangeResponse> {
-        let _latch = self.write_latch();
+        let _latch = self.write_latch()?;
         let mut writer = self.replica().writer();
         for key in keys {
             writer.resolve_intent(key, resolution).map_err(refused)?;
@@ -689,7 +737,7 @@ impl RangeEvaluator {
             } => self.export_at(start, end, *ts, *max_keys),
             RangeRequest::ExportChanges { .. } => self.export_changes(req),
             RangeRequest::Write(w) => {
-                let _latch = self.write_latch();
+                let _latch = self.write_latch()?;
                 self.write_locked(w, config)
             }
             RangeRequest::FastWrite { key, value } => self.fast_write(key, value),
@@ -822,7 +870,7 @@ impl RangeEvaluator {
         // Exclusive: the query and the prevention happen with no write being evaluated on the
         // range, so no intent of this key can land at or below the staging timestamp after the
         // query.
-        let _latch = self.write_latch();
+        let _latch = self.write_latch()?;
         let present = self
             .replica()
             .reader()
@@ -849,7 +897,7 @@ impl RangeEvaluator {
         staged_at: Timestamp,
         commit: bool,
     ) -> Result<RangeResponse> {
-        let _latch = self.write_latch();
+        let _latch = self.write_latch()?;
         let Some(mut current) = self.replica().reader().get_txn_record(anchor, txn_id)? else {
             return Ok(RangeResponse::Record(None));
         };
@@ -1102,7 +1150,7 @@ impl RangeEvaluator {
     /// Single-key fast path (§6): a committed version above the cache and the newest version,
     /// applied without its log sync; the caller waits for `sync` (ADR-040).
     fn fast_write(&self, key: &[u8], value: &VersionValue) -> Result<RangeResponse> {
-        let _latch = self.write_latch();
+        let _latch = self.write_latch()?;
         let mut ts = self.hlc().now();
         let cached = self.ts_cache().max_point(key);
         if cached.ts >= ts {
@@ -1133,7 +1181,7 @@ impl RangeEvaluator {
     /// Steps 2–3 of the one-phase commit (`commit.rs`) under the anchor's write latch, after
     /// checking the lease floor and that the record is still this transaction's `PENDING` one.
     fn commit_one_phase(&self, c: &CommitRequest, config: &TxnConfig) -> Result<RangeResponse> {
-        let (_latch, floor) = self.write_latch_floor();
+        let (_latch, floor) = self.write_latch_floor()?;
         // Every intent written under the current lease is above its start (timestamp cache):
         // a commit at or below it resolves intents written under an earlier lease of this
         // replica, and would land below the closed timestamps (TC-REP-006) other leaseholders
@@ -1267,7 +1315,7 @@ impl RangeEvaluator {
         commit_ts: Timestamp,
         keys: &[Vec<u8>],
     ) -> Result<RangeResponse> {
-        let (_latch, floor) = self.write_latch_floor();
+        let (_latch, floor) = self.write_latch_floor()?;
         if commit_ts <= floor {
             // As 1PC (PD-371): a restart writes the next epoch above it.
             return Ok(RangeResponse::Refused(format!(
@@ -1312,7 +1360,7 @@ impl RangeEvaluator {
         record: &TxnRecord,
         durable: bool,
     ) -> Result<RangeResponse> {
-        let _latch = self.write_latch();
+        let _latch = self.write_latch()?;
         let current = self.replica().reader().get_txn_record(anchor, txn_id)?;
         match current.map(|r| r.status) {
             Some(RecordStatus::Pending | RecordStatus::Staging) => {}
@@ -1336,7 +1384,7 @@ impl RangeEvaluator {
 
     /// Parallel commit step 5 (`parallel.rs`): `STAGING` → `COMMITTED`, durably.
     fn commit_record(&self, anchor: &[u8], txn_id: &TxnId) -> Result<RangeResponse> {
-        let _latch = self.write_latch();
+        let _latch = self.write_latch()?;
         match self.replica().reader().get_txn_record(anchor, txn_id)? {
             Some(mut r) if r.status == RecordStatus::Staging => {
                 r.status = RecordStatus::Committed;
@@ -1363,7 +1411,7 @@ impl RangeEvaluator {
         resolve: &[Vec<u8>],
         config: &TxnConfig,
     ) -> Result<RangeResponse> {
-        let _latch = self.write_latch();
+        let _latch = self.write_latch()?;
         let mut writer = self.replica().writer();
         let status = match self.replica().reader().get_txn_record(anchor, txn_id)? {
             Some(mut record)

@@ -34,7 +34,7 @@ internal sealed record ParsedConnectionString(
 /// <c>authMechanism</c> (SCRAM-SHA-256 | X509 | APIKEY) with <c>apiKey</c>, <c>appName</c>,
 /// <c>connectTimeoutMs</c>, <c>operationTimeoutMs</c>, <c>readConsistency</c>,
 /// <c>maxStalenessMs</c>, <c>writeConcern</c>, <c>retryReads</c>, <c>retryWrites</c>,
-/// <c>maxRetries</c>, <c>connectionsPerEndpoint</c>. TLS is off by default (ADR-034); without an
+/// <c>maxRetries</c>, <c>connectionsPerEndpoint</c>, <c>discoverTopology</c>. TLS is off by default (ADR-034); without an
 /// explicit <c>tls</c>, any tls* option or <c>authMechanism=X509</c> turns it on, and
 /// <c>tls=false</c> with either is an error.
 /// </remarks>
@@ -117,7 +117,7 @@ internal static class ConnectionString
     }
 
     /// <summary><c>host[:port]</c> → canonical authority; DNS names in lower case, the same spelling for equal hosts.</summary>
-    private static string ParseHost(string text)
+    internal static string ParseHost(string text)
     {
         Endpoint e;
         try
@@ -215,6 +215,9 @@ internal static class ConnectionString
                     break;
                 case "CONNECTIONSPERENDPOINT":
                     settings.ConnectionsPerEndpoint = Int(key, value, 1, 64);
+                    break;
+                case "DISCOVERTOPOLOGY":
+                    settings.DiscoverTopology = Bool(key, value);
                     break;
                 case "READCONSISTENCY":
                     settings.ReadConsistency = Enum<ReadConsistency>(key, value);

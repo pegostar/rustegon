@@ -65,18 +65,14 @@ func (c *Client) Close(ctx context.Context) error {
 	}
 	c.exec.closed.Store(true)
 	_ = ctx
-	c.exec.auth.logout(c.pool.slots[0].conn)
+	c.exec.auth.logout(c.pool.acquire(nil, nil, nil, false).conn)
 	c.pool.close()
 	return nil
 }
 
 // connect authenticates eagerly (conformance `open`): a bad credential fails here.
 func (c *Client) connect(ctx context.Context) error {
-	if err := c.exec.checkOpen(); err != nil {
-		return err
-	}
-	_, err := c.exec.auth.authorization(ctx, c.pool.slots[0].conn)
-	return mapError(ctx, err)
+	return c.exec.login(ctx)
 }
 
 // Ping checks that the server answers.

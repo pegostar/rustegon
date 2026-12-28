@@ -15,6 +15,13 @@ workspace = true
 getrandom.workspace = true
 tokio = { workspace = true, features = ["net", "time", "rt", "io-util"] }
 
+# Free space of a volume (NFR-REL-004): both already in the tree (tempfile, tokio).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

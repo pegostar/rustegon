@@ -3,6 +3,8 @@
 
 package io.rustegon.driver;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -15,7 +17,7 @@ import java.util.Set;
  * The runner operation {@code runRetryScenarios} (drivers/conformance/README.md §7–§8): every
  * scenario of {@code retry.yaml} runs against a fresh {@link FakeServer} with a fresh client,
  * and the outcome, the call counts, the request ids, the deadlines and the backoff delays are
- * checked against the scenario (rules R1–R6 of the file header).
+ * checked against the scenario (rules R1–R10 of the file header).
  */
 final class RetryScenarios {
     /** Tolerance of the delay check (retry.yaml header). */
@@ -32,7 +34,10 @@ final class RetryScenarios {
         List<String> failures = new ArrayList<>();
         for (Map<String, Object> s : (List<Map<String, Object>>) root.get("scenarios")) {
             try {
-                String d = scenario(s, (Map<String, Object>) defaults.get("settings"), backoff);
+                String d = null;
+                for (int round = rounds(s); d == null && round > 0; round--) {
+                    d = scenario(s, (Map<String, Object>) defaults.get("settings"), backoff);
+                }
                 if (d != null) {
                     failures.add(s.get("name") + ": " + d);
                 }
@@ -41,6 +46,16 @@ final class RetryScenarios {
             }
         }
         return failures;
+    }
+
+    /** With several nodes the driver's choice is random: a few rounds see each of them. */
+    private static int rounds(Map<String, Object> s) {
+        return !(s.get("nodes") instanceof Map<?, ?> n) ? 1 : n.containsKey("down") ? 3 : 8;
+    }
+
+    private static int count(Map<String, Object> s, String key, int absent) {
+        return s.get("nodes") instanceof Map<?, ?> m && m.get(key) instanceof Number n
+                ? n.intValue() : absent;
     }
 
     @SuppressWarnings("unchecked")
@@ -53,14 +68,29 @@ final class RetryScenarios {
         Map<String, List<Map<String, Object>>> script = s.get("server") == null ? Map.of()
                 : (Map<String, List<Map<String, Object>>>) s.get("server");
         OpRunner.Env env = env();
+        List<Socket> down = new ArrayList<>();
         try (FakeServer server = new FakeServer(script,
-                y -> ConformanceValues.value(y, r -> null, x -> x))) {
+                y -> ConformanceValues.value(y, r -> null, x -> x), count(s, "up", 1))) {
+            List<String> endpoints = new ArrayList<>(server.endpoints());
+            int seeds = count(s, "seeds", 0);
+            if (seeds > 0) {
+                server.announce(endpoints);
+                endpoints.subList(seeds, endpoints.size()).clear();
+            }
+            for (int i = count(s, "down", 0); i > 0; i--) {
+                // Bound, so that nobody else takes the port, but never listening: refused.
+                Socket socket = new Socket();
+                down.add(socket);
+                socket.bind(new InetSocketAddress("127.0.0.1", 0));
+                endpoints.add("127.0.0.1:" + socket.getLocalPort());
+            }
             RustegonClientSettings.Builder b = RustegonClientSettings.builder()
-                    .endpoints(server.endpoint()).tls(TlsSettings.disabled())
+                    .endpoints(endpoints).tls(TlsSettings.disabled())
                     .defaultDatabase("fake")
                     .retryReads((Boolean) settings.get("retryReads"))
                     .retryWrites((Boolean) settings.get("retryWrites"))
                     .maxRetries(((Number) settings.get("maxRetries")).intValue())
+                    .discoverTopology((Boolean) settings.get("discoverTopology"))
                     .defaultOperationTimeout(Duration.ofMillis(((Number) settings.get(
                             "operationTimeoutMs")).longValue()));
             b.credential("scram".equals(s.get("credential"))
@@ -76,6 +106,13 @@ final class RetryScenarios {
             }
             try (RustegonClient client = RustegonClient.create(b.build())) {
                 OpRunner runner = new OpRunner(client, "fake", "c", env);
+                if (s.get("before") instanceof Map<?, ?> before) {
+                    try {
+                        runner.run(new HashMap<>((Map<String, Object>) before));
+                    } catch (Exception e) {
+                        // Whatever its outcome (file header).
+                    }
+                }
                 try {
                     runner.run(op);
                 } catch (AssertionError e) {
@@ -87,6 +124,10 @@ final class RetryScenarios {
                 }
             }
             return calls(server, expect, backoff);
+        } finally {
+            for (Socket socket : down) {
+                socket.close();
+            }
         }
     }
 
@@ -109,6 +150,22 @@ final class RetryScenarios {
                 }
                 if (ids.size() != 1 || ids.contains("")) {
                     return rpc + " request ids " + ids + ", expected one non-empty id";
+                }
+            }
+        }
+        if (expect.get("oneNode") instanceof List<?> rpcs) {
+            List<Integer> nodes = nodes(server, rpcs);
+            if (Set.copyOf(nodes).size() > 1) {
+                return rpcs + " went to nodes " + nodes;
+            }
+        }
+        if (expect.get("otherNode") instanceof List<?> rpcs) {
+            for (Object rpc : rpcs) {
+                List<Integer> nodes = nodes(server, List.of(rpc));
+                for (int i = 1; i < nodes.size(); i++) {
+                    if (nodes.get(i).equals(nodes.get(i - 1))) {
+                        return rpc + " tried again on the same node: " + nodes;
+                    }
                 }
             }
         }
@@ -143,6 +200,12 @@ final class RetryScenarios {
             }
         }
         return null;
+    }
+
+    /** The nodes the calls of {@code rpcs} reached, in arrival order. */
+    private static List<Integer> nodes(FakeServer server, List<?> rpcs) {
+        return server.calls().stream().filter(c -> rpcs.contains(c.rpc)).map(c -> c.node)
+                .toList();
     }
 
     /**

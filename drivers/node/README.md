@@ -21,6 +21,9 @@ await client.withTransaction(async (txn) => {
 TLS: `rustegon://host/?tlsCaFile=/etc/rustegon/ca.crt` (any `tls*` option or `authMechanism=X509`
 turns TLS on; `tls=false` with one of them is an error). API key: `{ apiKey: 'rgn_…' }`.
 
+Several nodes: list some in `hosts` (or `rustegon://db1,db2/`); the driver also uses the nodes the cluster
+announces (`discoverTopology: false` turns that off) and leaves aside the ones it cannot reach.
+
 ## Development
 
 Requires Node.js ≥ 20 (developed on 24). The TypeScript sources run directly under `node --test`.
@@ -57,7 +60,8 @@ Generated code (never edited by hand): `src/generated/` (`npm run generate`, buf
 | 009, 012 | Against `rustegond` (TLS): SCRAM login, ping, server info, wrong password; CRUD, find, RGQL | `test/integration/smoke.test.ts` |
 | 010 | Against a plain-text `rustegond`: bare connection string logs in (ADR-034); TLS client fails with `UnavailableError` | `test/integration/plaintext.test.ts` |
 | 011 | Builders → AST vectors of `drivers/conformance/ast/*.json` | `test/unit/ast.test.ts` |
-| 016 | Every scenario of `retry.yaml` on the in-process fake gRPC server (R1–R8, `withTransaction`, RGN-2006 resolution) | `test/unit/retry.test.ts` |
+| 016 | Every scenario of `retry.yaml` on the in-process fake gRPC server (R1–R10, `withTransaction`, RGN-2006 resolution) | `test/unit/retry.test.ts` |
 | 020 | Conformance runner of `drivers/conformance/{crud,query,cursor,bulk,txn,errors,schema,auth,client}/` | `test/conformance/suite.test.ts` |
 | 021…025 | Models, id/rev/counter, `mapping/vectors.yaml`, polymorphism, round trips | `test/unit/mapping.test.ts` |
+| 037…041 | Several nodes: ejection, lost writes and commits, announced nodes, discovery, `connect()` | `test/unit/nodes.test.ts` |
 | 027 | `DRIVER_VERSION` = `package.json` version | `test/unit/version.test.ts` |

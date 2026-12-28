@@ -261,6 +261,7 @@ class UpdateUserRequest(_message.Message):
     DISABLED_FIELD_NUMBER: _builtins.int
     MUST_CHANGE_PASSWORD_FIELD_NUMBER: _builtins.int
     X509_SUBJECT_FIELD_NUMBER: _builtins.int
+    UNLOCK_FIELD_NUMBER: _builtins.int
     name: _builtins.str
     """Name."""
     password: _builtins.str
@@ -271,6 +272,8 @@ class UpdateUserRequest(_message.Message):
     """Force a password change."""
     x509_subject: _builtins.str
     """New X.509 subject mapping ("" removes it)."""
+    unlock: _builtins.bool
+    """End a lockout after failed logins, on every node (FR-SEC-006)."""
     @_builtins.property
     def roles(self) -> Global___RoleGrantList:
         """New role grants."""
@@ -284,10 +287,11 @@ class UpdateUserRequest(_message.Message):
         disabled: _builtins.bool | None = ...,
         must_change_password: _builtins.bool | None = ...,
         x509_subject: _builtins.str | None = ...,
+        unlock: _builtins.bool = ...,
     ) -> None: ...
     _HasFieldArgType: _TypeAlias = _typing.Literal["_disabled", b"_disabled", "_must_change_password", b"_must_change_password", "_password", b"_password", "_roles", b"_roles", "_x509_subject", b"_x509_subject", "disabled", b"disabled", "must_change_password", b"must_change_password", "password", b"password", "roles", b"roles", "x509_subject", b"x509_subject"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_disabled", b"_disabled", "_must_change_password", b"_must_change_password", "_password", b"_password", "_roles", b"_roles", "_x509_subject", b"_x509_subject", "disabled", b"disabled", "must_change_password", b"must_change_password", "name", b"name", "password", b"password", "roles", b"roles", "x509_subject", b"x509_subject"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_disabled", b"_disabled", "_must_change_password", b"_must_change_password", "_password", b"_password", "_roles", b"_roles", "_x509_subject", b"_x509_subject", "disabled", b"disabled", "must_change_password", b"must_change_password", "name", b"name", "password", b"password", "roles", b"roles", "unlock", b"unlock", "x509_subject", b"x509_subject"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__disabled: _TypeAlias = _typing.Literal["disabled"]  # noqa: Y015
     _WhichOneofArgType__disabled: _TypeAlias = _typing.Literal["_disabled", b"_disabled"]  # noqa: Y015

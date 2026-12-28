@@ -46,9 +46,10 @@ use std::{
 
 use rustegon_common::{Error, ErrorCode};
 use rustegon_engine::{
-    AccessMode, Isolation, OrphanStatus, Priority, Transaction, TransactionStatus, TxnOptions,
-    format_txn_id, parse_txn_id,
+    AccessMode, Isolation, KillOutcome, OrphanStatus, Priority, Transaction, TransactionStatus,
+    TxnListing, TxnOptions, format_txn_id, parse_txn_id,
 };
+use rustegon_security::rbac::Action;
 /// Raw transaction id (16 bytes, `rustegon_engine::Transaction::id`).
 type TxnId = [u8; 16];
 use rustegon_sim_api::Clock;
@@ -414,7 +415,12 @@ pub struct BeginInput {
     pub idle_timeout: Option<Duration>,
     /// Write concern at commit.
     pub write_concern: WriteConcern,
+    /// Name shown when transactions are listed (at most 128 bytes).
+    pub label: Option<String>,
 }
+
+/// Longest transaction label.
+const MAX_LABEL_BYTES: usize = 128;
 
 /// `Begin` output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,6 +497,16 @@ impl TransactionService {
                 "this read consistency needs a read-only transaction",
             ));
         }
+        if input
+            .label
+            .as_ref()
+            .is_some_and(|l| l.len() > MAX_LABEL_BYTES)
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("a transaction label takes at most {MAX_LABEL_BYTES} bytes"),
+            ));
+        }
         let at = self.plane.read_timestamp(ctx, input.consistency)?;
         let config = self.plane.db.txn_config();
         let liveness = config.liveness_timeout;
@@ -510,13 +526,14 @@ impl TransactionService {
             timeout: None,
         };
         let db = Arc::clone(&self.plane.db);
+        let (user, label) = (owner_of(ctx), input.label);
         // Abandon: if the deadline passes first, the returned handle is dropped (rollback of a
         // transaction that never wrote).
         let txn = self
             .deps
             .executor
             .run(ctx, Completion::Abandon, move |_| {
-                let txn = db.begin(&options);
+                let txn = db.begin_as(&options, user, label);
                 if let Some(ts) = at {
                     txn.read_at(ts)?;
                 }
@@ -644,6 +661,79 @@ impl TransactionService {
             .await;
         self.plane.txns.mark_finished_if_done(lease.entry());
         result.map(|engine| engine.min(idle))
+    }
+
+    /// Whose transactions the caller reaches: its own, or everyone's (`None`) with `txn_kill`
+    /// on `cluster` (DEC-063).
+    fn only(&self, ctx: &RequestContext) -> Option<String> {
+        if self.plane.allows_on_cluster(ctx, Action::TxnKill) {
+            None
+        } else {
+            // Never `None` here: such a caller is authenticated.
+            Some(owner_of(ctx).unwrap_or_default())
+        }
+    }
+
+    /// The transactions open on every node that the caller reaches (FR-TXN-010).
+    ///
+    /// # Errors
+    /// RGN-4001, RGN-5006.
+    pub async fn list(&self, ctx: &RequestContext) -> Result<TxnListing, Error> {
+        ctx.check_deadline(self.deps.clock.as_ref())?;
+        self.plane.authenticated(ctx)?;
+        let db = Arc::clone(&self.plane.db);
+        let mut listing = self
+            .deps
+            .executor
+            .run(
+                ctx,
+                Completion::Abandon,
+                move |_| Ok(db.list_transactions()),
+            )
+            .await?;
+        if let Some(user) = self.only(ctx) {
+            listing
+                .transactions
+                .retain(|(_, t)| t.user.as_ref() == Some(&user));
+        }
+        Ok(listing)
+    }
+
+    /// Kills an open transaction, on whichever node, and releases its locks; `false` when its
+    /// commit had started or it had ended. Audited.
+    ///
+    /// # Errors
+    /// RGN-1001 (malformed id), RGN-1030 (no such transaction, or another principal's without
+    /// the privilege), RGN-3002 while a node that may hold it does not answer.
+    pub async fn kill(&self, ctx: &RequestContext, txn_id: &str) -> Result<bool, Error> {
+        ctx.check_deadline(self.deps.clock.as_ref())?;
+        self.plane.authenticated(ctx)?;
+        let id = parse_txn_id(txn_id).map_err(|e| e.with_detail("field", "txn_id"))?;
+        let (db, only) = (Arc::clone(&self.plane.db), self.only(ctx));
+        let (outcome, silent) = self
+            .deps
+            .executor
+            .run(ctx, Completion::Await, move |_| {
+                Ok(db.kill_transaction(&id, only.as_deref()))
+            })
+            .await?;
+        let killed = outcome == KillOutcome::Killed;
+        self.plane
+            .audit_kill(ctx, &format_txn_id(&id), killed)
+            .await;
+        if outcome != KillOutcome::Unknown {
+            return Ok(killed);
+        }
+        if silent.is_empty() {
+            return Err(not_found());
+        }
+        let nodes: Vec<String> = silent.iter().map(u64::to_string).collect();
+        Err(Error::new(
+            ErrorCode::Unavailable,
+            "transaction not found on the nodes that answered",
+        )
+        .with_retryable(true)
+        .with_detail("unreachable_nodes", nodes.join(",")))
     }
 
     /// Active registered transactions (diagnostics, tests).

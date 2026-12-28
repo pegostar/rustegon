@@ -853,9 +853,10 @@ public final class RustegonCollection<T> {
             def.addKeys(AstIndexKey.newBuilder().setPath(Ast.path(k.path()))
                     .setDescending(k.descending()));
         }
-        IndexInfo info = info(ops().unary(SchemaServiceGrpc.getCreateIndexMethod(),
+        var created = ops().unaryLocated(SchemaServiceGrpc.getCreateIndexMethod(),
                 CreateIndexRequest.newBuilder().setDatabase(db.name()).setDefinition(def)
-                        .build(), Operations.Kind.NONE, ctx).getIndex());
+                        .build(), Operations.Kind.NONE, ctx);
+        IndexInfo info = info(created.value().getIndex());
         Duration timeout = ctx.timeout() != null ? ctx.timeout()
                 : ops().settings().defaultOperationTimeout();
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -866,10 +867,11 @@ public final class RustegonCollection<T> {
                         + timeout.toMillis() + " ms", null);
             }
             Operations.sleep(INDEX_POLL_MILLIS);
+            // Only the node that builds the index knows that the build failed.
             state = state(ops().unary(SchemaServiceGrpc.getIndexBuildProgressMethod(),
                     IndexBuildProgressRequest.newBuilder().setDatabase(db.name())
                             .setCollection(name).setName(indexName).build(),
-                    Operations.Kind.READ, ctx).getState());
+                    Operations.Kind.READ, ctx.firstOn(created.node())).getState());
         }
         return new IndexInfo(info.name(), info.keys(), info.unique(), state);
     }

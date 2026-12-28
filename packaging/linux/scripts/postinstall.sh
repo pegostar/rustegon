@@ -45,9 +45,24 @@ if [ -z "$upgrade" ] && [ ! -e "$CONFIG" ]; then
   fi
 fi
 
+# An upgrade one minor version at a time (PD-778, database-engine.md §8.1): the new binaries
+# check the cluster version the node last recorded. `rustegond` refuses to start over it
+# anyway; here the refusal is said at install time and a running service is left alone.
+# shortcut: reads the package's data directory only; a node configured elsewhere is checked
+# by `rustegond` at its start.
+refused=""
+if [ -n "$upgrade" ] && ! /usr/bin/rustegon upgrade check --data-dir /var/lib/rustegon; then
+  refused=1
+  echo "rustegon: this version cannot take over the node in /var/lib/rustegon (see above):" >&2
+  echo "  the service was not restarted. Install the version that ran before, or the next" >&2
+  echo "  minor version first; data and configuration are untouched." >&2
+fi
+
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload >/dev/null 2>&1 || true
-  if [ -n "$upgrade" ]; then
+  if [ -n "$upgrade" ] && [ -n "$refused" ]; then
+    : # Not restarted (above): the running node keeps serving on the binaries it loaded.
+  elif [ -n "$upgrade" ]; then
     # An upgrade restarts a running service on the new binaries, a stopped one stays stopped.
     systemctl try-restart rustegon.service >/dev/null 2>&1 || true
   elif [ -e "$CONFIG" ]; then

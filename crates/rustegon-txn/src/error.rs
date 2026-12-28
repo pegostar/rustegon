@@ -27,6 +27,8 @@ pub enum AbortReason {
     MaxDuration,
     /// Its write set exceeded the limits (`RGN-2004`).
     TooLarge,
+    /// An administrator or its own principal killed it (FR-TXN-010).
+    Killed,
 }
 
 impl AbortReason {
@@ -40,6 +42,7 @@ impl AbortReason {
             Self::TimeoutPushed => "timeout_pushed",
             Self::MaxDuration => "max_duration",
             Self::TooLarge => "too_large",
+            Self::Killed => "killed",
         }
     }
 

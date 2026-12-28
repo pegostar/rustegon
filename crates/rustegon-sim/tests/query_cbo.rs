@@ -23,14 +23,18 @@ mod common;
 use common::{DB, js, open, plan, q, rows_of};
 use rustegon_common::ErrorCode;
 use rustegon_engine::embedded::EmbeddedDb;
-use rustegon_query::{ExecOptions, Optimizer, Params, bind::IndexHint, stats::StatsConfig};
+use rustegon_query::{
+    ExecOptions, Optimizer, Params,
+    bind::IndexHint,
+    stats::{CostConfig, StatsConfig},
+};
 use rustegon_sim::workload::rng::SimRng;
 
-/// Rows of the skewed collection: 1 KiB documents, so a scan costs ~40 pages.
+/// Rows of the skewed collection: 2 KB documents, so the scan costs ~75 pages, above `query.cost.min_pages`.
 const ROWS: u64 = 600;
 
 fn pad() -> String {
-    "x".repeat(1000)
+    "x".repeat(2000)
 }
 
 /// `s` = `'a'` in 90 % of the rows, a unique `'r<i>'` otherwise; `n` unique; `b` 7 values;
@@ -120,6 +124,56 @@ fn tc_ql_001_cbo_plan_choice_after_analyze_and_cache_refresh() {
     b.sort_by_key(js);
     assert_eq!(a, b);
     assert_eq!(a.len(), 540);
+}
+
+/// FR-QL-001 (audit item B4): `ALTER INDEX` hides an index from the planner and shows it again,
+/// and the drops remove what they name, or answer `RGN-1030`.
+#[test]
+fn tc_ql_001_alter_index_and_drops_execute() {
+    let db = open(96);
+    q(&db, "CREATE INDEX i_n ON t (n)");
+    q(&db, "INSERT INTO t VALUES {_id: 1, n: 1}, {_id: 2, n: 2}");
+    let by_n = "FROM t WHERE n = 2 SELECT VALUE _id";
+    assert!(plan(&db, by_n).contains("IndexScan"));
+    q(&db, "ALTER INDEX t.i_n SET HIDDEN");
+    assert!(plan(&db, by_n).contains("CollectionScan"));
+    // Maintained while hidden.
+    q(&db, "INSERT INTO t VALUE {_id: 3, n: 2}");
+    q(&db, "ALTER INDEX t.i_n SET VISIBLE");
+    assert!(plan(&db, by_n).contains("IndexScan"));
+    assert_eq!(q(&db, by_n).rows.len(), 2);
+    let code = |text: &str| db.query(DB, text, &Params::new()).unwrap_err().code();
+    assert_eq!(
+        code("ALTER INDEX t.nope SET HIDDEN"),
+        ErrorCode::IndexNotFound
+    );
+    q(&db, "DROP COLLECTION t");
+    assert!(db.collection(DB, "t").unwrap().is_none());
+    assert_eq!(code("DROP COLLECTION t"), ErrorCode::NotFound);
+    q(&db, &format!("DROP DATABASE {DB}"));
+    assert_eq!(code(&format!("DROP DATABASE {DB}")), ErrorCode::NotFound);
+}
+
+/// Statistics of a collection too small to matter do not change its plans (PD-803): measured
+/// at this size a full scan looks cheaper than any lookup, and would stay so as it grows.
+#[test]
+fn tc_ql_001_small_collection_keeps_its_lookups_after_analyze() {
+    let db = open(95);
+    q(&db, "CREATE INDEX i_n ON t (n)");
+    let rows: Vec<String> = (0..100).map(|i| format!("{{_id: {i}, n: {i}}}")).collect();
+    q(&db, &format!("INSERT INTO t VALUES {}", rows.join(", ")));
+    analyze(&db);
+    assert!(plan(&db, "FROM t WHERE _id = 5").contains("PrimaryGet"));
+    assert!(plan(&db, "FROM t WHERE n = 5").contains("IndexScan shop.t.i_n"));
+    // A read by `_id` never becomes a scan, whatever the size at which costs apply.
+    let always = ExecOptions {
+        cost: CostConfig {
+            min_pages: 0.0,
+            ..CostConfig::default()
+        },
+        ..ExecOptions::default()
+    };
+    assert!(explain_with(&db, "FROM t WHERE _id = 5", &always).contains("PrimaryGet"));
 }
 
 fn pick<'a>(r: &SimRng, items: &[&'a str]) -> &'a str {

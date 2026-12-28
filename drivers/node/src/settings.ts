@@ -87,6 +87,8 @@ export interface ClientOptions {
   retryWrites?: boolean;
   maxRetries?: number;
   connectionsPerEndpoint?: number;
+  /** Use the nodes the cluster announces too, not only `hosts` (default true, DEC-067). */
+  discoverTopology?: boolean;
   /** PD-076: log in although the account must change its password (only `changePassword` works). */
   allowPasswordChangeOnly?: boolean;
 }
@@ -114,6 +116,7 @@ export interface ResolvedSettings {
   readonly retryWrites: boolean;
   readonly maxRetries: number;
   readonly connectionsPerEndpoint: number;
+  readonly discoverTopology: boolean;
   readonly allowPasswordChangeOnly: boolean;
 }
 
@@ -142,6 +145,7 @@ export const DEFAULTS: ResolvedSettings = Object.freeze({
   retryWrites: true,
   maxRetries: 1,
   connectionsPerEndpoint: 2,
+  discoverTopology: true,
   allowPasswordChangeOnly: false,
 });
 
@@ -262,6 +266,9 @@ function applyQuery(options: ClientOptions, query: string): void {
       case 'CONNECTIONSPERENDPOINT':
         options.connectionsPerEndpoint = int(key, value, 1, 64);
         break;
+      case 'DISCOVERTOPOLOGY':
+        options.discoverTopology = bool(key, value);
+        break;
       case 'READCONSISTENCY':
         options.readConsistency = oneOf<ReadConsistency>(key, value, READ_CONSISTENCIES);
         break;
@@ -354,6 +361,7 @@ export function resolveSettings(base: ClientOptions, overrides: ClientOptions = 
     retryWrites: boolOption('retryWrites', o.retryWrites, DEFAULTS.retryWrites),
     maxRetries: intOption('maxRetries', o.maxRetries, DEFAULTS.maxRetries, 0, 10),
     connectionsPerEndpoint: intOption('connectionsPerEndpoint', o.connectionsPerEndpoint, DEFAULTS.connectionsPerEndpoint, 1, 64),
+    discoverTopology: boolOption('discoverTopology', o.discoverTopology, DEFAULTS.discoverTopology),
     allowPasswordChangeOnly: boolOption('allowPasswordChangeOnly', o.allowPasswordChangeOnly, false),
   };
   return settings;

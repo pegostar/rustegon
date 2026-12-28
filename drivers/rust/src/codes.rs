@@ -82,6 +82,8 @@ pub(crate) const PERMISSION_DENIED: u32 = 4002;
 pub(crate) const SESSION_EXPIRED: u32 = 4005;
 pub(crate) const TRANSACTION_ABORTED: u32 = 2002;
 pub(crate) const COMMIT_OUTCOME_UNKNOWN: u32 = 2006;
+pub(crate) const UNAVAILABLE: u32 = 3002;
+pub(crate) const NODE_DRAINING: u32 = 3004;
 
 /// The name of a code, `RGN-<code>` when unknown (newer server).
 pub(crate) fn name_of(code: u32) -> String {

@@ -2057,6 +2057,7 @@ name = "rustegon-cli"
 version = "0.3.0"
 dependencies = [
  "clap",
+ "flate2",
  "hyper-util",
  "rpassword",
  "rustegon-backup",
@@ -2075,6 +2076,7 @@ dependencies = [
  "tonic",
  "tower",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -2229,6 +2231,7 @@ dependencies = [
 name = "rustegon-query"
 version = "0.3.0"
 dependencies = [
+ "aes-gcm",
  "proptest",
  "regex",
  "rustegon-catalog",
@@ -2242,6 +2245,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "twox-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -2377,8 +2381,10 @@ name = "rustegon-sim-api"
 version = "0.3.0"
 dependencies = [
  "getrandom 0.4.3",
+ "rustix",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

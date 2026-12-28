@@ -908,3 +908,239 @@ fn tc_bkp_004_cli_point_in_time_restore_against_rustegond() {
     );
     assert!(now.contains(&old_timelines[0]));
 }
+
+/// TC-ENG-005 / TC-ENG-006 through the CLI on one node (PD-777, PD-778; database-engine.md
+/// §8.1): `upgrade check` passes for this version, a node claiming the next minor is shown as
+/// finalizable, `cluster finalize-upgrade` moves the cluster version, and afterwards
+/// `upgrade check` refuses this version.
+#[test]
+fn tc_eng_005_cli_checks_reports_and_finalizes_an_upgrade() {
+    let env = Env::new();
+    let pw = env.write("admin.pw", &format!("{ADMIN_PASSWORD}\n"));
+    env.init(&["--admin-password-file", &pw]).ok();
+    let login = [("RUSTEGON_PASSWORD", ADMIN_PASSWORD)];
+    let ca = env.ca();
+    let data = env.data_dir().display().to_string();
+    let mut fields = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|f| f.parse::<u16>().unwrap());
+    let (major, minor) = (fields.next().unwrap(), fields.next().unwrap());
+    let (old, new) = (format!("{major}.{minor}"), format!("{major}.{}", minor + 1));
+    let command = |daemon: &Daemon, command: &[&str], tail: &[&str]| {
+        let http = daemon.http_port.to_string();
+        let mut args = command.to_vec();
+        args.extend(conn(&env, daemon, &ca));
+        args.extend(["--user", "admin", "--http-port", &http]);
+        args.extend_from_slice(tail);
+        env.cli(&args, &login)
+    };
+    let json = |run: &common::Run| -> serde_json::Value {
+        serde_json::from_str(run.stdout.lines().next().unwrap()).unwrap()
+    };
+
+    let daemon = env.start(&["--admin-password-file", &pw]);
+    let check = ["upgrade", "check"];
+    let ok = command(&daemon, &check, &["--online", "--data-dir", &data]).ok();
+    assert_eq!(ok.stdout.trim(), "ok");
+    // The alias of the installation documents.
+    command(&daemon, &["upgrade", "preflight"], &["--online"]).ok();
+    env.cli(&["upgrade", "check"], &[]).failed();
+    let status = command(&daemon, &["cluster"], &["status"]).ok();
+    assert_eq!(json(&status)["clusterVersion"], old.as_str());
+    assert_eq!(json(&status)["finalizable"], false, "{}", status.stdout);
+    assert_eq!(
+        command(&daemon, &["cluster"], &["wait-healthy"])
+            .ok()
+            .stdout
+            .trim(),
+        "healthy"
+    );
+    daemon.stop();
+
+    let claim = format!("upgrade.dev_binary_version={new}");
+    let daemon = env.start(&["--set", &claim]);
+    let status = command(&daemon, &["cluster"], &["status"]).ok();
+    assert_eq!(json(&status)["clusterVersion"], old.as_str());
+    assert_eq!(json(&status)["binaryVersion"], new.as_str());
+    assert_eq!(json(&status)["finalizable"], true, "{}", status.stdout);
+    // Not finalized: this version may still take the node back.
+    command(&daemon, &check, &["--online"]).ok();
+    let done = command(&daemon, &["cluster"], &["finalize-upgrade"]).ok();
+    assert_eq!(
+        json(&done)["clusterVersion"],
+        new.as_str(),
+        "{}",
+        done.stdout
+    );
+    assert_eq!(json(&done)["finalizable"], false);
+    let refused = command(&daemon, &check, &["--online"]).failed();
+    assert!(
+        refused.stderr.contains("one minor version at a time"),
+        "{}",
+        refused.stderr
+    );
+    daemon.stop();
+}
+
+/// TC-OPS-009 (FR-OPS-006, AC-OPS-006; PD-781; system-overview.md §7 "Diagnostics bundle"):
+/// `rustegon debug zip` against a node with encryption at rest, after statements, an API key
+/// and a failed login: the bundle holds every listed artifact, `manifest.json` records each
+/// call (the cluster listings refused by a single node included), the logs are the node's JSON
+/// lines, and no entry, decompressed, holds a canary: the admin password, the password of the
+/// failed login, the API key or the key encryption key. A bundle never replaces a file.
+#[test]
+fn tc_ops_009_debug_zip_holds_the_listed_artifacts_and_no_secret() {
+    use std::io::Read as _;
+
+    const WRONG_PASSWORD: &str = "Zq3!wrongCanary#77x";
+    let env = Env::new();
+    let pw = env.write("admin.pw", &format!("{ADMIN_PASSWORD}\n"));
+    let kek_path = env.path("kek.key").display().to_string();
+    env.init(&[
+        "--admin-password-file",
+        &pw,
+        "--encryption",
+        &format!("file:{kek_path}"),
+    ])
+    .ok();
+    let kek = std::fs::read_to_string(&kek_path)
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(kek.len(), 64);
+    let daemon = env.start(&["--admin-password-file", &pw]);
+    let ca = env.ca();
+    let base = conn(&env, &daemon, &ca);
+    let login = [("RUSTEGON_PASSWORD", ADMIN_PASSWORD)];
+    let admin = |command: &[&str], rest: &[&str]| {
+        let mut args = command.to_vec();
+        args.extend(base.iter().copied());
+        args.extend(["--user", "admin"]);
+        args.extend_from_slice(rest);
+        env.cli(&args, &login)
+    };
+    admin(
+        &["shell"],
+        &["-c", "CREATE DATABASE shop; CREATE COLLECTION shop.orders"],
+    )
+    .ok();
+    admin(
+        &["shell"],
+        &["-c", "INSERT INTO shop.orders VALUE {_id: 1}"],
+    )
+    .ok();
+    let key_file = env.path("admin.key").display().to_string();
+    admin(
+        &["apikey"],
+        &["create", "--secret-file", &key_file, "--description", "ci"],
+    )
+    .ok();
+    let api_key = std::fs::read_to_string(&key_file)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let mut wrong = vec!["shell"];
+    wrong.extend(base.iter().copied());
+    wrong.extend(["--user", "admin", "-c", "FROM shop.orders"]);
+    env.cli(&wrong, &[("RUSTEGON_PASSWORD", WRONG_PASSWORD)])
+        .failed();
+
+    let http = daemon.http_port.to_string();
+    let out = env.path("bundle.zip").display().to_string();
+    let zip_args = ["--http-port", &http, "--out", &out];
+    let made = admin(&["debug", "zip"], &zip_args).ok();
+    assert_eq!(made.stdout.trim(), out);
+    let again = admin(&["debug", "zip"], &zip_args).failed();
+    assert!(again.stderr.contains("bundle.zip"), "{}", again.stderr);
+
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let mut entries = std::collections::BTreeMap::new();
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).unwrap();
+        let full = file.name().unwrap().into_owned();
+        let (top, name) = full.split_once('/').unwrap();
+        assert!(top.starts_with("rustegon-debug-"), "{top}");
+        let name = name.to_owned();
+        let mut body = Vec::new();
+        file.read_to_end(&mut body).unwrap();
+        entries.insert(name, body);
+    }
+    let names: Vec<&str> = entries.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "cluster-members.json",
+            "cluster-ranges.json",
+            "cluster-version.json",
+            "databases.json",
+            "health-ready.json",
+            "logs.ndjson",
+            "manifest.json",
+            "metrics.txt",
+            "restore-status.json",
+            "server-info.json",
+            "settings.json",
+        ]
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+    assert_eq!(manifest["bundleFormat"], 1);
+    let recorded = manifest["entries"].as_array().unwrap();
+    assert_eq!(recorded.len(), 10, "{manifest}");
+    for entry in recorded {
+        // A single node refuses the two cluster listings; the bundle records it and goes on.
+        let single = matches!(
+            entry["file"].as_str().unwrap(),
+            "cluster-members.json" | "cluster-ranges.json"
+        );
+        assert_eq!(entry["status"], if single { 412 } else { 200 }, "{entry}");
+    }
+    for json in [
+        "settings.json",
+        "server-info.json",
+        "cluster-version.json",
+        "databases.json",
+    ] {
+        serde_json::from_slice::<serde_json::Value>(&entries[json])
+            .unwrap_or_else(|e| panic!("{json}: {e}"));
+    }
+    let logs = String::from_utf8(entries["logs.ndjson"].clone()).unwrap();
+    assert!(
+        logs.contains("rustegond started"),
+        "{} bytes of logs",
+        logs.len()
+    );
+    for line in logs.lines() {
+        serde_json::from_str::<serde_json::Value>(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+    }
+    assert!(
+        String::from_utf8_lossy(&entries["metrics.txt"]).contains("# EOF"),
+        "metrics are not OpenMetrics text"
+    );
+    for (canary, what) in [
+        (ADMIN_PASSWORD, "the admin password"),
+        (WRONG_PASSWORD, "the password of the failed login"),
+        (api_key.as_str(), "the API key"),
+        (kek.as_str(), "the key encryption key"),
+    ] {
+        for (name, body) in &entries {
+            assert!(
+                !String::from_utf8_lossy(body).contains(canary),
+                "{name} holds {what}"
+            );
+        }
+    }
+    daemon.stop();
+}
+
+/// NFR-USE-003: the settings reference needs no server and no configuration.
+#[test]
+fn nfr_use_003_config_reference_prints_every_section() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rustegon"))
+        .args(["config", "reference"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("## [listen]"), "{text}");
+    assert!(text.contains("| `gc.ttl_secs` | integer 600"), "{text}");
+}

@@ -302,6 +302,7 @@ fn settings_model(s: &Settings) -> serde_json::Value {
         }.into())),
         "retryReads": s.retry_reads, "retryWrites": s.retry_writes,
         "maxRetries": s.max_retries, "connectionsPerEndpoint": s.connections_per_endpoint,
+        "discoverTopology": s.discover_topology,
     })
 }
 

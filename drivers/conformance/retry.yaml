@@ -19,7 +19,17 @@
 # - the fake server records every call: RPC name, `rgn-request-id`, `rgn-txn-id` /
 #   request txn_id, `grpc-timeout`, and the arrival time.
 #
+# - `nodes: {up: u, down: d}` (default one node up, none down): the client gets u + d endpoints in
+#   any order (`seeds: s`: only the first s of the `up` ones and the `down` ones, while the default
+#   GetServerInfo reply announces every `up` one as nodeAddresses). The `up` ones are listeners of the same fake server, which share the script and the
+#   record of calls (each call also records its node); on the `down` ones nothing listens. The
+#   choice of a node is random, so such a scenario runs 8 times, each with a new client and server
+#   (3 times with `down` nodes: Windows takes 2 s to refuse a connection).
+# - `before: <operation>` runs before `operation`, whatever its outcome.
+#
 # Expectations:
+# - `oneNode: [rpc, ...]`: every call of the listed RPCs reached the same node;
+# - `otherNode: [rpc]`: consecutive calls of that RPC reached different nodes;
 # - `calls`: exact number of calls per RPC (RPCs not listed: any number, normally 0);
 # - `outcome`: `{result: ...}` (match: subset) or `{error: {code, exception, retryable}}`;
 #   `exception` is the language-neutral class id of errors-map.yaml;
@@ -59,9 +69,32 @@
 #    transaction is the unit of retry, R6), GetMore/KillCursor (R3), admin calls;
 # R8 the operation timeout is one deadline for the whole operation, every attempt and backoff
 #    included (each attempt sends the remaining time as grpc-timeout).
+# R9 which node serves a call, when the driver knows several (DEC-066; with one, R1-R8 alone).
+#    "Could not be reached" is decided by what the gRPC library knows, never by the text of the
+#    error: a connection lost after the request left can say the same words (PD-122).
+#    - a node that cannot be reached (no connection: nothing was sent, a login included) is left
+#      aside for 5 s, doubled at each failure in a row up to 60 s, and the call goes on at once to
+#      a node not tried yet, whatever its class and outside maxRetries; RGN-3004 leaves the node
+#      aside too. With every node left aside, all are candidates again;
+#    - a retry prefers another node, except of a write that may have been applied (a transport
+#      failure after it was sent, RGN-3002, RGN-2006): only its own node remembers the
+#      rgn-request-id, so it goes there; if that node can no longer be reached, the first error is
+#      surfaced and nothing is sent elsewhere;
+#    - the calls of a transaction (operations, Heartbeat, Commit, Rollback) and of a cursor
+#      (GetMore, KillCursor) go only to the node that opened it. Status, and the polling of an
+#      index build, go there first and to any other node when it cannot be reached;
+#    - connect() (the first login) succeeds when any node can be reached.
+# R10 topology discovery (DEC-067), unless discoverTopology is false: after a call that succeeded
+#    (a login by connect() included), when none was done in the last 60 s, the driver calls
+#    SessionService.GetServerInfo on any node, waits for the answer at most 5 s and adds the
+#    nodeAddresses it does not know to its nodes. One call at a time does it; the others do not
+#    wait. A failure or an empty list changes nothing and is not reported. The endpoints of the
+#    settings always stay; a discovered node missing from a later non-empty answer gets no new
+#    calls, except those of the transactions and cursors it holds. TLS settings apply to every
+#    node alike.
 version: 1
 defaults:
-  settings: {retryReads: true, retryWrites: true, maxRetries: 1, operationTimeoutMs: 30000}
+  settings: {retryReads: true, retryWrites: true, maxRetries: 1, operationTimeoutMs: 30000, discoverTopology: false}
   backoff: {baseMs: 10, factor: 2, capMs: 1000, jitter: full}
 scenarios:
   # ------------------------------------------------------------------ reads
@@ -547,3 +580,137 @@ scenarios:
     expect:
       calls: {TransactionService.Begin: 1, TransactionService.Commit: 1, TransactionService.Status: 1}
       outcome: {result: null}
+  # ------------------------------------------------------------------ several nodes (R9)
+  - name: an_unreachable_node_is_skipped_outside_the_retries
+    covers: [Behavior.MultiEndpoint]
+    nodes: {up: 1, down: 2}
+    settings: {maxRetries: 0, retryWrites: false}
+    operation: {object: collection, name: insertOne, args: {document: {"_id": 7}}}
+    server:
+      DocumentService.Insert: [{ok: {results: [{id: 7}]}}]
+    expect:
+      calls: {DocumentService.Insert: 1}
+      outcome: {result: {insertedId: 7}}
+  - name: a_login_skips_an_unreachable_node
+    covers: [Behavior.MultiEndpoint]
+    credential: scram
+    nodes: {up: 1, down: 2}
+    settings: {maxRetries: 0}
+    operation: {object: collection, name: findById, args: {id: 1}}
+    server:
+      DocumentService.Get: [{ok: {document: {"_id": 1}}}]
+    expect:
+      calls: {DocumentService.Get: 1}
+      outcome: {result: {"_id": 1}}
+  - name: a_read_is_retried_on_another_node
+    covers: [Behavior.MultiEndpoint, Behavior.RetryReads]
+    nodes: {up: 3}
+    operation: {object: collection, name: findById, args: {id: 1}}
+    server:
+      DocumentService.Get:
+        - {transport: UNAVAILABLE}
+        - {ok: {document: {"_id": 1}}}
+    expect:
+      calls: {DocumentService.Get: 2}
+      otherNode: [DocumentService.Get]
+      outcome: {result: {"_id": 1}}
+  - name: a_write_that_did_not_run_is_retried_on_another_node
+    covers: [Behavior.MultiEndpoint, Behavior.RetryWrites]
+    nodes: {up: 3}
+    operation: {object: collection, name: insertOne, args: {document: {"_id": 7}}}
+    server:
+      DocumentService.Insert:
+        - {error: {code: 3001, retryable: true}}
+        - {ok: {results: [{id: 7}]}}
+    expect:
+      calls: {DocumentService.Insert: 2}
+      otherNode: [DocumentService.Insert]
+      sameRequestId: [DocumentService.Insert]
+      outcome: {result: {insertedId: 7}}
+  - name: a_write_whose_answer_was_lost_is_retried_on_its_node
+    covers: [Behavior.MultiEndpoint, Behavior.RetryWrites]
+    nodes: {up: 3}
+    operation: {object: collection, name: insertOne, args: {document: {"_id": 7}}}
+    server:
+      DocumentService.Insert:
+        - {transport: UNAVAILABLE}
+        - {ok: {results: [{id: 7}]}}
+    expect:
+      calls: {DocumentService.Insert: 2}
+      oneNode: [DocumentService.Insert]
+      sameRequestId: [DocumentService.Insert]
+      outcome: {result: {insertedId: 7}}
+  - name: a_write_the_server_cannot_tell_about_is_retried_on_its_node
+    covers: [Behavior.MultiEndpoint, Behavior.RetryWrites]
+    nodes: {up: 3}
+    settings: {maxRetries: 2}
+    operation: {object: collection, name: updateMany, args: {filter: {eq: ["s", "a"]}, update: [{inc: ["n", 1]}]}}
+    server:
+      QueryService.Execute:
+        - {error: {code: 3002, retryable: true}}
+        - {error: {code: 3001, retryable: true}}
+        - {ok: {batches: [{stats: {docsAffected: 2}}]}}
+    expect:
+      calls: {QueryService.Execute: 3}
+      oneNode: [QueryService.Execute]
+      outcome: {result: {matchedCount: 2, modifiedCount: 2}}
+  - name: a_cursor_stays_on_its_node
+    covers: [Behavior.MultiEndpoint, Cursor.Next]
+    nodes: {up: 3}
+    operation: {object: collection, name: find, args: {filter: {}, batchSize: 1}, then: toList}
+    server:
+      QueryService.Execute:
+        - {ok: {batches: [{docs: [{"_id": 1}], cursorId: "c-1"}]}}
+      QueryService.GetMore:
+        - {ok: {batch: {docs: [{"_id": 2}], cursorId: "c-1"}}}
+        - {ok: {batch: {docs: [{"_id": 3}], cursorId: "c-1"}}}
+        - {ok: {batch: {docs: [{"_id": 4}]}}}
+    expect:
+      calls: {QueryService.Execute: 1, QueryService.GetMore: 3}
+      oneNode: [QueryService.Execute, QueryService.GetMore]
+      outcome: {result: [{"_id": 1}, {"_id": 2}, {"_id": 3}, {"_id": 4}]}
+  - name: a_transaction_stays_on_its_node
+    covers: [Behavior.MultiEndpoint, Client.BeginTransaction, Transaction.Commit]
+    nodes: {up: 3}
+    operation:
+      object: client
+      name: manualTransaction
+      args:
+        steps:
+          - {object: transaction, name: insertOne, collection: c, args: {document: {"_id": 1}}}
+          - {object: transaction, name: insertOne, collection: c, args: {document: {"_id": 2}}}
+          - {object: transaction, name: commit}
+    server:
+      DocumentService.Insert: [{ok: {results: [{id: 1}]}}, {ok: {results: [{id: 2}]}}]
+    expect:
+      calls: {TransactionService.Begin: 1, DocumentService.Insert: 2, TransactionService.Commit: 1}
+      oneNode: [TransactionService.Begin, DocumentService.Insert, TransactionService.Commit]
+      outcome: {result: null}
+  - name: an_announced_node_is_used
+    covers: [Behavior.TopologyDiscovery]
+    nodes: {up: 3, seeds: 1}
+    settings: {discoverTopology: true}
+    before: {object: client, name: getServerInfo}
+    operation: {object: collection, name: findById, args: {id: 1}}
+    server:
+      DocumentService.Get:
+        - {transport: UNAVAILABLE}
+        - {ok: {document: {"_id": 1}}}
+    expect:
+      calls: {SessionService.GetServerInfo: 2, DocumentService.Get: 2}
+      otherNode: [DocumentService.Get]
+      outcome: {result: {"_id": 1}}
+  - name: without_discovery_only_the_listed_nodes_are_used
+    covers: [Behavior.TopologyDiscovery]
+    nodes: {up: 3, seeds: 1}
+    settings: {discoverTopology: false}
+    before: {object: client, name: getServerInfo}
+    operation: {object: collection, name: findById, args: {id: 1}}
+    server:
+      DocumentService.Get:
+        - {transport: UNAVAILABLE}
+        - {ok: {document: {"_id": 1}}}
+    expect:
+      calls: {SessionService.GetServerInfo: 1, DocumentService.Get: 2}
+      oneNode: [DocumentService.Get]
+      outcome: {result: {"_id": 1}}

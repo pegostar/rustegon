@@ -32,7 +32,7 @@ pub struct Server {
     child: Mutex<Option<(Child, ChildStdin)>>,
 }
 
-fn exe(name: &str) -> String {
+pub fn exe(name: &str) -> String {
     if cfg!(windows) {
         format!("{name}.exe")
     } else {
@@ -62,7 +62,7 @@ pub fn find_binaries() -> Result<PathBuf, String> {
 }
 
 /// A process that sees only the flags given here, not an operator's `RUSTEGON_*` environment.
-fn command(path: &Path) -> Command {
+pub fn command(path: &Path) -> Command {
     let mut c = Command::new(path);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy()
@@ -75,7 +75,7 @@ fn command(path: &Path) -> Command {
     c
 }
 
-fn random_password() -> String {
+pub fn random_password() -> String {
     // 24 uniform base62 characters pass the password policy (as the server's own generator).
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut raw = [0u8; 24];
@@ -260,7 +260,7 @@ impl Drop for Server {
 }
 
 /// `<target>/tmp/rustegon-nodes`: the data directories of the test nodes.
-fn nodes_dir() -> PathBuf {
+pub fn nodes_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rustegon-nodes")
 }
 

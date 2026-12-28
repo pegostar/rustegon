@@ -50,7 +50,7 @@ public sealed class ScramVectorTests
 
 /// <summary>
 /// TC-DRV-NET-016 (FR-DRV-001, dotnet-driver.md §8, transactions.md §5, PD-073): the retry policy
-/// R1–R6 on the in-process fake gRPC server, one case per scenario of <c>drivers/conformance/retry.yaml</c>.
+/// R1–R10 on the in-process fake gRPC server, one case per scenario of <c>drivers/conformance/retry.yaml</c>.
 /// </summary>
 public sealed class RetryScenarioTests
 {

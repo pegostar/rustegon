@@ -279,7 +279,7 @@ public sealed class ChannelChoiceTests
 
         for (int i = 0; i < 200; i++)
         {
-            using Internal.Transport.ChannelPool.Lease retry = pool.Acquire(failed);
+            using Internal.Transport.ChannelPool.Lease retry = pool.Acquire(avoid: failed);
             Assert.NotSame(failed, retry.Slot);
             seen.Add(retry.Slot);
         }

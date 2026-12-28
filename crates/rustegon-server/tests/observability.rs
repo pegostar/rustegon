@@ -20,6 +20,10 @@ use tower::ServiceExt;
 
 /// Families every M4 node with the security layer and the data plane exports (PD-059).
 const M4_FAMILIES: &[&str] = &[
+    "rustegon_raft_proposals",
+    "rustegon_raft_leader_ranges",
+    "rustegon_index_build_progress_ratio",
+    "rustegon_ttl_deleted",
     "rustegon_build",
     "rustegon_ready",
     "rustegon_requests",
@@ -200,6 +204,9 @@ async fn tc_ops_004_metrics_exposes_every_m4_family() {
     for expected in [
         // Split queue (lane ST, PD-576): a single node holds one range and splits nothing.
         "rustegon_ranges 1",
+        "rustegon_raft_leader_ranges 1",
+        "rustegon_raft_proposals_total 0",
+        "rustegon_ttl_deleted_total 0",
         "rustegon_range_splits_total{trigger=\"manual\"} 0",
         "rustegon_range_merges_total 0",
         "rustegon_requests_total{service=\"rustegon.v1.SessionService\",method=\"Ping\",code=\"ok\"} 1",

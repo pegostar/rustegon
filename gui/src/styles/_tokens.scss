@@ -5,6 +5,8 @@
 // light canvas text 8.98, muted 4.85, accent 5.00; light glass fill (70 %) text 14.76, muted
 // 7.97, danger 5.35, success 5.89, warning 5.86, info 6.01; dark canvas ≥ 4.87 for every text
 // token. Status colors in light mode need a glass surface behind them (3.3–3.7 on bare canvas).
+// ADR-050 made the aurora paler in both themes: the figures above are lower bounds now (a paler
+// aurora moves each canvas away from its text), and no text sits on an accent fill any more.
 
 :root,
 [data-bs-theme='light'] {
@@ -14,16 +16,16 @@
   --rg-bg: #eef0fa;
   --rg-text: #0f172a;
   --rg-text-muted: #3b4558;
-  --rg-heading-gradient: linear-gradient(100deg, #3730a3 0%, #6d28d9 45%, #155e75 100%);
   --rg-accent: #4f46e5;
   --rg-accent-2: #7c3aed;
   --rg-accent-3: #0e7490;
   --rg-accent-text: #3730a3;
   --rg-accent-soft: rgb(79 70 229 / 12%);
   --rg-accent-softer: rgb(79 70 229 / 7%);
-  --rg-on-accent: #fff;
-  --rg-gradient-primary: linear-gradient(120deg, #4338ca 0%, #6d28d9 55%, #0e7490 120%);
-  --rg-gradient-danger: linear-gradient(120deg, #b91c1c 0%, #be123c 100%);
+
+  // The accent is a rim, never a fill (ADR-050): a gradient border on a neutral glass surface.
+  --rg-rim: linear-gradient(120deg, #818cf8 0%, #22d3ee 60%, #a78bfa 100%);
+  --rg-rim-danger: linear-gradient(120deg, #f87171 0%, #fb7185 60%, #fca5a5 100%);
   --rg-rust-1: #f59e0b;
   --rg-rust-2: #c2410c;
   --rg-rust-3: #7c2d12;
@@ -59,16 +61,16 @@
   --rg-hover: rgb(79 70 229 / 8%);
 
   // Aurora (kept pale: text that sits directly on it still reaches 4.5:1)
-  --rg-aurora-1: rgb(99 102 241 / 30%);
-  --rg-aurora-2: rgb(6 182 212 / 32%);
-  --rg-aurora-3: rgb(139 92 246 / 26%);
-  --rg-aurora-4: rgb(234 88 12 / 13%);
+  --rg-aurora-1: rgb(99 102 241 / 22%);
+  --rg-aurora-2: rgb(6 182 212 / 24%);
+  --rg-aurora-3: rgb(139 92 246 / 18%);
+  --rg-aurora-4: rgb(234 88 12 / 9%);
 
   // Elevation
   --rg-shadow-sm: 0 1px 2px rgb(15 23 42 / 6%), 0 2px 6px rgb(15 23 42 / 5%);
   --rg-shadow-md: 0 2px 6px rgb(15 23 42 / 6%), 0 12px 32px -8px rgb(30 27 75 / 18%);
   --rg-shadow-lg: 0 8px 24px rgb(15 23 42 / 10%), 0 32px 64px -16px rgb(30 27 75 / 28%);
-  --rg-glow: 0 6px 20px -6px rgb(79 70 229 / 55%);
+  --rg-glow: 0 8px 22px -10px rgb(79 70 229 / 45%);
   --rg-focus: #3730a3;
   --rg-focus-ring: 0 0 0 3px rgb(255 255 255 / 90%), 0 0 0 5px #3730a3;
 
@@ -125,14 +127,12 @@
   --rg-bg: #060816;
   --rg-text: #e8ebf7;
   --rg-text-muted: #a9b1cc;
-  --rg-heading-gradient: linear-gradient(100deg, #c7d2fe 0%, #ddd6fe 45%, #a5f3fc 100%);
   --rg-accent: #818cf8;
   --rg-accent-2: #a78bfa;
   --rg-accent-3: #22d3ee;
   --rg-accent-text: #a5b4fc;
   --rg-accent-soft: rgb(129 140 248 / 18%);
   --rg-accent-softer: rgb(129 140 248 / 9%);
-  --rg-gradient-primary: linear-gradient(120deg, #4338ca 0%, #6d28d9 55%, #0e7490 120%);
   --rg-rust-1: #fbbf24;
   --rg-rust-2: #ea580c;
   --rg-rust-3: #9a3412;
@@ -162,14 +162,14 @@
   --rg-field-border: rgb(255 255 255 / 22%);
   --rg-hairline: rgb(255 255 255 / 10%);
   --rg-hover: rgb(165 180 252 / 10%);
-  --rg-aurora-1: rgb(79 70 229 / 46%);
-  --rg-aurora-2: rgb(8 145 178 / 30%);
-  --rg-aurora-3: rgb(124 58 237 / 38%);
-  --rg-aurora-4: rgb(234 88 12 / 14%);
+  --rg-aurora-1: rgb(79 70 229 / 36%);
+  --rg-aurora-2: rgb(8 145 178 / 24%);
+  --rg-aurora-3: rgb(124 58 237 / 28%);
+  --rg-aurora-4: rgb(234 88 12 / 10%);
   --rg-shadow-sm: 0 1px 2px rgb(0 0 0 / 40%);
   --rg-shadow-md: 0 2px 8px rgb(0 0 0 / 35%), 0 16px 40px -12px rgb(0 0 0 / 60%);
   --rg-shadow-lg: 0 8px 28px rgb(0 0 0 / 45%), 0 40px 80px -20px rgb(0 0 0 / 70%);
-  --rg-glow: 0 6px 24px -6px rgb(129 140 248 / 60%);
+  --rg-glow: 0 8px 24px -10px rgb(129 140 248 / 50%);
   --rg-focus: #a5b4fc;
   --rg-focus-ring: 0 0 0 3px rgb(6 8 22 / 90%), 0 0 0 5px #a5b4fc;
   --bs-body-bg: var(--rg-bg);

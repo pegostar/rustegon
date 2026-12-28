@@ -24,7 +24,8 @@ use crate::{Result, capture};
 /// Workspace packages whose shipped dependency graph is reported.
 const ROOTS: [&str; 2] = ["rustegond", "rustegon-cli"];
 
-pub fn third_party_file(root: &Path, triple: &str) -> Result<String> {
+/// `cargo metadata` of the workspace for `triple`.
+fn metadata(root: &Path, triple: &str) -> Result<Value> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let json = capture(Command::new(cargo).current_dir(root).args([
         "metadata",
@@ -34,8 +35,17 @@ pub fn third_party_file(root: &Path, triple: &str) -> Result<String> {
         "--filter-platform",
         triple,
     ]))?;
-    let metadata: Value =
-        serde_json::from_str(&json).map_err(|e| format!("cargo metadata: {e}"))?;
+    serde_json::from_str(&json).map_err(|e| format!("cargo metadata: {e}"))
+}
+
+/// The software bill of materials of the binaries built for `triple` (PD-782): `CycloneDX` 1.5
+/// JSON, one component per third-party crate of the shipped graph.
+pub fn sbom_file(root: &Path, triple: &str, version: &str, target: &str) -> Result<String> {
+    sbom(&metadata(root, triple)?, &ROOTS, version, target)
+}
+
+pub fn third_party_file(root: &Path, triple: &str) -> Result<String> {
+    let metadata = metadata(root, triple)?;
     let mut text = crates_report(&metadata, &ROOTS, triple)?;
     let gui = root.join("gui/dist/3rdpartylicenses.txt");
     let gui_text = fs::read_to_string(&gui).map_err(|e| format!("{}: {e}", gui.display()))?;
@@ -76,7 +86,9 @@ fn license_files(dir: &Path) -> Result<Vec<(String, String)>> {
 }
 
 /// The Rust part of the file from `cargo metadata` output.
-pub fn crates_report(metadata: &Value, roots: &[&str], triple: &str) -> Result<String> {
+/// The packages of the shipped graph of `roots` that are third-party (from a registry or git;
+/// workspace crates have no `source`), in id order.
+fn shipped<'a>(metadata: &'a Value, roots: &[&str]) -> Result<Vec<&'a Value>> {
     let packages: BTreeMap<&str, &Value> = metadata["packages"]
         .as_array()
         .ok_or("cargo metadata: no packages")?
@@ -118,16 +130,60 @@ pub fn crates_report(metadata: &Value, roots: &[&str], triple: &str) -> Result<S
             }
         }
     }
+    Ok(seen
+        .into_iter()
+        .filter_map(|id| packages.get(id).copied())
+        .filter(|p| !p["source"].is_null())
+        .collect())
+}
 
+/// The `CycloneDX` 1.5 document of [`sbom_file`] from `cargo metadata` output. No timestamp and
+/// no serial number: the same tree gives the same bytes.
+pub fn sbom(metadata: &Value, roots: &[&str], version: &str, target: &str) -> Result<String> {
+    let mut components: Vec<Value> = shipped(metadata, roots)?
+        .into_iter()
+        .map(|p| {
+            let (name, version) = (str_of(p, "name"), str_of(p, "version"));
+            let mut component = serde_json::json!({
+                "type": "library", "name": name, "version": version,
+                "purl": format!("pkg:cargo/{name}@{version}"),
+            });
+            match str_of(p, "license") {
+                "" => {}
+                expression => {
+                    component["licenses"] = serde_json::json!([{ "expression": expression }]);
+                }
+            }
+            component
+        })
+        .collect();
+    components.sort_by(|a, b| a["purl"].as_str().cmp(&b["purl"].as_str()));
+    let document = serde_json::json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+        "metadata": {
+            "component": {
+                "type": "application", "name": "rustegon", "version": version,
+                "licenses": [{ "expression": "Apache-2.0" }],
+                "properties": [
+                    { "name": "rustegon:target", "value": target },
+                    // The console's npm packages are listed in THIRD-PARTY-LICENSES.txt only.
+                    { "name": "rustegon:scope", "value": "Rust crates of rustegond and rustegon" },
+                ],
+            },
+            "tools": [{ "name": "cargo xtask dist" }],
+        },
+        "components": components,
+    });
+    serde_json::to_string_pretty(&document).map_err(|e| format!("sbom: {e}"))
+}
+
+/// The Rust part of the file from `cargo metadata` output.
+pub fn crates_report(metadata: &Value, roots: &[&str], triple: &str) -> Result<String> {
     // Third-party = from a registry or git (workspace crates have no `source`).
     let mut listed = Vec::new();
     let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut without_files = Vec::new();
-    for id in seen {
-        let Some(p) = packages.get(id) else { continue };
-        if p["source"].is_null() {
-            continue;
-        }
+    for p in shipped(metadata, roots)? {
         let label = format!("{} {}", str_of(p, "name"), str_of(p, "version"));
         let license = match str_of(p, "license") {
             "" => "(no SPDX expression; see its license file)",
@@ -241,6 +297,27 @@ mod tests {
         );
         assert!(report.contains("Used by: alpha 1.0.0, beta 2.0.0\n\n[LICENSE-MIT]\n\nMIT text\n"));
         assert!(report.contains("ships no license file") && report.contains("  gamma 3.0.0\n"));
+
+        // PD-782: the SBOM lists the same shipped crates, and nothing else.
+        let bom: Value = serde_json::from_str(&sbom(&metadata, &["rustegond"], "0.1.0", "t")?)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(bom["bomFormat"], "CycloneDX");
+        assert_eq!(bom["metadata"]["component"]["version"], "0.1.0");
+        let purls: Vec<&str> = bom["components"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["purl"].as_str())
+            .collect();
+        assert_eq!(
+            purls,
+            [
+                "pkg:cargo/alpha@1.0.0",
+                "pkg:cargo/beta@2.0.0",
+                "pkg:cargo/gamma@3.0.0"
+            ]
+        );
+        assert_eq!(bom["components"][0]["licenses"][0]["expression"], "MIT");
         Ok(())
     }
 }

@@ -41,6 +41,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use super::CompactionOptions;
 use crate::{
+    corrupt::CompactionRepair,
     range_del::RangeTombstone,
     version::{FileMeta, NUM_LEVELS, Version},
 };
@@ -73,6 +74,8 @@ pub struct Compaction {
     pub bottommost: bool,
     /// Score of the source level in permille (≥ 1000 for picked compactions).
     pub score: u64,
+    /// How to work around corrupt input blocks (ADR-052); filled in by the engine.
+    pub repair: CompactionRepair,
 }
 
 /// Computes the dynamic level targets for `version`.
@@ -223,6 +226,7 @@ fn finish(
         inputs,
         bottommost,
         score,
+        repair: CompactionRepair::default(),
     }
 }
 

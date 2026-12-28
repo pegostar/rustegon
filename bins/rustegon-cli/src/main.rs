@@ -22,6 +22,8 @@ mod backup;
 mod backup_cluster;
 mod cert;
 mod client;
+mod cluster;
+mod debug;
 mod health;
 mod import;
 mod init;
@@ -84,7 +86,25 @@ enum Command {
     Key(key::KeyArgs),
     /// Cross-cluster streams on their target cluster: status, failover.
     Xdc(xdc::XdcArgs),
+    /// Cluster health and the finalization of a rolling upgrade.
+    Cluster(cluster::ClusterArgs),
+    /// Checks before a node is upgraded.
+    Upgrade(cluster::UpgradeArgs),
+    /// Server configuration: `reference` prints every setting with its default.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Diagnostics: a bundle of the node's state for support.
+    Debug(debug::DebugArgs),
 }
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Every setting of `rustegond`: type, range, default, description (Markdown).
+    Reference,
+}
+
+/// Checked against the server's settings registry by its tests (`rustegond`, NFR-USE-003).
+const SETTINGS_REFERENCE: &str = include_str!("../../../docs/reference/settings.md");
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -104,6 +124,10 @@ fn main() -> ExitCode {
         Command::Node(args) => node::run(&args),
         Command::Key(args) => key::run_key(args),
         Command::Xdc(args) => xdc::run(&args),
+        Command::Cluster(args) => cluster::run(&args),
+        Command::Upgrade(args) => cluster::run_upgrade(&args),
+        Command::Config(ConfigCommand::Reference) => output::out(SETTINGS_REFERENCE.trim_end()),
+        Command::Debug(args) => debug::run(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -32,6 +32,8 @@ export const FAKE_TXN_ID = '0190f3a4-7b1c-7cc1-8a9e-1d2c3b4a5f60';
 
 export interface FakeCall {
   readonly rpc: string;
+  /** The listener the call came in through (retry.yaml `nodes`). */
+  readonly node: number;
   readonly requestId: string | undefined;
   readonly txnId: string | undefined;
   readonly hasDeadline: boolean;
@@ -50,13 +52,21 @@ export class FakeServer {
   causalityToken: string | undefined;
   private readonly script: YamlMap;
   private readonly consumed = new Map<string, number>();
-  private readonly server = new grpc.Server();
+  /** One per node; they share the script and the calls (retry.yaml `nodes`). */
+  private readonly servers: grpc.Server[];
+  /** What the default GetServerInfo reply announces. */
+  nodeAddresses: string[] = [];
   private readonly t0 = performance.now();
   private sessions = 0;
   port = 0;
 
-  constructor(script: YamlMap | undefined) {
+  constructor(script: YamlMap | undefined, nodes = 1) {
     this.script = script ?? {};
+    this.servers = Array.from({ length: nodes }, (_, node) => this.listener(node));
+  }
+
+  private listener(node: number): grpc.Server {
+    const server = new grpc.Server();
     for (const service of SERVICES) {
       const definition: Record<string, grpc.MethodDefinition<Message, Message>> = {};
       const handlers: grpc.UntypedServiceImplementation = {};
@@ -75,37 +85,55 @@ export class FakeServer {
         switch (method.methodKind) {
           case 'unary':
             handlers[method.name] = (call: grpc.ServerUnaryCall<Message, Message>, callback: grpc.sendUnaryData<Message>) => {
-              void this.unary(rpc, method.output, call, callback);
+              void this.unary(node, rpc, method.output, call, callback);
             };
             break;
           case 'server_streaming':
             handlers[method.name] = (call: grpc.ServerWritableStream<Message, Message>) => {
-              void this.stream(rpc, method.output, call);
+              void this.stream(node, rpc, method.output, call);
             };
             break;
           default:
             handlers[method.name] = (call: grpc.ServerDuplexStream<Message, Message>) => {
-              void this.authenticate(rpc, call);
+              void this.authenticate(node, rpc, call);
             };
         }
       }
-      this.server.addService(definition, handlers);
+      server.addService(definition, handlers);
     }
+    return server;
   }
 
+  /** Starts every node; the endpoint of the first (`port`), which is the only one by default. */
   async start(): Promise<string> {
-    this.port = await new Promise<number>((resolve, reject) => {
-      this.server.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (err, port) => (err === null ? resolve(port) : reject(err)));
-    });
-    return `127.0.0.1:${this.port}`;
+    return (await this.startNodes())[0]!;
   }
 
-  stop(): Promise<void> {
-    return new Promise((resolve) => {
-      this.server.tryShutdown(() => resolve());
-      // Calls left open (a client that never read the stream) must not hold the run.
-      setTimeout(() => this.server.forceShutdown(), 2_000).unref();
-    });
+  /** Starts every node; their endpoints. */
+  async startNodes(): Promise<string[]> {
+    const ports = await Promise.all(
+      this.servers.map(
+        (server) =>
+          new Promise<number>((resolve, reject) => {
+            server.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (err, port) => (err === null ? resolve(port) : reject(err)));
+          }),
+      ),
+    );
+    this.port = ports[0]!;
+    return ports.map((port) => `127.0.0.1:${port}`);
+  }
+
+  async stop(): Promise<void> {
+    await Promise.all(
+      this.servers.map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            server.tryShutdown(() => resolve());
+            // Calls left open (a client that never read the stream) must not hold the run.
+            setTimeout(() => server.forceShutdown(), 2_000).unref();
+          }),
+      ),
+    );
   }
 
   callsOf(rpc: string): FakeCall[] {
@@ -116,7 +144,7 @@ export class FakeServer {
     return performance.now() - this.t0;
   }
 
-  private record(rpc: string, call: { metadata: grpc.Metadata; getDeadline(): grpc.Deadline }, request: Message | undefined): FakeCall {
+  private record(node: number, rpc: string, call: { metadata: grpc.Metadata; getDeadline(): grpc.Deadline }, request: Message | undefined): FakeCall {
     const header = (name: string): string | undefined => {
       const v = call.metadata.get(name)[0];
       return typeof v === 'string' ? v : undefined;
@@ -125,6 +153,7 @@ export class FakeServer {
     const deadline = call.getDeadline();
     const c: FakeCall = {
       rpc,
+      node,
       requestId: header('rgn-request-id'),
       txnId: typeof txnField === 'string' && txnField.length > 0 ? txnField : header('rgn-txn-id'),
       hasDeadline: deadline instanceof Date || (typeof deadline === 'number' && Number.isFinite(deadline)),
@@ -148,8 +177,8 @@ export class FakeServer {
     return asMap(replies[Math.min(n, replies.length - 1)]);
   }
 
-  private async unary(rpc: string, output: DescMessage, call: grpc.ServerUnaryCall<Message, Message>, callback: grpc.sendUnaryData<Message>): Promise<void> {
-    const record = this.record(rpc, call, call.request);
+  private async unary(node: number, rpc: string, output: DescMessage, call: grpc.ServerUnaryCall<Message, Message>, callback: grpc.sendUnaryData<Message>): Promise<void> {
+    const record = this.record(node, rpc, call, call.request);
     const reply = this.next(rpc);
     if (typeof reply.delayMs === 'bigint') {
       await sleep(Number(reply.delayMs));
@@ -159,14 +188,17 @@ export class FakeServer {
       record.failed = true;
       callback(failure);
     } else {
-      const messages = okMessages(rpc, output, call.request, reply.ok);
-      callback(null, messages[0], this.trailers());
+      const [message] = okMessages(rpc, output, call.request, reply.ok);
+      if (rpc === 'SessionService.GetServerInfo' && !('ok' in reply)) {
+        (message as unknown as { nodeAddresses: string[] }).nodeAddresses = this.nodeAddresses;
+      }
+      callback(null, message, this.trailers());
     }
     record.replied = this.now();
   }
 
-  private async stream(rpc: string, output: DescMessage, call: grpc.ServerWritableStream<Message, Message>): Promise<void> {
-    const record = this.record(rpc, call, call.request);
+  private async stream(node: number, rpc: string, output: DescMessage, call: grpc.ServerWritableStream<Message, Message>): Promise<void> {
+    const record = this.record(node, rpc, call, call.request);
     const reply = this.next(rpc);
     if (typeof reply.delayMs === 'bigint') {
       await sleep(Number(reply.delayMs));
@@ -226,8 +258,8 @@ export class FakeServer {
   }
 
   /** The SCRAM-SHA-256 server side (any salt, 4096 iterations) and X.509-less session tokens. */
-  private async authenticate(rpc: string, call: grpc.ServerDuplexStream<Message, Message>): Promise<void> {
-    const record = this.record(rpc, call, undefined);
+  private async authenticate(node: number, rpc: string, call: grpc.ServerDuplexStream<Message, Message>): Promise<void> {
+    const record = this.record(node, rpc, call, undefined);
     const it = call[Symbol.asyncIterator]() as AsyncIterator<{ payload: Uint8Array }>;
     const reply = (m: Message): boolean => call.write(m);
     try {

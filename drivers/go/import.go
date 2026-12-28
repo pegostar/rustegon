@@ -94,7 +94,7 @@ func (c *Collection) ImportDocuments(ctx context.Context, docs iter.Seq[rdoc.Doc
 	}
 	var r *pb.ImportResponse
 	// opNoRetry, and delivered = true once docs is touched: the input cannot be replayed.
-	err := c.ctx.exec.run(ctx, callSpec{kind: opNoRetry, timeout: o.timeout}, func(ctx context.Context, cc grpc.ClientConnInterface, co ...grpc.CallOption) (bool, error) {
+	_, err := c.ctx.exec.run(ctx, callSpec{kind: opNoRetry, timeout: o.timeout}, func(ctx context.Context, cc grpc.ClientConnInterface, co ...grpc.CallOption) (bool, error) {
 		// Cancelling ctx on an early return aborts the stream, so the server discards the import.
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()

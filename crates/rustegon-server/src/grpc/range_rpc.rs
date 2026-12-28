@@ -12,7 +12,7 @@
 //! evaluation travel inside the frame. *Security:* the path is served only by the tunnel's
 //! request server ([`super::ForwardedServer`]), whose peer authenticated with the node role
 //! (ADR-035); the client listener never serves it (it answers as for any unknown path). It
-//! carries no client identity: the gateway authenticated and authorized the client before its
+//! carries the trace id of the client's request (`traceparent`, NFR-OBS-001) but no client identity: the gateway authenticated and authorized the client before its
 //! coordinator ran (the request is the coordinator's, not the client's). *Bounds:* a frame of
 //! at most [`MAX_FRAME`] each way; the wait for an answer is the request's deadline, at most
 //! [`RANGE_WAIT`]. *Failures:* no connection to the target node is [`SendError::NotSent`]
@@ -30,11 +30,17 @@ use http_body::Body;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http2::SendRequest;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use rustegon_common::{Error, ErrorCode};
+use rustegon_common::{
+    Error, ErrorCode,
+    trace::{self, TraceBytes},
+};
 use rustegon_engine::embedded::{RangeSender, SendError};
 
-use super::ForwardRoute;
-use crate::services::Services;
+use super::{ForwardRoute, metadata::TRACEPARENT, server::log_slow};
+use crate::services::{
+    Services,
+    context::{TraceContext, traceparent_of},
+};
 
 /// The path of the internal range RPC on a peer tunnel (versioned with the frame, PD-551).
 pub const RANGE_RPC_PATH: &str = "/rustegon.internal.v1.Range/Eval";
@@ -55,6 +61,12 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<tonic::codegen::StdError>,
 {
+    let trace = request
+        .headers()
+        .get(TRACEPARENT)
+        .and_then(|v| TraceContext::parse(v.to_str().ok()?))
+        .map(|t| *t.trace_id.as_bytes());
+    let started = services.deps().clock.monotonic();
     let frame = match Limited::new(request.into_body(), MAX_FRAME).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(e) => {
@@ -66,7 +78,25 @@ where
         return status(http::StatusCode::NOT_FOUND);
     };
     let engine = Arc::clone(data.engine());
-    match tokio::task::spawn_blocking(move || engine.serve_range_request(&frame)).await {
+    let evaluated = tokio::task::spawn_blocking(move || {
+        trace::scope(trace, || {
+            tracing::debug!("range request of another node");
+            engine.serve_range_request(&frame)
+        })
+    })
+    .await;
+    if let Some(trace) = trace {
+        // The gateway's slow request says which call was slow, this one on which node.
+        let took = services.deps().clock.monotonic().saturating_sub(started);
+        log_slow(
+            RANGE_RPC_PATH,
+            &trace::hex(&trace),
+            "",
+            Duration::ZERO,
+            took,
+        );
+    }
+    match evaluated {
         Ok(answer) => http::Response::builder()
             .status(http::StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
@@ -141,7 +171,12 @@ impl Inner {
         Ok(sender)
     }
 
-    async fn call(&self, node: u64, frame: Vec<u8>) -> Result<Vec<u8>, SendError> {
+    async fn call(
+        &self,
+        node: u64,
+        frame: Vec<u8>,
+        trace: Option<TraceBytes>,
+    ) -> Result<Vec<u8>, SendError> {
         let mut sender = self.sender(node).await.map_err(|e| {
             SendError::NotSent(
                 Error::new(
@@ -158,8 +193,12 @@ impl Inner {
                     .with_detail("reason", "forward_lost"),
             )
         };
-        let request = http::Request::post(format!("http://node{node}{RANGE_RPC_PATH}"))
-            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        let mut request = http::Request::post(format!("http://node{node}{RANGE_RPC_PATH}"))
+            .header(http::header::CONTENT_TYPE, "application/octet-stream");
+        if let Some(trace) = trace {
+            request = request.header(TRACEPARENT, traceparent_of(&trace));
+        }
+        let request = request
             .body(tonic::body::Body::new(Full::new(Bytes::from(frame))))
             .map_err(|e| lost(format!("range request to node {node}: {e}")))?;
         let response = match sender.send_request(request).await {
@@ -197,8 +236,9 @@ impl RangeSender for RangeRpcClient {
         let wait = deadline.map_or(RANGE_WAIT, |d| d.min(RANGE_WAIT));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let inner = Arc::clone(&self.inner);
+        let trace = trace::current();
         self.inner.runtime.spawn(async move {
-            let _ = tx.send(inner.call(node, frame).await);
+            let _ = tx.send(inner.call(node, frame, trace).await);
         });
         rx.recv_timeout(wait).unwrap_or_else(|_| {
             Err(SendError::Lost(

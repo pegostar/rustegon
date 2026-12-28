@@ -278,6 +278,13 @@ export declare type UpdateUserRequest = Message<"rustegon.v1.UpdateUserRequest">
    * @generated from field: optional string x509_subject = 6;
    */
   x509Subject?: string | undefined;
+
+  /**
+   * End a lockout after failed logins, on every node (FR-SEC-006).
+   *
+   * @generated from field: bool unlock = 7;
+   */
+  unlock: boolean;
 };
 
 /**

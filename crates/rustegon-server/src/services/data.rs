@@ -16,14 +16,21 @@ use std::{
 use rustegon_common::{Error, ErrorCode};
 use rustegon_engine::{AccessMode, EmbeddedDb, Transaction, TxnOptions};
 use rustegon_mvcc::Timestamp;
-use rustegon_security::rbac::{Action, Resource};
-use rustegon_sim_api::Clock;
+use rustegon_security::{
+    authn::realm,
+    rbac::{Action, Resource},
+};
+use rustegon_sim_api::{Clock, Rng};
+use zeroize::Zeroizing;
 
 use super::{
     RequestContext, ServiceDeps, causality, cursors::CursorRegistry, idempotency::IdempotencyStore,
     schema::BuildTracker, token::TokenSealer, transactions::TxnRegistry,
 };
-use crate::{CancelToken, security::Security};
+use crate::{
+    CancelToken,
+    security::{EngineTxn, Security},
+};
 
 /// Limits and timeouts of the data plane (defaults: PD-053).
 #[derive(Clone)]
@@ -62,8 +69,8 @@ pub struct DataPlaneConfig {
     pub sweep_interval: Duration,
     /// Operations per `BulkWrite` (protocol.md §5.4).
     pub max_bulk_ops: usize,
-    /// AES-256-GCM key sealing continuation tokens; `None` = a random key per process
-    /// (tokens then do not survive a restart; PD-053).
+    /// AES-256-GCM key sealing continuation tokens; `None` = derived from the cluster secret,
+    /// the same on every node (PD-804).
     pub token_key: Option<[u8; 32]>,
     /// Limits of the bulk import fast path (`import.sort_buffer`, `import.max_staging_bytes`,
     /// `import.max_duration`, bulk-import.md §4, §6); the per-request flags of these options
@@ -113,7 +120,9 @@ pub(crate) struct DataPlane {
     pub(crate) txns: TxnRegistry,
     pub(crate) cursors: CursorRegistry,
     pub(crate) idempotency: Arc<IdempotencyStore>,
-    pub(crate) sealer: TokenSealer,
+    /// Set by the first query ([`DataPlane::sealer`]): the store may not be readable before.
+    sealer: OnceLock<TokenSealer>,
+    rng: Arc<dyn Rng>,
     pub(crate) builds: BuildTracker,
     /// `Execute` streams whose producer still holds an engine cursor.
     pub(crate) streams: AtomicUsize,
@@ -137,16 +146,12 @@ impl DataPlane {
         db: Arc<EmbeddedDb>,
         config: DataPlaneConfig,
     ) -> Arc<Self> {
-        let key = config.token_key.unwrap_or_else(|| {
-            let mut key = [0u8; 32];
-            deps.rng.fill_bytes(&mut key);
-            key
-        });
         let plane = Arc::new(Self {
             txns: TxnRegistry::new(Arc::clone(&deps.clock), &config, db.is_cluster()),
             cursors: CursorRegistry::new(Arc::clone(&deps.clock), &config),
             idempotency: Arc::new(IdempotencyStore::new(Arc::clone(&deps.clock), &config)),
-            sealer: TokenSealer::new(&key, Arc::clone(&deps.rng)),
+            sealer: OnceLock::new(),
+            rng: Arc::clone(&deps.rng),
             builds: BuildTracker::default(),
             streams: AtomicUsize::new(0),
             security: OnceLock::new(),
@@ -156,6 +161,35 @@ impl DataPlane {
         });
         spawn_sweeper(deps, &plane);
         plane
+    }
+
+    /// Whether [`DataPlane::sealer`] answers from memory.
+    pub(crate) fn has_sealer(&self) -> bool {
+        self.sealer.get().is_some()
+    }
+
+    /// The sealer of continuation tokens; the first call may read the store (blocking).
+    ///
+    /// # Errors
+    /// Transaction errors of that read.
+    pub(crate) fn sealer(&self) -> Result<&TokenSealer, Error> {
+        if let Some(sealer) = self.sealer.get() {
+            return Ok(sealer);
+        }
+        let key = match self.config.token_key {
+            Some(key) => Zeroizing::new(key),
+            None => self
+                .db
+                .system_transaction(|t| {
+                    realm::load_or_ephemeral(&EngineTxn(t), self.rng.as_ref()).map_err(Error::from)
+                })?
+                .cursor_token_key(),
+        };
+        // shortcut: kept until the process ends; a restore that replaces the secret under a
+        // running node invalidates its tokens on the others until it restarts (RGN-1001).
+        Ok(self
+            .sealer
+            .get_or_init(|| TokenSealer::new(&key, Arc::clone(&self.rng))))
     }
 
     /// Installs the security layer (first installation wins; `Services` installs one).
@@ -196,6 +230,45 @@ impl DataPlane {
             security.require(ctx, resource, *action).await?;
         }
         Ok(())
+    }
+
+    /// Whether the caller holds `action` on `cluster`; true without a security layer. Asks
+    /// only: a caller without it is not denied, it reaches less.
+    pub(crate) fn allows_on_cluster(&self, ctx: &RequestContext, action: Action) -> bool {
+        self.allows(ctx, &Resource::Cluster, action)
+    }
+
+    /// [`Self::allows_on_cluster`] for any resource.
+    pub(crate) fn allows(&self, ctx: &RequestContext, on: &Resource, action: Action) -> bool {
+        self.security.get().is_none() || ctx.principal().is_some_and(|p| p.allows(on, action))
+    }
+
+    /// Audits the kill of a transaction (FR-TXN-010).
+    pub(crate) async fn audit_kill(&self, ctx: &RequestContext, txn_id: &str, done: bool) {
+        if let Some(security) = self.security.get() {
+            let kind = rustegon_security::audit::AuditEventKind::TransactionKilled;
+            security
+                .audit_outcome(ctx, kind, "kill_transaction", txn_id, done)
+                .await;
+        }
+    }
+
+    /// Audits the kill of a query (FR-QL-008, PD-805).
+    pub(crate) async fn audit_query_kill(&self, ctx: &RequestContext, id: &str, done: bool) {
+        if let Some(security) = self.security.get() {
+            let kind = rustegon_security::audit::AuditEventKind::QueryKilled;
+            security
+                .audit_outcome(ctx, kind, "kill_query", id, done)
+                .await;
+        }
+    }
+
+    /// Audits a schema change, by RPC or RGQL (FR-SEC-004), once its outcome is known.
+    pub(crate) async fn audit_ddl(&self, ctx: &RequestContext, op: &str, target: &str, done: bool) {
+        if let Some(security) = self.security.get() {
+            let kind = rustegon_security::audit::AuditEventKind::Ddl;
+            security.audit_outcome(ctx, kind, op, target, done).await;
+        }
     }
 
     /// Merges the request's causality token into the node's HLC (PD-768): whatever the request

@@ -722,6 +722,7 @@ fn admin() -> BoxedStrategy<Statement> {
     let show = prop_oneof![
         Just(ShowTarget::Collections),
         Just(ShowTarget::Transactions),
+        Just(ShowTarget::Queries),
         qname().prop_map(|on| ShowTarget::Indexes { on }),
         qname().prop_map(|collection| ShowTarget::Ranges { collection }),
     ];
@@ -753,6 +754,7 @@ fn admin() -> BoxedStrategy<Statement> {
             .prop_map(|(name, hidden)| Statement::AlterIndex { name, hidden }),
         name().prop_map(|name| Statement::DropDatabase { name }),
         qname().prop_map(|name| Statement::DropCollection { name }),
+        qname().prop_map(|collection| Statement::Analyze { collection }),
         index_name().prop_map(|name| Statement::DropIndex { name }),
         show.prop_map(|target| Statement::Show { target }),
         (any::<bool>(), expr()).prop_map(|(q, id)| Statement::Kill {

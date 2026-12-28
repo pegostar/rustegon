@@ -65,6 +65,7 @@ use rustegon_cluster::{
     },
     range_cache::RangeCache,
     range_desc::MetaReader,
+    space::DiskState,
 };
 use rustegon_common::{Error, ErrorCode, Result};
 use rustegon_engine::{
@@ -78,15 +79,23 @@ use rustegon_raft::{
 };
 use rustegon_security::authn::bootstrap::is_bootstrapped;
 use rustegon_server::grpc::{ForwardRoute, ForwardedServer};
-use rustegon_server::metrics::{ClockOffsets, PeerClock};
+use rustegon_server::metrics::{ClockOffsets, PeerClock, ServerMetrics};
 use rustegon_server::security::{EngineTxn, Security};
 use rustegon_server::services::admin::{
     ClusterControl, ClusterMember, ClusterMembers, ClusterRange, ClusterRanges, MemberRole,
 };
 use rustegon_sim_api::{Clock, Connection, FileSystem, Network, Rng, TokioNetwork};
+use rustegon_storage::DiskSpace;
 use tokio::task::JoinHandle;
 
-use crate::config::{ClusterBootstrap, ClusterSettings, SecuritySettings};
+use crate::{
+    config::{ClusterBootstrap, ClusterSettings, SecuritySettings},
+    slow_io::SlowDisk,
+};
+
+/// What the records say of the nodes, for the lease balancer: every node's lease count
+/// (PD-749), and the nodes with an unfit disk (ADR-054, ADR-055).
+type Seen = (Arc<std::collections::BTreeMap<u64, usize>>, Arc<Vec<u64>>);
 
 /// What the allocator's pass needs (`ClusterRuntime::spawn_split_queue`).
 #[derive(Debug)]
@@ -236,6 +245,24 @@ pub fn replication(
         .with_detail("field", "cluster.max_clock_offset_ms"));
     }
     Ok((transport, replication))
+}
+
+/// The addresses worth giving to a client (DEC-067): those of the nodes that are live, are not
+/// draining and stay in the cluster.
+fn announced_to_clients(
+    liveness: &NodeLiveness,
+    all: std::collections::BTreeMap<u64, String>,
+) -> Vec<String> {
+    let serves = |id: &u64| {
+        liveness.is_live(*id)
+            && liveness.record(*id).is_some_and(|r| {
+                !r.draining && r.membership == rustegon_cluster::liveness::NodeMembership::Active
+            })
+    };
+    all.into_iter()
+        .filter(|(id, _)| serves(id))
+        .map(|(_, address)| address)
+        .collect()
 }
 
 /// `node.locality` as tiers (FR-MDC-001, PD-770), checked against what the locality record
@@ -432,13 +459,20 @@ impl ClusterRuntime {
     /// a ready voter that is not draining (and a decommissioning node with nothing left marks
     /// itself decommissioned) and `readiness` turns `draining` (503) until the drain ends;
     /// otherwise at most one lease moves to a ready voter holding at least two fewer, never to
-    /// a draining or decommissioning node.
+    /// a draining or decommissioning node, nor to one whose disk is short of space or slow
+    /// (ADR-054, ADR-055): such a node hands all of its leases over.
+    // One round per loop turn, top to bottom; its steps share the published state.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub fn spawn_lease_balancer(
         &mut self,
         engine: Arc<EmbeddedDb>,
         liveness: Arc<NodeLiveness>,
         readiness: Arc<rustegon_server::health::Readiness>,
         locality: Vec<(String, String)>,
+        advertised: Option<String>,
+        addresses: rustegon_server::services::ClientAddresses,
+        mut slow_disk: SlowDisk,
+        metrics: Arc<ServerMetrics>,
     ) -> Result<()> {
         let store =
             Arc::clone(engine.raft_store().ok_or_else(|| {
@@ -446,16 +480,109 @@ impl ClusterRuntime {
             })?);
         let node_id = liveness.node_id();
         let clock = Arc::clone(&self.clock);
-        self.balancer = Some(tokio::spawn(async move {
+        let seen: Arc<std::sync::Mutex<Seen>> = Arc::default();
+        // Three loops, each at its own pace: what a node with a slow disk writes takes long, and
+        // neither the verdict on the disk nor the handover of a node short of space may wait
+        // for it (ADR-055). A slow node hands over only once its record says so (PD-817): the
+        // nodes it hands its leases to, slow themselves perhaps, then know not to hand them
+        // back, and no lease goes round.
+        let told_slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let judge = {
+            let (clock, metrics) = (Arc::clone(&clock), Arc::clone(&metrics));
+            async move {
+                loop {
+                    clock.sleep(LEASE_BALANCE_INTERVAL).await;
+                    metrics.set_slow_disk(slow_disk.look(clock.monotonic()));
+                }
+            }
+        };
+        let leases = {
+            let (clock, engine, liveness, metrics, seen, told_slow) = (
+                Arc::clone(&clock),
+                Arc::clone(&engine),
+                Arc::clone(&liveness),
+                Arc::clone(&metrics),
+                Arc::clone(&seen),
+                Arc::clone(&told_slow),
+            );
+            async move {
+                loop {
+                    clock.sleep(LEASE_BALANCE_INTERVAL).await;
+                    let is_short = engine.disk_space() != DiskSpace::Enough;
+                    let is_slow =
+                        metrics.slow_disk() && told_slow.load(std::sync::atomic::Ordering::Relaxed);
+                    let (known, unfit) = seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let round = {
+                        let (store, engine, liveness, readiness, known, unfit) = (
+                            Arc::clone(&store),
+                            Arc::clone(&engine),
+                            Arc::clone(&liveness),
+                            Arc::clone(&readiness),
+                            known,
+                            unfit,
+                        );
+                        // It takes worker locks, proposes and may write the liveness record: off the
+                        // executor.
+                        tokio::task::spawn_blocking(move || {
+                            let drain = engine.drain_step(&liveness);
+                            // Readiness 503 `draining` while the drain lasts (AC-OPS-003): load
+                            // balancers stop sending new clients here; an undrain or a restart ends it.
+                            readiness.set_cluster_draining(drain.is_some());
+                            if let Some(drain) = drain {
+                                if let Err(e) = engine.decommission_step(&liveness, drain.held) {
+                                    tracing::debug!(error = %e, "decommission step");
+                                }
+                                return (drain.started.first().copied(), Some(drain));
+                            }
+                            let mut excluded = EmbeddedDb::lease_excluded(&liveness);
+                            if is_short || is_slow {
+                                // Every lease goes to a voter with a fit disk (ADR-054 point 3, ADR-055
+                                // point 3); without one it stays (short of space, its writes are
+                                // refused). Readiness is untouched: the node serves reads.
+                                excluded.extend(engine.nodes_with_unfit_disk());
+                                let (started, _) = store.drain_leases(node_id, &excluded);
+                                return (started.first().copied(), None);
+                            }
+                            excluded.extend(unfit.iter());
+                            (store.balance_leases_with(node_id, &excluded, &known), None)
+                        })
+                    };
+                    match round.await {
+                        Ok((_, Some(drain))) => {
+                            for (range_id, to) in &drain.started {
+                                tracing::info!(range_id, to, "drain: lease transfer started");
+                            }
+                            if drain.held > 0 {
+                                tracing::debug!(held = drain.held, "drain: leases still held");
+                            }
+                        }
+                        Ok((Some((range_id, to)), None)) => {
+                            tracing::info!(range_id, to, "lease balancing: transfer started");
+                        }
+                        Ok((None, None)) => {}
+                        Err(e) => tracing::error!(error = %e, "lease balancing task failed"),
+                    }
+                }
+            }
+        };
+        let records = async move {
             // This node's last published counts and when (PD-749).
             let mut published: Option<((u32, u32), Duration)> = None;
-            // Every node's lease count from the capacity records, read with each publication.
-            let mut known: Arc<std::collections::BTreeMap<u64, usize>> = Arc::default();
+            // What this node said of its disk (ADR-054, ADR-055).
+            let mut said: [Option<bool>; 2] = [None; 2];
             // This node's locality record (PD-770): written once, tried every round until then.
             let locality = Arc::new(locality);
             let mut declared = false;
+            // The address it announces to clients (DEC-067), written likewise.
+            let advertised: Arc<str> = advertised.unwrap_or_default().into();
+            let mut announced = false;
             loop {
                 clock.sleep(LEASE_BALANCE_INTERVAL).await;
+                let is_short = engine.disk_space() != DiskSpace::Enough;
+                let is_slow = metrics.slow_disk();
                 if !declared {
                     let (engine, locality) = (Arc::clone(&engine), Arc::clone(&locality));
                     let done = tokio::task::spawn_blocking(move || {
@@ -468,18 +595,57 @@ impl ClusterRuntime {
                         Err(e) => tracing::error!(error = %e, "locality task failed"),
                     }
                 }
+                if !announced {
+                    let (engine, address) = (Arc::clone(&engine), Arc::clone(&advertised));
+                    let written = tokio::task::spawn_blocking(move || {
+                        engine.publish_advertised(node_id, &address)
+                    });
+                    match written.await {
+                        Ok(Ok(())) => announced = true,
+                        Ok(Err(e)) => tracing::debug!(error = %e, "advertised address not written"),
+                        Err(e) => tracing::error!(error = %e, "advertised address task failed"),
+                    }
+                }
+                let states = [
+                    (DiskState::ShortOfSpace, is_short),
+                    (DiskState::Slow, is_slow),
+                ];
+                for ((state, set), said) in states.into_iter().zip(&mut said) {
+                    if *said == Some(set) {
+                        continue;
+                    }
+                    let engine = Arc::clone(&engine);
+                    let written = tokio::task::spawn_blocking(move || {
+                        engine.publish_disk_state(node_id, state, set)
+                    });
+                    match written.await {
+                        Ok(Ok(())) => *said = Some(set),
+                        Ok(Err(e)) => tracing::debug!(error = %e, "disk state record not written"),
+                        Err(e) => tracing::error!(error = %e, "disk state task failed"),
+                    }
+                }
+                told_slow.store(said[1] == Some(true), std::sync::atomic::Ordering::Relaxed);
                 let now = clock.monotonic();
                 let due =
                     published.is_none_or(|(_, at)| now.saturating_sub(at) >= CAPACITY_INTERVAL);
                 if due {
-                    let engine = Arc::clone(&engine);
+                    let (engine, liveness, addresses) = (
+                        Arc::clone(&engine),
+                        Arc::clone(&liveness),
+                        addresses.clone(),
+                    );
                     let last = published.map(|(counts, at)| (counts, now.saturating_sub(at)));
                     let written = tokio::task::spawn_blocking(move || {
+                        // Range 1 unavailable: the list stays as it was.
+                        if let Ok(all) = engine.advertised() {
+                            addresses.set(announced_to_clients(&liveness, all));
+                        }
                         let read: std::collections::BTreeMap<u64, usize> = engine
                             .capacities()
                             .into_iter()
                             .map(|(n, c)| (n, usize::try_from(c.leases).unwrap_or(usize::MAX)))
                             .collect();
+                        let read = (read, engine.nodes_with_unfit_disk());
                         let counts = engine.own_capacity();
                         // Unchanged counts are written again only every CAPACITY_REFRESH.
                         if last.is_some_and(|(c, age)| c == counts && age < CAPACITY_REFRESH) {
@@ -490,7 +656,10 @@ impl ClusterRuntime {
                     .await;
                     match written {
                         Ok((read, outcome)) => {
-                            known = Arc::new(read);
+                            *seen
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                (Arc::new(read.0), Arc::new(read.1));
                             match outcome {
                                 Ok(Some(counts)) => published = Some((counts, now)),
                                 Ok(None) => {}
@@ -502,46 +671,11 @@ impl ClusterRuntime {
                         Err(e) => tracing::error!(error = %e, "capacity task failed"),
                     }
                 }
-                let (store, engine, liveness, readiness, known) = (
-                    Arc::clone(&store),
-                    Arc::clone(&engine),
-                    Arc::clone(&liveness),
-                    Arc::clone(&readiness),
-                    Arc::clone(&known),
-                );
-                // It takes worker locks, proposes and may write the liveness record: off the
-                // executor.
-                let round = tokio::task::spawn_blocking(move || {
-                    let drain = engine.drain_step(&liveness);
-                    // Readiness 503 `draining` while the drain lasts (AC-OPS-003): load
-                    // balancers stop sending new clients here; an undrain or a restart ends it.
-                    readiness.set_cluster_draining(drain.is_some());
-                    if let Some(drain) = drain {
-                        if let Err(e) = engine.decommission_step(&liveness, drain.held) {
-                            tracing::debug!(error = %e, "decommission step");
-                        }
-                        return (drain.started.first().copied(), Some(drain));
-                    }
-                    let excluded = EmbeddedDb::lease_excluded(&liveness);
-                    (store.balance_leases_with(node_id, &excluded, &known), None)
-                })
-                .await;
-                match round {
-                    Ok((_, Some(drain))) => {
-                        for (range_id, to) in &drain.started {
-                            tracing::info!(range_id, to, "drain: lease transfer started");
-                        }
-                        if drain.held > 0 {
-                            tracing::debug!(held = drain.held, "drain: leases still held");
-                        }
-                    }
-                    Ok((Some((range_id, to)), None)) => {
-                        tracing::info!(range_id, to, "lease balancing: transfer started");
-                    }
-                    Ok((None, None)) => {}
-                    Err(e) => tracing::error!(error = %e, "lease balancing task failed"),
-                }
             }
+        };
+        // One task: aborting it stops the loops.
+        self.balancer = Some(tokio::spawn(async move {
+            tokio::join!(judge, leases, records);
         }));
         Ok(())
     }

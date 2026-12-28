@@ -53,6 +53,11 @@ import org.slf4j.LoggerFactory;
  * session (RGN-4005) is renewed once transparently. Retryable failures are retried by the
  * policy of {@code retry.yaml} (settings {@code retryReads}, {@code retryWrites},
  * {@code maxRetries}).
+ *
+ * <p>With several endpoints a call goes to any node that can be reached; a transaction and a
+ * cursor stay on the node that opened them, and are lost with it (retry.yaml R9, DEC-066). The
+ * nodes the cluster announces are used too, unless
+ * {@link RustegonClientSettings.Builder#discoverTopology discoverTopology(false)}.
  */
 public final class RustegonClient implements AutoCloseable {
     /** Driver version reported to the server ({@code client_info.driver_version}). */
@@ -77,7 +82,7 @@ public final class RustegonClient implements AutoCloseable {
                 "rustegon-java/" + DRIVER_VERSION,
                 credential == null ? null : credential.keyManager());
         SessionAuth auth = new SessionAuth(credential, settings.applicationName().orElse(null),
-                settings.defaultOperationTimeout(), settings.allowPasswordChangeOnly());
+                settings.allowPasswordChangeOnly());
         this.ops = new Operations(settings, pool, auth);
     }
 
@@ -360,9 +365,11 @@ public final class RustegonClient implements AutoCloseable {
         if (options.isReadOnly() && consistency != null) {
             r.setConsistency(consistency);
         }
-        BeginResponse resp = ops.unary(TransactionServiceGrpc.getBeginMethod(), r.build(),
+        options.label().ifPresent(r::setLabel);
+        var begun = ops.unaryLocated(TransactionServiceGrpc.getBeginMethod(), r.build(),
                 Operations.Kind.NONE, OpContext.NONE);
-        return new Transaction(this, ops, resp.getTxnId(),
+        BeginResponse resp = begun.value();
+        return new Transaction(this, ops, resp.getTxnId(), begun.node(),
                 Integer.toUnsignedLong(resp.getHeartbeatIntervalMs()));
     }
 

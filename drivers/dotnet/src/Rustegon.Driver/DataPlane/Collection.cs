@@ -446,7 +446,7 @@ internal sealed class RustegonCollection<T> : IRustegonCollection<T>
         }
 
         var request = new V1.CreateIndexRequest { Database = _context.Database, Definition = definition };
-        V1.CreateIndexResponse created = await Executor.UnaryAsync(
+        (V1.CreateIndexResponse created, Node node) = await Executor.UnaryLocatedAsync(
             (invoker, o) => new V1.SchemaService.SchemaServiceClient(invoker).CreateIndexAsync(request, o),
             _context.Spec(OperationKind.NoRetry, options),
             cancellationToken).ConfigureAwait(false);
@@ -463,7 +463,8 @@ internal sealed class RustegonCollection<T> : IRustegonCollection<T>
             var progress = new V1.IndexBuildProgressRequest { Database = _context.Database, Collection = Name, Name = name };
             V1.IndexBuildProgressResponse p = await Executor.UnaryAsync(
                 (invoker, o) => new V1.SchemaService.SchemaServiceClient(invoker).IndexBuildProgressAsync(progress, o),
-                _context.Spec(OperationKind.Read, options),
+                // Only the node that builds the index knows that the build failed.
+                _context.Spec(OperationKind.Read, options) with { First = node },
                 cancellationToken).ConfigureAwait(false);
             state = p.State;
         }

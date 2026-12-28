@@ -111,6 +111,7 @@ def settings_view(s: ClientSettings) -> dict[str, Any]:
         "retryWrites": s.retry_writes,
         "maxRetries": s.max_retries,
         "connectionsPerEndpoint": s.connections_per_endpoint,
+        "discoverTopology": s.discover_topology,
     }
 
 

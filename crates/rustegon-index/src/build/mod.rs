@@ -79,6 +79,8 @@
 mod phases;
 pub mod record;
 
+pub use phases::scan_after;
+
 use std::time::Duration;
 
 use rustegon_catalog::{
@@ -160,6 +162,10 @@ pub struct BuildProgress {
     pub docs_scanned: u64,
     /// Entries written by the backfill.
     pub entries_written: u64,
+    /// How far the backfill has read, in thousandths, 1000 once it has ended: the position of
+    /// its cursor among the hash buckets. `None` for a range-sharded collection, whose keys do
+    /// not say it, and for a cleanup.
+    pub read_permille: Option<u16>,
 }
 
 /// Result of one [`IndexBuild::step`].
@@ -255,6 +261,7 @@ impl IndexBuild {
                         phase: JobPhase::Cleanup,
                         docs_scanned: 0,
                         entries_written: 0,
+                        read_permille: None,
                     },
                     pause: Duration::ZERO,
                 }

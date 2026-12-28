@@ -181,6 +181,8 @@ type Settings struct {
 	RetryWrites            bool
 	MaxRetries             int
 	ConnectionsPerEndpoint int
+	// DiscoverTopology uses the nodes the cluster announces, not only Endpoints (retry.yaml R10).
+	DiscoverTopology bool
 	// AllowPasswordChangeOnly accepts a login whose account must change its password, so that
 	// ChangePassword can run (PD-076); other operations then fail on the server.
 	AllowPasswordChangeOnly bool
@@ -202,6 +204,7 @@ func DefaultSettings() Settings {
 		RetryWrites:            true,
 		MaxRetries:             1,
 		ConnectionsPerEndpoint: 2,
+		DiscoverTopology:       true,
 	}
 }
 
@@ -401,6 +404,12 @@ func WithMaxRetries(n int) Option { return func(s *Settings) error { s.MaxRetrie
 // WithConnectionsPerEndpoint sets the number of HTTP/2 connections per endpoint (1..64).
 func WithConnectionsPerEndpoint(n int) Option {
 	return func(s *Settings) error { s.ConnectionsPerEndpoint = n; return nil }
+}
+
+// WithDiscoverTopology sets whether the nodes the cluster announces are used, not only the listed
+// endpoints (default true).
+func WithDiscoverTopology(on bool) Option {
+	return func(s *Settings) error { s.DiscoverTopology = on; return nil }
 }
 
 // WithAllowPasswordChangeOnly accepts logins that must change their password (PD-076).

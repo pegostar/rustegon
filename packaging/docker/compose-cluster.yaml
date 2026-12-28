@@ -1,0 +1,62 @@
+x-node: &node
+  image: rustegon/rustegon:1
+  # A failed disk write ends the process with code 3; a restart recovers (docker.md).
+  restart: on-failure
+  stop_grace_period: 90s
+  read_only: true
+  tmpfs: ["/tmp"]
+  secrets: [admin_password]
+x-env: &env
+  RUSTEGON_MODE: cluster
+  RUSTEGON_INITIAL_ADMIN_PASSWORD_FILE: /run/secrets/admin_password
+x-cert: &cert
+  image: rustegon/rustegon:1
+  profiles: ["init"]
+  entrypoint: ["/usr/bin/rustegon", "cert"]
+services:
+  ca:
+    <<: *cert
+    volumes: ["pki:/var/lib/rustegon"]
+    command: ["create-ca", "--out", "/var/lib/rustegon/ca"]
+  cert1:
+    <<: *cert
+    volumes: ["pki:/pki:ro", "d1:/var/lib/rustegon"]
+    command: ["create-node", "--ca", "/pki/ca", "--out", "/var/lib/rustegon/certs", "--name", "node1", "--host", "172.28.0.11", "--host", "localhost", "--host", "127.0.0.1"]
+  cert2:
+    <<: *cert
+    volumes: ["pki:/pki:ro", "d2:/var/lib/rustegon"]
+    command: ["create-node", "--ca", "/pki/ca", "--out", "/var/lib/rustegon/certs", "--name", "node2", "--host", "172.28.0.12", "--host", "localhost", "--host", "127.0.0.1"]
+  cert3:
+    <<: *cert
+    volumes: ["pki:/pki:ro", "d3:/var/lib/rustegon"]
+    command: ["create-node", "--ca", "/pki/ca", "--out", "/var/lib/rustegon/certs", "--name", "node3", "--host", "172.28.0.13", "--host", "localhost", "--host", "127.0.0.1"]
+  n1:
+    <<: *node
+    ports: ["7700:7700", "7780:7780"]
+    volumes: ["d1:/var/lib/rustegon"]
+    networks: { db: { ipv4_address: 172.28.0.11 } }
+    environment:
+      <<: *env
+      RUSTEGON__CLUSTER__NODE_ID: "1"
+      RUSTEGON__CLUSTER__PEERS: "2=node2@172.28.0.12:7710,3=node3@172.28.0.13:7710"
+  n2:
+    <<: *node
+    volumes: ["d2:/var/lib/rustegon"]
+    networks: { db: { ipv4_address: 172.28.0.12 } }
+    environment:
+      <<: *env
+      RUSTEGON__CLUSTER__NODE_ID: "2"
+      RUSTEGON__CLUSTER__PEERS: "1=node1@172.28.0.11:7710,3=node3@172.28.0.13:7710"
+  n3:
+    <<: *node
+    volumes: ["d3:/var/lib/rustegon"]
+    networks: { db: { ipv4_address: 172.28.0.13 } }
+    environment:
+      <<: *env
+      RUSTEGON__CLUSTER__NODE_ID: "3"
+      RUSTEGON__CLUSTER__PEERS: "1=node1@172.28.0.11:7710,2=node2@172.28.0.12:7710"
+networks:
+  db: { ipam: { config: [{ subnet: 172.28.0.0/16 }] } }
+secrets:
+  admin_password: { file: ./admin_password.txt }
+volumes: { pki: {}, d1: {}, d2: {}, d3: {} }

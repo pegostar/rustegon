@@ -152,9 +152,8 @@ rg-icon svg {
   height: 3.5rem;
   margin-bottom: 0.25rem;
   border-radius: 1.1rem;
-  color: var(--rg-on-accent);
-  background-image: var(--rg-gradient-primary);
-  box-shadow: var(--rg-glow);
+
+  @include icon-chip;
 
   svg {
     width: 1.75rem;

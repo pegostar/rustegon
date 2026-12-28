@@ -16,6 +16,7 @@ use rustegon_engine::{
 };
 use rustegon_mvcc::Timestamp;
 use rustegon_proto::v1::{self as pb, xdc_service_server};
+use rustegon_security::audit::AuditEventKind;
 use rustegon_xdc::{SourceClient, XDC_JOB_KIND};
 use tonic::{Request, Response, Status};
 
@@ -178,6 +179,23 @@ impl XdcGrpc {
             .await
             .map_err(|e| status_of(&e, &ctx.trace_id_hex()))
     }
+
+    /// [`Self::run`] for a change of a stream, audited as `xdc_change` with its outcome.
+    async fn change<T: Send + 'static>(
+        &self,
+        ctx: &RequestContext,
+        op: &str,
+        stream: &str,
+        work: impl FnOnce(Arc<EmbeddedDb>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Status> {
+        let result = self.run(ctx, Completion::Await, work).await;
+        if let Some(security) = self.0.services.security() {
+            security
+                .audit_outcome(ctx, AuditEventKind::XdcChange, op, stream, result.is_ok())
+                .await;
+        }
+        result
+    }
 }
 
 #[tonic::async_trait]
@@ -209,7 +227,7 @@ impl xdc_service_server::XdcService for XdcGrpc {
         let created_by = ctx.principal().map_or_else(String::new, |p| p.user.clone());
         let now_ms = i64::try_from(self.now().wall / 1_000_000).unwrap_or(i64::MAX);
         let (stored, now) = (record.clone(), self.now());
-        self.run(&ctx, Completion::Await, move |engine| {
+        self.change(&ctx, "create_stream", &record.name, move |engine| {
             engine.xdc_create_stream(&stored)?;
             jobs(&engine).create(
                 id,
@@ -275,8 +293,9 @@ impl xdc_service_server::XdcService for XdcGrpc {
     ) -> Result<Response<pb::DropStreamResponse>, Status> {
         let ctx = context_from_request(&request, self.0.services.deps())?;
         let name = request.into_inner().name;
+        let stream = name.clone();
         let dropped = self
-            .run(&ctx, Completion::Await, move |engine| {
+            .change(&ctx, "drop_stream", &stream, move |engine| {
                 let Some(record) = engine.xdc_stream(&name)? else {
                     return Ok(None);
                 };
@@ -317,8 +336,9 @@ impl xdc_service_server::XdcService for XdcGrpc {
     ) -> Result<Response<pb::FailoverResponse>, Status> {
         let ctx = context_from_request(&request, self.0.services.deps())?;
         let name = request.into_inner().name;
+        let stream = name.clone();
         let cut = self
-            .run(&ctx, Completion::Await, move |engine| {
+            .change(&ctx, "failover", &stream, move |engine| {
                 let record = engine.xdc_stream(&name)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, format!("XDC stream {name} not found"))
                 })?;

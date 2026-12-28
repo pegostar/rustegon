@@ -4,7 +4,7 @@
 import { create } from '@bufbuild/protobuf';
 import { QueryService, type ExecuteRequest, type ResultBatch, ResultBatchSchema } from './generated/rustegon/v1/query_pb.js';
 import { ReadConsistencySchema, ReadConsistencyLevel, WriteConcern as PbWriteConcern, type ReadConsistency as PbReadConsistency } from './generated/rustegon/v1/common_pb.js';
-import type { CallSpec, OperationExecutor, OperationKind } from './transport/executor.ts';
+import type { CallSpec, Located, OperationExecutor, OperationKind } from './transport/executor.ts';
 import type { OperationOptions, ReadOptions, WriteOptions } from './options.ts';
 import type { ReadConsistency, WriteConcern } from './settings.ts';
 import { InvalidArgumentError } from './errors/errors.ts';
@@ -30,7 +30,7 @@ export class Context {
     return this.transaction?.idForOperation();
   }
 
-  /** Inside a transaction nothing is retried alone and sessions do not apply (R2). */
+  /** Inside a transaction nothing is retried alone, sessions do not apply (R2) and its node serves every call (R9). */
   spec(kind: OperationKind, options?: OperationOptions): CallSpec {
     this.executor.throwIfClosed();
     if (options?.timeoutMs !== undefined && (!Number.isInteger(options.timeoutMs) || options.timeoutMs <= 0)) {
@@ -38,7 +38,7 @@ export class Context {
     }
     return this.transaction === undefined
       ? { kind, timeoutMs: options?.timeoutMs, session: options?.session, signal: options?.signal }
-      : { kind: 'none', timeoutMs: options?.timeoutMs, signal: options?.signal };
+      : { kind: 'none', timeoutMs: options?.timeoutMs, signal: options?.signal, only: this.transaction.node };
   }
 
   /** The read consistency of a non-transactional read (settings, overridden per operation). */
@@ -59,14 +59,14 @@ export class Context {
     }
   }
 
-  /** `QueryService.Execute`, every streamed batch. */
-  async execute(request: ExecuteRequest, spec: CallSpec): Promise<ResultBatch[]> {
+  /** `QueryService.Execute`: every streamed batch, and the node that has the rest. */
+  async execute(request: ExecuteRequest, spec: CallSpec): Promise<Located<ResultBatch[]>> {
     const txn = this.txnId;
     if (txn !== undefined) {
       request.txnId = txn;
     }
-    const responses = await this.executor.serverStream(QueryService.method.execute, request, spec);
-    return responses.map((r) => r.batch ?? create(ResultBatchSchema));
+    const { value, node } = await this.executor.serverStream(QueryService.method.execute, request, spec);
+    return { value: value.map((r) => r.batch ?? create(ResultBatchSchema)), node };
   }
 }
 

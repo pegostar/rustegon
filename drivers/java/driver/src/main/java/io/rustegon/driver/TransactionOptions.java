@@ -16,16 +16,19 @@ public final class TransactionOptions {
     /** Default retry budget of {@code withTransaction} (transactions.md §5). */
     public static final Duration DEFAULT_MAX_RETRY_TIME = Duration.ofSeconds(120);
     private static final TransactionOptions DEFAULTS =
-            new TransactionOptions(null, false, DEFAULT_MAX_RETRY_TIME);
+            new TransactionOptions(null, false, DEFAULT_MAX_RETRY_TIME, null);
 
     private final IsolationLevel isolation;
     private final boolean readOnly;
     private final Duration maxRetryTime;
+    private final String label;
 
-    private TransactionOptions(IsolationLevel isolation, boolean readOnly, Duration maxRetryTime) {
+    private TransactionOptions(IsolationLevel isolation, boolean readOnly, Duration maxRetryTime,
+            String label) {
         this.isolation = isolation;
         this.readOnly = readOnly;
         this.maxRetryTime = maxRetryTime;
+        this.label = label;
     }
 
     /**
@@ -72,7 +75,7 @@ public final class TransactionOptions {
      */
     public TransactionOptions isolation(IsolationLevel level) {
         return new TransactionOptions(Objects.requireNonNull(level, "level"), readOnly,
-                maxRetryTime);
+                maxRetryTime, label);
     }
 
     /**
@@ -82,7 +85,7 @@ public final class TransactionOptions {
      * @return the options
      */
     public TransactionOptions readOnly(boolean readOnly) {
-        return new TransactionOptions(isolation, readOnly, maxRetryTime);
+        return new TransactionOptions(isolation, readOnly, maxRetryTime, label);
     }
 
     /**
@@ -96,7 +99,18 @@ public final class TransactionOptions {
         if (Objects.requireNonNull(time, "time").isNegative()) {
             throw new IllegalArgumentException("maxRetryTime must not be negative");
         }
-        return new TransactionOptions(isolation, readOnly, time);
+        return new TransactionOptions(isolation, readOnly, time, label);
+    }
+
+    /**
+     * These options with a name for the transaction, shown by {@code SHOW TRANSACTIONS}.
+     *
+     * @param label the name, at most 128 bytes of UTF-8 (checked by the server: RGN-1001)
+     * @return the options
+     */
+    public TransactionOptions label(String label) {
+        return new TransactionOptions(isolation, readOnly, maxRetryTime,
+                Objects.requireNonNull(label, "label"));
     }
 
     /**
@@ -126,9 +140,18 @@ public final class TransactionOptions {
         return maxRetryTime;
     }
 
+    /**
+     * The name of the transaction.
+     *
+     * @return the name, empty when not set
+     */
+    public Optional<String> label() {
+        return Optional.ofNullable(label);
+    }
+
     @Override
     public String toString() {
         return "TransactionOptions[isolation=" + isolation + ", readOnly=" + readOnly
-                + ", maxRetryTime=" + maxRetryTime + "]";
+                + ", maxRetryTime=" + maxRetryTime + ", label=" + label + "]";
     }
 }

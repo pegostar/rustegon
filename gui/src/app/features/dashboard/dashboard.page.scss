@@ -143,15 +143,6 @@
     overflow-wrap: anywhere;
   }
 
-  // Values glow in the heading gradient (the solid color stays for forced colors).
-  @supports (background-clip: text) {
-    dd:not(:has(a)) {
-      background: var(--rg-heading-gradient);
-      background-clip: text;
-      color: transparent;
-    }
-  }
-
   a {
     color: var(--rg-accent-text);
     text-decoration-thickness: 2px;

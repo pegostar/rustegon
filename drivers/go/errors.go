@@ -7,10 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	pb "github.com/pegostar/rustegon/drivers/go/internal/pb/rustegon/v1"
@@ -128,6 +128,8 @@ type Error struct {
 	Message string
 
 	cause error
+	// unreachable: no connection to the node could be opened, so nothing was sent (R9).
+	unreachable bool
 }
 
 func (e *Error) Error() string {
@@ -238,30 +240,36 @@ func mapError(ctx context.Context, err error) error {
 	return fromTransport(st.Code(), msg, err)
 }
 
+// mapCallError is mapError for a call made with grpc.Peer(carrier), recognizing the calls that
+// found no connection to go out on. The proof is not the text of the error: grpc-go fills carrier
+// for every call that got a stream, whatever became of it, while the texts are ambiguous
+// ("connection error" is also in the status of a request that was running when a draining server
+// went away). An Unavailable without a carrier is the balancer reporting why it has no connection;
+// anything else counts as sent.
+func mapCallError(ctx context.Context, err error, carrier *peer.Peer) error {
+	err = mapError(ctx, err)
+	var e *Error
+	if errors.As(err, &e) && e.cause != nil && status.Code(e.cause) == codes.Unavailable && carrier.Addr == nil {
+		e.unreachable = true
+	}
+	return err
+}
+
+// hasDetail reports whether the server described the failure (ErrorDetail).
+func (e *Error) hasDetail() bool {
+	st, ok := status.FromError(e.cause)
+	return ok && detailOf(st) != nil
+}
+
+// mayHaveBeenApplied reports whether a write that was sent and failed with e may still have run:
+// the answer was lost, or the server itself does not know (R9).
+func (e *Error) mayHaveBeenApplied() bool {
+	return !e.hasDetail() || e.Code == CodeUnavailable || e.Code == CodeCommitOutcomeUnknown
+}
+
 // reachedServer reports whether a failed call may have reached the server: no ErrorDetail and
 // no proof that nothing was sent. A Commit failing this way may have been applied (PD-119).
 func reachedServer(err error) bool {
-	var re *Error
-	if errors.As(err, &re) && re.cause != nil {
-		st, ok := status.FromError(re.cause)
-		if !ok || detailOf(st) != nil {
-			return false
-		}
-		// grpc-go reports a connection that could not be established as Unavailable with the
-		// dial error text; such a call never reached the server.
-		if st.Code() == codes.Unavailable && isConnectFailure(st.Message()) {
-			return false
-		}
-		return true
-	}
-	return false
-}
-
-func isConnectFailure(msg string) bool {
-	for _, s := range []string{"connection error", "connection refused", "no such host", "handshake", "actively refused", "unreachable"} {
-		if strings.Contains(msg, s) {
-			return true
-		}
-	}
-	return false
+	var e *Error
+	return errors.As(err, &e) && e.cause != nil && !e.hasDetail() && !e.unreachable
 }

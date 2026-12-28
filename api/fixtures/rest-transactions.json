@@ -382,6 +382,120 @@
     },
     {
       "body": {
+        "label": "nightly report"
+      },
+      "capture": {
+        "lb": "/body/txnId"
+      },
+      "expect": {
+        "body": {
+          "heartbeatIntervalMs": 1000,
+          "txnId": "${lb}"
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "begin a labelled transaction",
+      "path": "/api/v1/transactions"
+    },
+    {
+      "expect": {
+        "body": {
+          "transactions": [
+            {
+              "durationMs": "<volatile>",
+              "isolation": "serializable",
+              "keysWritten": 0,
+              "label": "nightly report",
+              "nodeId": 1,
+              "ranges": 0,
+              "readTs": "<volatile>",
+              "startUnixMs": "<volatile>",
+              "state": "active",
+              "txnId": "${lb}",
+              "user": "admin",
+              "writeTs": "<volatile>"
+            }
+          ],
+          "unreachableNodes": []
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "list",
+      "path": "/api/v1/transactions",
+      "volatile": [
+        "startUnixMs",
+        "durationMs",
+        "readTs",
+        "writeTs"
+      ]
+    },
+    {
+      "expect": {
+        "body": {
+          "killed": true
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "kill",
+      "path": "/api/v1/transactions/${lb}/kill"
+    },
+    {
+      "expect": {
+        "body": {
+          "abortReason": "killed",
+          "state": "aborted"
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "status after the kill",
+      "path": "/api/v1/transactions/${lb}"
+    },
+    {
+      "body": {
         "isolation": "chaos"
       },
       "expect": {

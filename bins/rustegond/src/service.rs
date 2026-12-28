@@ -53,7 +53,19 @@ impl Control {
 }
 
 #[cfg(windows)]
-pub use imp::run;
+pub use imp::{configure, run};
+
+/// Without an SCM there is no service to configure.
+///
+/// # Errors
+/// Always.
+#[cfg(not(windows))]
+pub fn configure(_name: &str) -> rustegon_common::Result<()> {
+    Err(rustegon_common::Error::new(
+        rustegon_common::ErrorCode::InvalidArgument,
+        "--configure-service is only available on Windows",
+    ))
+}
 
 /// Without an SCM there is no service mode.
 ///
@@ -85,6 +97,7 @@ mod imp {
         },
         service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
         service_dispatcher,
+        service_manager::{ServiceManager, ServiceManagerAccess},
     };
 
     use super::{Control, SERVICE_NAME, START_WAIT_HINT, STOP_WAIT_HINT};
@@ -118,6 +131,36 @@ mod imp {
             Some(Err(e)) => Err(Error::new(ErrorCode::Internal, e.clone())),
             _ => Ok(()),
         }
+    }
+
+    /// `rustegond --configure-service`, run by the MSI as `LocalSystem` after `InstallServices`
+    /// (windows.md §11): sets the preshutdown timeout of the service `name` to the stop wait
+    /// hint, so a system shutdown leaves the drain its time (Windows' default is 10 s since
+    /// Windows 10 1703), and has the failure actions apply to a stop with an error. The MSI's own `MsiServiceConfig` table is not used (WIX1149).
+    ///
+    /// # Errors
+    /// No such service, or no right to change its configuration (not elevated).
+    pub fn configure(name: &str) -> Result<()> {
+        use windows_service::service::ServiceAccess;
+        let fail = |what: &str, e: windows_service::Error| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                format!("cannot {what} the Windows service `{name}`: {e}"),
+            )
+        };
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .map_err(|e| fail("reach the Service Control Manager for", e))?;
+        let service = manager
+            .open_service(name, ServiceAccess::CHANGE_CONFIG)
+            .map_err(|e| fail("open", e))?;
+        service
+            .set_preshutdown_timeout(STOP_WAIT_HINT)
+            .map_err(|e| fail("set the preshutdown timeout of", e))?;
+        // Without it the SCM restarts the service only after a crash, not after it stopped with
+        // an error, which is how a failed store ends (ADR-053).
+        service
+            .set_failure_actions_on_non_crash_failures(true)
+            .map_err(|e| fail("set the failure actions flag of", e))
     }
 
     fn internal(message: &str) -> Error {
@@ -211,7 +254,9 @@ mod imp {
             handle,
             ServiceState::Stopped,
             Duration::ZERO,
-            if result.is_ok() { 0 } else { 2 },
+            result
+                .as_ref()
+                .map_or_else(|e| u32::from(crate::exit_code(e)), |()| 0),
         );
         result
     }
@@ -262,6 +307,15 @@ mod imp {
             let args = crate::Args::try_parse_from(["rustegond", "--service"]).unwrap();
             let e = run(args).unwrap_err();
             assert!(e.to_string().contains("Service Control Manager"), "{e}");
+        }
+
+        /// TC-INS-003 (windows.md §11): `--configure-service` on a service that does not exist
+        /// fails naming it, without changing anything (the real call is the owner's MSI check).
+        #[test]
+        fn tc_ins_003_configure_service_names_a_missing_service() {
+            let name = "RustegonNoSuchService-tc-ins-003";
+            let e = configure(name).unwrap_err();
+            assert!(e.to_string().contains(name), "{e}");
         }
     }
 }

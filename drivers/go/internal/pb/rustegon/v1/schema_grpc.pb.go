@@ -34,6 +34,8 @@ const (
 	SchemaService_DropIndex_FullMethodName          = "/rustegon.v1.SchemaService/DropIndex"
 	SchemaService_ListIndexes_FullMethodName        = "/rustegon.v1.SchemaService/ListIndexes"
 	SchemaService_IndexBuildProgress_FullMethodName = "/rustegon.v1.SchemaService/IndexBuildProgress"
+	SchemaService_IndexStats_FullMethodName         = "/rustegon.v1.SchemaService/IndexStats"
+	SchemaService_Analyze_FullMethodName            = "/rustegon.v1.SchemaService/Analyze"
 	SchemaService_GetValidator_FullMethodName       = "/rustegon.v1.SchemaService/GetValidator"
 	SchemaService_SetValidator_FullMethodName       = "/rustegon.v1.SchemaService/SetValidator"
 	SchemaService_RemoveValidator_FullMethodName    = "/rustegon.v1.SchemaService/RemoveValidator"
@@ -72,6 +74,11 @@ type SchemaServiceClient interface {
 	ListIndexes(ctx context.Context, in *ListIndexesRequest, opts ...grpc.CallOption) (*ListIndexesResponse, error)
 	// Progress of an index build.
 	IndexBuildProgress(ctx context.Context, in *IndexBuildProgressRequest, opts ...grpc.CallOption) (*IndexBuildProgressResponse, error)
+	// Size and use of the indexes of a collection.
+	IndexStats(ctx context.Context, in *IndexStatsRequest, opts ...grpc.CallOption) (*IndexStatsResponse, error)
+	// Collects the statistics of a collection: index sizes, and what the optimizer plans with. It
+	// reads the whole collection at a limited rate; the request timeout bounds it.
+	Analyze(ctx context.Context, in *AnalyzeRequest, opts ...grpc.CallOption) (*AnalyzeResponse, error)
 	// Reads the validator of a collection.
 	GetValidator(ctx context.Context, in *GetValidatorRequest, opts ...grpc.CallOption) (*GetValidatorResponse, error)
 	// Sets or replaces the validator of a collection (existing documents are not checked).
@@ -208,6 +215,26 @@ func (c *schemaServiceClient) IndexBuildProgress(ctx context.Context, in *IndexB
 	return out, nil
 }
 
+func (c *schemaServiceClient) IndexStats(ctx context.Context, in *IndexStatsRequest, opts ...grpc.CallOption) (*IndexStatsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(IndexStatsResponse)
+	err := c.cc.Invoke(ctx, SchemaService_IndexStats_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *schemaServiceClient) Analyze(ctx context.Context, in *AnalyzeRequest, opts ...grpc.CallOption) (*AnalyzeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AnalyzeResponse)
+	err := c.cc.Invoke(ctx, SchemaService_Analyze_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *schemaServiceClient) GetValidator(ctx context.Context, in *GetValidatorRequest, opts ...grpc.CallOption) (*GetValidatorResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetValidatorResponse)
@@ -271,6 +298,11 @@ type SchemaServiceServer interface {
 	ListIndexes(context.Context, *ListIndexesRequest) (*ListIndexesResponse, error)
 	// Progress of an index build.
 	IndexBuildProgress(context.Context, *IndexBuildProgressRequest) (*IndexBuildProgressResponse, error)
+	// Size and use of the indexes of a collection.
+	IndexStats(context.Context, *IndexStatsRequest) (*IndexStatsResponse, error)
+	// Collects the statistics of a collection: index sizes, and what the optimizer plans with. It
+	// reads the whole collection at a limited rate; the request timeout bounds it.
+	Analyze(context.Context, *AnalyzeRequest) (*AnalyzeResponse, error)
 	// Reads the validator of a collection.
 	GetValidator(context.Context, *GetValidatorRequest) (*GetValidatorResponse, error)
 	// Sets or replaces the validator of a collection (existing documents are not checked).
@@ -321,6 +353,12 @@ func (UnimplementedSchemaServiceServer) ListIndexes(context.Context, *ListIndexe
 }
 func (UnimplementedSchemaServiceServer) IndexBuildProgress(context.Context, *IndexBuildProgressRequest) (*IndexBuildProgressResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method IndexBuildProgress not implemented")
+}
+func (UnimplementedSchemaServiceServer) IndexStats(context.Context, *IndexStatsRequest) (*IndexStatsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method IndexStats not implemented")
+}
+func (UnimplementedSchemaServiceServer) Analyze(context.Context, *AnalyzeRequest) (*AnalyzeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Analyze not implemented")
 }
 func (UnimplementedSchemaServiceServer) GetValidator(context.Context, *GetValidatorRequest) (*GetValidatorResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetValidator not implemented")
@@ -567,6 +605,42 @@ func _SchemaService_IndexBuildProgress_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SchemaService_IndexStats_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IndexStatsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SchemaServiceServer).IndexStats(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SchemaService_IndexStats_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SchemaServiceServer).IndexStats(ctx, req.(*IndexStatsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SchemaService_Analyze_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AnalyzeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SchemaServiceServer).Analyze(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SchemaService_Analyze_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SchemaServiceServer).Analyze(ctx, req.(*AnalyzeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _SchemaService_GetValidator_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetValidatorRequest)
 	if err := dec(in); err != nil {
@@ -675,6 +749,14 @@ var SchemaService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "IndexBuildProgress",
 			Handler:    _SchemaService_IndexBuildProgress_Handler,
+		},
+		{
+			MethodName: "IndexStats",
+			Handler:    _SchemaService_IndexStats_Handler,
+		},
+		{
+			MethodName: "Analyze",
+			Handler:    _SchemaService_Analyze_Handler,
 		},
 		{
 			MethodName: "GetValidator",

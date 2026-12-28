@@ -389,7 +389,7 @@ mod tests {
         let data_files = |root: &Path| -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
             files(root)
                 .into_iter()
-                .filter(|p| p.extension().is_some_and(|e| e == "rsst" || e == "rlog"))
+                .filter(|p| p.extension().is_some_and(|e| e == "sst" || e == "rlog"))
                 .map(|p| {
                     let bytes = std::fs::read(&p).unwrap();
                     (p, bytes)
@@ -397,7 +397,8 @@ mod tests {
                 .collect()
         };
         let before = data_files(dir.path());
-        assert!(!before.is_empty(), "SSTs to keep unchanged");
+        let is_sst = |p: &Path| p.extension().is_some_and(|e| e == "sst");
+        assert!(before.keys().any(|p| is_sst(p)), "SSTs to keep unchanged");
 
         let writer = {
             let db = Arc::clone(&db);
@@ -411,6 +412,11 @@ mod tests {
             assert_eq!(secret_of(&db, i), Some(Value::String(canary(i))), "{i}");
         }
         let after = data_files(dir.path());
+        // Without this a compaction that replaced every SST would leave nothing to compare.
+        assert!(
+            before.keys().any(|p| is_sst(p) && after.contains_key(p)),
+            "an SST from before the rotation is still there"
+        );
         for (path, bytes) in &before {
             if let Some(now) = after.get(path) {
                 // SSTs are immutable; the active log segment only grows at its end.
@@ -419,7 +425,7 @@ mod tests {
                     "{} was rewritten, not appended to",
                     path.display()
                 );
-                if path.extension().is_some_and(|e| e == "rsst") {
+                if is_sst(path) {
                     assert_eq!(now.len(), bytes.len(), "{}", path.display());
                 }
             }

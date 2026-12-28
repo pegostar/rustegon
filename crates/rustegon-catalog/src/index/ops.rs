@@ -293,6 +293,27 @@ pub fn drop_index(
     transition_index(r, collection, &index, IndexState::Dropping)
 }
 
+/// Prepares `ALTER INDEX name SET HIDDEN | VISIBLE` (indexing.md: a hidden index is maintained
+/// and not planned with). `None` when nothing changes.
+///
+/// # Errors
+/// `RGN-1021` if there is no such non-dropping index; read and encoding errors.
+pub fn set_index_hidden(
+    r: &impl CatalogRead,
+    collection: &CollectionDescriptor,
+    name: &str,
+    hidden: bool,
+) -> CatalogResult<Option<(IndexDescriptor, Vec<Mutation>)>> {
+    let mut next = require_index(r, collection, name)?;
+    if next.hidden == hidden {
+        return Ok(None);
+    }
+    next.hidden = hidden;
+    next.version += 1;
+    let mutations = rewrite(r, collection, &next)?;
+    Ok(Some((next, mutations)))
+}
+
 /// Prepares setting the `multikey` flag of `index` (indexing.md §3: set once a document with
 /// an array value is indexed). `None` when it is already set at the caller's snapshot. Unlike
 /// [`transition_index`] it does not require the caller's version: the flag is monotonic, so it

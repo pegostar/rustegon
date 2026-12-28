@@ -172,7 +172,15 @@ const M4_SURFACE: &[(&str, &[&str])] = &[
     ),
     (
         "TransactionService",
-        &["Begin", "Commit", "Rollback", "Status", "Heartbeat"],
+        &[
+            "Begin",
+            "Commit",
+            "Rollback",
+            "Status",
+            "Heartbeat",
+            "List",
+            "Kill",
+        ],
     ),
     (
         "SchemaService",
@@ -189,6 +197,8 @@ const M4_SURFACE: &[(&str, &[&str])] = &[
             "DropIndex",
             "ListIndexes",
             "IndexBuildProgress",
+            "IndexStats",
+            "Analyze",
             "GetValidator",
             "SetValidator",
             "RemoveValidator",
@@ -268,19 +278,6 @@ const M4_SURFACE: &[(&str, &[&str])] = &[
             "Failover",
             "PullChanges",
             "ReleaseSource",
-        ],
-    ),
-    // M7a (FR-BLK-002, DEC-030): bulk import fast path, added additively.
-    ("ImportService", &["Import"]),
-    // M8a (FR-CDC-001…005): change streams and subscriptions, added additively.
-    (
-        "ChangeStreamService",
-        &[
-            "Watch",
-            "CreateSubscription",
-            "DeleteSubscription",
-            "ListSubscriptions",
-            "Consume",
         ],
     ),
 ];

@@ -218,6 +218,49 @@ impl WriteConditionCell {
     }
 }
 
+/// Where the store's volume stands against `storage.min_free_space` (NFR-REL-004, ADR-054).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum DiskSpace {
+    /// Above the limit.
+    #[default]
+    Enough,
+    /// Below it: client writes are refused, the node's own go on.
+    Low,
+    /// Below a quarter of it: a follower takes no log entries either.
+    Critical,
+}
+
+/// Default limit: the smaller of 5 % of the volume and this.
+const DEFAULT_MIN_FREE_SPACE: u64 = 10 << 30;
+
+/// The limit in bytes; `configured` 0: the default for a volume of `total` bytes.
+#[must_use]
+pub fn min_free_space(configured: u64, total: u64) -> u64 {
+    match configured {
+        0 => DEFAULT_MIN_FREE_SPACE.min(total / 20),
+        bytes => bytes,
+    }
+}
+
+impl DiskSpace {
+    /// The state after `self` with `free` bytes left; leaving a state takes 1.2 times its
+    /// limit, so that a store at the limit does not flap.
+    #[must_use]
+    pub fn next(self, free: u64, limit: u64) -> Self {
+        let below = |state: Self, limit: u64| {
+            let slack = if self >= state { limit / 5 } else { 0 };
+            free < limit.saturating_add(slack)
+        };
+        if below(Self::Critical, limit / 4) {
+            Self::Critical
+        } else if below(Self::Low, limit) {
+            Self::Low
+        } else {
+            Self::Enough
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -421,5 +464,20 @@ mod tests {
                 || (t.base_level..LAST_LEVEL).any(|n| v.level_size(n) > t.targets[n]);
             prop_assert_eq!(pending_compaction_bytes(&v, &c) > 0, over);
         }
+    }
+
+    #[test]
+    fn nfr_rel_004_disk_space_states_and_their_hysteresis() {
+        use DiskSpace::{Critical, Enough, Low};
+        let next = |from: DiskSpace, free| from.next(free, 1000);
+        assert_eq!((next(Enough, 1000), next(Enough, 999)), (Enough, Low));
+        assert_eq!((next(Low, 1199), next(Low, 1200)), (Low, Enough));
+        assert_eq!((next(Low, 250), next(Low, 249)), (Low, Critical));
+        assert_eq!((next(Critical, 299), next(Critical, 300)), (Critical, Low));
+        assert_eq!((next(Enough, 0), next(Critical, 1200)), (Critical, Enough));
+        // The default: 5 % of a small volume, 10 GiB of a large one.
+        assert_eq!(min_free_space(0, 100 << 30), 5 << 30);
+        assert_eq!(min_free_space(0, 10 << 40), 10 << 30);
+        assert_eq!(min_free_space(7, 100), 7);
     }
 }

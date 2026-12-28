@@ -44,6 +44,9 @@ cleanup() {
   if [[ -f "$work/compose/docker-compose.yml" ]]; then
     (cd "$work/compose" && docker compose -p "$project" down -v >/dev/null 2>&1) || true
   fi
+  if [[ -f "$work/cluster/docker-compose.yml" ]]; then
+    (cd "$work/cluster" && docker compose -p "$project-c" --profile init down -v >/dev/null 2>&1) || true
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -133,3 +136,71 @@ code="$(curl -sS -o "$work/body" -w '%{http_code}' http://localhost:7780/ui/)"
 docker compose -p "$project" down -v
 cd - >/dev/null
 echo "TC-INS-008 passed"
+
+step "TC-INS-008 (cluster), TC-INS-010 (container variant): docker.md §5 three-node compose, verbatim"
+mkdir -p "$work/cluster"
+awk '/^## 5\./{s=1} /^## 6\./{s=0} s&&/^```yaml/{y=1;next} y&&/^```/{exit} y' docs/deployment/docker.md \
+  > "$work/cluster/docker-compose.yml"
+grep -q 'RUSTEGON_MODE: cluster' "$work/cluster/docker-compose.yml" || fail "TC-INS-008: cluster compose block not found"
+cmp -s "$work/cluster/docker-compose.yml" packaging/docker/compose-cluster.yaml \
+  || fail "TC-INS-008: packaging/docker/compose-cluster.yaml differs from docker.md §5"
+cd "$work/cluster"
+openssl rand -base64 24 > admin_password.txt
+chmod 644 admin_password.txt
+pw="$(tr -d '\r\n' < admin_password.txt)"
+export DOCKER_DEFAULT_PLATFORM="$platform"
+dc() { docker compose -p "$project-c" "$@"; }
+for svc in ca cert1 cert2 cert3; do
+  dc --profile init run --rm -T "$svc" >/dev/null || fail "TC-INS-008: certificate step $svc"
+done
+# Never overwritten: a second run of a certificate step refuses.
+dc --profile init run --rm -T ca >/dev/null 2>&1 && fail "TC-INS-008: the CA step overwrote the CA"
+dc up -d
+for n in n1 n2 n3; do
+  secs="$(wait_healthy "$(dc ps -q "$n")")" || { dc logs --tail 40 "$n" >&2; fail "TC-INS-008: $n not healthy within ${HEALTH_TIMEOUT}s"; }
+  echo "$n healthy after ${secs}s"
+done
+# The CLI of the image, inside each node: TLS against the node's own copy of the cluster CA.
+# The connection options belong to the command group (`rustegon cluster <options> status`).
+cli() {
+  local node="$1" group="$2"; shift 2
+  MSYS_NO_PATHCONV=1 dc exec -T -e RUSTEGON_PASSWORD="$pw" "$node" rustegon "$group" \
+    --ca /var/lib/rustegon/certs/ca.crt --host 127.0.0.1 --user admin "$@"
+}
+sql() { local node="$1"; shift; MSYS_NO_PATHCONV=1 dc exec -T -e RUSTEGON_PASSWORD="$pw" "$node" rustegon shell \
+  --ca /var/lib/rustegon/certs/ca.crt --host 127.0.0.1 --user admin -c "$1"; }
+retry() { local i; for i in $(seq 1 30); do "$@" && return 0; sleep 2; done; return 1; }
+retry cli n1 cluster wait-healthy --timeout-secs 120 || fail "TC-INS-008: cluster not healthy"
+retry sql n1 'CREATE DATABASE shop; CREATE COLLECTION shop.orders' || fail "TC-INS-008: schema through n1"
+for i in 1 2 3; do
+  retry sql "n$i" "INSERT INTO shop.orders VALUE {_id: $i}" || fail "TC-INS-008: insert through n$i"
+done
+[[ "$(sql n2 'FROM shop.orders SELECT count(*) AS n' | tr -d '\r')" == '{"n":3}' ]] || fail "TC-INS-008: count through n2"
+# Read the whole answer first: `| head | grep -q` closed the pipe early and, under pipefail,
+# failed whenever docker exec was still writing (gate-m14-lx-4).
+status="$(cli n3 cluster status)" || fail "TC-INS-008: cluster status through n3"
+[[ "$(head -n1 <<<"$status")" == *'"clusterVersion"'* ]] || fail "TC-INS-008: cluster status through n3: $status"
+# The console and REST over TLS from the host, with the exported CA.
+MSYS_NO_PATHCONV=1 dc exec -T n1 rustegon cert export-ca > ca.crt
+# --ssl-no-revoke: as in https_status (Windows curl and a private CA).
+code="$(curl -sS --ssl-no-revoke --cacert ca.crt -o /dev/null -w '%{http_code}' https://localhost:7780/ui/)"
+[[ "$code" == 200 ]] || fail "TC-INS-008: https /ui/ on n1 → $code"
+
+step "TC-INS-010: one node down, the cluster serves; then every node restarted in turn"
+dc stop n3 >/dev/null
+retry sql n1 'INSERT INTO shop.orders VALUE {_id: 4}' || fail "TC-INS-010: insert with n3 down"
+[[ "$(sql n2 'FROM shop.orders SELECT count(*) AS n' | tr -d '\r')" == '{"n":4}' ]] || fail "TC-INS-010: count with n3 down"
+cli n1 cluster wait-healthy --timeout-secs 6 >/dev/null 2>&1 && fail "TC-INS-010: healthy with a node down"
+dc start n3 >/dev/null
+retry cli n1 cluster wait-healthy --timeout-secs 120 || fail "TC-INS-010: not healthy after n3 came back"
+for i in 1 2 3; do
+  other="n$(( i % 3 + 1 ))"
+  dc restart "n$i" >/dev/null
+  retry cli "$other" cluster wait-healthy --timeout-secs 120 || fail "TC-INS-010: not healthy after restarting n$i"
+  retry sql "$other" "INSERT INTO shop.orders VALUE {_id: $(( 10 + i ))}" || fail "TC-INS-010: insert after restarting n$i"
+done
+[[ "$(sql n3 'FROM shop.orders SELECT count(*) AS n' | tr -d '\r')" == '{"n":7}' ]] || fail "TC-INS-010: count after the restarts"
+dc --profile init down -v >/dev/null
+unset DOCKER_DEFAULT_PLATFORM
+cd - >/dev/null
+echo "TC-INS-008 (cluster) and TC-INS-010 (container variant) passed"

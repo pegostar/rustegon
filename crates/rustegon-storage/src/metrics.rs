@@ -34,6 +34,12 @@ pub const FLUSH_BYTES_TOTAL: &str = "rustegon_storage_flush_bytes_total";
 pub const INGEST_BYTES_TOTAL: &str = "rustegon_storage_ingest_bytes_total";
 /// Applied write batches (counter).
 pub const WRITE_BATCHES_TOTAL: &str = "rustegon_storage_write_batches_total";
+/// Corrupt SST blocks met since the store was opened (NFR-REL-003, ADR-052).
+pub const CORRUPT_BLOCKS_TOTAL: &str = "rustegon_storage_corrupt_blocks_total";
+/// Gauge: bytes free on the store's volume (0: not known).
+pub const FREE_SPACE_BYTES: &str = "rustegon_storage_free_space_bytes";
+/// Gauge: the limit below which client writes are refused (`storage.min_free_space`).
+pub const MIN_FREE_SPACE_BYTES: &str = "rustegon_storage_min_free_space_bytes";
 /// Immutable memtables waiting for flush (gauge; write-stall input, §3).
 pub const IMMUTABLE_MEMTABLES: &str = "rustegon_storage_immutable_memtables";
 /// Live snapshots (gauge).
@@ -106,6 +112,12 @@ pub struct EngineMetrics {
     pub memtable_bytes: u64,
     /// Compactions running now.
     pub running_compactions: usize,
+    /// Corrupt SST blocks met since the store was opened.
+    pub corrupt_blocks: u64,
+    /// Bytes free on the store's volume; 0 while not known.
+    pub free_space: u64,
+    /// The limit in force (ADR-054).
+    pub min_free_space: u64,
     /// Block cache statistics, if a cache is configured.
     pub block_cache: Option<CacheStats>,
 }
@@ -166,6 +178,9 @@ impl EngineMetrics {
             (FLUSH_BYTES_TOTAL, self.flush_bytes as f64),
             (INGEST_BYTES_TOTAL, self.ingest_bytes as f64),
             (WRITE_BATCHES_TOTAL, self.write_batches as f64),
+            (CORRUPT_BLOCKS_TOTAL, self.corrupt_blocks as f64),
+            (FREE_SPACE_BYTES, self.free_space as f64),
+            (MIN_FREE_SPACE_BYTES, self.min_free_space as f64),
             (IMMUTABLE_MEMTABLES, self.immutable_memtables as f64),
             (SNAPSHOTS, self.snapshots as f64),
             (

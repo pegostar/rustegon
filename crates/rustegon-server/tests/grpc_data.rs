@@ -493,6 +493,133 @@ async fn tc_txn_002_conflict_surfaces_retryable_error_detail() {
     node.stop().await;
 }
 
+/// FR-TXN-010, AC-TXN-009, DEC-063: open transactions are listed with the fields of
+/// transactions.md §7, each principal's own or all with `txn_kill` on `cluster`; a kill
+/// releases the locks and stops a statement waiting for one within a second, and is audited.
+#[tokio::test]
+async fn tc_txn_015_transactions_are_listed_and_killed() {
+    const WITHIN: Duration = Duration::from_secs(1);
+    let clock = SystemClock::new();
+    let node = Node::default().await;
+    let mut admin = node.clients().await;
+    create_db(&mut admin).await;
+    insert_n(&mut admin, 2).await;
+    let grants: &[(&str, &[&str])] = &[("database:shop", &["find", "update", "txn_kill"])];
+    let mut alice = user_with(&node, "alice", grants).await;
+    let update = |txn: &str| pb::ExecuteRequest {
+        txn_id: Some(txn.to_owned()),
+        ..execute(
+            "UPDATE items SET n = 7 WHERE _id = 1",
+            pb::ExecOptions::default(),
+        )
+    };
+    let show = || execute("SHOW TRANSACTIONS", pb::ExecOptions::default());
+    let text = |d: &Document, field: &str| match d.get(field) {
+        Some(Value::String(s)) => s.clone(),
+        other => panic!("{field}: {other:?}"),
+    };
+
+    // `holder` locks document 1; `waiter` waits for it.
+    let holder = begin(&mut admin).await;
+    batches(&mut admin, update(&holder)).await;
+    let waiter = begin(&mut alice).await;
+    let mut query = alice.query.clone();
+    let request = update(&waiter);
+    let blocked = tokio::spawn(async move {
+        let mut stream = query.execute(request).await?.into_inner();
+        while stream.message().await?.is_some() {}
+        Ok::<(), tonic::Status>(())
+    });
+
+    let begun = clock.monotonic();
+    let rows = loop {
+        let rows: Vec<Document> = batches(&mut admin, show())
+            .await
+            .iter()
+            .flat_map(|b| b.docs.iter().map(decode))
+            .collect();
+        if rows
+            .iter()
+            .any(|r| matches!(r.get("waiting_on"), Some(Value::String(_))))
+        {
+            break rows;
+        }
+        assert!(
+            clock.monotonic().saturating_sub(begun) < Duration::from_secs(5),
+            "{rows:?}"
+        );
+        clock.sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let row = |id: &str| rows.iter().find(|r| text(r, "txn_id") == id).unwrap();
+    let (held, waiting) = (row(&holder), row(&waiter));
+    assert_eq!(text(waiting, "waiting_on"), holder);
+    assert_eq!(text(waiting, "user"), "alice");
+    assert_eq!(text(held, "isolation"), "SERIALIZABLE");
+    assert_eq!(text(held, "status"), "active");
+    assert!(
+        int(held, "keys_written") >= 1 && int(held, "ranges") == 1,
+        "{held:?}"
+    );
+    for field in [
+        "label",
+        "node",
+        "start",
+        "duration_ms",
+        "read_ts",
+        "write_ts",
+    ] {
+        assert!(held.get(field).is_some(), "{field}: {held:?}");
+    }
+
+    // Alice sees and kills her own only: `txn_kill` on a database does not reach the others'.
+    let own: Vec<String> = batches(&mut alice, show())
+        .await
+        .iter()
+        .flat_map(|b| b.docs.iter().map(|d| text(&decode(d), "txn_id")))
+        .collect();
+    assert_eq!(own, [waiter.as_str()]);
+    let kill = |id: &str| format!("KILL TRANSACTION '{id}'");
+    assert_eq!(outcome(&mut alice, &kill(&holder)).await, Err(1030));
+
+    // The waiting statement stops at once.
+    let at = clock.monotonic();
+    outcome(&mut admin, &kill(&waiter)).await.unwrap();
+    let stopped = blocked.await.unwrap().unwrap_err();
+    assert!(
+        clock.monotonic().saturating_sub(at) < WITHIN,
+        "{:?}",
+        clock.monotonic().saturating_sub(at)
+    );
+    assert_eq!(detail(&stopped).code, 2002, "{stopped:?}");
+    assert_eq!(detail(&stopped).details["reason"], "killed");
+    assert!(!detail(&stopped).retryable);
+
+    // The idle holder's lock is free at once.
+    let at = clock.monotonic();
+    outcome(&mut admin, &kill(&holder)).await.unwrap();
+    let write = "UPDATE items SET n = 8 WHERE _id = 1";
+    assert_eq!(outcome(&mut alice, write).await, Ok(1));
+    assert!(
+        clock.monotonic().saturating_sub(at) < WITHIN,
+        "{:?}",
+        clock.monotonic().saturating_sub(at)
+    );
+    let commit = pb::CommitRequest { txn_id: holder };
+    let refused = admin.txn.commit(commit).await.unwrap_err();
+    assert_eq!(detail(&refused).details["reason"], "killed");
+    assert!(
+        batches(&mut admin, show())
+            .await
+            .iter()
+            .all(|b| b.docs.is_empty())
+    );
+    let unknown = kill("00000000-0000-4000-8000-000000000000");
+    assert_eq!(outcome(&mut admin, &unknown).await, Err(1030));
+    assert!(node.h.audited("transaction_killed", "success"));
+    node.stop().await;
+}
+
 /// The registry's client idle timeout (shorter than the engine's) aborts an idle
 /// transaction with `timeout_pushed` (retryable).
 #[tokio::test]
@@ -628,6 +755,53 @@ async fn tc_api_007_execute_streams_batches_to_exhaustion() {
         .into_inner()
         .plan_json;
     assert!(plan.contains("\"explain_format\":1"), "{plan}");
+    node.stop().await;
+}
+
+/// PD-814 (TC-CHAOS-019): an open cursor counts with the rows its sort holds, not only with a
+/// batch: beyond the memory of its principal it is refused, and closing one gives the memory
+/// back. A cursor that streams is not concerned.
+#[tokio::test]
+async fn pd_814_an_open_cursor_counts_what_its_sort_holds() {
+    let node = Node::start(
+        DataPlaneConfig {
+            cursor_reservation_bytes: 1000,
+            cursor_memory_per_principal: 160_000,
+            ..DataPlaneConfig::default()
+        },
+        None,
+    )
+    .await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    // About 115 KB for a sort to hold: what follows the first batch of the operators, 1024 rows.
+    insert_n(&mut c, 1500).await;
+    let query = node.services.data().unwrap().query.clone();
+    let open = |text: &str| {
+        execute(
+            text,
+            pb::ExecOptions {
+                batch_size: Some(1),
+                max_batches: Some(1),
+                ..Default::default()
+            },
+        )
+    };
+    let held = batches(&mut c, open("FROM items ORDER BY n")).await;
+    let id = held[0].cursor_id.clone().expect("cursor id");
+    let mut refused = c
+        .query
+        .execute(open("FROM items ORDER BY n"))
+        .await
+        .unwrap()
+        .into_inner();
+    let e = refused.message().await.unwrap_err();
+    assert_eq!(detail(&e).code, 5004);
+    batches(&mut c, open("FROM items")).await;
+    assert_eq!(query.open_cursors(), 2);
+    let kill = pb::KillCursorRequest { cursor_id: id };
+    c.query.kill_cursor(kill).await.unwrap();
+    batches(&mut c, open("FROM items ORDER BY n")).await;
     node.stop().await;
 }
 
@@ -2245,6 +2419,252 @@ async fn outcome(c: &mut Clients, rgql: &str) -> Result<u64, u32> {
     Ok(affected)
 }
 
+/// Rows of a statement.
+async fn rows_of(c: &mut Clients, rgql: &str) -> Vec<Document> {
+    batches(c, execute(rgql, pb::ExecOptions::default()))
+        .await
+        .iter()
+        .flat_map(|b| b.docs.iter().map(decode))
+        .collect()
+}
+
+fn text(d: &Document, field: &str) -> String {
+    match d.get(field) {
+        Some(Value::String(s)) => s.clone(),
+        other => panic!("{field}: {other:?}"),
+    }
+}
+
+/// FR-QL-001 (audit item B4): `SHOW COLLECTIONS` and `SHOW INDEXES` answer what the RPCs do.
+#[tokio::test]
+async fn tc_ql_001_show_collections_and_indexes() {
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    insert_n(&mut c, 3).await;
+    outcome(
+        &mut c,
+        "CREATE COLLECTION logs WITH (shard_key = range(_id))",
+    )
+    .await
+    .unwrap();
+    outcome(
+        &mut c,
+        "CREATE INDEX by_n ON items (n) WITH (hidden = true)",
+    )
+    .await
+    .unwrap();
+    let listed = rows_of(&mut c, "SHOW COLLECTIONS").await;
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|r| (text(r, "name"), text(r, "shard_key")))
+        .collect();
+    let of = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(listed, [of("items", "hashed"), of("logs", "range")]);
+    let indexes = rows_of(&mut c, "SHOW INDEXES ON items").await;
+    assert_eq!(indexes.len(), 1);
+    assert_eq!(text(&indexes[0], "name"), "by_n");
+    assert!(text(&indexes[0], "definition").starts_with("CREATE INDEX by_n ON shop.items (n"));
+    // One range, not split: what `GET /cluster/ranges` answers too.
+    let refused = outcome(&mut c, "SHOW RANGES FROM COLLECTION items").await;
+    assert_eq!(refused, Err(2009));
+    // The names of the audit are those of the RPCs.
+    outcome(&mut c, "DROP COLLECTION logs").await.unwrap();
+    assert_eq!(rows_of(&mut c, "SHOW COLLECTIONS").await.len(), 1);
+    node.stop().await;
+}
+
+/// FR-QL-008, DEC-065: a query is listed and stopped by who started it and by who holds
+/// `query_kill` on the database it was started on, within a second even while it waits for a
+/// lock; its transaction goes on. An idle cursor is a running query too.
+#[tokio::test]
+async fn tc_ql_008_queries_are_listed_and_killed() {
+    const WITHIN: Duration = Duration::from_secs(1);
+    let clock = SystemClock::new();
+    let node = Node::default().await;
+    let mut admin = node.clients().await;
+    create_db(&mut admin).await;
+    insert_n(&mut admin, 20).await;
+    let mut alice = user_with(
+        &node,
+        "alice",
+        &[("database:shop", &["find", "update"] as &[&str])],
+    )
+    .await;
+    let mut bob = user_with(
+        &node,
+        "bob",
+        &[("database:other", &["query_kill"] as &[&str])],
+    )
+    .await;
+    let mut carol = user_with(
+        &node,
+        "carol",
+        &[("database:shop", &["query_kill"] as &[&str])],
+    )
+    .await;
+    let update = |txn: Option<String>, id: i64| pb::ExecuteRequest {
+        txn_id: txn,
+        ..execute(
+            &format!("UPDATE items SET n = 7 WHERE _id = {id}"),
+            pb::ExecOptions::default(),
+        )
+    };
+
+    // Alice waits for the lock of document 1, held by the administrator, in a transaction that
+    // already wrote document 2.
+    let holder = begin(&mut admin).await;
+    batches(&mut admin, update(Some(holder.clone()), 1)).await;
+    let waiter = begin(&mut alice).await;
+    batches(&mut alice, update(Some(waiter.clone()), 2)).await;
+    let mut query = alice.query.clone();
+    let request = update(Some(waiter.clone()), 1);
+    let blocked = tokio::spawn(async move {
+        let mut stream = query.execute(request).await?.into_inner();
+        while stream.message().await?.is_some() {}
+        Ok::<(), tonic::Status>(())
+    });
+    let begun = clock.monotonic();
+    let row = loop {
+        if let Some(row) = rows_of(&mut admin, "SHOW QUERIES").await.pop() {
+            break row;
+        }
+        assert!(clock.monotonic().saturating_sub(begun) < Duration::from_secs(5));
+        clock.sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(text(&row, "user"), "alice");
+    assert_eq!(text(&row, "database"), "shop");
+    assert_eq!(text(&row, "txn_id"), waiter);
+    assert!(
+        text(&row, "statement").starts_with("UPDATE items"),
+        "{row:?}"
+    );
+    let kill = format!("KILL QUERY '{}'", text(&row, "query_id"));
+
+    // Who may not stop it does not see it; who may, but not look at queries, sees no text.
+    assert!(rows_of(&mut bob, "SHOW QUERIES").await.is_empty());
+    assert_eq!(outcome(&mut bob, &kill).await, Err(1030));
+    let seen = rows_of(&mut carol, "SHOW QUERIES").await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].get("statement"), Some(&Value::Null));
+    assert_eq!(rows_of(&mut alice, "SHOW QUERIES").await.len(), 1);
+
+    let at = clock.monotonic();
+    outcome(&mut carol, &kill).await.unwrap();
+    let stopped = blocked.await.unwrap().unwrap_err();
+    assert!(clock.monotonic().saturating_sub(at) < WITHIN);
+    assert_eq!(detail(&stopped).code, 5005, "{stopped:?}");
+    assert!(node.h.audited("query_killed", "success"));
+    // Only the statement ended.
+    let commit = pb::CommitRequest { txn_id: waiter };
+    alice.txn.commit(commit).await.unwrap();
+    let two = rows_of(&mut alice, "FROM items WHERE _id = 2").await;
+    assert_eq!(int(&two[0], "n"), 7);
+    assert_eq!(outcome(&mut carol, &kill).await, Err(1030));
+    assert_eq!(outcome(&mut carol, "KILL QUERY 'x'").await, Err(1001));
+
+    // A cursor between two batches.
+    let options = pb::ExecOptions {
+        batch_size: Some(5),
+        max_batches: Some(1),
+        ..Default::default()
+    };
+    let first = batches(&mut alice, execute("FROM items ORDER BY _id", options)).await;
+    let cursor_id = first[0].cursor_id.clone().unwrap();
+    let listed = rows_of(&mut alice, "SHOW QUERIES").await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let kill = format!("KILL QUERY '{}'", text(&listed[0], "query_id"));
+    outcome(&mut alice, &kill).await.unwrap();
+    let more = pb::GetMoreRequest {
+        cursor_id,
+        batch_size: None,
+    };
+    let ended = alice.query.get_more(more).await.unwrap_err();
+    assert_eq!(detail(&ended).code, 5005);
+    let begun = clock.monotonic();
+    while !rows_of(&mut alice, "SHOW QUERIES").await.is_empty() {
+        assert!(clock.monotonic().saturating_sub(begun) < Duration::from_secs(5));
+        clock.sleep(Duration::from_millis(20)).await;
+    }
+    node.stop().await;
+}
+
+/// FR-IDX-004, AC-IDX-004, DEC-064: `ANALYZE` measures the indexes, by RGQL and by RPC, and
+/// `IndexStats` serves sizes and use; `create_index` is needed for the first, `find` for the
+/// second.
+#[tokio::test]
+async fn tc_idx_007_index_stats_over_grpc() {
+    let node = Node::default().await;
+    let mut admin = node.clients().await;
+    create_db(&mut admin).await;
+    insert_n(&mut admin, 1500).await;
+    outcome(&mut admin, "CREATE INDEX by_n ON items (n)")
+        .await
+        .unwrap();
+    let request = || pb::IndexStatsRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+    };
+    let analyze = || pb::AnalyzeRequest {
+        database: DB.into(),
+        collection: COLL.into(),
+    };
+    let before = admin.schema.index_stats(request()).await.unwrap();
+    let before = before.into_inner();
+    assert_eq!(before.measured_unix_ms, None);
+    assert_eq!((before.indexes.len(), before.indexes[0].entries), (1, None));
+
+    // The build is in the background: measured once it has ended.
+    let clock = SystemClock::new();
+    let begun = clock.monotonic();
+    loop {
+        let progress = pb::IndexBuildProgressRequest {
+            database: DB.into(),
+            collection: COLL.into(),
+            name: "by_n".into(),
+        };
+        let progress = admin.schema.index_build_progress(progress).await.unwrap();
+        if progress.into_inner().state() == pb::IndexState::Ready {
+            break;
+        }
+        assert!(clock.monotonic().saturating_sub(begun) < Duration::from_secs(10));
+        clock.sleep(Duration::from_millis(20)).await;
+    }
+    let rows: Vec<Document> = batches(
+        &mut admin,
+        execute("ANALYZE items", pb::ExecOptions::default()),
+    )
+    .await
+    .iter()
+    .flat_map(|b| b.docs.iter().map(decode))
+    .collect();
+    assert_eq!((rows.len(), int(&rows[0], "documents")), (1, 1500));
+    assert!(int(&rows[0], "bytes") > 1500);
+    batches(
+        &mut admin,
+        execute("FROM items WHERE n = 7", pb::ExecOptions::default()),
+    )
+    .await;
+
+    let grants: &[(&str, &[&str])] = &[("database:shop", &["find"])];
+    let mut alice = user_with(&node, "alice", grants).await;
+    let stats = alice.schema.index_stats(request()).await.unwrap();
+    let stats = stats.into_inner();
+    let by_n = &stats.indexes[0];
+    assert_eq!((by_n.name.as_str(), by_n.entries), ("by_n", Some(1500)));
+    assert_eq!((by_n.lookups, by_n.scans, by_n.entries_read), (1, 0, 1));
+    assert!(by_n.bytes.unwrap() > 1500 && by_n.last_used_unix_ms.is_some());
+    assert!(stats.measured_unix_ms.is_some() && stats.unreachable_nodes.is_empty());
+    let refused = alice.schema.analyze(analyze()).await.unwrap_err();
+    assert_eq!(detail(&refused).code, 4002, "{refused:?}");
+    assert_eq!(outcome(&mut alice, "ANALYZE items").await, Err(4002));
+
+    let analyzed = admin.schema.analyze(analyze()).await.unwrap().into_inner();
+    assert_eq!(analyzed.documents, 1500);
+    assert_eq!(outcome(&mut admin, "ANALYZE nope").await, Err(1030));
+    node.stop().await;
+}
+
 /// The number of documents of `coll`, as `c` sees it.
 async fn count_of(c: &mut Clients, coll: &str) -> i64 {
     let request = execute(
@@ -3028,5 +3448,98 @@ async fn tc_sec_001_counters_and_revisions_need_their_actions() {
     )
     .await;
     assert_eq!(outcome(&mut writer, &revert_sql).await, Ok(1));
+    node.stop().await;
+}
+
+/// TC-SEC-004, FR-SEC-004: every schema change is audited once with its operation, object and
+/// outcome, by RPC as by RGQL; so are changes of replication streams and revoked sessions.
+/// Reads and data writes are not.
+#[tokio::test]
+async fn tc_sec_004_schema_and_replication_changes_and_revocations_are_audited() {
+    use pb::{admin_service_client::AdminServiceClient, xdc_service_client::XdcServiceClient};
+
+    let node = Node::default().await;
+    let mut c = node.clients().await;
+    create_db(&mut c).await;
+    for rgql in [
+        "CREATE COLLECTION audited",
+        "CREATE INDEX by_n ON audited (n)",
+        "DROP INDEX audited.by_n",
+    ] {
+        assert_eq!(outcome(&mut c, rgql).await.err(), None, "{rgql}");
+    }
+    // Refused by the engine: audited as a failure.
+    assert!(outcome(&mut c, "CREATE COLLECTION audited").await.is_err());
+    insert_n(&mut c, 2).await;
+    get(&mut c, 1, None).await;
+    c.schema
+        .drop_collection(pb::DropCollectionRequest {
+            database: DB.into(),
+            name: "audited".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ddl: Vec<(String, String, String)> = node
+        .h
+        .audit_lines()
+        .iter()
+        .filter(|l| l["event"] == "ddl")
+        .map(|l| {
+            assert!(l["user"].is_string() && l["source_ip"].is_string(), "{l}");
+            let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+            (
+                text(&l["details"]["op"]),
+                text(&l["details"]["target"]),
+                text(&l["outcome"]),
+            )
+        })
+        .collect();
+    let row = |op: &str, target: &str, outcome: &str| {
+        let target = format!("{DB}{target}");
+        (op.to_owned(), target, outcome.to_owned())
+    };
+    assert_eq!(
+        ddl,
+        [
+            row("create_database", "", "success"),
+            row("create_collection", ".audited", "success"),
+            row("create_index", ".audited.by_n", "success"),
+            row("drop_index", ".audited.by_n", "success"),
+            row("create_collection", ".audited", "failure"),
+            row("drop_collection", ".audited", "success"),
+        ]
+    );
+
+    let conn = node.h.channel().await;
+    let auth = Auth(MetadataValue::try_from(bearer(&conn.admin_token().await)).unwrap());
+    let missing = pb::FailoverRequest {
+        name: "missing".into(),
+    };
+    XdcServiceClient::with_interceptor(conn.channel.clone(), auth.clone())
+        .failover(missing)
+        .await
+        .unwrap_err();
+    assert!(node.h.audited("xdc_change", "failure"));
+
+    let mut admin = AdminServiceClient::with_interceptor(conn.channel.clone(), auth);
+    admin
+        .create_user(pb::CreateUserRequest {
+            name: "eve".into(),
+            password: Some("q7Vz!m2Lp#9Rx4Tk".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut update = pb::UpdateUserRequest {
+        name: "eve".into(),
+        must_change_password: Some(true),
+        ..Default::default()
+    };
+    admin.update_user(update.clone()).await.unwrap();
+    assert!(!node.h.audited("session_revoked", "success"));
+    update.disabled = Some(true);
+    admin.update_user(update).await.unwrap();
+    assert!(node.h.audited("session_revoked", "success"));
     node.stop().await;
 }

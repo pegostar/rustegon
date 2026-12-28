@@ -221,6 +221,59 @@ impl rustegon_server::services::admin::NodeControl for RecordingControl {
     }
 }
 
+/// A [`rustegon_server::services::admin::LogsControl`] for the golden fixtures (PD-781): two
+/// fixed lines, cut to the budget.
+pub struct FixedLogs;
+
+impl rustegon_server::services::admin::LogsControl for FixedLogs {
+    fn recent(&self, max_bytes: u64) -> Result<Vec<u8>, rustegon_common::Error> {
+        let lines = b"{\"msg\":\"rustegond started\"}\n{\"msg\":\"rustegond ready\"}\n";
+        let keep = lines
+            .len()
+            .min(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+        Ok(lines[lines.len() - keep..].to_vec())
+    }
+}
+
+/// A [`rustegon_server::services::admin::ClusterVersionControl`] for the golden fixtures
+/// (PD-777): nodes 7 and 8 run 0.4 over a cluster at 0.3 until `finalize` is called.
+#[derive(Default)]
+pub struct RecordingVersion {
+    finalized: Mutex<bool>,
+}
+
+impl rustegon_server::services::admin::ClusterVersionControl for RecordingVersion {
+    fn status(
+        &self,
+    ) -> Result<rustegon_server::services::admin::ClusterVersionStatus, rustegon_common::Error>
+    {
+        use rustegon_server::services::admin::{ClusterVersionStatus, NodeVersionStatus};
+        let finalized = *self.finalized.lock().unwrap();
+        Ok(ClusterVersionStatus {
+            cluster_version: if finalized { "0.4" } else { "0.3" }.to_owned(),
+            binary_version: "0.4".to_owned(),
+            nodes: [7, 8]
+                .into_iter()
+                .map(|node_id| NodeVersionStatus {
+                    node_id,
+                    version: Some("0.4".to_owned()),
+                    since_unix_ms: Some(1_700_000_000_000),
+                })
+                .collect(),
+            blocked_by: Vec::new(),
+            finalizable: !finalized,
+        })
+    }
+
+    fn finalize(
+        &self,
+    ) -> Result<rustegon_server::services::admin::ClusterVersionStatus, rustegon_common::Error>
+    {
+        *self.finalized.lock().unwrap() = true;
+        self.status()
+    }
+}
+
 /// The cluster membership API in tests (PD-380): node 7 leads alone, node 8 is in its peer
 /// list; changes apply at once.
 pub struct RecordingCluster {
@@ -606,7 +659,7 @@ impl Harness {
             NodeIdentity {
                 node_id: 7,
                 features: vec![],
-                client_addresses: vec![],
+                client_addresses: vec![].into(),
             },
         )
         .with_security(Arc::clone(&security))
@@ -619,6 +672,8 @@ impl Harness {
         let services = services.with_restore_scheduler(Arc::clone(&restores) as _);
         let services = services.with_node_control(Arc::new(RecordingControl::default()));
         let services = services.with_cluster_control(Arc::new(RecordingCluster::default()));
+        let services = services.with_cluster_version(Arc::new(RecordingVersion::default()));
+        let services = services.with_logs(Arc::new(FixedLogs));
         let services = match data {
             Some(config) => services.with_engine(Arc::clone(&engine), config),
             None => services,

@@ -60,8 +60,11 @@ use rustegon_doc::{
     rdoc,
 };
 use rustegon_mvcc::{GcThreshold, Hlc, MvccGcFilter, Replica, Timestamp, mvcc_filter_options};
-use rustegon_sim_api::{Clock, FileSystem, Rng};
-use rustegon_storage::{EngineOptions, LsmEngine};
+use rustegon_sim_api::{Clock, FileSystem, Rng, VolumeSpace};
+use rustegon_storage::{DiskSpace, EngineOptions, LsmEngine, min_free_space};
+
+// `rustegon-txn` refuses client writes by this byte (ADR-054) without knowing the keyspace.
+const _: () = assert!(rustegon_txn::eval::USER_NAMESPACE == rustegon_doc::keyspace::NS_USER);
 use rustegon_txn::{
     SCHEMA_LEASE, SchemaLeaseCache, Txn, TxnConfig, TxnCoordinator, TxnError, TxnOptions,
 };
@@ -118,7 +121,7 @@ mod write;
 pub use indexes::SharedPartialFilter;
 // Statistics job (M3 wave 2 lane G): analyze, stored statistics.
 mod analyze;
-pub use analyze::{AnalyzeOutcome, IndexStats};
+pub use analyze::{AnalyzeOutcome, AnalyzeRun, CollectionIndexStats, IndexStats};
 // Server-side cursors and continuation tokens (M3 wave 3, FR-QL-006/007).
 mod cursor;
 pub use cursor::{Cursor, CursorOptions, OwnedCursor};
@@ -126,6 +129,11 @@ pub use cursor::{Cursor, CursorOptions, OwnedCursor};
 mod interactive;
 pub use interactive::{CancelHandle, Transaction, TransactionStatus, format_txn_id, parse_txn_id};
 // Raw system-keyspace transactions for security records and settings (M4 lane H, PD-051).
+mod open_txns;
+pub use open_txns::TxnListing;
+mod running;
+pub use running::{QueryListing, RunningQuery};
+
 mod system;
 // Catalog listing and drops for the server's SchemaService (M4 wave 2b lane G, PD-053).
 mod schema;
@@ -193,7 +201,10 @@ mod drain;
 pub use drain::DrainRound;
 // Node liveness records in range 1 (M6 wave 4 lane LV, FR-REP-002, PD-630).
 mod liveness;
+// Cluster version records and finalization (M14 lane UG, FR-OPS-004, PD-777).
+mod version;
 pub use rustegon_txn::SendError;
+pub use version::ClusterVersions;
 // Bulk import fast path: SST ingestion, all at once (M7a, FR-BLK-002, DEC-030).
 mod import;
 // Cross-cluster replication, active-passive (ADR-049).
@@ -211,6 +222,9 @@ pub use xdc::{
 /// An embedded single-node, single-range document store (module docs).
 pub struct EmbeddedDb {
     coord: TxnCoordinator,
+    /// The interactive transactions begun here and the use of the indexes, which the other
+    /// members ask for (`embedded/open_txns.rs`).
+    open_txns: Arc<open_txns::OpenTxns>,
     oids: ObjectIdGenerator,
     /// The range's replica: the single-node [`LocalReplica`] or, in cluster mode, a Raft
     /// replica (`embedded/cluster.rs`).
@@ -230,17 +244,19 @@ pub struct EmbeddedDb {
     filter: indexes::FilterSlot,
     /// Monotonic time for query deadlines (`max_time_ms`).
     clock: Arc<dyn Clock>,
+    /// Documents deleted by the TTL sweeps (`embedded/ttl.rs`).
+    ttl_deleted: std::sync::atomic::AtomicU64,
+    /// How far each index build driven here has got, 0 to 1 (`embedded/indexes.rs`).
+    builds: std::sync::Mutex<std::collections::BTreeMap<u32, f64>>,
     /// Planner statistics read from the stored records (`embedded/analyze.rs`).
     stats_cache: analyze::StatsCache,
-    /// Index usage counters fed by the query executor (FR-IDX-004).
-    usage: rustegon_query::stats::IndexUsageRegistry,
     /// The store's key managers when it is encrypted at rest (`embedded/keys.rs`).
     keys: Option<keys::StoreKeys>,
     /// The MVCC GC threshold and its pins (`embedded/backup.rs`; PD-067).
     gc: Arc<GcThreshold>,
-    /// Where queries allowed to use the disk spill (`embedded/query.rs`); `None` for a store
-    /// encrypted at rest, whose spill files would hold user data in plaintext (PD-247).
-    spill: Option<rustegon_query::SpillConfig>,
+    /// Where queries allowed to use the disk spill (`embedded/query.rs`); sealed for a store
+    /// encrypted at rest (PD-247).
+    spill: rustegon_query::SpillConfig,
     /// The random source handed to the query executor (`SAMPLE`; `embedded/query.rs`).
     rng: Arc<dyn Rng>,
     /// The bulk import's staging and sideloaded files (`embedded/import.rs`).
@@ -417,10 +433,11 @@ impl EmbeddedDb {
             options.encryption = Some(Arc::clone(&k.lsm));
             log_options.encryption = Some(Arc::clone(&k.log));
         }
-        let spill = options
-            .encryption
-            .is_none()
-            .then(|| rustegon_query::SpillConfig::new(Arc::clone(&fs), root.join(SPILL_DIR)));
+        let mut spill = rustegon_query::SpillConfig::new(Arc::clone(&fs), root.join(SPILL_DIR));
+        if options.encryption.is_some() {
+            // The runs hold user data (PD-247).
+            spill = spill.encrypted(Arc::clone(&rng));
+        }
         // Runs a crash left behind (best effort: a leftover only wastes space, and a query
         // that meets its name fails with an error naming the file).
         for leftover in fs.read_dir(&root.join(SPILL_DIR)).unwrap_or_default() {
@@ -474,8 +491,11 @@ impl EmbeddedDb {
         let (coord, range_transport) =
             cluster::coordinator(opened, &replica, hlc, &clock, &rng, txn_config)?;
         install_schema_leases(&coord, range_transport.as_ref(), &clock);
+        let open_txns = Arc::new(open_txns::OpenTxns::default());
+        coord.set_txn_admin(Arc::clone(&open_txns) as _);
         let db = Self {
             coord,
+            open_txns,
             oids,
             replica,
             local,
@@ -485,8 +505,9 @@ impl EmbeddedDb {
             validators: ValidatorCache::new(),
             filter: indexes::FilterSlot::default(),
             clock,
+            ttl_deleted: std::sync::atomic::AtomicU64::new(0),
+            builds: std::sync::Mutex::default(),
             stats_cache: analyze::StatsCache::default(),
-            usage: rustegon_query::stats::IndexUsageRegistry::new(),
             keys: store_keys,
             gc,
             spill,
@@ -603,14 +624,52 @@ impl EmbeddedDb {
     }
 
     /// Whether the store still accepts writes (readiness probe, FR-OPS-003): `false` after a
-    /// failed apply poisoned the replica, until the store is reopened.
+    /// failed apply poisoned the replica, until the store is reopened; in cluster mode while
+    /// any range of this node is out of service (rebuilding itself, or its worker failed).
     #[must_use]
     pub fn is_healthy(&self) -> bool {
         match (&self.local, &self.raft) {
             (Some(local), _) => local.is_healthy(),
-            (None, Some(store)) => store.is_healthy(RANGE_ID),
+            (None, Some(store)) => store.is_healthy(RANGE_ID) && store.all_healthy(),
             (None, None) => false,
         }
+    }
+
+    /// Why the store can no longer be trusted, once a critical write failed (Raft log, MANIFEST,
+    /// Raft pass): only opening it again helps, so `rustegond` exits (ADR-053); an embedder
+    /// decides itself. Never blocks.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        match (&self.local, &self.raft) {
+            (Some(local), _) => local.failure(),
+            (None, Some(store)) => store.failure(),
+            (None, None) => None,
+        }
+    }
+
+    /// Where the volume of the data directory stands (NFR-REL-004, ADR-054).
+    #[must_use]
+    pub fn disk_space(&self) -> DiskSpace {
+        self.replica.engine().disk_space()
+    }
+
+    /// Takes note of the volume's space against `configured` (`storage.min_free_space`; 0: the
+    /// default) and logs each crossing. `rustegond` calls it every second; an embedder that
+    /// never does has no limit.
+    pub fn note_disk_space(&self, space: VolumeSpace, configured: u64) {
+        let limit = min_free_space(configured, space.total);
+        let (before, now) = self.replica.engine().note_disk_space(space.free, limit);
+        let free = space.free;
+        if now > before {
+            tracing::error!(free, limit, state = ?now, "disk space below storage.min_free_space: client writes are refused");
+        } else if now < before {
+            tracing::info!(free, limit, state = ?now, "disk space recovered");
+        }
+    }
+
+    /// Refuses what adds data other than by document writes, which their range refuses.
+    fn check_disk_space(&self) -> Result<(), Error> {
+        self.replica.engine().check_disk_space()
     }
 
     /// Creates a database. Databases are never created implicitly (PD-027).
@@ -622,6 +681,7 @@ impl EmbeddedDb {
         name: &str,
         options: &DatabaseOptions,
     ) -> Result<DatabaseDescriptor, Error> {
+        self.check_disk_space()?;
         self.run(|txn| {
             let created = req!(catalog(txn, |r| create_database(r, name, options.clone()))?);
             apply(txn, &created.mutations)?;
@@ -639,6 +699,7 @@ impl EmbeddedDb {
         database: &str,
         spec: &CollectionSpec,
     ) -> Result<CollectionDescriptor, Error> {
+        self.check_disk_space()?;
         self.run(|txn| {
             let db = req!(catalog(txn, |r| require_database(r, database))?);
             let created = req!(catalog(txn, |r| create_collection(r, &db, spec.clone()))?);

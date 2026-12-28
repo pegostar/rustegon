@@ -156,9 +156,14 @@ fn tc_txn_004_failed_sync_poisons_the_replica_and_keeps_its_index_unsynced() {
         .replica
         .propose_unsynced(command(&put(2), 2), None)
         .unwrap();
+    assert_eq!(store.replica.failure(), None);
     fs.halt_after_ops(0);
     assert!(store.replica.sync_through(2).is_err());
     assert!(!store.replica.is_healthy());
+    assert!(
+        store.replica.failure().is_some(),
+        "the node exits (ADR-053)"
+    );
     // The engine holds command 2 and the log may not: whoever saw it must keep failing.
     assert_eq!(store.replica.unsynced_index(), Some(2));
     assert!(matches!(

@@ -15,7 +15,7 @@
 //! later layers overriding earlier ones (precedence: flag > env > file > default). Unknown
 //! sections and keys are rejected so typos never silently fall back to defaults.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, fmt::Write as _, path::PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use toml::{Table, Value};
@@ -198,6 +198,60 @@ impl Registry {
             .flat_map(|(name, s)| s.fields.iter().map(move |f| (*name, f)))
     }
 
+    /// The settings reference as Markdown: one table per section, every setting with its type
+    /// and range, default and whether it can change at runtime (`rustegon config reference`,
+    /// implementation-rules.md §5, NFR-USE-003).
+    #[must_use]
+    pub fn reference(&self) -> String {
+        // Writing to a `String` cannot fail.
+        let mut out = String::new();
+        for (name, section) in &self.sections {
+            let _ = write!(
+                out,
+                "\n## [{name}]\n\n| Setting | Type | Default | Change | Description |\n\
+                 |---|---|---|---|---|\n"
+            );
+            for f in section.fields {
+                let kind = match f.kind {
+                    Kind::String => "text".to_owned(),
+                    Kind::Path => "path".to_owned(),
+                    Kind::Bool => "bool".to_owned(),
+                    Kind::Integer { min, max: i64::MAX } => format!("integer ≥ {min}"),
+                    Kind::Integer { min, max } => format!("integer {min}–{max}"),
+                    Kind::Enum(names) => format!("one of `{}`", names.join("`, `")),
+                    Kind::StringList => "list of text".to_owned(),
+                    Kind::Table => "table (file only)".to_owned(),
+                };
+                let default = section
+                    .defaults
+                    .get(f.name)
+                    .map_or_else(|| "—".to_owned(), |value| format!("`{value}`"));
+                let change = match f.mutability {
+                    Mutability::Static => "restart",
+                    Mutability::Dynamic => "runtime",
+                };
+                // Outside code, `<data_dir>` would be taken for an HTML tag.
+                let escaped = f.doc.replace('|', "\\|");
+                let parts: Vec<String> = escaped
+                    .split('`')
+                    .enumerate()
+                    .map(|(i, part)| match i % 2 {
+                        0 => part.replace('<', "\\<"),
+                        _ => part.to_owned(),
+                    })
+                    .collect();
+                let doc = parts.join("`");
+                let secret = if f.is_secret() { " Secret." } else { "" };
+                let _ = writeln!(
+                    out,
+                    "| `{name}.{}` | {kind} | {default} | {change} | {}{secret} |",
+                    f.name, doc,
+                );
+            }
+        }
+        out
+    }
+
     fn field(&self, section: &str, key: &str, origin: &str) -> Result<&'static FieldSpec> {
         let s = self
             .sections
@@ -338,7 +392,7 @@ impl Registry {
                         if spec.is_secret() && !v.is_empty() && !allow_inline_secrets =>
                     {
                         return Err(invalid(format!(
-                            "{key}: inline secret values are not allowed; reference a file or                              provider instead (dev.allow_inline_secrets enables them)"
+                            "{key}: inline secret values are not allowed; reference a file or provider instead (dev.allow_inline_secrets enables them)"
                         )));
                     }
                     _ => {}
@@ -447,6 +501,53 @@ pub struct NodeSettings {
     /// The locality this node declares, `tier=value,tier=value`, widest tier first
     /// (FR-MDC-001, PD-770); empty: none.
     pub locality: String,
+    /// The address clients reach this node at, `host` or `host:port` (DEC-067); empty: not
+    /// announced.
+    pub advertise: String,
+}
+
+impl NodeSettings {
+    /// [`advertise`](Self::advertise) as `host:port`, `grpc_port` when it names none; `None`
+    /// when nothing is announced.
+    ///
+    /// # Errors
+    /// What is wrong with the address.
+    pub fn advertised(&self, grpc_port: u16) -> std::result::Result<Option<String>, String> {
+        let text = self.advertise.as_str();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let bad = |why: &str| format!("advertise = {text:?}: {why}");
+        // An IPv6 host is in brackets, so only its closing one can precede the port's colon.
+        let (host, port) = match text.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => {
+                let port = port.parse().ok().filter(|p| *p != 0);
+                (host, port.ok_or_else(|| bad("the port is not 1 to 65535"))?)
+            }
+            _ => (text, grpc_port),
+        };
+        let ip = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(v6) => Some(std::net::IpAddr::V6(
+                v6.parse()
+                    .map_err(|_| bad("not an IPv6 address in brackets"))?,
+            )),
+            None => host.parse::<std::net::Ipv4Addr>().ok().map(Into::into),
+        };
+        let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
+        if ip.is_none() && (host.is_empty() || !host.chars().all(name)) {
+            return Err(bad(
+                "expected host or host:port, with an IPv6 address in brackets",
+            ));
+        }
+        if ip.is_some_and(|ip| ip.is_unspecified()) {
+            return Err(bad("clients cannot connect to an unspecified address"));
+        }
+        let address = format!("{host}:{port}");
+        if address.len() > 255 {
+            return Err(bad("longer than 255 bytes"));
+        }
+        Ok(Some(address))
+    }
 }
 
 impl Default for NodeSettings {
@@ -455,6 +556,7 @@ impl Default for NodeSettings {
         Self {
             data_dir: PathBuf::from("rustegon-data"),
             locality: String::new(),
+            advertise: String::new(),
         }
     }
 }
@@ -478,13 +580,22 @@ impl Settings for NodeSettings {
                   tier=value,tier=value with the widest tier first, e.g. region=eu,zone=a \
                   (default none); cluster.localities overrides it per node.",
         },
+        FieldSpec {
+            name: "advertise",
+            kind: Kind::String,
+            mutability: Mutability::Static,
+            sensitivity: Sensitivity::Public,
+            doc: "The address clients reach this node at, host or host:port (default port: the \
+                  one of listen.grpc). Every node tells the drivers the addresses of the live \
+                  ones, before any login; the default, empty, announces nothing.",
+        },
     ];
 
     fn validate(&self) -> std::result::Result<(), String> {
         if self.data_dir.as_os_str().is_empty() {
             return Err("data_dir must not be empty".into());
         }
-        Ok(())
+        self.advertised(1).map(|_| ())
     }
 }
 
@@ -669,5 +780,41 @@ mod tests {
         assert!(r.register::<DevSettings>().is_err());
         let err = r.register::<Undocumented>().err().unwrap();
         assert!(err.message().contains("no FieldSpec"));
+    }
+
+    /// DEC-067: what a node may announce to clients.
+    #[test]
+    fn ac_drv_003_advertised_address() {
+        let of = |text: &str| {
+            let node = NodeSettings {
+                advertise: text.into(),
+                ..NodeSettings::default()
+            };
+            node.advertised(7700)
+        };
+        assert_eq!(of("").unwrap(), None);
+        for (text, address) in [
+            ("db1.example.com", "db1.example.com:7700"),
+            ("db_1:17700", "db_1:17700"),
+            ("10.0.0.1", "10.0.0.1:7700"),
+            ("[fd00::1]", "[fd00::1]:7700"),
+            ("[fd00::1]:7701", "[fd00::1]:7701"),
+        ] {
+            assert_eq!(of(text).unwrap().as_deref(), Some(address));
+        }
+        for bad in [
+            "0.0.0.0:7700",
+            "[::]",
+            "fd00::1",
+            "db1:0",
+            "db1:70000",
+            ":7700",
+            "a b",
+            "https://db1",
+            "db1:",
+        ] {
+            assert!(of(bad).is_err(), "{bad}");
+        }
+        assert!(of(&"x".repeat(251)).is_err());
     }
 }

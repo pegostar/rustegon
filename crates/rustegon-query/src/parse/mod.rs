@@ -402,7 +402,7 @@ impl<'s> Parser<'s> {
     // ---- statements -------------------------------------------------------------------------
 
     fn statement(&mut self) -> PResult<Statement> {
-        const STARTS: [&str; 20] = [
+        const STARTS: [&str; 21] = [
             "FROM",
             "INSERT",
             "UPDATE",
@@ -412,6 +412,7 @@ impl<'s> Parser<'s> {
             "CREATE",
             "ALTER",
             "DROP",
+            "ANALYZE",
             "SHOW",
             "KILL",
             "BEGIN",
@@ -442,6 +443,12 @@ impl<'s> Parser<'s> {
             "CREATE" => self.create(),
             "ALTER" => self.alter(),
             "DROP" => self.drop_stmt(),
+            "ANALYZE" => {
+                self.expect_kw("ANALYZE")?;
+                Ok(Statement::Analyze {
+                    collection: self.qualified_name()?,
+                })
+            }
             "SHOW" => self.show(),
             "KILL" => self.kill(),
             "INCREMENT" => self.increment(),

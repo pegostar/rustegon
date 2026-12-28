@@ -153,6 +153,8 @@ pub struct RustegonError {
     /// `false` for transport fallbacks (no `ErrorDetail`): such a failure of a commit may
     /// hide a lost reply (PD-122).
     pub(crate) has_detail: bool,
+    /// No connection could be opened, so nothing was sent (R9).
+    pub(crate) never_connected: bool,
 }
 
 /// Error of a driver operation (rust-driver.md §8).
@@ -231,6 +233,7 @@ impl Error {
             retry_after: None,
             message: message.into(),
             has_detail: true,
+            never_connected: false,
         }))
     }
 
@@ -258,6 +261,7 @@ impl Error {
                 .map(|ms| Duration::from_millis(u64::from(ms))),
             message: message.into(),
             has_detail: true,
+            never_connected: false,
         }))
     }
 
@@ -275,6 +279,7 @@ impl Error {
             retry_after: None,
             message: message.into(),
             has_detail: false,
+            never_connected: false,
         }))
     }
 
@@ -285,10 +290,24 @@ impl Error {
         } else {
             status.message().to_owned()
         };
-        match error_detail_of(status) {
-            Some(d) => Self::from_detail(&d, message),
-            None => Self::from_transport(status.code(), message),
+        if let Some(d) = error_detail_of(status) {
+            return Self::from_detail(&d, message);
         }
+        // tonic says `UNKNOWN` of a connection lost during the call and `CANCELLED` of the calls
+        // queued on it. Only a status made here has a cause: the server's own have none. (An
+        // expired deadline is `CANCELLED` too: the executor sees to it.)
+        let lost = matches!(status.code(), tonic::Code::Unknown | tonic::Code::Cancelled)
+            && std::error::Error::source(status).is_some();
+        let code = if lost {
+            tonic::Code::Unavailable
+        } else {
+            status.code()
+        };
+        let mut e = Self::from_transport(code, message);
+        if let Some(r) = e.rustegon_mut() {
+            r.never_connected = has_connect_error(status);
+        }
+        e
     }
 
     pub(crate) fn rustegon_mut(&mut self) -> Option<&mut RustegonError> {
@@ -297,6 +316,19 @@ impl Error {
             _ => None,
         }
     }
+}
+
+/// Whether `status` stands for a connection that was never opened. By type, not by text: what a
+/// lost connection says can look the same, and then a commit may have been applied.
+fn has_connect_error(status: &tonic::Status) -> bool {
+    let mut cause = std::error::Error::source(status);
+    while let Some(e) = cause {
+        if e.is::<tonic::ConnectError>() {
+            return true;
+        }
+        cause = e.source();
+    }
+    false
 }
 
 impl From<DocError> for Error {
@@ -408,5 +440,42 @@ mod tests {
         let t = Error::from_status(&tonic::Status::unavailable("down"));
         assert_eq!(t.code(), Some(3002));
         assert!(t.is_retryable());
+    }
+
+    #[derive(Debug)]
+    struct Queued(tonic::Status);
+    impl fmt::Display for Queued {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("transport error")
+        }
+    }
+    impl std::error::Error for Queued {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// TC-CHAOS-020: tonic says `UNKNOWN` of a connection lost during a call; the other drivers'
+    /// libraries say `UNAVAILABLE`, which reads are retried on. The server's own `UNKNOWN` is
+    /// left alone.
+    #[test]
+    fn a_connection_lost_during_a_call_is_unavailable() {
+        let lost = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let lost = tonic::Status::from_error(Box::new(lost));
+        assert_eq!(lost.code(), tonic::Code::Unknown);
+        let e = Error::from_status(&lost);
+        assert_eq!(e.code(), Some(3002));
+        assert!(e.is_retryable());
+        assert!(!e.rustegon().unwrap().never_connected);
+        // A call still queued on the connection: hyper cancels it.
+        let queued = Queued(tonic::Status::cancelled("operation was canceled"));
+        let queued = tonic::Status::from_error(Box::new(queued));
+        assert_eq!(queued.code(), tonic::Code::Cancelled);
+        assert_eq!(Error::from_status(&queued).code(), Some(3002));
+        for server in [tonic::Status::unknown("x"), tonic::Status::cancelled("x")] {
+            let e = Error::from_status(&server);
+            assert_eq!(e.code(), Some(5001));
+            assert!(!e.is_retryable());
+        }
     }
 }

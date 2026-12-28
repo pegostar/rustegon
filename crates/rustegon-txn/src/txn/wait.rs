@@ -94,6 +94,9 @@ impl Txn {
                 tracing::info!(victim = ?self.shared.id, "deadlock victim (distributed probe)");
             }
             self.check_active()?;
+            if crate::settle::statement_cancelled() {
+                return Err(TxnError::Cancelled);
+            }
             let priority = self.shared.lock().priority;
             match core.decide(intent, priority, access)? {
                 Decision::ReadPast => return Ok(true),

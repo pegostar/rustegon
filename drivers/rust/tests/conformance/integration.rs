@@ -534,3 +534,33 @@ async fn tc_drv_rs_035_change_stream_and_subscription_details() {
     c.drop_database("cdc035").await.unwrap();
     c.close().await;
 }
+
+/// TC-DRV-RS-039 (retry.yaml R9): an import that meets a dead address first reaches the live node
+/// with its whole input. (On one node: the import is refused in cluster mode.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tc_drv_rs_039_an_import_moves_on_with_its_whole_input() {
+    let s = match fixture::shared_tls() {
+        Ok(s) => s,
+        Err(r) => return fixture::skip_or_fail(&r),
+    };
+    // Bound but not listening: refused, and nobody else can take the port.
+    let dead = tokio::net::TcpSocket::new_v4().unwrap();
+    dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let dead_address = dead.local_addr().unwrap().to_string();
+    let admin = admin_of(&s, "moves_on");
+    admin.create_database("moves_on").await.unwrap();
+    // The import itself must meet the dead address, not the login before it: that takes a login
+    // that went to the live node and an import that did not, one client in four.
+    for n in 0..12 {
+        let mut settings = admin.settings().clone();
+        settings.endpoints = vec![dead_address.clone(), s.grpc.clone()];
+        // Its call after the login would meet the dead address first and set it aside.
+        settings.discover_topology = false;
+        let c = Client::new(settings).unwrap();
+        c.connect().await.unwrap();
+        let docs = (0..50i64).map(|i| doc! { "_id" => i });
+        let into = c.default_database().collection(&format!("c{n}"));
+        assert_eq!(into.import_documents(docs).await.unwrap().documents, 50);
+    }
+    admin.drop_database("moves_on").await.unwrap();
+}

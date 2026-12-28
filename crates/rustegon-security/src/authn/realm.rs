@@ -2,7 +2,8 @@
 // Copyright The Rustegon Authors
 
 //! The cluster-wide authentication secret ("realm", PD-047): the key of the fake SCRAM salts
-//! of unknown users ([`crate::authn::scram::FakeSaltKey`]). It must be identical on every node
+//! of unknown users ([`crate::authn::scram::FakeSaltKey`]), from which the key of continuation
+//! tokens is derived too (PD-804). It must be identical on every node
 //! (module docs of `scram`), so it lives in the replicated system keyspace at
 //! [`crate::authn::store::realm_key`], created by [`crate::authn::bootstrap`].
 //!

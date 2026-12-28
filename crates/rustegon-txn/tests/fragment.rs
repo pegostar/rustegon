@@ -11,7 +11,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use common::{int, key, manual, manual_split, split_key};
@@ -56,8 +56,16 @@ impl RowReducer for Sum {
     }
 }
 
-fn setup() {
+/// Serialises the tests: the budget and the counters are process-wide, and `cargo test` runs
+/// every test of this binary in one process (nextest did not show it; gate-m14-lx-7b).
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn setup() -> MutexGuard<'static, ()> {
+    let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     install_fragment_filter(Arc::new(Even));
+    // A test that failed before restoring it must not leave a small budget behind.
+    set_fragment_budget(DEFAULT_FRAGMENT_BUDGET);
+    serial
 }
 
 fn fill(co: &TxnCoordinator, keys: &[Vec<u8>]) {
@@ -75,7 +83,7 @@ fn last_bytes(rows: &[(Vec<u8>, Bytes)]) -> Vec<u8> {
 
 #[test]
 fn pd_750_fragment_keeps_accepted_rows_and_counts_the_limit_in_kept_rows() {
-    setup();
+    let _serial = setup();
     let (co, _clock) = manual(TxnConfig::default());
     let keys: Vec<Vec<u8>> = (1..=9).map(key).collect();
     fill(&co, &keys);
@@ -96,7 +104,7 @@ fn pd_750_fragment_keeps_accepted_rows_and_counts_the_limit_in_kept_rows() {
 /// read even on a key whose row the filter dropped.
 #[test]
 fn pd_750_fragment_registers_the_whole_span_like_a_scan() {
-    setup();
+    let _serial = setup();
     let (co, _clock) = manual(TxnConfig::default());
     let keys: Vec<Vec<u8>> = (1..=4).map(key).collect();
     fill(&co, &keys);
@@ -120,7 +128,7 @@ fn pd_750_fragment_registers_the_whole_span_like_a_scan() {
 
 #[test]
 fn pd_750_fragments_over_two_ranges_keep_and_order_rows() {
-    setup();
+    let _serial = setup();
     let (co, _clock, _a, _b) = manual_split(TxnConfig::default());
     let mut keys: Vec<Vec<u8>> = (1..=4).map(key).collect();
     for n in 1..=4u8 {
@@ -139,7 +147,7 @@ fn pd_750_fragments_over_two_ranges_keep_and_order_rows() {
 /// the whole span is registered (a writer is pushed above the read).
 #[test]
 fn pd_750_reducing_fragments_answer_one_row_per_part_and_register_the_span() {
-    setup();
+    let _serial = setup();
     let (co, _clock, _a, _b) = manual_split(TxnConfig::default());
     let mut keys: Vec<Vec<u8>> = (1..=4).map(key).collect();
     for n in 1..=4u8 {
@@ -173,7 +181,7 @@ fn pd_750_reducing_fragments_answer_one_row_per_part_and_register_the_span() {
 /// unbudgeted read, and a reducing fragment answers one partial per request.
 #[test]
 fn pd_750_fragments_stop_at_their_budget_and_resume() {
-    setup();
+    let _serial = setup();
     let (co, _clock, _a, _b) = manual_split(TxnConfig::default());
     let mut keys: Vec<Vec<u8>> = (1..=4).map(key).collect();
     for n in 1..=4u8 {

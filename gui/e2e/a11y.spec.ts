@@ -25,7 +25,11 @@ const ROUTES = [
   'backup/database-restore',
   'backup/cluster',
   'backup/schedules',
+  'cluster/nodes',
+  'cluster/ranges',
   'settings',
+  'settings/access',
+  'welcome',
   'change-password',
   'no-such-page',
 ];

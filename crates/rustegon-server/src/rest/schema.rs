@@ -41,6 +41,8 @@ pub(super) fn routes() -> OpenApiRouter<RestState> {
         .routes(routes!(list_indexes, create_index))
         .routes(routes!(get_index, drop_index))
         .routes(routes!(index_progress))
+        .routes(routes!(index_stats))
+        .routes(routes!(analyze))
         .routes(routes!(get_validator, set_validator, remove_validator))
 }
 
@@ -760,6 +762,137 @@ async fn drop_index(
         .await
         .map_err(ApiError::on(&ctx))?;
     Ok(Reply::passthrough(DroppedResponse { dropped }, &ctx))
+}
+
+/// Size and use of an index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStatistics {
+    /// Index name.
+    pub name: String,
+    /// Entries when last measured; absent if never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<u64>,
+    /// Bytes of keys and values when last measured; absent if never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Point lookups since each node started.
+    pub lookups: u64,
+    /// Range scans since each node started.
+    pub scans: u64,
+    /// Entries read by both.
+    pub entries_read: u64,
+    /// Last use, milliseconds since the Unix epoch; absent if not used since the nodes started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_unix_ms: Option<i64>,
+}
+
+/// `GET …/index-stats` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStatsResponse {
+    /// Indexes, by name.
+    pub indexes: Vec<IndexStatistics>,
+    /// When the sizes were measured, milliseconds since the Unix epoch; absent if never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_unix_ms: Option<i64>,
+    /// Nodes that did not answer: their use is missing.
+    pub unreachable_nodes: Vec<u64>,
+}
+
+/// `POST …/analyze` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalyzeResponse {
+    /// Documents read.
+    pub documents: u64,
+    /// Their size in bytes.
+    pub bytes: u64,
+    /// When the statistics were stored, milliseconds since the Unix epoch.
+    pub measured_unix_ms: i64,
+}
+
+/// Size and use of the indexes of a collection (`SchemaService.IndexStats`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/databases/{db}/collections/{coll}/index-stats",
+    tag = "schema",
+    operation_id = "getIndexStats",
+    params(
+        ("db" = String, Path, description = "Database."),
+        ("coll" = String, Path, description = "Collection.")
+    ),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The indexes.", body = IndexStatsResponse))
+)]
+async fn index_stats(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams((db, coll)): PathParams<(String, String)>,
+) -> Result<Reply<IndexStatsResponse>, ApiError> {
+    let data = gate::data(&state, &ctx)?;
+    let found = data
+        .schema
+        .index_stats(&ctx, db, coll)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    let indexes = found
+        .indexes
+        .into_iter()
+        .map(|i| IndexStatistics {
+            name: i.name,
+            entries: i.entries,
+            bytes: i.bytes,
+            lookups: i.usage.lookups,
+            scans: i.usage.scans,
+            entries_read: i.usage.rows,
+            last_used_unix_ms: i.usage.last_used_ms,
+        })
+        .collect();
+    Ok(Reply::passthrough(
+        IndexStatsResponse {
+            indexes,
+            measured_unix_ms: found.measured_at_ms,
+            unreachable_nodes: found.unreachable,
+        },
+        &ctx,
+    ))
+}
+
+/// Collects the statistics of a collection: index sizes, and what the optimizer plans with
+/// (`SchemaService.Analyze`). Reads the whole collection at a limited rate and answers at the
+/// end; `X-RGN-Timeout-Ms` bounds it.
+#[utoipa::path(
+    post,
+    path = "/api/v1/databases/{db}/collections/{coll}/analyze",
+    tag = "schema",
+    operation_id = "analyzeCollection",
+    params(
+        ("db" = String, Path, description = "Database."),
+        ("coll" = String, Path, description = "Collection.")
+    ),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "What was read.", body = AnalyzeResponse))
+)]
+async fn analyze(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams((db, coll)): PathParams<(String, String)>,
+) -> Result<Reply<AnalyzeResponse>, ApiError> {
+    let data = gate::data(&state, &ctx)?;
+    let found = data
+        .schema
+        .analyze(&ctx, db, coll)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(
+        AnalyzeResponse {
+            documents: found.row_count,
+            bytes: found.total_bytes,
+            measured_unix_ms: found.collected_at_ms,
+        },
+        &ctx,
+    ))
 }
 
 /// Progress of an index build (`SchemaService.IndexBuildProgress`).

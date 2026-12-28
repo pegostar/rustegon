@@ -983,32 +983,6 @@ async fn read_messages(
     }
 }
 
-/// A step's `maxMessages`: read at most that many responses of a stream that does not end by
-/// itself (`ChangeStreamService.Watch`), then cancel it.
-fn max_messages(step: &Json) -> Option<usize> {
-    step.get("maxMessages")
-        .and_then(Json::as_u64)
-        .map(|n| usize::try_from(n).unwrap())
-}
-
-/// The responses of a server stream, until its end, an error or `max` messages.
-async fn read_messages(
-    mut stream: tonic::codec::Streaming<DynamicMessage>,
-    max: Option<usize>,
-) -> Json {
-    let mut messages = Vec::new();
-    loop {
-        if max.is_some_and(|m| messages.len() >= m) {
-            break json!({"messages": messages});
-        }
-        match stream.message().await {
-            Ok(Some(m)) => messages.push(message_json(&m)),
-            Ok(None) => break json!({"messages": messages}),
-            Err(s) => break json!({"messages": messages, "error": status_json(&s)}),
-        }
-    }
-}
-
 /// Whether a recorded outcome is a success.
 fn succeeded(step: &Json) -> bool {
     let e = &step["expect"];

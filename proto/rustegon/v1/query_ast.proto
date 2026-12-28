@@ -1301,6 +1301,8 @@ message AstShowTarget {
     AstShowRanges ranges = 3;
     // `TRANSACTIONS`.
     AstEmpty transactions = 4;
+    // `QUERIES`.
+    AstEmpty queries = 5;
   }
 }
 
@@ -1442,7 +1444,15 @@ message AstStatement {
     AstListDeletedRevisions list_deleted_revisions = 33;
     // DELETE COUNTER (PD-320).
     AstDeleteCounter delete_counter = 34;
+    // ANALYZE.
+    AstAnalyze analyze = 35;
   }
+}
+
+// `ANALYZE coll`.
+message AstAnalyze {
+  // Collection.
+  AstQualifiedName collection = 1;
 }
 
 // `INCREMENT COUNTER name ON coll WHERE _id = id BY delta`.

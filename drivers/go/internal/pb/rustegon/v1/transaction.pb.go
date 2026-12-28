@@ -100,7 +100,9 @@ type BeginRequest struct {
 	// Idle timeout requested by the client (server caps it).
 	IdleTimeoutMs *uint32 `protobuf:"varint,5,opt,name=idle_timeout_ms,json=idleTimeoutMs,proto3,oneof" json:"idle_timeout_ms,omitempty"`
 	// Write concern applied at commit.
-	WriteConcern  WriteConcern `protobuf:"varint,6,opt,name=write_concern,json=writeConcern,proto3,enum=rustegon.v1.WriteConcern" json:"write_concern,omitempty"`
+	WriteConcern WriteConcern `protobuf:"varint,6,opt,name=write_concern,json=writeConcern,proto3,enum=rustegon.v1.WriteConcern" json:"write_concern,omitempty"`
+	// Name shown by List and `SHOW TRANSACTIONS`, at most 128 bytes.
+	Label         *string `protobuf:"bytes,7,opt,name=label,proto3,oneof" json:"label,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -175,6 +177,13 @@ func (x *BeginRequest) GetWriteConcern() WriteConcern {
 		return x.WriteConcern
 	}
 	return WriteConcern_WRITE_CONCERN_UNSPECIFIED
+}
+
+func (x *BeginRequest) GetLabel() string {
+	if x != nil && x.Label != nil {
+		return *x.Label
+	}
+	return ""
 }
 
 // Response of TransactionService.Begin.
@@ -591,19 +600,359 @@ func (x *HeartbeatResponse) GetExpiresInMs() uint32 {
 	return 0
 }
 
+// Request of TransactionService.List.
+type ListRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRequest) Reset() {
+	*x = ListRequest{}
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRequest) ProtoMessage() {}
+
+func (x *ListRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRequest.ProtoReflect.Descriptor instead.
+func (*ListRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_transaction_proto_rawDescGZIP(), []int{10}
+}
+
+// An open transaction.
+type TransactionInfo struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Transaction id.
+	TxnId string `protobuf:"bytes,1,opt,name=txn_id,json=txnId,proto3" json:"txn_id,omitempty"`
+	// Label given at Begin.
+	Label *string `protobuf:"bytes,2,opt,name=label,proto3,oneof" json:"label,omitempty"`
+	// Principal that began it.
+	User *string `protobuf:"bytes,3,opt,name=user,proto3,oneof" json:"user,omitempty"`
+	// Node that began it and holds it.
+	NodeId uint64 `protobuf:"varint,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	// Isolation level.
+	Isolation AstIsolation `protobuf:"varint,5,opt,name=isolation,proto3,enum=rustegon.v1.AstIsolation" json:"isolation,omitempty"`
+	// ACTIVE, or COMMITTING once its commit started.
+	State TransactionState `protobuf:"varint,6,opt,name=state,proto3,enum=rustegon.v1.TransactionState" json:"state,omitempty"`
+	// Start, milliseconds since the Unix epoch.
+	StartUnixMs int64 `protobuf:"varint,7,opt,name=start_unix_ms,json=startUnixMs,proto3" json:"start_unix_ms,omitempty"`
+	// Time since the start.
+	DurationMs uint64 `protobuf:"varint,8,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
+	// Read timestamp.
+	ReadTs *HlcTimestamp `protobuf:"bytes,9,opt,name=read_ts,json=readTs,proto3" json:"read_ts,omitempty"`
+	// Provisional commit timestamp.
+	WriteTs *HlcTimestamp `protobuf:"bytes,10,opt,name=write_ts,json=writeTs,proto3" json:"write_ts,omitempty"`
+	// Distinct keys written.
+	KeysWritten uint64 `protobuf:"varint,11,opt,name=keys_written,json=keysWritten,proto3" json:"keys_written,omitempty"`
+	// Distinct ranges written to.
+	Ranges uint32 `protobuf:"varint,12,opt,name=ranges,proto3" json:"ranges,omitempty"`
+	// Transaction whose lock it waits for.
+	WaitingOn     *string `protobuf:"bytes,13,opt,name=waiting_on,json=waitingOn,proto3,oneof" json:"waiting_on,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TransactionInfo) Reset() {
+	*x = TransactionInfo{}
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TransactionInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TransactionInfo) ProtoMessage() {}
+
+func (x *TransactionInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TransactionInfo.ProtoReflect.Descriptor instead.
+func (*TransactionInfo) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_transaction_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *TransactionInfo) GetTxnId() string {
+	if x != nil {
+		return x.TxnId
+	}
+	return ""
+}
+
+func (x *TransactionInfo) GetLabel() string {
+	if x != nil && x.Label != nil {
+		return *x.Label
+	}
+	return ""
+}
+
+func (x *TransactionInfo) GetUser() string {
+	if x != nil && x.User != nil {
+		return *x.User
+	}
+	return ""
+}
+
+func (x *TransactionInfo) GetNodeId() uint64 {
+	if x != nil {
+		return x.NodeId
+	}
+	return 0
+}
+
+func (x *TransactionInfo) GetIsolation() AstIsolation {
+	if x != nil {
+		return x.Isolation
+	}
+	return AstIsolation_AST_ISOLATION_UNSPECIFIED
+}
+
+func (x *TransactionInfo) GetState() TransactionState {
+	if x != nil {
+		return x.State
+	}
+	return TransactionState_TRANSACTION_STATE_UNSPECIFIED
+}
+
+func (x *TransactionInfo) GetStartUnixMs() int64 {
+	if x != nil {
+		return x.StartUnixMs
+	}
+	return 0
+}
+
+func (x *TransactionInfo) GetDurationMs() uint64 {
+	if x != nil {
+		return x.DurationMs
+	}
+	return 0
+}
+
+func (x *TransactionInfo) GetReadTs() *HlcTimestamp {
+	if x != nil {
+		return x.ReadTs
+	}
+	return nil
+}
+
+func (x *TransactionInfo) GetWriteTs() *HlcTimestamp {
+	if x != nil {
+		return x.WriteTs
+	}
+	return nil
+}
+
+func (x *TransactionInfo) GetKeysWritten() uint64 {
+	if x != nil {
+		return x.KeysWritten
+	}
+	return 0
+}
+
+func (x *TransactionInfo) GetRanges() uint32 {
+	if x != nil {
+		return x.Ranges
+	}
+	return 0
+}
+
+func (x *TransactionInfo) GetWaitingOn() string {
+	if x != nil && x.WaitingOn != nil {
+		return *x.WaitingOn
+	}
+	return ""
+}
+
+// Response of TransactionService.List.
+type ListResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Open transactions, oldest first.
+	Transactions []*TransactionInfo `protobuf:"bytes,1,rep,name=transactions,proto3" json:"transactions,omitempty"`
+	// Nodes that did not answer: their transactions are missing.
+	UnreachableNodes []uint64 `protobuf:"varint,2,rep,packed,name=unreachable_nodes,json=unreachableNodes,proto3" json:"unreachable_nodes,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ListResponse) Reset() {
+	*x = ListResponse{}
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListResponse) ProtoMessage() {}
+
+func (x *ListResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListResponse.ProtoReflect.Descriptor instead.
+func (*ListResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_transaction_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ListResponse) GetTransactions() []*TransactionInfo {
+	if x != nil {
+		return x.Transactions
+	}
+	return nil
+}
+
+func (x *ListResponse) GetUnreachableNodes() []uint64 {
+	if x != nil {
+		return x.UnreachableNodes
+	}
+	return nil
+}
+
+// Request of TransactionService.Kill.
+type KillRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Transaction.
+	TxnId         string `protobuf:"bytes,1,opt,name=txn_id,json=txnId,proto3" json:"txn_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *KillRequest) Reset() {
+	*x = KillRequest{}
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KillRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KillRequest) ProtoMessage() {}
+
+func (x *KillRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KillRequest.ProtoReflect.Descriptor instead.
+func (*KillRequest) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_transaction_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *KillRequest) GetTxnId() string {
+	if x != nil {
+		return x.TxnId
+	}
+	return ""
+}
+
+// Response of TransactionService.Kill.
+type KillResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// False when its commit had started or it had ended: nothing was done.
+	Killed        bool `protobuf:"varint,1,opt,name=killed,proto3" json:"killed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *KillResponse) Reset() {
+	*x = KillResponse{}
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *KillResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*KillResponse) ProtoMessage() {}
+
+func (x *KillResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rustegon_v1_transaction_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use KillResponse.ProtoReflect.Descriptor instead.
+func (*KillResponse) Descriptor() ([]byte, []int) {
+	return file_rustegon_v1_transaction_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *KillResponse) GetKilled() bool {
+	if x != nil {
+		return x.Killed
+	}
+	return false
+}
+
 var File_rustegon_v1_transaction_proto protoreflect.FileDescriptor
 
 const file_rustegon_v1_transaction_proto_rawDesc = "" +
 	"\n" +
-	"\x1drustegon/v1/transaction.proto\x12\vrustegon.v1\x1a\x18rustegon/v1/common.proto\x1a\x1brustegon/v1/query_ast.proto\"\xdb\x02\n" +
+	"\x1drustegon/v1/transaction.proto\x12\vrustegon.v1\x1a\x18rustegon/v1/backup.proto\x1a\x18rustegon/v1/common.proto\x1a\x1brustegon/v1/query_ast.proto\"\x80\x03\n" +
 	"\fBeginRequest\x127\n" +
 	"\tisolation\x18\x01 \x01(\x0e2\x19.rustegon.v1.AstIsolationR\tisolation\x12\x1b\n" +
 	"\tread_only\x18\x02 \x01(\bR\breadOnly\x124\n" +
 	"\bpriority\x18\x03 \x01(\x0e2\x18.rustegon.v1.AstPriorityR\bpriority\x12>\n" +
 	"\vconsistency\x18\x04 \x01(\v2\x1c.rustegon.v1.ReadConsistencyR\vconsistency\x12+\n" +
 	"\x0fidle_timeout_ms\x18\x05 \x01(\rH\x00R\ridleTimeoutMs\x88\x01\x01\x12>\n" +
-	"\rwrite_concern\x18\x06 \x01(\x0e2\x19.rustegon.v1.WriteConcernR\fwriteConcernB\x12\n" +
-	"\x10_idle_timeout_ms\"Z\n" +
+	"\rwrite_concern\x18\x06 \x01(\x0e2\x19.rustegon.v1.WriteConcernR\fwriteConcern\x12\x19\n" +
+	"\x05label\x18\a \x01(\tH\x01R\x05label\x88\x01\x01B\x12\n" +
+	"\x10_idle_timeout_msB\b\n" +
+	"\x06_label\"Z\n" +
 	"\rBeginResponse\x12\x15\n" +
 	"\x06txn_id\x18\x01 \x01(\tR\x05txnId\x122\n" +
 	"\x15heartbeat_interval_ms\x18\x02 \x01(\rR\x13heartbeatIntervalMs\"&\n" +
@@ -622,19 +971,49 @@ const file_rustegon_v1_transaction_proto_rawDesc = "" +
 	"\x10HeartbeatRequest\x12\x15\n" +
 	"\x06txn_id\x18\x01 \x01(\tR\x05txnId\"7\n" +
 	"\x11HeartbeatResponse\x12\"\n" +
-	"\rexpires_in_ms\x18\x01 \x01(\rR\vexpiresInMs*\xb5\x01\n" +
+	"\rexpires_in_ms\x18\x01 \x01(\rR\vexpiresInMs\"\r\n" +
+	"\vListRequest\"\x93\x04\n" +
+	"\x0fTransactionInfo\x12\x15\n" +
+	"\x06txn_id\x18\x01 \x01(\tR\x05txnId\x12\x19\n" +
+	"\x05label\x18\x02 \x01(\tH\x00R\x05label\x88\x01\x01\x12\x17\n" +
+	"\x04user\x18\x03 \x01(\tH\x01R\x04user\x88\x01\x01\x12\x17\n" +
+	"\anode_id\x18\x04 \x01(\x04R\x06nodeId\x127\n" +
+	"\tisolation\x18\x05 \x01(\x0e2\x19.rustegon.v1.AstIsolationR\tisolation\x123\n" +
+	"\x05state\x18\x06 \x01(\x0e2\x1d.rustegon.v1.TransactionStateR\x05state\x12\"\n" +
+	"\rstart_unix_ms\x18\a \x01(\x03R\vstartUnixMs\x12\x1f\n" +
+	"\vduration_ms\x18\b \x01(\x04R\n" +
+	"durationMs\x122\n" +
+	"\aread_ts\x18\t \x01(\v2\x19.rustegon.v1.HlcTimestampR\x06readTs\x124\n" +
+	"\bwrite_ts\x18\n" +
+	" \x01(\v2\x19.rustegon.v1.HlcTimestampR\awriteTs\x12!\n" +
+	"\fkeys_written\x18\v \x01(\x04R\vkeysWritten\x12\x16\n" +
+	"\x06ranges\x18\f \x01(\rR\x06ranges\x12\"\n" +
+	"\n" +
+	"waiting_on\x18\r \x01(\tH\x02R\twaitingOn\x88\x01\x01B\b\n" +
+	"\x06_labelB\a\n" +
+	"\x05_userB\r\n" +
+	"\v_waiting_on\"}\n" +
+	"\fListResponse\x12@\n" +
+	"\ftransactions\x18\x01 \x03(\v2\x1c.rustegon.v1.TransactionInfoR\ftransactions\x12+\n" +
+	"\x11unreachable_nodes\x18\x02 \x03(\x04R\x10unreachableNodes\"$\n" +
+	"\vKillRequest\x12\x15\n" +
+	"\x06txn_id\x18\x01 \x01(\tR\x05txnId\"&\n" +
+	"\fKillResponse\x12\x16\n" +
+	"\x06killed\x18\x01 \x01(\bR\x06killed*\xb5\x01\n" +
 	"\x10TransactionState\x12!\n" +
 	"\x1dTRANSACTION_STATE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18TRANSACTION_STATE_ACTIVE\x10\x01\x12 \n" +
 	"\x1cTRANSACTION_STATE_COMMITTING\x10\x02\x12\x1f\n" +
 	"\x1bTRANSACTION_STATE_COMMITTED\x10\x03\x12\x1d\n" +
-	"\x19TRANSACTION_STATE_ABORTED\x10\x042\xef\x02\n" +
+	"\x19TRANSACTION_STATE_ABORTED\x10\x042\xe9\x03\n" +
 	"\x12TransactionService\x12>\n" +
 	"\x05Begin\x12\x19.rustegon.v1.BeginRequest\x1a\x1a.rustegon.v1.BeginResponse\x12A\n" +
 	"\x06Commit\x12\x1a.rustegon.v1.CommitRequest\x1a\x1b.rustegon.v1.CommitResponse\x12G\n" +
 	"\bRollback\x12\x1c.rustegon.v1.RollbackRequest\x1a\x1d.rustegon.v1.RollbackResponse\x12A\n" +
 	"\x06Status\x12\x1a.rustegon.v1.StatusRequest\x1a\x1b.rustegon.v1.StatusResponse\x12J\n" +
-	"\tHeartbeat\x12\x1d.rustegon.v1.HeartbeatRequest\x1a\x1e.rustegon.v1.HeartbeatResponseB\xbc\x01\n" +
+	"\tHeartbeat\x12\x1d.rustegon.v1.HeartbeatRequest\x1a\x1e.rustegon.v1.HeartbeatResponse\x12;\n" +
+	"\x04List\x12\x18.rustegon.v1.ListRequest\x1a\x19.rustegon.v1.ListResponse\x12;\n" +
+	"\x04Kill\x12\x18.rustegon.v1.KillRequest\x1a\x19.rustegon.v1.KillResponseB\xbc\x01\n" +
 	"\x0fcom.rustegon.v1B\x10TransactionProtoP\x01ZJgithub.com/pegostar/rustegon/drivers/go/internal/pb/rustegon/v1;rustegonv1\xa2\x02\x03RXX\xaa\x02\vRustegon.V1\xca\x02\vRustegon\\V1\xe2\x02\x17Rustegon\\V1\\GPBMetadata\xea\x02\fRustegon::V1b\x06proto3"
 
 var (
@@ -650,7 +1029,7 @@ func file_rustegon_v1_transaction_proto_rawDescGZIP() []byte {
 }
 
 var file_rustegon_v1_transaction_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_rustegon_v1_transaction_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_rustegon_v1_transaction_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_rustegon_v1_transaction_proto_goTypes = []any{
 	(TransactionState)(0),     // 0: rustegon.v1.TransactionState
 	(*BeginRequest)(nil),      // 1: rustegon.v1.BeginRequest
@@ -663,32 +1042,47 @@ var file_rustegon_v1_transaction_proto_goTypes = []any{
 	(*StatusResponse)(nil),    // 8: rustegon.v1.StatusResponse
 	(*HeartbeatRequest)(nil),  // 9: rustegon.v1.HeartbeatRequest
 	(*HeartbeatResponse)(nil), // 10: rustegon.v1.HeartbeatResponse
-	(AstIsolation)(0),         // 11: rustegon.v1.AstIsolation
-	(AstPriority)(0),          // 12: rustegon.v1.AstPriority
-	(*ReadConsistency)(nil),   // 13: rustegon.v1.ReadConsistency
-	(WriteConcern)(0),         // 14: rustegon.v1.WriteConcern
+	(*ListRequest)(nil),       // 11: rustegon.v1.ListRequest
+	(*TransactionInfo)(nil),   // 12: rustegon.v1.TransactionInfo
+	(*ListResponse)(nil),      // 13: rustegon.v1.ListResponse
+	(*KillRequest)(nil),       // 14: rustegon.v1.KillRequest
+	(*KillResponse)(nil),      // 15: rustegon.v1.KillResponse
+	(AstIsolation)(0),         // 16: rustegon.v1.AstIsolation
+	(AstPriority)(0),          // 17: rustegon.v1.AstPriority
+	(*ReadConsistency)(nil),   // 18: rustegon.v1.ReadConsistency
+	(WriteConcern)(0),         // 19: rustegon.v1.WriteConcern
+	(*HlcTimestamp)(nil),      // 20: rustegon.v1.HlcTimestamp
 }
 var file_rustegon_v1_transaction_proto_depIdxs = []int32{
-	11, // 0: rustegon.v1.BeginRequest.isolation:type_name -> rustegon.v1.AstIsolation
-	12, // 1: rustegon.v1.BeginRequest.priority:type_name -> rustegon.v1.AstPriority
-	13, // 2: rustegon.v1.BeginRequest.consistency:type_name -> rustegon.v1.ReadConsistency
-	14, // 3: rustegon.v1.BeginRequest.write_concern:type_name -> rustegon.v1.WriteConcern
+	16, // 0: rustegon.v1.BeginRequest.isolation:type_name -> rustegon.v1.AstIsolation
+	17, // 1: rustegon.v1.BeginRequest.priority:type_name -> rustegon.v1.AstPriority
+	18, // 2: rustegon.v1.BeginRequest.consistency:type_name -> rustegon.v1.ReadConsistency
+	19, // 3: rustegon.v1.BeginRequest.write_concern:type_name -> rustegon.v1.WriteConcern
 	0,  // 4: rustegon.v1.StatusResponse.state:type_name -> rustegon.v1.TransactionState
-	1,  // 5: rustegon.v1.TransactionService.Begin:input_type -> rustegon.v1.BeginRequest
-	3,  // 6: rustegon.v1.TransactionService.Commit:input_type -> rustegon.v1.CommitRequest
-	5,  // 7: rustegon.v1.TransactionService.Rollback:input_type -> rustegon.v1.RollbackRequest
-	7,  // 8: rustegon.v1.TransactionService.Status:input_type -> rustegon.v1.StatusRequest
-	9,  // 9: rustegon.v1.TransactionService.Heartbeat:input_type -> rustegon.v1.HeartbeatRequest
-	2,  // 10: rustegon.v1.TransactionService.Begin:output_type -> rustegon.v1.BeginResponse
-	4,  // 11: rustegon.v1.TransactionService.Commit:output_type -> rustegon.v1.CommitResponse
-	6,  // 12: rustegon.v1.TransactionService.Rollback:output_type -> rustegon.v1.RollbackResponse
-	8,  // 13: rustegon.v1.TransactionService.Status:output_type -> rustegon.v1.StatusResponse
-	10, // 14: rustegon.v1.TransactionService.Heartbeat:output_type -> rustegon.v1.HeartbeatResponse
-	10, // [10:15] is the sub-list for method output_type
-	5,  // [5:10] is the sub-list for method input_type
-	5,  // [5:5] is the sub-list for extension type_name
-	5,  // [5:5] is the sub-list for extension extendee
-	0,  // [0:5] is the sub-list for field type_name
+	16, // 5: rustegon.v1.TransactionInfo.isolation:type_name -> rustegon.v1.AstIsolation
+	0,  // 6: rustegon.v1.TransactionInfo.state:type_name -> rustegon.v1.TransactionState
+	20, // 7: rustegon.v1.TransactionInfo.read_ts:type_name -> rustegon.v1.HlcTimestamp
+	20, // 8: rustegon.v1.TransactionInfo.write_ts:type_name -> rustegon.v1.HlcTimestamp
+	12, // 9: rustegon.v1.ListResponse.transactions:type_name -> rustegon.v1.TransactionInfo
+	1,  // 10: rustegon.v1.TransactionService.Begin:input_type -> rustegon.v1.BeginRequest
+	3,  // 11: rustegon.v1.TransactionService.Commit:input_type -> rustegon.v1.CommitRequest
+	5,  // 12: rustegon.v1.TransactionService.Rollback:input_type -> rustegon.v1.RollbackRequest
+	7,  // 13: rustegon.v1.TransactionService.Status:input_type -> rustegon.v1.StatusRequest
+	9,  // 14: rustegon.v1.TransactionService.Heartbeat:input_type -> rustegon.v1.HeartbeatRequest
+	11, // 15: rustegon.v1.TransactionService.List:input_type -> rustegon.v1.ListRequest
+	14, // 16: rustegon.v1.TransactionService.Kill:input_type -> rustegon.v1.KillRequest
+	2,  // 17: rustegon.v1.TransactionService.Begin:output_type -> rustegon.v1.BeginResponse
+	4,  // 18: rustegon.v1.TransactionService.Commit:output_type -> rustegon.v1.CommitResponse
+	6,  // 19: rustegon.v1.TransactionService.Rollback:output_type -> rustegon.v1.RollbackResponse
+	8,  // 20: rustegon.v1.TransactionService.Status:output_type -> rustegon.v1.StatusResponse
+	10, // 21: rustegon.v1.TransactionService.Heartbeat:output_type -> rustegon.v1.HeartbeatResponse
+	13, // 22: rustegon.v1.TransactionService.List:output_type -> rustegon.v1.ListResponse
+	15, // 23: rustegon.v1.TransactionService.Kill:output_type -> rustegon.v1.KillResponse
+	17, // [17:24] is the sub-list for method output_type
+	10, // [10:17] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_rustegon_v1_transaction_proto_init() }
@@ -696,17 +1090,19 @@ func file_rustegon_v1_transaction_proto_init() {
 	if File_rustegon_v1_transaction_proto != nil {
 		return
 	}
+	file_rustegon_v1_backup_proto_init()
 	file_rustegon_v1_common_proto_init()
 	file_rustegon_v1_query_ast_proto_init()
 	file_rustegon_v1_transaction_proto_msgTypes[0].OneofWrappers = []any{}
 	file_rustegon_v1_transaction_proto_msgTypes[7].OneofWrappers = []any{}
+	file_rustegon_v1_transaction_proto_msgTypes[11].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rustegon_v1_transaction_proto_rawDesc), len(file_rustegon_v1_transaction_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   10,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

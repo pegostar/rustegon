@@ -513,6 +513,8 @@ impl EmbeddedDb {
                     let (deleted, more) =
                         self.run(|txn| self.sweep_batch(txn, &database.name, &coll.name, batch))?;
                     outcome.deleted += deleted as u64;
+                    self.ttl_deleted
+                        .fetch_add(deleted as u64, std::sync::atomic::Ordering::Relaxed);
                     left -= deleted.min(left);
                     if !more {
                         break;
@@ -521,6 +523,12 @@ impl EmbeddedDb {
             }
         }
         Ok(outcome)
+    }
+
+    /// Expired documents the sweeps of this node deleted since it started (FR-OPS-001).
+    #[must_use]
+    pub fn ttl_deleted(&self) -> u64 {
+        self.ttl_deleted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// One sweeper transaction over `database.collection`: returns the documents deleted and

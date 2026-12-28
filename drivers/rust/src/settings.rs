@@ -247,6 +247,8 @@ pub struct Settings {
     pub max_retries: u32,
     /// HTTP/2 connections per endpoint (1..=64).
     pub connections_per_endpoint: u32,
+    /// Use the nodes the cluster announces too, not only `endpoints` (DEC-067).
+    pub discover_topology: bool,
     /// Accept a login whose account must change its password (only `change_password` works).
     pub allow_password_change_only: bool,
     /// Mechanism named by a connection string without credentials (set in code later).
@@ -270,6 +272,7 @@ impl Default for Settings {
             retry_writes: true,
             max_retries: 1,
             connections_per_endpoint: 2,
+            discover_topology: true,
             allow_password_change_only: false,
             mechanism: None,
         }
@@ -505,6 +508,13 @@ impl SettingsBuilder {
     #[must_use]
     pub fn connections_per_endpoint(mut self, n: u32) -> Self {
         self.settings.connections_per_endpoint = n;
+        self
+    }
+
+    /// Use the nodes the cluster announces too (default), or only the listed endpoints.
+    #[must_use]
+    pub fn discover_topology(mut self, on: bool) -> Self {
+        self.settings.discover_topology = on;
         self
     }
 

@@ -149,7 +149,7 @@ func settingsModel(s Settings) map[string]any {
 		"applicationName": str(s.ApplicationName), "connectTimeoutMs": s.ConnectTimeout.Milliseconds(),
 		"operationTimeoutMs": s.OperationTimeout.Milliseconds(), "readConsistency": nil, "maxStalenessMs": nil,
 		"writeConcern": nil, "retryReads": s.RetryReads, "retryWrites": s.RetryWrites, "maxRetries": int64(s.MaxRetries),
-		"connectionsPerEndpoint": int64(s.ConnectionsPerEndpoint),
+		"connectionsPerEndpoint": int64(s.ConnectionsPerEndpoint), "discoverTopology": s.DiscoverTopology,
 	}
 	if s.mechanism != "" {
 		m["authMechanism"] = s.mechanism

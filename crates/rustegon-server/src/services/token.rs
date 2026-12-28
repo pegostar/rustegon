@@ -14,11 +14,12 @@
 //! open for another. Any failure to open — truncation, a flipped bit, another key, another
 //! owner — is `RGN-1001` (the token is invalid), indistinguishable to the client.
 //!
-//! **Key** (*Provisional (PD-053)*): `DataPlaneConfig::token_key` (32 bytes, meant to come from
-//! the cluster secret when it exists), else a random key per process. With the random key,
-//! tokens do not survive a restart (and are not valid on another node): a client then gets
-//! RGN-1001 and must restart its paging from the first page. Random 96-bit nonces stay far
-//! below the GCM collision bound for the number of tokens one key issues between restarts.
+//! **Key** (*Provisional (PD-053, PD-804)*): `DataPlaneConfig::token_key` if configured, else
+//! derived from the cluster secret of the replicated store, so that a token opens on every node
+//! and after a restart (`DataPlane::sealer`). A store without that secret (never bootstrapped:
+//! in-process use) gets a random key per process. A token of another key is RGN-1001: the client
+//! restarts its paging from the first page. Random 96-bit nonces keep the collision probability
+//! of one key below 2^-32 up to 2^32 tokens (NIST SP 800-38D §8.3).
 
 use std::sync::Arc;
 

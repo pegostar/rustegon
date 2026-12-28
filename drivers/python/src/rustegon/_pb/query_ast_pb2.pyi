@@ -4273,6 +4273,7 @@ class AstShowTarget(_message.Message):
     INDEXES_FIELD_NUMBER: _builtins.int
     RANGES_FIELD_NUMBER: _builtins.int
     TRANSACTIONS_FIELD_NUMBER: _builtins.int
+    QUERIES_FIELD_NUMBER: _builtins.int
     @_builtins.property
     def collections(self) -> Global___AstEmpty:
         """`COLLECTIONS`."""
@@ -4289,6 +4290,10 @@ class AstShowTarget(_message.Message):
     def transactions(self) -> Global___AstEmpty:
         """`TRANSACTIONS`."""
 
+    @_builtins.property
+    def queries(self) -> Global___AstEmpty:
+        """`QUERIES`."""
+
     def __init__(
         self,
         *,
@@ -4296,12 +4301,13 @@ class AstShowTarget(_message.Message):
         indexes: Global___AstShowIndexes | None = ...,
         ranges: Global___AstShowRanges | None = ...,
         transactions: Global___AstEmpty | None = ...,
+        queries: Global___AstEmpty | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["collections", b"collections", "indexes", b"indexes", "kind", b"kind", "ranges", b"ranges", "transactions", b"transactions"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["collections", b"collections", "indexes", b"indexes", "kind", b"kind", "queries", b"queries", "ranges", b"ranges", "transactions", b"transactions"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["collections", b"collections", "indexes", b"indexes", "kind", b"kind", "ranges", b"ranges", "transactions", b"transactions"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collections", b"collections", "indexes", b"indexes", "kind", b"kind", "queries", b"queries", "ranges", b"ranges", "transactions", b"transactions"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
-    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["collections", "indexes", "ranges", "transactions"]  # noqa: Y015
+    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["collections", "indexes", "ranges", "transactions", "queries"]  # noqa: Y015
     _WhichOneofArgType_kind: _TypeAlias = _typing.Literal["kind", b"kind"]  # noqa: Y015
     def WhichOneof(self, oneof_group: _WhichOneofArgType_kind) -> _WhichOneofReturnType_kind | None: ...
 
@@ -4457,6 +4463,7 @@ class AstStatement(_message.Message):
     REVERT_FIELD_NUMBER: _builtins.int
     LIST_DELETED_REVISIONS_FIELD_NUMBER: _builtins.int
     DELETE_COUNTER_FIELD_NUMBER: _builtins.int
+    ANALYZE_FIELD_NUMBER: _builtins.int
     @_builtins.property
     def query(self) -> Global___AstQuery:
         """Read query (JSON: query fields inline)."""
@@ -4593,6 +4600,10 @@ class AstStatement(_message.Message):
     def delete_counter(self) -> Global___AstDeleteCounter:
         """DELETE COUNTER (PD-320)."""
 
+    @_builtins.property
+    def analyze(self) -> Global___AstAnalyze:
+        """ANALYZE."""
+
     def __init__(
         self,
         *,
@@ -4630,16 +4641,41 @@ class AstStatement(_message.Message):
         revert: Global___AstRevert | None = ...,
         list_deleted_revisions: Global___AstListDeletedRevisions | None = ...,
         delete_counter: Global___AstDeleteCounter | None = ...,
+        analyze: Global___AstAnalyze | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["alter_collection", b"alter_collection", "alter_index", b"alter_index", "begin", b"begin", "commit", b"commit", "create_change_subscription", b"create_change_subscription", "create_collection", b"create_collection", "create_continuous_aggregate", b"create_continuous_aggregate", "create_database", b"create_database", "create_index", b"create_index", "create_mapreduce_index", b"create_mapreduce_index", "create_table", b"create_table", "create_timeseries", b"create_timeseries", "delete", b"delete", "delete_counter", b"delete_counter", "drop_collection", b"drop_collection", "drop_database", b"drop_database", "drop_index", b"drop_index", "explain", b"explain", "get_counters", b"get_counters", "get_revision", b"get_revision", "get_revisions", b"get_revisions", "increment_counter", b"increment_counter", "insert", b"insert", "kill", b"kill", "kind", b"kind", "list_deleted_revisions", b"list_deleted_revisions", "query", b"query", "release_savepoint", b"release_savepoint", "revert", b"revert", "rollback", b"rollback", "rollback_to_savepoint", b"rollback_to_savepoint", "savepoint", b"savepoint", "show", b"show", "update", b"update", "upsert", b"upsert"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["alter_collection", b"alter_collection", "alter_index", b"alter_index", "analyze", b"analyze", "begin", b"begin", "commit", b"commit", "create_change_subscription", b"create_change_subscription", "create_collection", b"create_collection", "create_continuous_aggregate", b"create_continuous_aggregate", "create_database", b"create_database", "create_index", b"create_index", "create_mapreduce_index", b"create_mapreduce_index", "create_table", b"create_table", "create_timeseries", b"create_timeseries", "delete", b"delete", "delete_counter", b"delete_counter", "drop_collection", b"drop_collection", "drop_database", b"drop_database", "drop_index", b"drop_index", "explain", b"explain", "get_counters", b"get_counters", "get_revision", b"get_revision", "get_revisions", b"get_revisions", "increment_counter", b"increment_counter", "insert", b"insert", "kill", b"kill", "kind", b"kind", "list_deleted_revisions", b"list_deleted_revisions", "query", b"query", "release_savepoint", b"release_savepoint", "revert", b"revert", "rollback", b"rollback", "rollback_to_savepoint", b"rollback_to_savepoint", "savepoint", b"savepoint", "show", b"show", "update", b"update", "upsert", b"upsert"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["alter_collection", b"alter_collection", "alter_index", b"alter_index", "begin", b"begin", "commit", b"commit", "create_change_subscription", b"create_change_subscription", "create_collection", b"create_collection", "create_continuous_aggregate", b"create_continuous_aggregate", "create_database", b"create_database", "create_index", b"create_index", "create_mapreduce_index", b"create_mapreduce_index", "create_table", b"create_table", "create_timeseries", b"create_timeseries", "delete", b"delete", "delete_counter", b"delete_counter", "drop_collection", b"drop_collection", "drop_database", b"drop_database", "drop_index", b"drop_index", "explain", b"explain", "get_counters", b"get_counters", "get_revision", b"get_revision", "get_revisions", b"get_revisions", "increment_counter", b"increment_counter", "insert", b"insert", "kill", b"kill", "kind", b"kind", "list_deleted_revisions", b"list_deleted_revisions", "query", b"query", "release_savepoint", b"release_savepoint", "revert", b"revert", "rollback", b"rollback", "rollback_to_savepoint", b"rollback_to_savepoint", "savepoint", b"savepoint", "show", b"show", "update", b"update", "upsert", b"upsert"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["alter_collection", b"alter_collection", "alter_index", b"alter_index", "analyze", b"analyze", "begin", b"begin", "commit", b"commit", "create_change_subscription", b"create_change_subscription", "create_collection", b"create_collection", "create_continuous_aggregate", b"create_continuous_aggregate", "create_database", b"create_database", "create_index", b"create_index", "create_mapreduce_index", b"create_mapreduce_index", "create_table", b"create_table", "create_timeseries", b"create_timeseries", "delete", b"delete", "delete_counter", b"delete_counter", "drop_collection", b"drop_collection", "drop_database", b"drop_database", "drop_index", b"drop_index", "explain", b"explain", "get_counters", b"get_counters", "get_revision", b"get_revision", "get_revisions", b"get_revisions", "increment_counter", b"increment_counter", "insert", b"insert", "kill", b"kill", "kind", b"kind", "list_deleted_revisions", b"list_deleted_revisions", "query", b"query", "release_savepoint", b"release_savepoint", "revert", b"revert", "rollback", b"rollback", "rollback_to_savepoint", b"rollback_to_savepoint", "savepoint", b"savepoint", "show", b"show", "update", b"update", "upsert", b"upsert"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
-    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["query", "insert", "update", "upsert", "delete", "explain", "create_database", "create_collection", "create_table", "create_timeseries", "create_index", "create_mapreduce_index", "create_continuous_aggregate", "create_change_subscription", "alter_collection", "alter_index", "drop_database", "drop_collection", "drop_index", "show", "kill", "begin", "savepoint", "rollback_to_savepoint", "release_savepoint", "commit", "rollback", "increment_counter", "get_counters", "get_revisions", "get_revision", "revert", "list_deleted_revisions", "delete_counter"]  # noqa: Y015
+    _WhichOneofReturnType_kind: _TypeAlias = _typing.Literal["query", "insert", "update", "upsert", "delete", "explain", "create_database", "create_collection", "create_table", "create_timeseries", "create_index", "create_mapreduce_index", "create_continuous_aggregate", "create_change_subscription", "alter_collection", "alter_index", "drop_database", "drop_collection", "drop_index", "show", "kill", "begin", "savepoint", "rollback_to_savepoint", "release_savepoint", "commit", "rollback", "increment_counter", "get_counters", "get_revisions", "get_revision", "revert", "list_deleted_revisions", "delete_counter", "analyze"]  # noqa: Y015
     _WhichOneofArgType_kind: _TypeAlias = _typing.Literal["kind", b"kind"]  # noqa: Y015
     def WhichOneof(self, oneof_group: _WhichOneofArgType_kind) -> _WhichOneofReturnType_kind | None: ...
 
 Global___AstStatement: _TypeAlias = AstStatement  # noqa: Y015
+
+@_typing.final
+class AstAnalyze(_message.Message):
+    """`ANALYZE coll`."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    @_builtins.property
+    def collection(self) -> Global___AstQualifiedName:
+        """Collection."""
+
+    def __init__(
+        self,
+        *,
+        collection: Global___AstQualifiedName | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AstAnalyze: _TypeAlias = AstAnalyze  # noqa: Y015
 
 @_typing.final
 class AstIncrementCounter(_message.Message):

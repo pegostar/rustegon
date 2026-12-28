@@ -575,7 +575,7 @@ func (c *Collection) CreateIndex(ctx context.Context, name string, keys IndexKey
 	}
 	req := &pb.CreateIndexRequest{Database: c.ctx.database, Definition: def}
 	var r *pb.CreateIndexResponse
-	err := c.ctx.exec.unary(ctx, c.ctx.spec(opNoRetry, o), func(ctx context.Context, cc grpc.ClientConnInterface, co ...grpc.CallOption) (err error) {
+	n, err := c.ctx.exec.unaryOn(ctx, c.ctx.spec(opNoRetry, o), func(ctx context.Context, cc grpc.ClientConnInterface, co ...grpc.CallOption) (err error) {
 		r, err = pb.NewSchemaServiceClient(cc).CreateIndex(ctx, req, co...)
 		return err
 	})
@@ -586,6 +586,9 @@ func (c *Collection) CreateIndex(ctx context.Context, name string, keys IndexKey
 	if r.GetIndex() != nil {
 		state = r.GetIndex().GetState()
 	}
+	// Only the node that builds the index knows that the build failed.
+	poll := c.ctx.spec(opRead, o)
+	poll.node, poll.fallback = n, true
 	delay := 10 * time.Millisecond
 	for state == pb.IndexState_INDEX_STATE_BUILDING {
 		if err := sleepCtx(ctx, delay); err != nil {
@@ -594,7 +597,7 @@ func (c *Collection) CreateIndex(ctx context.Context, name string, keys IndexKey
 		delay = min(500*time.Millisecond, delay*2)
 		preq := &pb.IndexBuildProgressRequest{Database: c.ctx.database, Collection: c.name, Name: name}
 		var p *pb.IndexBuildProgressResponse
-		err := c.ctx.exec.unary(ctx, c.ctx.spec(opRead, o), func(ctx context.Context, cc grpc.ClientConnInterface, co ...grpc.CallOption) (err error) {
+		err := c.ctx.exec.unary(ctx, poll, func(ctx context.Context, cc grpc.ClientConnInterface, co ...grpc.CallOption) (err error) {
 			p, err = pb.NewSchemaServiceClient(cc).IndexBuildProgress(ctx, preq, co...)
 			return err
 		})

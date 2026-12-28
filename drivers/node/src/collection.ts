@@ -418,7 +418,7 @@ export class Collection<T = RDocument> {
       keys: keys.keys.map((k) => ({ path: astPath(k.path), descending: k.descending })),
     };
     const request = create(CreateIndexRequestSchema, { database: this.context.database, definition });
-    const created = await this.context.executor.unary(SchemaService.method.createIndex, request, this.context.spec('none', options));
+    const { value: created, node } = await this.context.executor.unaryLocated(SchemaService.method.createIndex, request, this.context.spec('none', options));
     // The build runs in the background; poll with a doubling interval so a quick build costs
     // milliseconds and a long one few calls.
     let state = created.index?.state ?? PbIndexState.BUILDING;
@@ -429,7 +429,8 @@ export class Collection<T = RDocument> {
       const p = await this.context.executor.unary(
         SchemaService.method.indexBuildProgress,
         create(IndexBuildProgressRequestSchema, { database: this.context.database, collection: this.name, name }),
-        this.context.spec('read', options),
+        // Only the node that builds the index knows that the build failed.
+        { ...this.context.spec('read', options), first: node },
       );
       state = p.state;
     }
@@ -582,7 +583,7 @@ export class Collection<T = RDocument> {
       request.options.writeConcern = wo.writeConcern;
     }
     let affected = 0;
-    for (const b of await this.context.execute(request, this.context.spec('write', options))) {
+    for (const b of (await this.context.execute(request, this.context.spec('write', options))).value) {
       if (b.stats !== undefined) {
         affected = Number(b.stats.docsAffected);
       }

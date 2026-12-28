@@ -24,7 +24,7 @@
 
 use std::{
     fmt,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
     time::Duration,
 };
 
@@ -41,6 +41,7 @@ use crate::{
     deadlock::{WaitEdge, WaitStates},
     error::{Result, TxnError},
     eval::{RangeRequest, RangeResponse},
+    latch::{Exclusive, Latch, Shared},
     lock_table::LockTable,
     ts_cache::TsCache,
     wire,
@@ -55,7 +56,7 @@ pub struct RangeEvaluator {
     hlc: Arc<Hlc>,
     /// Range latch (crate docs, "Latching"): shared for reads, exclusive for evaluating and
     /// proposing a write batch.
-    latch: RwLock<()>,
+    latch: Latch,
     ts_cache: Mutex<TsCache>,
     pub(crate) locks: LockTable,
     /// Wait states of the transactions anchored here (distributed deadlock probes,
@@ -90,7 +91,7 @@ impl RangeEvaluator {
         Self {
             replica,
             hlc,
-            latch: RwLock::new(()),
+            latch: Latch::default(),
             ts_cache: Mutex::new(ts_cache),
             locks: LockTable::default(),
             waits: WaitStates::default(),
@@ -170,7 +171,8 @@ impl RangeEvaluator {
     /// `RaftStore::split_range`): the evaluations it would cut in two finish first, those
     /// after it meet the new bounds (`RGN-3003` and a retry on the new range).
     pub fn exclusive<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _latch = self.write_latch();
+        // Without a deadline the latch is always got: the caller runs `f` or never returns.
+        let _latch = self.latch.write(None);
         f()
     }
 
@@ -189,11 +191,10 @@ impl RangeEvaluator {
         &self,
         read_ts: Timestamp,
         local: bool,
-    ) -> Result<(RwLockReadGuard<'_, ()>, Option<Timestamp>), ReplicaError> {
-        // The latch guards no data of its own: poison carries no information.
+    ) -> Result<(Shared<'_>, Option<Timestamp>), ReplicaError> {
         // A wait for a write's proposal is not busy time (`crate::load`, PD-711).
-        let guard =
-            crate::load::waiting(|| self.latch.read().unwrap_or_else(PoisonError::into_inner));
+        let guard = crate::load::waiting(|| self.latch.read(self.latch_until()))
+            .ok_or_else(|| self.latch_timeout())?;
         match self.replica.read_fence(read_ts) {
             Ok(low_water) => {
                 // Reads the previous leaseholder served are below the lease start
@@ -206,21 +207,46 @@ impl RangeEvaluator {
         }
     }
 
-    /// Takes the range latch for evaluating and proposing a write batch.
-    pub(crate) fn write_latch(&self) -> RwLockWriteGuard<'_, ()> {
-        self.write_latch_floor().0
+    /// Until when this thread's request may wait for the latch: its deadline (PD-797), as
+    /// for its own proposals (PD-301). A writer holds the latch while its proposal waits for a
+    /// majority, and one without a deadline (an internal job) on a leader cut off from its
+    /// peers holds it for the replica's whole wait limit. `None`: no deadline.
+    fn latch_until(&self) -> Option<(&dyn Clock, Duration)> {
+        crate::settle::request_deadline().map(|at| (self.hlc.clock(), at))
+    }
+
+    /// The request's deadline passed before it got the latch: nothing was evaluated.
+    fn latch_timeout(&self) -> ReplicaError {
+        ReplicaError::Log(
+            Error::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "range {}: another write was still waiting for its replicas at the \
+                     request's deadline; nothing was done",
+                    self.replica.range_id()
+                ),
+            )
+            .with_detail("reason", "range_busy")
+            .with_retryable(true),
+        )
+    }
+
+    /// Takes the range latch for evaluating and proposing a write batch; an error (nothing
+    /// evaluated) when the request's deadline passes first.
+    pub(crate) fn write_latch(&self) -> Result<Exclusive<'_>, ReplicaError> {
+        Ok(self.write_latch_floor()?.0)
     }
 
     /// [`Self::write_latch`], with the start of the lease it evaluates under
     /// ([`Replica::fence`]): nothing may be written at or below it (replication.md §4, §5).
-    pub(crate) fn write_latch_floor(&self) -> (RwLockWriteGuard<'_, ()>, Timestamp) {
-        let guard =
-            crate::load::waiting(|| self.latch.write().unwrap_or_else(PoisonError::into_inner));
+    pub(crate) fn write_latch_floor(&self) -> Result<(Exclusive<'_>, Timestamp), ReplicaError> {
+        let guard = crate::load::waiting(|| self.latch.write(self.latch_until()))
+            .ok_or_else(|| self.latch_timeout())?;
         // Everything evaluated under this latch is proposed against the leadership and the
         // lease seen now; no write may land below a read the previous leaseholder served.
         let low_water = self.replica.fence();
         self.ts_cache().raise_low_water(low_water);
-        (guard, low_water)
+        Ok((guard, low_water))
     }
 
     /// The timestamp cache (leaf lock).

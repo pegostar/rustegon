@@ -17,6 +17,13 @@
 //! payload is defined by the stage ([`put_val`] and friends). Values use their own framing
 //! rather than `RDoc`, whose limits (16 MiB, 100 levels, field-name rules) apply to stored
 //! documents and not to the rows of a pipeline.
+//!
+//! **Encryption** (PD-247 (b), FR-EAR-001). For a store encrypted at rest
+//! ([`SpillConfig::encrypted`]) the bytes of a run are cut into blocks of [`BUFFER`] (the last
+//! one shorter), each sealed with AES-256-GCM and followed by its tag. The key is drawn for the
+//! run, lives in its writer and then its reader, and is never stored: what a crash leaves behind
+//! cannot be read by anyone. The nonce is the block's number, so no pair of key and nonce seals
+//! two blocks, and a block moved or taken from another run does not open.
 
 use std::{
     cmp::Reverse,
@@ -29,17 +36,24 @@ use std::{
     },
 };
 
+use aes_gcm::{
+    Aes256Gcm,
+    aead::{AeadInOut, KeyInit},
+};
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     Document, Value,
     rdoc::{decode_value, encode_value},
 };
-use rustegon_sim_api::{File, FileSystem, OpenMode};
+use rustegon_sim_api::{File, FileSystem, OpenMode, Rng};
+use zeroize::Zeroizing;
 
 use crate::expr::Val;
 
 /// Bytes buffered per run, written or read (one `append` / positional read per buffer).
 const BUFFER: usize = 64 << 10;
+/// Bytes of the tag after each sealed block.
+const TAG: usize = 16;
 
 /// Where blocking stages may write their runs.
 #[derive(Clone)]
@@ -48,12 +62,15 @@ pub struct SpillConfig {
     dir: PathBuf,
     /// Number of the next run file; shared by the clones, so names never collide.
     next: Arc<AtomicU64>,
+    /// Draws the keys of the runs; `None`: they are written in plaintext.
+    keys: Option<Arc<dyn Rng>>,
 }
 
 impl std::fmt::Debug for SpillConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpillConfig")
             .field("dir", &self.dir)
+            .field("encrypted", &self.keys.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -67,7 +84,15 @@ impl SpillConfig {
             fs,
             dir: dir.into(),
             next: Arc::new(AtomicU64::new(0)),
+            keys: None,
         }
+    }
+
+    /// Seals every run with a key of its own drawn from `rng` (module docs, "Encryption").
+    #[must_use]
+    pub fn encrypted(mut self, rng: Arc<dyn Rng>) -> Self {
+        self.keys = Some(rng);
+        self
     }
 
     /// The spill directory.
@@ -86,6 +111,46 @@ fn io_error(path: &Path, e: &io::Error) -> Error {
 
 fn corrupt() -> Error {
     crate::error::internal("corrupt query spill record")
+}
+
+/// The cipher of one run (module docs, "Encryption").
+struct Sealer(Aes256Gcm);
+
+impl Sealer {
+    fn new(rng: &dyn Rng) -> Self {
+        let mut key = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(key.as_mut());
+        Self(Aes256Gcm::new(&(*key).into()))
+    }
+
+    fn nonce(block: u64) -> [u8; 12] {
+        let mut nonce = [0; 12];
+        nonce[4..].copy_from_slice(&block.to_be_bytes());
+        nonce
+    }
+
+    /// Encrypts `data`, block number `block`, in place and returns its tag.
+    fn seal(&self, block: u64, data: &mut [u8]) -> Result<[u8; TAG], Error> {
+        self.0
+            .encrypt_inout_detached(&Self::nonce(block).into(), b"", data.into())
+            .map(Into::into)
+            .map_err(|_| crate::error::internal("query spill block too long"))
+    }
+
+    /// Decrypts `data`, read with its tag, in place and cuts the tag off.
+    fn open(&self, block: u64, data: &mut Vec<u8>) -> Result<(), Error> {
+        let at = data.len().checked_sub(TAG).ok_or_else(corrupt)?;
+        let tag: [u8; TAG] = data[at..].try_into().map_err(|_| corrupt())?;
+        data.truncate(at);
+        self.0
+            .decrypt_inout_detached(
+                &Self::nonce(block).into(),
+                b"",
+                data.as_mut_slice().into(),
+                &tag.into(),
+            )
+            .map_err(|_| corrupt())
+    }
 }
 
 /// Removes the run file when dropped.
@@ -108,7 +173,9 @@ pub(super) struct RunWriter {
     file: Box<dyn File>,
     guard: Remove,
     buf: Vec<u8>,
+    /// Bytes written, tags excluded.
     size: u64,
+    sealer: Option<Sealer>,
 }
 
 impl RunWriter {
@@ -132,15 +199,31 @@ impl RunWriter {
             },
             buf: Vec::new(),
             size: 0,
+            sealer: cfg.keys.as_deref().map(Sealer::new),
         })
     }
 
-    fn flush(&mut self) -> Result<(), Error> {
-        self.file
-            .append(&self.buf)
-            .map_err(|e| io_error(&self.guard.path, &e))?;
-        self.size += self.buf.len() as u64;
-        self.buf.clear();
+    /// Writes what is buffered; of a sealed run only the full blocks, unless `last`.
+    fn flush(&mut self, last: bool) -> Result<(), Error> {
+        let Some(sealer) = &self.sealer else {
+            self.file
+                .append(&self.buf)
+                .map_err(|e| io_error(&self.guard.path, &e))?;
+            self.size += self.buf.len() as u64;
+            self.buf.clear();
+            return Ok(());
+        };
+        let whole = self.buf.len() - self.buf.len() % BUFFER;
+        let end = if last { self.buf.len() } else { whole };
+        for data in self.buf[..end].chunks_mut(BUFFER) {
+            let tag = sealer.seal(self.size / BUFFER as u64, data)?;
+            self.file
+                .append(data)
+                .and_then(|()| self.file.append(&tag))
+                .map_err(|e| io_error(&self.guard.path, &e))?;
+            self.size += data.len() as u64;
+        }
+        self.buf.drain(..end);
         Ok(())
     }
 
@@ -150,14 +233,14 @@ impl RunWriter {
             .extend_from_slice(&(record.len() as u64).to_le_bytes());
         self.buf.extend_from_slice(record);
         if self.buf.len() >= BUFFER {
-            self.flush()?;
+            self.flush(false)?;
         }
         Ok(())
     }
 
     /// Ends the run and reads it from its start.
     pub(super) fn finish(mut self) -> Result<RunReader, Error> {
-        self.flush()?;
+        self.flush(true)?;
         Ok(RunReader {
             file: self.file,
             guard: self.guard,
@@ -165,6 +248,7 @@ impl RunWriter {
             size: self.size,
             buf: Vec::new(),
             pos: 0,
+            sealer: self.sealer,
         })
     }
 }
@@ -173,11 +257,12 @@ impl RunWriter {
 pub(super) struct RunReader {
     file: Box<dyn File>,
     guard: Remove,
-    /// File offset of the next buffer.
+    /// Offset of the next buffer, tags excluded.
     at: u64,
     size: u64,
     buf: Vec<u8>,
     pos: usize,
+    sealer: Option<Sealer>,
 }
 
 impl RunReader {
@@ -188,11 +273,21 @@ impl RunReader {
                 if left == 0 {
                     return Err(corrupt());
                 }
-                self.buf.resize(left.min(BUFFER), 0);
+                let len = left.min(BUFFER);
+                // Every buffer is one block: `at` is always a multiple of `BUFFER`.
+                let block = self.at / BUFFER as u64;
+                let (len_there, tags) = match &self.sealer {
+                    Some(_) => (len + TAG, block * TAG as u64),
+                    None => (len, 0),
+                };
+                self.buf.resize(len_there, 0);
                 self.file
-                    .read_exact_at(&mut self.buf, self.at)
+                    .read_exact_at(&mut self.buf, self.at + tags)
                     .map_err(|e| io_error(&self.guard.path, &e))?;
-                self.at += self.buf.len() as u64;
+                if let Some(sealer) = &self.sealer {
+                    sealer.open(block, &mut self.buf)?;
+                }
+                self.at += len as u64;
                 self.pos = 0;
             }
             let n = out.len().min(self.buf.len() - self.pos);
@@ -460,6 +555,30 @@ mod tests {
     use rustegon_doc::decimal::Decimal128;
 
     use super::*;
+
+    /// PD-247: a sealed block opens only as it was written, at its place, with its run's key.
+    #[test]
+    fn tc_agg_010_sealed_blocks_are_bound_to_their_run_and_place() {
+        let run = Sealer::new(&rustegon_sim_api::OsRng);
+        let sealed = |block: u64| {
+            let mut data = b"rows of a query".to_vec();
+            let tag = run.seal(block, &mut data).unwrap();
+            data.extend_from_slice(&tag);
+            data
+        };
+        let mut data = sealed(3);
+        assert!(!data.starts_with(b"rows"));
+        run.open(3, &mut data).unwrap();
+        assert_eq!(data, b"rows of a query");
+        assert_ne!(sealed(3), sealed(4));
+        assert!(run.open(4, &mut sealed(3)).is_err(), "another place");
+        let other = Sealer::new(&rustegon_sim_api::OsRng);
+        assert!(other.open(3, &mut sealed(3)).is_err(), "another run");
+        let mut flipped = sealed(3);
+        flipped[0] ^= 1;
+        assert!(run.open(3, &mut flipped).is_err(), "a changed byte");
+        assert!(run.open(3, &mut vec![0; TAG - 1]).is_err(), "too short");
+    }
 
     #[test]
     fn tc_agg_010_spill_values_round_trip_exactly() {

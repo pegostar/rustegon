@@ -47,7 +47,7 @@ use rustegon_doc::{
 use super::{
     ExecCtx,
     project::project,
-    read::{LimitOp, Operator, Row, SortOp, memory_exceeded},
+    read::{HeldRows, LimitOp, Operator, Row, SortOp, memory_exceeded},
     sketch::{self, HyperLogLog, REGISTERS},
     spill::{Merger, Reader, RunReader, RunWriter, SpillConfig, put_uint, put_val, put_value},
     write::apply_ops,
@@ -392,7 +392,7 @@ fn write_run(cfg: &SpillConfig, groups: BTreeMap<KeyTuple, Group>) -> Result<Run
 
 /// The output of a [`GroupOp`] once its input is consumed.
 enum Grouped {
-    Memory(VecDeque<Value>),
+    Memory(HeldRows),
     /// Spilled: the merge of the runs (module docs, "Spill").
     Runs(Merger<Group>),
 }
@@ -413,17 +413,19 @@ impl GroupOp {
             buckets,
         }) = self.plan.pipeline.get(self.at)
         else {
-            return Ok(Grouped::Memory(VecDeque::new()));
+            return Ok(Grouped::Memory(HeldRows::new(
+                VecDeque::new(),
+                &cx.opts.held,
+            )));
         };
         // Range fragments may have grouped the documents already (PD-750): their input is then
         // never read.
         if let Some(groups) = super::partials::pushed_groups(cx, &self.plan, self.at)? {
-            return Ok(Grouped::Memory(
-                groups
-                    .into_values()
-                    .map(|g| g.finish(keys, aggs, cx.eval))
-                    .collect(),
-            ));
+            let rows = groups.into_values().map(|g| g.finish(keys, aggs, cx.eval));
+            return Ok(Grouped::Memory(HeldRows::new(
+                rows.collect(),
+                &cx.opts.held,
+            )));
         }
         let limit = cx.opts.memory_limit;
         let spill = cx.spill(self.plan.allow_disk_use);
@@ -498,12 +500,11 @@ impl GroupOp {
                 Group::decode(k, a, r)
             })?));
         }
-        Ok(Grouped::Memory(
-            groups
-                .into_values()
-                .map(|g| g.finish(keys, aggs, cx.eval))
-                .collect(),
-        ))
+        let rows = groups.into_values().map(|g| g.finish(keys, aggs, cx.eval));
+        Ok(Grouped::Memory(HeldRows::new(
+            rows.collect(),
+            &cx.opts.held,
+        )))
     }
 
     /// The next group of the merge: the states of its key from every run, folded in run order.
@@ -556,13 +557,9 @@ impl Operator for GroupOp {
         let out: Vec<Row> = match self.out.as_mut() {
             None => return Ok(None),
             Some(Grouped::Memory(out)) => {
-                if out.is_empty() {
-                    return Ok(None);
-                }
                 // A cursor drains the groups over several calls: keep honouring the interrupt.
                 cx.interrupt.check()?;
-                let n = max.min(out.len());
-                out.drain(..n).map(row).collect()
+                out.take(max, cx.opts.batch_bytes.max(1))
             }
             Some(Grouped::Runs(merge)) => {
                 let Some(BoundStage::Group { keys, aggs, .. }) = self.plan.pipeline.get(self.at)
@@ -582,7 +579,10 @@ impl Operator for GroupOp {
         };
         if out.is_empty() {
             // The merge is over: drop it, which removes its files.
-            self.out = Some(Grouped::Memory(VecDeque::new()));
+            self.out = Some(Grouped::Memory(HeldRows::new(
+                VecDeque::new(),
+                &cx.opts.held,
+            )));
             return Ok(None);
         }
         Ok(Some(out))

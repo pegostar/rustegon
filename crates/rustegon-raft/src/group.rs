@@ -444,6 +444,16 @@ impl PeerMessage {
         )
     }
 
+    /// Whether taking the message writes the leader's data here: an append with entries or a
+    /// snapshot.
+    #[must_use]
+    pub fn carries_data(&self) -> bool {
+        match self.0.get_msg_type() {
+            MessageType::MsgAppend => !self.0.get_entries().is_empty(),
+            kind => kind == MessageType::MsgSnapshot,
+        }
+    }
+
     /// Whether the message asks for a vote or a pre-vote.
     #[must_use]
     pub fn is_vote_request(&self) -> bool {

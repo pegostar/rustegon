@@ -151,7 +151,8 @@ are errors): `tls` (`true`|`false`, default `false`: plain text, ADR-034; withou
 `readConsistency` (`linearizable` | `bounded_staleness` | `follower`), `maxStalenessMs` (required by
 `bounded_staleness`), `writeConcern` (`majority` | `all` | `local_dc_majority` | `sync_cross_dc` |
 `async_cross_dc`), `retryReads`, `retryWrites` (default `true`), `maxRetries` (0..10, default 1),
-`connectionsPerEndpoint` (1..64, default 2). Extensions outside the shared grammar
+`connectionsPerEndpoint` (1..64, default 2), `discoverTopology` (default `true`: also use the nodes the
+cluster announces). Extensions outside the shared grammar
 ([`../DIVERGENCES.md`](../DIVERGENCES.md)): `tlsServerName`, `tlsCertificateFile`, `tlsKeyFile`, and
 `authMechanism=APIKEY` with `apiKey`. A user without a password parses, but the client refuses it until
 `Credential = RustegonCredential.Scram(user, password)` is set. `rustegon+srv://` is not supported yet
@@ -185,6 +186,13 @@ dotnet publish samples/Rustegon.Driver.Sample -c Release -r win-x64   # Native A
   (Windows: Visual Studio "Desktop development with C++"; Linux: clang and zlib). With Visual Studio 2026 the
   `vswhere.exe` directory (`%ProgramFiles(x86)%\Microsoft Visual Studio\Installer`) must be on `PATH` (TC-DRV-NET-026
   adds it for its child process).
+
+## Several endpoints
+
+List more than one node in `Endpoints`: any of them that answers is enough to connect. A node that cannot be reached is
+left aside for 5 s, doubled up to 60 s, and its calls go on elsewhere at once. A transaction and a cursor stay on the node
+that opened them. A write whose answer was lost is retried on its own node only (the others do not know its request id);
+when that node is gone the first error is surfaced and the outcome is unknown (dotnet-driver.md §3, retry.yaml R9–R10).
 
 ## Reconnect
 

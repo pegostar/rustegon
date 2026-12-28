@@ -286,6 +286,46 @@ impl schema_service_server::SchemaService for SchemaGrpc {
         .await)
     }
 
+    async fn index_stats(
+        &self,
+        request: Request<pb::IndexStatsRequest>,
+    ) -> Result<Response<pb::IndexStatsResponse>, Status> {
+        schema_call!(self, request, |ctx, r, svc| svc
+            .index_stats(&ctx, r.database, r.collection)
+            .await
+            .map(|stats| pb::IndexStatsResponse {
+                indexes: stats
+                    .indexes
+                    .into_iter()
+                    .map(|i| pb::IndexStatistics {
+                        name: i.name,
+                        entries: i.entries,
+                        bytes: i.bytes,
+                        lookups: i.usage.lookups,
+                        scans: i.usage.scans,
+                        entries_read: i.usage.rows,
+                        last_used_unix_ms: i.usage.last_used_ms,
+                    })
+                    .collect(),
+                measured_unix_ms: stats.measured_at_ms,
+                unreachable_nodes: stats.unreachable,
+            }))
+    }
+
+    async fn analyze(
+        &self,
+        request: Request<pb::AnalyzeRequest>,
+    ) -> Result<Response<pb::AnalyzeResponse>, Status> {
+        schema_call!(self, request, |ctx, r, svc| svc
+            .analyze(&ctx, r.database, r.collection)
+            .await
+            .map(|stats| pb::AnalyzeResponse {
+                documents: stats.row_count,
+                bytes: stats.total_bytes,
+                measured_unix_ms: stats.collected_at_ms,
+            }))
+    }
+
     async fn index_build_progress(
         &self,
         request: Request<pb::IndexBuildProgressRequest>,

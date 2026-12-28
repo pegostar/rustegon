@@ -42,7 +42,7 @@ func (d dataContext) txnID() *string {
 // spec: operations inside a transaction are never retried alone (R2); the transaction is the unit.
 func (d dataContext) spec(kind opKind, o opOptions) callSpec {
 	if d.txn != nil {
-		return callSpec{kind: opNoRetry, timeout: o.timeout}
+		return callSpec{kind: opNoRetry, node: d.txn.node, timeout: o.timeout}
 	}
 	return callSpec{kind: kind, timeout: o.timeout, session: o.session}
 }
@@ -69,11 +69,11 @@ func (d dataContext) notTransactional(what string) error {
 }
 
 // execute runs QueryService.Execute and collects its batches. A stream that delivered a batch
-// is not retried (R3).
-func (d dataContext) execute(ctx context.Context, req *pb.ExecuteRequest, spec callSpec) ([]*pb.ResultBatch, error) {
+// is not retried (R3). It also returns the node that answered, which has the rest of the result.
+func (d dataContext) execute(ctx context.Context, req *pb.ExecuteRequest, spec callSpec) ([]*pb.ResultBatch, *node, error) {
 	req.TxnId = d.txnID()
 	var batches []*pb.ResultBatch
-	err := d.exec.run(ctx, spec, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) (bool, error) {
+	n, err := d.exec.run(ctx, spec, func(ctx context.Context, cc grpc.ClientConnInterface, o ...grpc.CallOption) (bool, error) {
 		batches = nil
 		stream, err := pb.NewQueryServiceClient(cc).Execute(ctx, req, o...)
 		if err != nil {
@@ -89,7 +89,7 @@ func (d dataContext) execute(ctx context.Context, req *pb.ExecuteRequest, spec c
 		}
 		return len(msgs) > 0, err
 	})
-	return batches, err
+	return batches, n, err
 }
 
 // executeWrite runs a statement write and returns docs_affected.
@@ -101,7 +101,7 @@ func (d dataContext) executeWrite(ctx context.Context, st *pb.AstStatement, s *p
 	if d.txn == nil {
 		req.Options.WriteConcern = d.exec.concern(o.writeConcern)
 	}
-	batches, err := d.execute(ctx, req, d.spec(opWrite, o))
+	batches, _, err := d.execute(ctx, req, d.spec(opWrite, o))
 	if err != nil {
 		return 0, err
 	}

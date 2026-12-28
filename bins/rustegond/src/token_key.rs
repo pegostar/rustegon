@@ -3,12 +3,11 @@
 
 //! The key sealing cursor continuation tokens (PD-053 `DataPlaneConfig::token_key`, PD-054).
 //!
-//! Without a configured key the data plane draws a random key per process, so every token a
-//! client holds becomes invalid at a restart. `rustegond` therefore keeps the key in a file:
-//! `security.cursor_token_key_file`, default `<data_dir>/cursor-token.key`. On the first start
-//! the file is created owner-only (0600 on Unix, directory ACL on Windows) with 32 bytes from
-//! the OS CSPRNG; later starts read it. Copying the file to other nodes makes their tokens
-//! interchangeable (needed once cursors are served cluster-wide, M5).
+//! By default the key is derived from the cluster secret and there is no file (PD-804). With
+//! `security.cursor_token_key_file` it is kept there instead: the file is created owner-only
+//! (0600 on Unix, directory ACL on Windows) with 32 bytes from the OS CSPRNG if missing, and
+//! read by later starts. It must then be the same on every node, or their tokens are not
+//! interchangeable.
 //!
 //! File format: 64 lowercase or uppercase hex digits, optionally followed by one line ending.
 //! Anything else refuses the start: silently replacing a damaged key would invalidate tokens,
@@ -19,9 +18,6 @@ use std::{io, path::Path};
 use rustegon_common::{Error, ErrorCode, Result};
 use rustegon_sim_api::{FileSystem, OpenMode, Rng};
 use zeroize::Zeroizing;
-
-/// Default file name under the data directory.
-pub const DEFAULT_FILE: &str = "cursor-token.key";
 
 const KEY_LEN: usize = 32;
 /// Hex digits plus the longest accepted line ending (`\r\n`).
@@ -136,7 +132,7 @@ mod tests {
     #[test]
     fn pd_054_token_key_is_created_once_and_reread() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub").join(DEFAULT_FILE);
+        let path = dir.path().join("sub").join("cursor-token.key");
         let (first, created) = load_or_create(&StdFileSystem, &OsRng, &path).unwrap();
         assert!(created);
         let (again, created) = load_or_create(&StdFileSystem, &OsRng, &path).unwrap();
@@ -155,7 +151,7 @@ mod tests {
     #[test]
     fn pd_054_malformed_token_key_refuses_start() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(DEFAULT_FILE);
+        let path = dir.path().join("cursor-token.key");
         for content in ["", "abc\n", &"zz".repeat(32), &"ab".repeat(40)] {
             std::fs::write(&path, content).unwrap();
             let err = load_or_create(&StdFileSystem, &OsRng, &path).unwrap_err();

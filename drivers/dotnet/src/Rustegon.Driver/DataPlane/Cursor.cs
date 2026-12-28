@@ -29,13 +29,17 @@ internal sealed class AsyncCursor<T> : IAsyncCursor<T>
     private readonly ClientSession? _session;
     private readonly uint? _batchSize;
     private readonly CancellationToken _cancellationToken;
+
+    // The node that opened the cursor: only it can serve the rest (retry.yaml R9).
+    private readonly Node _node;
     private readonly Queue<V1.Document> _buffer = new();
     private string? _cursorId;
     private T? _current;
     private bool _disposed;
 
-    private AsyncCursor(DataContext context, ClientSession? session, uint? batchSize, CancellationToken cancellationToken)
+    private AsyncCursor(DataContext context, ClientSession? session, uint? batchSize, Node node, CancellationToken cancellationToken)
     {
+        _node = node;
         _context = context;
         _session = session;
         _batchSize = batchSize;
@@ -49,8 +53,9 @@ internal sealed class AsyncCursor<T> : IAsyncCursor<T>
     {
         request.Options ??= new V1.ExecOptions();
         request.Options.MaxBatches = 1;
-        var cursor = new AsyncCursor<T>(context, spec.Session, request.Options.HasBatchSize ? request.Options.BatchSize : null, cancellationToken);
-        foreach (V1.ResultBatch batch in await context.ExecuteAsync(request, spec, cancellationToken).ConfigureAwait(false))
+        (List<V1.ResultBatch> batches, Node node) = await context.ExecuteAsync(request, spec, cancellationToken).ConfigureAwait(false);
+        var cursor = new AsyncCursor<T>(context, spec.Session, request.Options.HasBatchSize ? request.Options.BatchSize : null, node, cancellationToken);
+        foreach (V1.ResultBatch batch in batches)
         {
             cursor.Take(batch);
         }
@@ -80,7 +85,7 @@ internal sealed class AsyncCursor<T> : IAsyncCursor<T>
             _cursorId = null;
             V1.GetMoreResponse response = await _context.Executor.UnaryAsync(
                 (invoker, o) => new V1.QueryService.QueryServiceClient(invoker).GetMoreAsync(request, o),
-                new CallSpec(OperationKind.NoRetry, Session: _session),
+                new CallSpec(OperationKind.NoRetry, Session: _session, Only: _node),
                 _cancellationToken).ConfigureAwait(false);
             Take(response.Batch ?? new V1.ResultBatch());
         }
@@ -109,7 +114,7 @@ internal sealed class AsyncCursor<T> : IAsyncCursor<T>
         {
             await _context.Executor.UnaryAsync(
                 (invoker, o) => new V1.QueryService.QueryServiceClient(invoker).KillCursorAsync(new V1.KillCursorRequest { CursorId = id }, o),
-                new CallSpec(OperationKind.NoRetry, KillTimeout),
+                new CallSpec(OperationKind.NoRetry, KillTimeout, Only: _node),
                 CancellationToken.None).ConfigureAwait(false);
         }
         catch (RustegonException)

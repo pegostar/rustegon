@@ -205,10 +205,13 @@ fn failed_sync_poisons_the_store_until_reopen() {
     let mut b = LogBatch::new();
     b.append(1, 1, 1, "kept");
     store.write(&b).unwrap();
+    let failure = store.failure();
+    assert_eq!(failure.get(), None);
     sim.fail_next_syncs(1);
     let mut b = LogBatch::new();
     b.append(1, 2, 1, "unknown");
     assert!(matches!(store.write(&b), Err(LogStoreError::Io(_))));
+    assert!(failure.get().is_some(), "reported to the owner (ADR-053)");
     // Reads serve the acknowledged state only; writes are refused.
     assert_eq!(store.last_index(1), 1);
     assert!(matches!(store.write(&b), Err(LogStoreError::Poisoned)));

@@ -14,6 +14,12 @@
 # (upgrade path: init not run again, configuration unchanged, new password still works) →
 # uninstall → service gone, program files gone, C:\ProgramData\Rustegon kept → install again
 # over the kept node (PD-224: init skipped, configuration unchanged, new password works) → uninstall.
+# 1.0 additions (windows.md §11, TC-INS-001…003): preshutdown 90 s, folders remembered in the
+# registry, no firewall rule by default; an install that the upgrade check refuses (a fake
+# cluster-version marker `99.0`) fails and rolls back; then a second product with INSTALLDIR and
+# DATADIR under C:\RustegonMsiSmoke, START_SERVICE=0 and OPEN_FIREWALL=1, uninstalled with
+# REMOVE_DATA=1 (its data folder and firewall rule gone). One build plays both versions: a real
+# N → N+1 upgrade needs two MSIs and is done by hand.
 # Leaves C:\ProgramData\Rustegon behind (data-loss rule): delete it by hand afterwards.
 param(
     [string]$Msi = '',
@@ -100,6 +106,17 @@ if (-not ($acl -contains 'NT SERVICE\Rustegon')) { Fail "ProgramData ACL lacks t
 if ($acl | Where-Object { $_ -match 'Users$|Everyone' }) { Fail "ProgramData ACL exposes the files: $acl" }
 if ((Get-Acl $programData).AreAccessRulesProtected -ne $true) { Fail 'ProgramData ACL inherits' }
 
+Step 'preshutdown 90 s, folders remembered, no firewall rule by default (windows.md §11)'
+$pre = (& sc.exe qpreshutdowninfo Rustegon) -join ' '
+if ($pre -notmatch '90000') { Fail "preshutdown timeout: $pre" }
+$flag = (& sc.exe qfailureflag Rustegon) -join ' '
+if ($flag -notmatch 'TRUE') { Fail "failure actions flag (ADR-053): $flag" }
+$reg = Get-ItemProperty 'HKLM:\Software\Rustegon'
+if ($reg.DataDir.TrimEnd('\') -ne $programData) { Fail "DataDir remembered as $($reg.DataDir)" }
+if ($reg.InstallDir.TrimEnd('\') -ne (Join-Path $env:ProgramFiles 'Rustegon')) { Fail "InstallDir remembered as $($reg.InstallDir)" }
+& netsh.exe advfirewall firewall show rule name=Rustegon | Out-Null
+if ($LASTEXITCODE -eq 0) { Fail 'a firewall rule exists without OPEN_FIREWALL=1' }
+
 Step 'admin/admin must change the password first'
 $login = Login 'admin'
 if ($login.Status -ne 200) { Fail "admin/admin login: $($login.Status) $($login.Body)" }
@@ -125,6 +142,31 @@ Wait-Ready
 if ((Get-FileHash $config).Hash -ne $configHash) { Fail 'the reinstall changed the configuration' }
 if ((Login $newPassword).Status -ne 200) { Fail 'the new password does not work after the reinstall' }
 
+Step 'TC-INS-002: an install the upgrade check refuses fails and rolls back'
+# The running node rewrites the marker every minute: a few attempts cover a rewrite that lands
+# before the installer stops the service. `99.0` is ahead of any binary, so the old one refuses
+# it too: the marker is restored before the service is started again.
+$marker = Join-Path $programData 'data\cluster-version'
+$saved = Get-Content -Raw $marker
+$binary = Join-Path $env:ProgramFiles 'Rustegon\bin\rustegond.exe'
+$binaryHash = (Get-FileHash $binary).Hash
+$refusedLog = Join-Path $logDir 'refused.log'
+$exit = 0
+foreach ($attempt in 1..3) {
+    Set-Content -NoNewline -Encoding ascii $marker '99.0'
+    $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$Msi`"", 'REINSTALL=ALL', 'REINSTALLMODE=vomus', '/qn', '/l*v', "`"$refusedLog`"") -Wait -PassThru
+    $exit = $p.ExitCode
+    if ($exit -eq 1603) { break }
+}
+if ($exit -ne 1603) { Fail "the refused install exited $exit (log $refusedLog)" }
+if (-not (Select-String -Quiet -Path $refusedLog -Pattern 'one minor version at a time')) { Fail "the refusal is not in $refusedLog" }
+if ((Get-FileHash $binary).Hash -ne $binaryHash) { Fail 'the rollback did not restore the binaries' }
+if (-not (Get-Service Rustegon -ErrorAction SilentlyContinue)) { Fail 'the rollback removed the service' }
+Set-Content -NoNewline -Encoding ascii $marker $saved
+if ((Get-Service Rustegon).Status -ne 'Running') { Start-Service Rustegon }
+Wait-Ready
+if ((Login $newPassword).Status -ne 200) { Fail 'the new password does not work after the refused install' }
+
 if ($KeepInstalled) { Write-Host "`nMSI smoke passed (left installed)."; exit 0 }
 Step 'uninstall keeps C:\ProgramData\Rustegon'
 Msiexec @('/x', "`"$Msi`"") (Join-Path $logDir 'uninstall.log')
@@ -141,4 +183,31 @@ if (Test-Path (Join-Path $programData 'msi-init')) { Fail 'the msi-init marker w
 if ((Login $newPassword).Status -ne 200) { Fail 'the new password does not work after the second install' }
 Msiexec @('/x', "`"$Msi`"") (Join-Path $logDir 'uninstall-again.log')
 if ((Get-FileHash $config).Hash -ne $configHash) { Fail 'the second uninstall changed the configuration' }
+
+Step 'TC-INS-001/003: INSTALLDIR, DATADIR, START_SERVICE=0, OPEN_FIREWALL=1, then REMOVE_DATA=1'
+$base = Join-Path $env:SystemDrive 'RustegonMsiSmoke'
+if (Test-Path $base) { Fail "$base exists" }
+$prog = Join-Path $base 'Program'
+$data = Join-Path $base 'Data'
+Msiexec @('/i', "`"$Msi`"", "INSTALLDIR=$prog", "DATADIR=$data", 'START_SERVICE=0', 'OPEN_FIREWALL=1') (Join-Path $logDir 'custom-install.log')
+$svc = Get-CimInstance Win32_Service -Filter "Name='Rustegon'"
+if ($svc.State -ne 'Stopped') { Fail "START_SERVICE=0 left the service $($svc.State)" }
+foreach ($want in @("$prog\bin\rustegond.exe", "$data\rustegon.toml")) {
+    if ($svc.PathName -notmatch [regex]::Escape($want)) { Fail "service command line $($svc.PathName) lacks $want" }
+}
+if (-not (Test-Path (Join-Path $data 'rustegon.toml'))) { Fail 'no configuration in DATADIR' }
+if ((Get-Acl $data).AreAccessRulesProtected -ne $true) { Fail 'DATADIR ACL inherits' }
+if ((Get-ItemProperty 'HKLM:\Software\Rustegon').DataDir.TrimEnd('\') -ne $data) { Fail 'DATADIR not remembered' }
+$rule = (& netsh.exe advfirewall firewall show rule name=Rustegon) -join ' '
+if ($LASTEXITCODE -ne 0 -or $rule -notmatch '7700,7780') { Fail "OPEN_FIREWALL=1 rule: $rule" }
+Start-Service Rustegon
+Wait-Ready
+if (-not ((Login 'admin').Body | ConvertFrom-Json).mustChangePassword) { Fail 'the node in DATADIR is not turnkey' }
+Msiexec @('/x', "`"$Msi`"", 'REMOVE_DATA=1') (Join-Path $logDir 'custom-uninstall.log')
+if (Get-Service Rustegon -ErrorAction SilentlyContinue) { Fail 'the service is still registered' }
+if (Test-Path $data) { Fail 'REMOVE_DATA=1 left DATADIR' }
+& netsh.exe advfirewall firewall show rule name=Rustegon | Out-Null
+if ($LASTEXITCODE -eq 0) { Fail 'the uninstall left the firewall rule' }
+if (-not (Test-Path $config)) { Fail "REMOVE_DATA=1 touched the other node's $programData" }
+Remove-Item -Recurse -Force $base -ErrorAction SilentlyContinue
 Write-Host "`nMSI smoke passed. Logs: $logDir. $programData was kept: delete it by hand when done."

@@ -125,6 +125,8 @@ message UpdateUserRequest {
   optional bool must_change_password = 5;
   // New X.509 subject mapping ("" removes it).
   optional string x509_subject = 6;
+  // End a lockout after failed logins, on every node (FR-SEC-006).
+  bool unlock = 7;
 }
 
 // Response of AdminService.UpdateUser.

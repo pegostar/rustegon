@@ -1133,3 +1133,178 @@ class RemoveValidatorResponse(_message.Message):
     def WhichOneof(self, oneof_group: _Never) -> None: ...
 
 Global___RemoveValidatorResponse: _TypeAlias = RemoveValidatorResponse  # noqa: Y015
+
+@_typing.final
+class IndexStatsRequest(_message.Message):
+    """Request of SchemaService.IndexStats."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DATABASE_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    database: _builtins.str
+    """Database."""
+    collection: _builtins.str
+    """Collection."""
+    def __init__(
+        self,
+        *,
+        database: _builtins.str = ...,
+        collection: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "database", b"database"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___IndexStatsRequest: _TypeAlias = IndexStatsRequest  # noqa: Y015
+
+@_typing.final
+class IndexStatistics(_message.Message):
+    """Size and use of an index."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: _builtins.int
+    ENTRIES_FIELD_NUMBER: _builtins.int
+    BYTES_FIELD_NUMBER: _builtins.int
+    LOOKUPS_FIELD_NUMBER: _builtins.int
+    SCANS_FIELD_NUMBER: _builtins.int
+    ENTRIES_READ_FIELD_NUMBER: _builtins.int
+    LAST_USED_UNIX_MS_FIELD_NUMBER: _builtins.int
+    name: _builtins.str
+    """Index name."""
+    entries: _builtins.int
+    """Entries when last measured; absent if never."""
+    bytes: _builtins.int
+    """Bytes of keys and values when last measured; absent if never."""
+    lookups: _builtins.int
+    """Point lookups since each node started."""
+    scans: _builtins.int
+    """Range scans since each node started."""
+    entries_read: _builtins.int
+    """Entries read by both."""
+    last_used_unix_ms: _builtins.int
+    """Last use, milliseconds since the Unix epoch; absent if not used since the nodes started."""
+    def __init__(
+        self,
+        *,
+        name: _builtins.str = ...,
+        entries: _builtins.int | None = ...,
+        bytes: _builtins.int | None = ...,
+        lookups: _builtins.int = ...,
+        scans: _builtins.int = ...,
+        entries_read: _builtins.int = ...,
+        last_used_unix_ms: _builtins.int | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_bytes", b"_bytes", "_entries", b"_entries", "_last_used_unix_ms", b"_last_used_unix_ms", "bytes", b"bytes", "entries", b"entries", "last_used_unix_ms", b"last_used_unix_ms"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_bytes", b"_bytes", "_entries", b"_entries", "_last_used_unix_ms", b"_last_used_unix_ms", "bytes", b"bytes", "entries", b"entries", "entries_read", b"entries_read", "last_used_unix_ms", b"last_used_unix_ms", "lookups", b"lookups", "name", b"name", "scans", b"scans"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__bytes: _TypeAlias = _typing.Literal["bytes"]  # noqa: Y015
+    _WhichOneofArgType__bytes: _TypeAlias = _typing.Literal["_bytes", b"_bytes"]  # noqa: Y015
+    _WhichOneofReturnType__entries: _TypeAlias = _typing.Literal["entries"]  # noqa: Y015
+    _WhichOneofArgType__entries: _TypeAlias = _typing.Literal["_entries", b"_entries"]  # noqa: Y015
+    _WhichOneofReturnType__last_used_unix_ms: _TypeAlias = _typing.Literal["last_used_unix_ms"]  # noqa: Y015
+    _WhichOneofArgType__last_used_unix_ms: _TypeAlias = _typing.Literal["_last_used_unix_ms", b"_last_used_unix_ms"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__bytes) -> _WhichOneofReturnType__bytes | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__entries) -> _WhichOneofReturnType__entries | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__last_used_unix_ms) -> _WhichOneofReturnType__last_used_unix_ms | None: ...
+
+Global___IndexStatistics: _TypeAlias = IndexStatistics  # noqa: Y015
+
+@_typing.final
+class IndexStatsResponse(_message.Message):
+    """Response of SchemaService.IndexStats."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    INDEXES_FIELD_NUMBER: _builtins.int
+    MEASURED_UNIX_MS_FIELD_NUMBER: _builtins.int
+    UNREACHABLE_NODES_FIELD_NUMBER: _builtins.int
+    measured_unix_ms: _builtins.int
+    """When the sizes were measured (Analyze), milliseconds since the Unix epoch; absent if never."""
+    @_builtins.property
+    def indexes(self) -> _containers.RepeatedCompositeFieldContainer[Global___IndexStatistics]:
+        """Indexes, by name."""
+
+    @_builtins.property
+    def unreachable_nodes(self) -> _containers.RepeatedScalarFieldContainer[_builtins.int]:
+        """Nodes that did not answer: their use is missing."""
+
+    def __init__(
+        self,
+        *,
+        indexes: _abc.Iterable[Global___IndexStatistics] | None = ...,
+        measured_unix_ms: _builtins.int | None = ...,
+        unreachable_nodes: _abc.Iterable[_builtins.int] | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_measured_unix_ms", b"_measured_unix_ms", "measured_unix_ms", b"measured_unix_ms"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_measured_unix_ms", b"_measured_unix_ms", "indexes", b"indexes", "measured_unix_ms", b"measured_unix_ms", "unreachable_nodes", b"unreachable_nodes"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__measured_unix_ms: _TypeAlias = _typing.Literal["measured_unix_ms"]  # noqa: Y015
+    _WhichOneofArgType__measured_unix_ms: _TypeAlias = _typing.Literal["_measured_unix_ms", b"_measured_unix_ms"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__measured_unix_ms) -> _WhichOneofReturnType__measured_unix_ms | None: ...
+
+Global___IndexStatsResponse: _TypeAlias = IndexStatsResponse  # noqa: Y015
+
+@_typing.final
+class AnalyzeRequest(_message.Message):
+    """Request of SchemaService.Analyze."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DATABASE_FIELD_NUMBER: _builtins.int
+    COLLECTION_FIELD_NUMBER: _builtins.int
+    database: _builtins.str
+    """Database."""
+    collection: _builtins.str
+    """Collection."""
+    def __init__(
+        self,
+        *,
+        database: _builtins.str = ...,
+        collection: _builtins.str = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["collection", b"collection", "database", b"database"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AnalyzeRequest: _TypeAlias = AnalyzeRequest  # noqa: Y015
+
+@_typing.final
+class AnalyzeResponse(_message.Message):
+    """Response of SchemaService.Analyze."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    DOCUMENTS_FIELD_NUMBER: _builtins.int
+    BYTES_FIELD_NUMBER: _builtins.int
+    MEASURED_UNIX_MS_FIELD_NUMBER: _builtins.int
+    documents: _builtins.int
+    """Documents read."""
+    bytes: _builtins.int
+    """Their size in bytes."""
+    measured_unix_ms: _builtins.int
+    """When the statistics were stored, milliseconds since the Unix epoch."""
+    def __init__(
+        self,
+        *,
+        documents: _builtins.int = ...,
+        bytes: _builtins.int = ...,
+        measured_unix_ms: _builtins.int = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _Never  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["bytes", b"bytes", "documents", b"documents", "measured_unix_ms", b"measured_unix_ms"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    def WhichOneof(self, oneof_group: _Never) -> None: ...
+
+Global___AnalyzeResponse: _TypeAlias = AnalyzeResponse  # noqa: Y015

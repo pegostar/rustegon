@@ -102,6 +102,37 @@ fn tc_txn_004_multi_range_with_faults_and_parallel_commits() {
     assert!(stats.leader_changes > 0, "{stats:?}");
 }
 
+/// NFR-REL-003, ADR-052: bits flip in the SSTs of one node while transactions run under network
+/// faults, restarts and a fault-point crash. No acknowledged write is lost, no read returns
+/// anything but the truth or an error, and the damaged replicas end equal to the others.
+#[test]
+fn nfr_rel_003_bit_flips_under_faults_lose_nothing() {
+    let mut config = MultiRangeConfig::new(1, Isolation::Serializable, true);
+    config.cross_range = true;
+    config.bit_flips = true;
+    let stats = sweep(&config);
+    assert!(stats.committed > 0, "{stats:?}");
+    assert!(stats.cluster.damaged_blocks > 0, "{stats:?}");
+    assert!(stats.cluster.rebuilt > 0, "{stats:?}");
+    // 0x2: a node did not reopen, as the open read past its own keys into a corrupt block;
+    // 0x9d: a corrupt block under a corrupt index partition had no key span.
+    for seed in [0x2, 0x9d] {
+        config.seed = seed;
+        run_multi_range(&config).unwrap_or_else(|f| panic!("{f}"));
+    }
+}
+
+/// As above while ranges split, merge and move between four nodes: a damaged block may hold
+/// keys of ranges this node no longer has, which no snapshot brings back.
+#[test]
+fn nfr_rel_003_bit_flips_while_ranges_move_lose_nothing() {
+    let mut config = MultiRangeConfig::rebalance(1, Isolation::Serializable, true);
+    config.bit_flips = true;
+    let stats = sweep(&config);
+    assert!(stats.replica_changes > 0, "{stats:?}");
+    assert!(stats.cluster.damaged_blocks > 0, "{stats:?}");
+}
+
 #[test]
 fn tc_txn_004_multi_range_five_nodes_eight_ranges() {
     let mut config = MultiRangeConfig::new(1, Isolation::Snapshot, true);
