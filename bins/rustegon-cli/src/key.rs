@@ -21,14 +21,13 @@ use std::{
 use clap::{Args, Subcommand};
 use rustegon_common::settings::Settings as _;
 use rustegon_net::http::HttpIo;
+use rustegon_proto::v1::{RotateKekRequest, admin_service_client::AdminServiceClient};
 use rustegon_security::kms::{self, KmsIo};
 use rustegon_sim_api::{FileSystem, OsRng, StdFileSystem};
 use rustegon_storage::{
     encryption::{FileKekProvider, KekProvider as _, SecretKey},
     settings::StorageSettings,
 };
-
-use rustegon_proto::v1::{RotateKekRequest, admin_service_client::AdminServiceClient};
 
 use crate::{
     client::{Client, ConnArgs},

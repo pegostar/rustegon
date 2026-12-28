@@ -41,11 +41,11 @@
 //! persisted heartbeat expires; pushing it by priority and detecting deadlocks across nodes
 //! are later work (distributed deadlock detection, PD-555).
 
+use std::sync::Arc;
+
 use rustegon_mvcc::{
     Intent, IntentResolution, Timestamp, TxnId, TxnRecord, TxnStatus as RecordStatus,
 };
-
-use std::sync::Arc;
 
 use crate::{
     coordinator::Core,

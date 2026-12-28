@@ -79,10 +79,9 @@
 mod phases;
 pub mod record;
 
-pub use phases::scan_after;
-
 use std::time::Duration;
 
+pub use phases::scan_after;
 use rustegon_catalog::{
     CatalogRead, CollectionDescriptor, IndexDescriptor, IndexSpec, IndexState, Mutation,
     index::ops::{create_index, index_descriptor_key, transition_index},

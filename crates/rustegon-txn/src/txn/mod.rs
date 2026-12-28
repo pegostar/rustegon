@@ -35,6 +35,7 @@ use std::{
 };
 
 use bytes::Bytes;
+pub use deadline::CommitDeadline;
 use rustegon_mvcc::{
     IntentResolution, SeqRange, Timestamp, TxnContext, TxnId, TxnRecord, TxnStatus as RecordStatus,
 };
@@ -49,8 +50,6 @@ use crate::{
     registry::{Status, TxnShared},
     uncertainty::Uncertainty,
 };
-
-pub use deadline::CommitDeadline;
 
 /// Bit position of the restart count in a bumped priority (§5.3: `restart_count << 24`).
 const RESTART_SHIFT: u32 = 24;
