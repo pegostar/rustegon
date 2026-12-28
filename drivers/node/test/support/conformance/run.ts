@@ -719,6 +719,9 @@ function txnOptions(args: YamlMap): TransactionOptions | undefined {
   if (typeof o.maxRetryTimeMs === 'bigint') {
     options.maxRetryTimeMs = Number(o.maxRetryTimeMs);
   }
+  if (typeof o.label === 'string') {
+    options.label = o.label;
+  }
   return options;
 }
 

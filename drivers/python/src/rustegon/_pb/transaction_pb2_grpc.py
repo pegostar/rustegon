@@ -62,6 +62,16 @@ class TransactionServiceStub:
                 request_serializer=rustegon_dot_v1_dot_transaction__pb2.HeartbeatRequest.SerializeToString,
                 response_deserializer=rustegon_dot_v1_dot_transaction__pb2.HeartbeatResponse.FromString,
                 _registered_method=True)
+        self.List = channel.unary_unary(
+                '/rustegon.v1.TransactionService/List',
+                request_serializer=rustegon_dot_v1_dot_transaction__pb2.ListRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_transaction__pb2.ListResponse.FromString,
+                _registered_method=True)
+        self.Kill = channel.unary_unary(
+                '/rustegon.v1.TransactionService/Kill',
+                request_serializer=rustegon_dot_v1_dot_transaction__pb2.KillRequest.SerializeToString,
+                response_deserializer=rustegon_dot_v1_dot_transaction__pb2.KillResponse.FromString,
+                _registered_method=True)
 
 
 class TransactionServiceServicer:
@@ -105,6 +115,21 @@ class TransactionServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def List(self, request, context):
+        """Open transactions of every node: the caller's, or everyone's with `txn_kill` on `cluster`.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def Kill(self, request, context):
+        """Aborts an open transaction and releases its locks; the same rule as List. RGN-1030 for a
+        transaction the caller may not see, as for an unknown one.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_TransactionServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -132,6 +157,16 @@ def add_TransactionServiceServicer_to_server(servicer, server):
                     servicer.Heartbeat,
                     request_deserializer=rustegon_dot_v1_dot_transaction__pb2.HeartbeatRequest.FromString,
                     response_serializer=rustegon_dot_v1_dot_transaction__pb2.HeartbeatResponse.SerializeToString,
+            ),
+            'List': grpc.unary_unary_rpc_method_handler(
+                    servicer.List,
+                    request_deserializer=rustegon_dot_v1_dot_transaction__pb2.ListRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_transaction__pb2.ListResponse.SerializeToString,
+            ),
+            'Kill': grpc.unary_unary_rpc_method_handler(
+                    servicer.Kill,
+                    request_deserializer=rustegon_dot_v1_dot_transaction__pb2.KillRequest.FromString,
+                    response_serializer=rustegon_dot_v1_dot_transaction__pb2.KillResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -272,6 +307,60 @@ class TransactionService:
             '/rustegon.v1.TransactionService/Heartbeat',
             rustegon_dot_v1_dot_transaction__pb2.HeartbeatRequest.SerializeToString,
             rustegon_dot_v1_dot_transaction__pb2.HeartbeatResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def List(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.TransactionService/List',
+            rustegon_dot_v1_dot_transaction__pb2.ListRequest.SerializeToString,
+            rustegon_dot_v1_dot_transaction__pb2.ListResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Kill(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/rustegon.v1.TransactionService/Kill',
+            rustegon_dot_v1_dot_transaction__pb2.KillRequest.SerializeToString,
+            rustegon_dot_v1_dot_transaction__pb2.KillResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -155,7 +155,7 @@ fn tc_sec_004_all_event_kinds_written_with_required_fields() {
     );
     let report = verify_dir(f.fs.as_ref(), &f.dir).unwrap();
     assert_eq!(report.records, AuditEventKind::ALL.len() as u64);
-    assert_eq!((report.first_seq, report.last_seq), (1, 19));
+    assert_eq!((report.first_seq, report.last_seq), (1, 21));
     assert_eq!(report.head_hash, log.head_hash().unwrap());
 }
 

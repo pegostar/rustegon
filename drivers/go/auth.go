@@ -5,11 +5,13 @@ package rustegon
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 
 	pb "github.com/pegostar/rustegon/drivers/go/internal/pb/rustegon/v1"
 	"github.com/pegostar/rustegon/drivers/go/internal/scram"
@@ -27,6 +29,7 @@ type sessionToken struct {
 // login is one in-flight or finished login shared by every caller (single flight): a burst of
 // calls on a fresh client performs one SCRAM exchange, not one each.
 type login struct {
+	node  *node
 	done  chan struct{}
 	token sessionToken
 	err   error
@@ -45,30 +48,36 @@ func (a *authenticator) usesSessions() bool {
 	return a.cred != nil && (a.cred.mechanism == MechanismScramSHA256 || a.cred.mechanism == MechanismX509)
 }
 
-func (a *authenticator) authorization(ctx context.Context, cc grpc.ClientConnInterface) (string, error) {
+func (a *authenticator) authorization(ctx context.Context, s *slot) (string, error) {
 	if a.cred == nil {
 		return "", nil
 	}
 	if a.cred.mechanism == MechanismAPIKey {
 		return "ApiKey " + a.cred.secret, nil
 	}
-	a.mu.Lock()
-	l := a.current
-	if l == nil || l.failedOrExpiring() {
-		l = &login{done: make(chan struct{})}
-		a.current = l
-		go a.run(l, cc)
+	for {
+		a.mu.Lock()
+		l := a.current
+		if l == nil || l.failedOrExpiring() {
+			l = &login{node: s.node, done: make(chan struct{})}
+			a.current = l
+			go a.run(l, s.conn)
+		}
+		a.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-l.done:
+		}
+		var e *Error
+		if l.node != s.node && errors.As(l.err, &e) && e.unreachable {
+			continue // The login shared was on a node that is down: that says nothing about this one.
+		}
+		if l.err != nil {
+			return "", l.err
+		}
+		return "Bearer " + l.token.token, nil
 	}
-	a.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-l.done:
-	}
-	if l.err != nil {
-		return "", l.err
-	}
-	return "Bearer " + l.token.token, nil
 }
 
 func (l *login) failedOrExpiring() bool {
@@ -87,16 +96,17 @@ func (a *authenticator) run(l *login, cc grpc.ClientConnInterface) {
 	ctx, cancel := context.WithTimeout(context.Background(), a.settings.OperationTimeout)
 	defer cancel()
 	ctx = metadata.AppendToOutgoingContext(ctx, requestIDHeader, newRequestID())
-	tok, err := a.handshake(ctx, cc)
+	var carrier peer.Peer
+	tok, err := a.handshake(ctx, cc, &carrier)
 	if err != nil {
-		l.err = mapError(ctx, err)
+		l.err = mapCallError(ctx, err, &carrier)
 		return
 	}
 	l.token = tok
 }
 
-func (a *authenticator) handshake(ctx context.Context, cc grpc.ClientConnInterface) (sessionToken, error) {
-	stream, err := pb.NewAuthServiceClient(cc).Authenticate(ctx)
+func (a *authenticator) handshake(ctx context.Context, cc grpc.ClientConnInterface, carrier *peer.Peer) (sessionToken, error) {
+	stream, err := pb.NewAuthServiceClient(cc).Authenticate(ctx, grpc.Peer(carrier))
 	if err != nil {
 		return sessionToken{}, err
 	}

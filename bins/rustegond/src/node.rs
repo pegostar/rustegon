@@ -9,7 +9,7 @@
 //! 2. the KEK of encryption at rest when `storage.encryption` is on (`file` or `env` provider;
 //!    missing, malformed or exposed key → RGN-4006, PD-057), before the data directory is
 //!    touched;
-//! 3. the continuation-token key file (`crate::token_key`);
+//! 3. the continuation-token key file, if one is configured (`crate::token_key`);
 //! 4. a data directory holding an unfinished offline restore (`restore-in-progress.json`) is
 //!    refused with RGN-3002 (rerun the restore first); with `[backup.pitr] enabled`, the PITR
 //!    log archiver is prepared first (`crate::pitr`:
@@ -77,7 +77,6 @@ use rustegon_engine::{
     EmbeddedDb,
     embedded::{ClusterReplication, LogStoreOptions},
 };
-use rustegon_index::BuildConfig;
 use rustegon_net::{Deployment, ReloadableCert};
 use rustegon_raft::RaftSettings;
 use rustegon_security::authn::{
@@ -116,7 +115,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::{
     cluster::{ClusterRuntime, PeerSecurity},
     config::{ClusterSettings, GuiSettings, ListenSettings, SecuritySettings, TlsFileSettings},
-    maintenance::{GcWindows, Maintenance, TtlPacing},
+    maintenance::{GcWindows, Maintenance, SpaceWatch, TtlPacing},
     pitr::{PitrTask, PreparedPitr},
     signals::Signals,
     tls::{self, Transport},
@@ -174,6 +173,8 @@ struct Node {
     subscription_retention: Duration,
     /// `[ttl]` for the TTL loop (PD-390).
     ttl_pacing: TtlPacing,
+    /// `storage.min_free_space` (ADR-054).
+    space: SpaceWatch,
     clock: Arc<dyn Clock>,
     engine: Arc<EmbeddedDb>,
     /// The PITR archiver, started with the maintenance loops (`None`: archiving off).
@@ -185,6 +186,8 @@ struct Node {
     /// Wakes the serving loop when a restart is requested (PD-230).
     restart: oneshot::Receiver<()>,
     control: Arc<RestartControl>,
+    /// Publishes this node's version and follows the cluster's (PD-777).
+    version: crate::version::Watch,
     /// Cluster mode: the peer transport, the ticker and the bootstrap task.
     cluster: Option<ClusterRuntime>,
 }
@@ -372,6 +375,11 @@ pub fn run(mut config: Config, mut options: Options) -> Result<()> {
                 runtime.block_on(serve(node, signals, stop.as_mut(), on_ready.take()))
             })
         };
+        if result.as_ref().is_err_and(is_store_failure) {
+            // Not even the running compactions are waited for (ADR-053).
+            runtime.shutdown_background();
+            return result.map(drop);
+        }
         // Also lets go of the engine held by blocking tasks before a restore swaps the store.
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         let served = match result {
@@ -452,11 +460,18 @@ fn open(
     // monotonic time, compared by the Raft replica (PD-301).
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     // Slow calls are logged (PD-233 stall diagnosis, slow_io.rs).
+    let log_syncs = Arc::new(crate::slow_io::LogSyncs::new(
+        cluster_settings.slow_disk_limit(),
+    ));
     let fs: Arc<dyn FileSystem> = Arc::new(crate::slow_io::SlowFs::new(
         Arc::new(StdFileSystem),
         Arc::clone(&clock),
+        Arc::clone(&log_syncs),
     ));
     let rng: Arc<dyn Rng> = Arc::new(OsRng);
+    let advertised = node
+        .advertised(listen.grpc_addr()?.port())
+        .map_err(|e| Error::new(ErrorCode::InvalidArgument, e))?;
     let data_dir = node.data_dir;
 
     // Transport security before the store: a configuration error must not leave a freshly
@@ -495,18 +510,27 @@ fn open(
 
     fs.create_dir_all(&data_dir)
         .map_err(|e| io_error(&data_dir, &e))?;
-    let (token_key, created) = token_key::load_or_create(
-        fs.as_ref(),
-        rng.as_ref(),
-        &security_settings.cursor_token_key_file(&data_dir),
-    )?;
-    if created {
-        tracing::info!(
-            path = %security_settings.cursor_token_key_file(&data_dir).display(),
-            "created the cursor token key"
-        );
+    // Without a configured file the key comes from the cluster secret (PD-804).
+    let mut cursor_token_key = None;
+    if let Some(path) = &security_settings.cursor_token_key_file {
+        let (key, created) = token_key::load_or_create(fs.as_ref(), rng.as_ref(), path)?;
+        if created {
+            tracing::info!(path = %path.display(), "created the cursor token key");
+        }
+        cursor_token_key = Some(*key);
     }
 
+    // The cluster version this node last saw (PD-777): a binary it left behind, or one too far
+    // ahead, opens nothing and writes nothing.
+    // The same directory `main` gave the logger (`log.dir`, default `<data_dir>/logs`).
+    let log: rustegon_common::logging::LogSettings = config.section()?;
+    let log_dir = log.dir.unwrap_or_else(|| data_dir.join("logs"));
+    let upgrade: crate::config::UpgradeSettings = config.section()?;
+    let binary = upgrade.binary()?;
+    if !upgrade.dev_binary_version.is_empty() {
+        tracing::warn!(version = %binary, "upgrade.dev_binary_version is set: test use only");
+    }
+    crate::version::check_marker(fs.as_ref(), &data_dir, binary)?;
     let store_dir = data_dir.join(STORE_DIR);
     refuse_unfinished_restore(fs.as_ref(), &data_dir)?;
     let pitr = prepare_pitr(
@@ -554,6 +578,18 @@ fn open(
     engine.set_cdc_lag(closed_ts.target_duration());
     let xdc_settings: crate::config::XdcSettings = config.section()?;
     engine.set_xdc_max_retention(xdc_settings.max_retention());
+    let version = crate::version::Watch {
+        fs: Arc::clone(&fs),
+        data_dir: data_dir.clone(),
+        node_id,
+        binary,
+        auto_finalize_after: upgrade.auto_finalize_after(),
+    };
+    if !cluster_settings.enabled {
+        // A single node settles its version before it serves; a cluster node cannot wait for
+        // range 1 here and does it from the serving loop (`version::Watch::run`).
+        version.round(&engine)?;
+    }
     let mut cluster = match (&peer_transport, &transport.cert) {
         (Some(peer_transport), Some(cert)) => Some(ClusterRuntime::start(
             &engine,
@@ -712,21 +748,26 @@ fn open(
     }
 
     let data_plane = DataPlaneConfig {
-        token_key: Some(*token_key),
+        token_key: cursor_token_key,
         import: import_settings.options(),
         ..DataPlaneConfig::default()
     };
+    // Alone, the node knows every address there is; in a cluster the records tell (DEC-067).
+    let addresses = rustegon_server::services::ClientAddresses::default();
+    if !cluster_settings.enabled {
+        addresses.set(advertised.iter().cloned().collect());
+    }
     let services = Services::new(
         deps,
         NodeIdentity {
             node_id,
             features: Vec::new(),
-            client_addresses: Vec::new(),
+            client_addresses: addresses.clone(),
         },
     )
     .with_security(security)
     .with_engine(Arc::clone(&engine), data_plane)
-    .with_backup_backend(Arc::new(backup_backend))
+    .with_backup_backend(backup_backend)
     .with_backup_destinations(backup_policy)
     .with_backup_stores(backup_settings.clone())
     .with_dump_spool(data_dir.join(DUMP_SPOOL_DIR))
@@ -739,6 +780,14 @@ fn open(
         fs: Arc::clone(&fs),
         ring: key_ring,
         engine: Arc::clone(&engine),
+    }))
+    .with_logs(Arc::new(crate::logs::NodeLogs {
+        fs: Arc::clone(&fs),
+        dir: log_dir,
+    }))
+    .with_cluster_version(Arc::new(crate::version::Control {
+        engine: Arc::clone(&engine),
+        binary,
     }))
     // XDC's target side dials its sources (ADR-049).
     .with_network(Arc::new(TokioNetwork));
@@ -816,6 +865,10 @@ fn open(
             Arc::clone(&liveness),
             Arc::clone(services.readiness()),
             locality,
+            advertised,
+            addresses,
+            crate::slow_io::SlowDisk::new(log_syncs),
+            Arc::clone(services.metrics()),
         )?;
         let range: crate::config::RangeSettings = config.section()?;
         if let Some(interval) = range.queue_interval() {
@@ -840,6 +893,13 @@ fn open(
         }
     }
     let restart = control.arm();
+    let space = SpaceWatch {
+        fs,
+        dir: data_dir,
+        min_free_space: storage.min_free_space,
+    };
+    // Before the first request, not a second after it.
+    space.look(&engine);
     Ok(Node {
         services,
         transport,
@@ -849,6 +909,7 @@ fn open(
         gc_ttl: gc_settings.ttl(),
         subscription_retention: cdc_settings.subscription_retention(),
         ttl_pacing: ttl_settings.pacing(),
+        space,
         clock,
         engine,
         pitr: pitr.map(|p| (p, kek)),
@@ -857,6 +918,7 @@ fn open(
         restart,
         control: Arc::clone(control),
         cluster,
+        version,
     })
 }
 
@@ -1247,6 +1309,29 @@ async fn report_draining(services: &Services, delay: Duration, clock: &dyn Clock
     }
 }
 
+/// `reason` detail of [`store_failure`]'s error.
+const STORE_FAILED: &str = "store_failed";
+/// How often [`store_failure`] looks; it reads three flags.
+const STORE_FAILURE_POLL: Duration = Duration::from_millis(100);
+
+/// Completes when a critical write of the store failed, with the error the process ends with
+/// (ADR-053): what is durable is unknown until the store is opened again, by the supervisor's
+/// restart.
+async fn store_failure(engine: &EmbeddedDb, clock: &dyn Clock) -> Error {
+    loop {
+        if let Some(cause) = engine.failure() {
+            let message = format!("the store failed and must be opened again: {cause}");
+            return Error::new(ErrorCode::Internal, message).with_detail("reason", STORE_FAILED);
+        }
+        clock.sleep(STORE_FAILURE_POLL).await;
+    }
+}
+
+/// Whether [`run`] ended because the store failed.
+pub fn is_store_failure(e: &Error) -> bool {
+    e.details().get("reason").is_some_and(|r| r == STORE_FAILED)
+}
+
 /// Binds the listeners, serves until shutdown, then runs the shutdown sequence.
 // A linear startup/shutdown script: it reads top to bottom, and splitting it further would
 // scatter the order the module docs describe.
@@ -1266,6 +1351,7 @@ async fn serve(
         gc_ttl,
         subscription_retention,
         ttl_pacing,
+        space,
         clock,
         engine,
         pitr,
@@ -1274,6 +1360,7 @@ async fn serve(
         restart,
         control,
         cluster,
+        version,
     } = node;
     let grace = listen.shutdown_grace();
     let tls = transport.listener.is_tls();
@@ -1331,8 +1418,7 @@ async fn serve(
         )),
         None => tokio::spawn(tls::plain_text_warning_loop(Arc::clone(&clock))),
     };
-    spawn_index_resume(Arc::clone(&engine));
-    let maintenance = Maintenance::start(
+    let mut maintenance = Maintenance::start(
         &engine,
         &clock,
         default_max_subcompactions(),
@@ -1342,6 +1428,8 @@ async fn serve(
         },
         ttl_pacing,
     );
+    maintenance.watch_space(&engine, &clock, space);
+    maintenance.resume_index_builds(&engine, &clock);
     let schedules = tokio::spawn(scheduler.run());
     let pitr = pitr.map(|(prepared, kek)| {
         let (task, metrics) = PitrTask::start(prepared, &engine, &clock, kek);
@@ -1363,6 +1451,7 @@ async fn serve(
         let _ = writeln!(out, "rustegond ready grpc={grpc_addr} http={http_addr}");
         let _ = out.flush();
     }
+    crate::sd_notify::ready();
     if let Some(on_ready) = on_ready {
         on_ready();
     }
@@ -1378,6 +1467,12 @@ async fn serve(
     };
     let mut fault = None;
     let (reason, served) = tokio::select! {
+        // Nothing below runs: no drain, no flush, nothing new on a disk that just failed.
+        failed = store_failure(&checkpoint_engine, clock.as_ref()) => {
+            services.readiness().mark_draining();
+            crate::sd_notify::stopping();
+            return Err(failed);
+        }
         reason = signals.wait_for_shutdown(Arc::clone(&reload_now), stop) => {
             (reason, Served::Stopped)
         }
@@ -1385,10 +1480,16 @@ async fn serve(
         Ok(_) = restore => ("online restore", Served::Restore),
         Ok(()) = restart => ("restart", Served::Restart),
         report = clock_fault => {
-            fault = Some(report);
+            fault = Some((ErrorCode::Unavailable, "clock_offset", report));
             ("clock offset exceeded", Served::Stopped)
         }
+        // The cluster left this binary behind (PD-777): the same drain, then the failure.
+        report = version.run(Arc::clone(&checkpoint_engine), Arc::clone(&clock)) => {
+            fault = Some((ErrorCode::VersionIncompatible, "cluster_version", report));
+            ("cluster version incompatible", Served::Stopped)
+        }
     };
+    crate::sd_notify::stopping();
     report_draining(&services, listen.drain_delay(), clock.as_ref(), reason).await;
     tracing::info!(reason, "shutdown requested; draining listeners");
     let _ = stop_tx.send(true);
@@ -1421,11 +1522,9 @@ async fn serve(
     // Last references to the security layer (audit log) and, unless a resumed index build is
     // still running, the engine.
     drop(services);
-    if let Some(report) = fault {
-        // A supervisor restarts the node; it stops again until its clock is fixed.
-        return Err(
-            Error::new(ErrorCode::Unavailable, report).with_detail("reason", "clock_offset")
-        );
+    if let Some((code, reason, report)) = fault {
+        // A supervisor restarts the node; it stops again until the cause is fixed.
+        return Err(Error::new(code, report).with_detail("reason", reason));
     }
     match served {
         Served::Stopped => tracing::info!("rustegond stopped"),
@@ -1433,28 +1532,6 @@ async fn serve(
         Served::Restart => tracing::info!("stopped serving for the restart"),
     }
     Ok(served)
-}
-
-/// Resumes interrupted index builds in the background so the node serves meanwhile.
-fn spawn_index_resume(engine: Arc<EmbeddedDb>) {
-    drop(tokio::task::spawn_blocking(move || {
-        match engine.resume_index_builds(&BuildConfig::default()) {
-            Ok(results) => {
-                for result in results {
-                    match result {
-                        Ok(index) => {
-                            tracing::info!(index = %index.name, "index build resumed and finished");
-                        }
-                        // Code only: a build error can quote an indexed value (duplicate key),
-                        // and document contents never reach the log (PD-057). The reason is in
-                        // the index's build status.
-                        Err(e) => tracing::warn!(code = %e.code(), "resumed index build abandoned"),
-                    }
-                }
-            }
-            Err(e) => tracing::error!(code = %e.code(), "cannot resume interrupted index builds"),
-        }
-    }));
 }
 
 /// Shutdown checkpoint (module docs): memtables to SSTs, covered log entries purged. A failure

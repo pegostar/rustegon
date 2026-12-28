@@ -58,6 +58,12 @@ enum Cmd {
         /// Copy every file of this version into `site/downloads/` with `manifest.js` (PD-204).
         #[arg(long)]
         site: bool,
+        /// Sign what the environment configures (PD-782): `RUSTEGON_SIGN_GPG_KEY` (a detached
+        /// `SHA256SUMS.asc`; `RUSTEGON_SIGN_GPG_HOME` for another `GnuPG` home) and
+        /// `RUSTEGON_SIGN_FILE_CMD` (a command run with each `.exe` and `.msi`, e.g. signtool).
+        /// Fails when neither is set or a signature cannot be made.
+        #[arg(long)]
+        sign: bool,
     },
 }
 
@@ -170,7 +176,8 @@ fn main() -> ExitCode {
             targets,
             packages,
             site,
-        } => dist(&targets, packages, site),
+            sign,
+        } => dist(&targets, packages, site, sign),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -468,9 +475,21 @@ fn sha256sums(files: &[(String, Vec<u8>)]) -> String {
     })
 }
 
-fn build_archive(root: &Path, spec: &Spec, version: &str, packages: bool) -> Result<PathBuf> {
+fn build_archive(
+    root: &Path,
+    spec: &Spec,
+    version: &str,
+    packages: bool,
+    signing: Option<&Signing>,
+) -> Result<PathBuf> {
     eprintln!("dist: building {}", spec.name);
     let (bin, effective) = build_binaries(root, spec, version)?;
+    // Authenticode before the executables are read into the archive and the MSI (PD-782).
+    if let Some(signing) = signing.filter(|_| !spec.exe.is_empty()) {
+        for name in ["rustegond", "rustegon"] {
+            signing.sign_file(&bin.join(format!("{name}{}", spec.exe)))?;
+        }
+    }
     let top = format!("rustegon-{version}-{}", spec.name);
     let mut entries = Vec::new();
     for name in ["rustegond", "rustegon"] {
@@ -511,8 +530,15 @@ fn build_archive(root: &Path, spec: &Spec, version: &str, packages: bool) -> Res
         path
     };
     eprintln!("dist: wrote {}", archive.display());
+    // The bill of materials of this target's binaries, beside the archive (PD-782).
+    let sbom = dist.join(format!("{top}.cdx.json"));
+    fs::write(
+        &sbom,
+        licenses::sbom_file(root, spec.triple, version, spec.name)?,
+    )
+    .map_err(io_err(sbom.display()))?;
     if packages {
-        build_packages(root, spec, version, &entries)?;
+        build_packages(root, spec, version, &entries, signing)?;
     }
     Ok(archive)
 }
@@ -560,10 +586,17 @@ fn stage(root: &Path, spec: &Spec, entries: &[Entry]) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn build_packages(root: &Path, spec: &Spec, version: &str, entries: &[Entry]) -> Result<()> {
+fn build_packages(
+    root: &Path,
+    spec: &Spec,
+    version: &str,
+    entries: &[Entry],
+    signing: Option<&Signing>,
+) -> Result<()> {
     let dir = stage(root, spec, entries)?;
     if spec.deb.is_empty() {
-        return build_msi(root, &dir, version);
+        let msi = build_msi(root, &dir, version)?;
+        return signing.map_or(Ok(()), |s| s.sign_file(&msi));
     }
     // nfpm in a pinned container (PD-201): the tree and the stage (`/stage`, the fixed path of
     // nfpm.yaml: nfpm does not expand variables in `src`) read-only, `dist/` writable.
@@ -625,7 +658,7 @@ fn license_rtf(text: &str) -> String {
 
 /// The MSI, with the `WiX` tool pinned in `packaging/windows/dotnet-tools.json` (PD-200), the
 /// extensions ([`WIX_EXTENSIONS`]) and the license as RTF.
-fn build_msi(root: &Path, stage: &Path, version: &str) -> Result<()> {
+fn build_msi(root: &Path, stage: &Path, version: &str) -> Result<PathBuf> {
     let wix_dir = root.join("packaging").join("windows");
     let readme = wix_dir.join("README.md");
     fs::copy(&readme, stage.join("README.md")).map_err(io_err(readme.display()))?;
@@ -664,7 +697,7 @@ fn build_msi(root: &Path, stage: &Path, version: &str) -> Result<()> {
         .join(format!("rustegon-{version}-windows-x86_64.msi"));
     fs::copy(&built, &out).map_err(io_err(out.display()))?;
     eprintln!("dist: wrote {}", out.display());
-    Ok(())
+    Ok(out)
 }
 
 /// Every release file of `version` in `dist/` (archives and packages; the build output is in
@@ -710,7 +743,12 @@ fn site_files(files: Vec<(String, Vec<u8>)>, version: &str) -> Vec<(String, Vec<
 
 /// `site/downloads/manifest.js` over `files` (already filtered by `site_files`): a script
 /// assignment, not JSON, so that the site also works from `file://` (PD-204).
-fn site_manifest(version: &str, date: &str, files: &[(String, Vec<u8>)]) -> Result<String> {
+fn site_manifest(
+    version: &str,
+    date: &str,
+    files: &[(String, Vec<u8>)],
+    signed: bool,
+) -> Result<String> {
     let prefix = format!("rustegon-{version}-");
     let entries: Vec<serde_json::Value> = files
         .iter()
@@ -723,8 +761,9 @@ fn site_manifest(version: &str, date: &str, files: &[(String, Vec<u8>)]) -> Resu
         })
         .collect();
     let manifest = serde_json::json!({
-        "version": version, "date": date, "signed": false,
+        "version": version, "date": date, "signed": signed,
         "files": entries, "sha256sums": "SHA256SUMS",
+        "signature": if signed { serde_json::json!("SHA256SUMS.asc") } else { serde_json::Value::Null },
     });
     let text = serde_json::to_string_pretty(&manifest).map_err(|e| format!("manifest: {e}"))?;
     Ok(format!(
@@ -735,7 +774,7 @@ fn site_manifest(version: &str, date: &str, files: &[(String, Vec<u8>)]) -> Resu
 
 /// Replaces the content of `site/downloads/` (except its committed files) with the release
 /// files of `version`, their `SHA256SUMS` and `manifest.js`.
-fn publish_site(root: &Path, version: &str) -> Result<()> {
+fn publish_site(root: &Path, version: &str, signing: Option<&Signing>) -> Result<()> {
     const KEEP: [&str; 2] = ["README.md", "manifest.example.js"];
     let out = root.join("site").join("downloads");
     fs::create_dir_all(&out).map_err(io_err(out.display()))?;
@@ -753,9 +792,11 @@ fn publish_site(root: &Path, version: &str) -> Result<()> {
     }
     let sums = out.join("SHA256SUMS");
     fs::write(&sums, sha256sums(&files)).map_err(io_err(sums.display()))?;
+    // The site's own list (a subset of `dist/SHA256SUMS`) gets its own signature.
+    let signed = signing.map_or(Ok(false), |s| s.sign_sums(&sums))?;
     let date = git(root, &["log", "-1", "--format=%cs"])?;
     let manifest = out.join("manifest.js");
-    fs::write(&manifest, site_manifest(version, &date, &files)?)
+    fs::write(&manifest, site_manifest(version, &date, &files, signed)?)
         .map_err(io_err(manifest.display()))?;
     eprintln!(
         "dist: {} files of {version} in {}",
@@ -765,7 +806,123 @@ fn publish_site(root: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
-fn dist(targets: &[TargetArg], packages: bool, site: bool) -> Result<()> {
+/// What `--sign` signs with (PD-782), read from the environment: no key, certificate or
+/// password is ever in the repository or on a command line of this tool.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Signing {
+    /// `RUSTEGON_SIGN_GPG_KEY`: the key (id or fingerprint) of the detached, armored
+    /// signature of `SHA256SUMS`.
+    gpg_key: Option<String>,
+    /// `RUSTEGON_SIGN_GPG_HOME`: the `GnuPG` home directory, else its own default.
+    gpg_home: Option<PathBuf>,
+    /// `RUSTEGON_SIGN_FILE_CMD`: a program and its arguments, separated by spaces, run once
+    /// for every `.exe` and `.msi` with the file's path appended; it signs the file in place
+    /// (Authenticode: `signtool sign /sha1 <thumbprint> /fd sha256 /tr <url> /td sha256`, or a
+    /// signing service's client).
+    file_cmd: Option<Vec<String>>,
+}
+
+impl Signing {
+    fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        let set = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+        Self {
+            gpg_key: set("RUSTEGON_SIGN_GPG_KEY"),
+            gpg_home: set("RUSTEGON_SIGN_GPG_HOME").map(PathBuf::from),
+            file_cmd: set("RUSTEGON_SIGN_FILE_CMD")
+                .map(|cmd| cmd.split_whitespace().map(str::to_owned).collect()),
+        }
+    }
+
+    /// `--sign` with nothing to sign with is an error, not an unsigned build that looks
+    /// signed.
+    fn check(&self) -> Result<()> {
+        if self.gpg_key.is_none() && self.file_cmd.is_none() {
+            return Err(
+                "--sign: set RUSTEGON_SIGN_GPG_KEY and/or RUSTEGON_SIGN_FILE_CMD (PD-782)".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Signs `path` in place with the file command; nothing without one.
+    fn sign_file(&self, path: &Path) -> Result<()> {
+        let Some((program, args)) = self.file_cmd.as_deref().and_then(<[String]>::split_first)
+        else {
+            return Ok(());
+        };
+        run(Command::new(program).args(args).arg(path))
+            .map_err(|e| format!("signing {}: {e}", path.display()))?;
+        eprintln!("dist: signed {}", path.display());
+        Ok(())
+    }
+
+    /// Writes `<sums>.asc`, the detached signature of `sums`, and says whether it did (no key:
+    /// no signature, and a stale one is removed).
+    fn sign_sums(&self, sums: &Path) -> Result<bool> {
+        let asc = PathBuf::from(format!("{}.asc", sums.display()));
+        let Some(key) = &self.gpg_key else {
+            return unsigned(sums).map(|()| false);
+        };
+        let mut gpg = Command::new("gpg");
+        if let Some(home) = &self.gpg_home {
+            gpg.arg("--homedir").arg(gpg_path(home));
+        }
+        run(gpg
+            .args(["--batch", "--yes", "--armor", "--local-user", key])
+            .arg("--output")
+            .arg(gpg_path(&asc))
+            .arg("--detach-sign")
+            .arg(gpg_path(sums)))
+        .map_err(|e| format!("signing {}: {e}", sums.display()))?;
+        eprintln!("dist: signed {}", asc.display());
+        Ok(true)
+    }
+}
+
+/// `path` as the `gpg` on the `PATH` reads it. The `gpg` of Git for Windows is an MSYS program:
+/// it takes `C:\\dir\\file` for a relative name and needs `/c/dir/file`; a native Windows
+/// `gpg` (`Gpg4win`) and every other platform take the path as it is.
+fn gpg_path(path: &Path) -> OsString {
+    static MSYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let msys = *MSYS.get_or_init(|| {
+        cfg!(windows)
+            && capture(Command::new("gpg").arg("--version"))
+                .is_ok_and(|version| version.lines().any(|l| l.starts_with("Home: /")))
+    });
+    msys_path(path, msys)
+}
+
+fn msys_path(path: &Path, msys: bool) -> OsString {
+    let text = path.to_string_lossy();
+    match text.as_bytes() {
+        [drive, b':', b'\\' | b'/', ..] if msys && drive.is_ascii_alphabetic() => format!(
+            "/{}/{}",
+            char::from(drive.to_ascii_lowercase()),
+            text[3..].replace('\\', "/")
+        )
+        .into(),
+        _ => path.as_os_str().to_owned(),
+    }
+}
+
+/// Removes a signature left beside `sums` by an earlier, signed run: it no longer matches.
+fn unsigned(sums: &Path) -> Result<()> {
+    let asc = PathBuf::from(format!("{}.asc", sums.display()));
+    match fs::remove_file(&asc) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(asc.display())(e)),
+    }
+}
+
+fn dist(targets: &[TargetArg], packages: bool, site: bool, sign: bool) -> Result<()> {
+    let signing = if sign {
+        let signing = Signing::from_env(|name| std::env::var(name).ok());
+        signing.check()?;
+        Some(signing)
+    } else {
+        None
+    };
     let root = workspace_root();
     let specs = selected(targets)?;
     let version = version_of(&root)?;
@@ -774,15 +931,19 @@ fn dist(targets: &[TargetArg], packages: bool, site: bool) -> Result<()> {
     let dist = root.join("dist");
     fs::create_dir_all(&dist).map_err(io_err(dist.display()))?;
     for spec in specs {
-        build_archive(&root, spec, &version, packages)?;
+        build_archive(&root, spec, &version, packages, signing.as_ref())?;
     }
     // Every file of this version, also those of an earlier run.
     let sums = sha256sums(&version_files(&dist, &version)?);
     let path = dist.join("SHA256SUMS");
     fs::write(&path, &sums).map_err(io_err(path.display()))?;
     eprint!("dist: {}:\n{sums}", path.display());
+    match &signing {
+        Some(signing) => drop(signing.sign_sums(&path)?),
+        None => unsigned(&path)?,
+    }
     if site {
-        publish_site(&root, &version)?;
+        publish_site(&root, &version, signing.as_ref())?;
     }
     Ok(())
 }
@@ -806,6 +967,123 @@ mod tests {
             &String::from_utf8(read(&workspace_root().join("LICENSE")).unwrap()).unwrap(),
         );
         assert!(real.contains("Apache License"));
+    }
+
+    /// TC-INS-018 (PD-782): `--sign` reads its means from the environment and refuses to run
+    /// with none; the file command signs in place and a failing one fails the build.
+    #[test]
+    fn tc_ins_018_signing_is_configured_by_the_environment_and_fails_closed() -> Result<()> {
+        let none = Signing::from_env(|_| None);
+        assert_eq!(none, Signing::default());
+        assert!(none.check().is_err(), "--sign with nothing configured");
+        let blank = Signing::from_env(|name| (name == "RUSTEGON_SIGN_GPG_KEY").then(|| " ".into()));
+        assert!(blank.check().is_err(), "a blank key is no key");
+        let set = Signing::from_env(|name| match name {
+            "RUSTEGON_SIGN_GPG_KEY" => Some("ABCD1234".into()),
+            "RUSTEGON_SIGN_FILE_CMD" => Some("git hash-object".into()),
+            _ => None,
+        });
+        set.check()?;
+        assert_eq!(set.gpg_key.as_deref(), Some("ABCD1234"));
+        assert_eq!(
+            set.file_cmd.as_deref(),
+            Some(&["git".to_owned(), "hash-object".to_owned()][..])
+        );
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("rustegond.exe");
+        fs::write(&file, b"binary").map_err(|e| e.to_string())?;
+        // A stand-in for signtool: any command that succeeds on the file. Run from the temporary
+        // directory: in the gate's Linux container the checkout is a worktree whose `.git`
+        // points to a Windows path, and git refuses to start there (gate-m14-lx-8-linux).
+        let stand_in = Signing {
+            file_cmd: Some(vec![
+                "git".into(),
+                "-C".into(),
+                dir.path().display().to_string(),
+                "hash-object".into(),
+            ]),
+            ..set.clone()
+        };
+        stand_in.sign_file(&file)?;
+        let failing = Signing {
+            file_cmd: Some(vec!["git".into(), "no-such-command".into()]),
+            ..Signing::default()
+        };
+        assert!(
+            failing.sign_file(&file).is_err(),
+            "a failed signature must fail the build"
+        );
+        // No file command: nothing to do. No key: no signature, and a stale one goes.
+        none.sign_file(&file)?;
+        let sums = dir.path().join("SHA256SUMS");
+        fs::write(&sums, "00  a\n").map_err(|e| e.to_string())?;
+        fs::write(dir.path().join("SHA256SUMS.asc"), "stale").map_err(|e| e.to_string())?;
+        assert!(!none.sign_sums(&sums)?);
+        assert!(!dir.path().join("SHA256SUMS.asc").exists());
+        Ok(())
+    }
+
+    /// TC-INS-018 (PD-782): `SHA256SUMS.asc` made with a throw-away key verifies against the
+    /// file and against nothing else. Skipped where `gpg` is not installed.
+    #[test]
+    fn tc_ins_018_sha256sums_signature_verifies_with_a_throw_away_key() -> Result<()> {
+        if Command::new("gpg").arg("--version").output().is_err() {
+            eprintln!("gpg not found: skipped");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let home = dir.path().join("gnupg");
+        fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        let gpg = || {
+            let mut cmd = Command::new("gpg");
+            cmd.arg("--homedir").arg(gpg_path(&home)).arg("--batch");
+            cmd
+        };
+        run(gpg()
+            .args(["--pinentry-mode", "loopback", "--passphrase", ""])
+            .args([
+                "--quick-generate-key",
+                "xtask-test@example.invalid",
+                "ed25519",
+                "sign",
+                "1d",
+            ]))?;
+        let signing = Signing {
+            gpg_key: Some("xtask-test@example.invalid".into()),
+            gpg_home: Some(home.clone()),
+            file_cmd: None,
+        };
+        let sums = dir.path().join("SHA256SUMS");
+        fs::write(&sums, "00  rustegon.zip\n").map_err(|e| e.to_string())?;
+        assert!(signing.sign_sums(&sums)?);
+        let asc = dir.path().join("SHA256SUMS.asc");
+        run(gpg()
+            .arg("--verify")
+            .arg(gpg_path(&asc))
+            .arg(gpg_path(&sums)))?;
+        fs::write(&sums, "11  rustegon.zip\n").map_err(|e| e.to_string())?;
+        assert!(
+            run(gpg()
+                .arg("--verify")
+                .arg(gpg_path(&asc))
+                .arg(gpg_path(&sums)))
+            .is_err(),
+            "a changed file verified"
+        );
+        assert_eq!(
+            msys_path(Path::new(r"C:\Users\a b\x"), true),
+            "/c/Users/a b/x"
+        );
+        assert_eq!(msys_path(Path::new(r"C:\Users\x"), false), r"C:\Users\x");
+        assert_eq!(msys_path(Path::new("/tmp/x"), true), "/tmp/x");
+        // The key generation started an agent for this home: stop it with the test.
+        let _ = Command::new("gpgconf")
+            .arg("--homedir")
+            .arg(gpg_path(&home))
+            .args(["--kill", "gpg-agent"])
+            .status();
+        Ok(())
     }
 
     #[test]
@@ -963,7 +1241,7 @@ mod tests {
             v,
         );
         assert_eq!(files.len(), 3);
-        let text = site_manifest(v, "2026-11-15", &files)?;
+        let text = site_manifest(v, "2026-11-15", &files, false)?;
         let json = text
             .split_once("window.RUSTEGON_DOWNLOADS = ")
             .and_then(|(_, rest)| rest.trim_end().strip_suffix(';'))

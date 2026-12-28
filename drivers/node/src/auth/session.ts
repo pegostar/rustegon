@@ -13,8 +13,9 @@ import {
   type AuthenticateResponse,
 } from '../generated/rustegon/v1/auth_pb.js';
 import { ScramSha256Client } from './scram.ts';
-import { AuthenticationError, PasswordChangeRequiredError, RustegonError, clientInfo, InvalidArgumentError } from '../errors/errors.ts';
+import { AuthenticationError, PasswordChangeRequiredError, RustegonError, UnavailableError, clientInfo, InvalidArgumentError } from '../errors/errors.ts';
 import { REQUEST_ID_HEADER, errorFromServiceError, isServiceError, newRequestId, pathOf, unaryCall } from '../transport/calls.ts';
+import type { PoolNode, Slot } from '../transport/channel-pool.ts';
 import type { ResolvedSettings } from '../settings.ts';
 import { DRIVER_NAME, DRIVER_VERSION } from '../version.ts';
 
@@ -46,6 +47,8 @@ class SessionToken {
 export class SessionAuthenticator {
   private readonly settings: ResolvedSettings;
   private login: Promise<SessionToken> | undefined;
+  /** The node `login` runs on. */
+  private loginNode: PoolNode | undefined;
   private current: SessionToken | undefined;
 
   constructor(settings: ResolvedSettings) {
@@ -63,7 +66,7 @@ export class SessionAuthenticator {
   }
 
   /** The `authorization` header value for a call, logging in first when needed. */
-  async authorization(client: grpc.Client, signal?: AbortSignal): Promise<string | undefined> {
+  async authorization(slot: Slot, signal?: AbortSignal): Promise<string | undefined> {
     switch (this.settings.authMechanism) {
       case null:
         return undefined;
@@ -72,26 +75,38 @@ export class SessionAuthenticator {
       default:
         break;
     }
-    if (this.login === undefined || (this.current?.isExpiring(Date.now()) ?? false)) {
-      const login = this.doLogin(client);
-      this.login = login;
-      this.current = undefined;
-      login.then(
-        (t) => {
-          if (this.login === login) {
-            this.current = t;
-          }
-        },
-        () => {
-          // A failed login is not cached: the next call tries again.
-          if (this.login === login) {
-            this.login = undefined;
-          }
-        },
-      );
+    for (;;) {
+      if (this.login === undefined || (this.current?.isExpiring(Date.now()) ?? false)) {
+        const login = this.doLogin(slot.client);
+        this.login = login;
+        this.loginNode = slot.node;
+        this.current = undefined;
+        login.then(
+          (t) => {
+            if (this.login === login) {
+              this.current = t;
+            }
+          },
+          () => {
+            // A failed login is not cached: the next call tries again.
+            if (this.login === login) {
+              this.login = undefined;
+            }
+          },
+        );
+      }
+      const node = this.loginNode;
+      try {
+        const token = await raceAbort(this.login, signal);
+        return `Bearer ${token.token}`;
+      } catch (e) {
+        // The shared login ran on a node that went away: that says nothing about this call's
+        // node, which would be left aside for it (R9). Log in here instead.
+        if (node === slot.node || !(e instanceof UnavailableError)) {
+          throw e;
+        }
+      }
     }
-    const token = await raceAbort(this.login, signal);
-    return `Bearer ${token.token}`;
   }
 
   /** Forgets the session of `authorization` (RGN-4005): the next call logs in again. */

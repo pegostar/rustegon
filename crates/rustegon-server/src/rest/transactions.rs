@@ -11,12 +11,14 @@
 //! it on either channel, so one begun over gRPC can be committed over REST.
 
 use axum::extract::State;
+use rustegon_engine::{Isolation, format_txn_id};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
     ApiError, Ctx, JsonBody, Reply, RestState,
+    backup::HlcJson,
     extract::PathParams,
     gate,
     wire::{
@@ -24,16 +26,17 @@ use super::{
         consistency_in, isolation_in, millis, priority_in,
     },
 };
-use crate::services::{BeginInput, TxnState};
+use crate::services::{BeginInput, TxnState, txn_age_ms};
 
 /// Routes of this module.
 pub(super) fn routes() -> OpenApiRouter<RestState> {
     OpenApiRouter::new()
-        .routes(routes!(begin))
+        .routes(routes!(begin, list))
         .routes(routes!(status))
         .routes(routes!(commit))
         .routes(routes!(rollback))
         .routes(routes!(heartbeat))
+        .routes(routes!(kill))
 }
 
 /// `POST /transactions` body (every field optional: `{}` begins a default transaction).
@@ -58,6 +61,9 @@ pub struct BeginRequest {
     /// Write concern at commit.
     #[serde(default)]
     pub write_concern: Option<WriteConcernName>,
+    /// Name shown when transactions are listed (at most 128 bytes).
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 /// `POST /transactions` response.
@@ -107,6 +113,143 @@ pub struct HeartbeatResponse {
     pub expires_in_ms: u64,
 }
 
+/// An open transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionInfo {
+    /// Transaction id.
+    pub txn_id: String,
+    /// Label given when it began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Principal that began it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Node that began it and holds it.
+    pub node_id: u64,
+    /// Isolation level.
+    pub isolation: IsolationName,
+    /// `active`, or `committing` once its commit started.
+    pub state: TransactionState,
+    /// Start, milliseconds since the Unix epoch.
+    pub start_unix_ms: i64,
+    /// Milliseconds since the start.
+    pub duration_ms: u64,
+    /// Read timestamp.
+    pub read_ts: HlcJson,
+    /// Provisional commit timestamp.
+    pub write_ts: HlcJson,
+    /// Distinct keys written.
+    pub keys_written: u64,
+    /// Distinct ranges written to.
+    pub ranges: u32,
+    /// Transaction whose lock it waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+}
+
+/// `GET /transactions` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionList {
+    /// Open transactions, oldest first.
+    pub transactions: Vec<TransactionInfo>,
+    /// Nodes that did not answer: their transactions are missing.
+    pub unreachable_nodes: Vec<u64>,
+}
+
+/// `POST /transactions/{id}/kill` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct KillTransactionResponse {
+    /// False when its commit had started or it had ended: nothing was done.
+    pub killed: bool,
+}
+
+/// Lists the open transactions of every node: the caller's, or everyone's with `txn_kill` on
+/// `cluster` (`TransactionService.List`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/transactions",
+    tag = "transactions",
+    operation_id = "listTransactions",
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The open transactions.", body = TransactionList))
+)]
+async fn list(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+) -> Result<Reply<TransactionList>, ApiError> {
+    let data = gate::data(&state, &ctx)?;
+    let listing = data
+        .transaction
+        .list(&ctx)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    let now = state.services.deps().clock.wall();
+    let hlc = |t: rustegon_mvcc::Timestamp| HlcJson {
+        wall_ns: t.wall.to_string(),
+        logical: t.logical,
+    };
+    let transactions = listing
+        .transactions
+        .into_iter()
+        .map(|(node_id, t)| TransactionInfo {
+            txn_id: format_txn_id(&t.id),
+            node_id,
+            isolation: match t.isolation {
+                Isolation::Serializable => IsolationName::Serializable,
+                Isolation::Snapshot => IsolationName::Snapshot,
+                Isolation::ReadCommitted => IsolationName::ReadCommitted,
+            },
+            state: if t.committing {
+                TransactionState::Committing
+            } else {
+                TransactionState::Active
+            },
+            start_unix_ms: i64::try_from(t.start_ts.wall / 1_000_000).unwrap_or(i64::MAX),
+            duration_ms: txn_age_ms(&t, now),
+            read_ts: hlc(t.read_ts),
+            write_ts: hlc(t.write_ts),
+            keys_written: t.keys_written,
+            ranges: t.ranges,
+            waiting_on: t.waiting_on.as_ref().map(format_txn_id),
+            label: t.label,
+            user: t.user,
+        })
+        .collect();
+    Ok(Reply::passthrough(
+        TransactionList {
+            transactions,
+            unreachable_nodes: listing.unreachable,
+        },
+        &ctx,
+    ))
+}
+
+/// Kills an open transaction and releases its locks (`TransactionService.Kill`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/transactions/{txn_id}/kill",
+    tag = "transactions",
+    operation_id = "killTransaction",
+    params(("txn_id" = String, Path, description = "Transaction id.")),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "Whether it was killed.", body = KillTransactionResponse))
+)]
+async fn kill(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    PathParams(txn_id): PathParams<String>,
+) -> Result<Reply<KillTransactionResponse>, ApiError> {
+    let data = gate::data(&state, &ctx)?;
+    let killed = data
+        .transaction
+        .kill(&ctx, &txn_id)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(KillTransactionResponse { killed }, &ctx))
+}
+
 /// Begins an interactive transaction (`TransactionService.Begin`).
 #[utoipa::path(
     post,
@@ -133,6 +276,7 @@ async fn begin(
             .idle_timeout_ms
             .map(|ms| std::time::Duration::from_millis(u64::from(ms))),
         write_concern,
+        label: body.label,
     };
     let out = data
         .transaction

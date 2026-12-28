@@ -30,7 +30,11 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use rustegon_catalog::{
@@ -40,7 +44,7 @@ use rustegon_catalog::{
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::Value;
-use rustegon_engine::EmbeddedDb;
+use rustegon_engine::{CollectionIndexStats, EmbeddedDb};
 use rustegon_index::{BuildConfig, BuildStep, IndexBuild};
 use rustegon_query::{
     Params, Statement,
@@ -48,6 +52,7 @@ use rustegon_query::{
         CreateIndex, Expr, IndexKey, IndexType, Literal, OptionItem, Path, QualifiedName, Segment,
     },
     parse_statement, print_statement,
+    stats::{CollectionStats, StatsConfig},
 };
 use rustegon_security::rbac::{Action, Resource};
 
@@ -62,6 +67,11 @@ pub const SURVIVAL_GOAL: &str = "survival_goal";
 pub const SHARD_KEY: &str = "shard_key";
 /// Attempts of one failing build step before the build is reported failed.
 const STEP_ATTEMPTS: u32 = 16;
+
+/// The canonical `CREATE INDEX` text of a listed index.
+pub(crate) fn index_text(info: &IndexInfo) -> String {
+    print_statement(&Statement::CreateIndex(info.definition.clone()))
+}
 
 /// A database as listed.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +103,10 @@ pub struct CollectionInfo {
     /// Validator.
     pub validator: Option<ValidatorDef>,
 }
+
+/// How many times in a row, and how far apart, `analyze` tries a page again.
+const ANALYZE_RETRIES: u32 = 20;
+const ANALYZE_RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 /// Client-visible index state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +422,19 @@ impl SchemaService {
             .await
     }
 
+    /// [`Self::call`] for a schema change, audited as `ddl` with its outcome.
+    async fn ddl<T: Send + 'static>(
+        &self,
+        ctx: &RequestContext,
+        op: &str,
+        target: String,
+        f: impl FnOnce(&EmbeddedDb) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let result = self.call(ctx, Completion::Await, f).await;
+        self.plane.audit_ddl(ctx, op, &target, result.is_ok()).await;
+        result
+    }
+
     /// Creates a database; `false` when `if_not_exists` found it.
     ///
     /// # Errors
@@ -426,7 +453,8 @@ impl SchemaService {
         )
         .await?;
         let options = database_options(options)?;
-        self.call(ctx, Completion::Await, move |db| {
+        let target = name.clone();
+        self.ddl(ctx, "create_database", target, move |db| {
             match db.create_database(&name, &options) {
                 Ok(_) => Ok(true),
                 Err(e) if if_not_exists && e.code() == ErrorCode::AlreadyExists => Ok(false),
@@ -448,7 +476,8 @@ impl SchemaService {
     ) -> Result<bool, Error> {
         self.require(ctx, Resource::Database(name.clone()), Action::DropDatabase)
             .await?;
-        self.call(ctx, Completion::Await, move |db| {
+        let target = name.clone();
+        self.ddl(ctx, "drop_database", target, move |db| {
             match db.drop_database(&name)? {
                 true => Ok(true),
                 false if if_exists => Ok(false),
@@ -529,7 +558,8 @@ impl SchemaService {
                 revisions: None,
             };
         }
-        self.call(ctx, Completion::Await, move |db| {
+        let target = format!("{database}.{}", spec.name);
+        self.ddl(ctx, "create_collection", target, move |db| {
             match db.create_collection(&database, &spec) {
                 Ok(_) => Ok(true),
                 Err(e) if if_not_exists && e.code() == ErrorCode::AlreadyExists => Ok(false),
@@ -556,7 +586,8 @@ impl SchemaService {
             Action::DropCollection,
         )
         .await?;
-        self.call(ctx, Completion::Await, move |db| {
+        let target = format!("{database}.{name}");
+        self.ddl(ctx, "drop_collection", target, move |db| {
             match db.drop_collection(&database, &name)? {
                 true => Ok(true),
                 false if if_exists => Ok(false),
@@ -672,8 +703,9 @@ impl SchemaService {
         .await?;
         let spec = EmbeddedDb::index_spec(&definition, &Params::new())?;
         let (db_name, coll_name, def) = (database.clone(), collection.clone(), definition.clone());
+        let target = format!("{database}.{collection}.{}", definition.name);
         let started = self
-            .call(ctx, Completion::Await, move |db| {
+            .ddl(ctx, "create_index", target, move |db| {
                 match db.start_index_build(&db_name, &coll_name, &spec, &BuildConfig::default()) {
                     Ok(build) => Ok(Ok(build)),
                     Err(e) if if_not_exists && e.code() == ErrorCode::IndexAlreadyExists => {
@@ -815,7 +847,8 @@ impl SchemaService {
             Action::DropIndex,
         )
         .await?;
-        self.call(ctx, Completion::Await, move |db| {
+        let target = format!("{database}.{collection}.{name}");
+        self.ddl(ctx, "drop_index", target, move |db| {
             match db.drop_index(&database, &collection, &name) {
                 Ok(()) => Ok(true),
                 Err(e) if if_exists && e.code() == ErrorCode::IndexNotFound => Ok(false),
@@ -854,6 +887,95 @@ impl SchemaService {
             Ok(out)
         })
         .await
+    }
+
+    /// Size and use of the indexes of a collection (FR-IDX-004).
+    ///
+    /// # Errors
+    /// RGN-1030, RGN-5006.
+    pub async fn index_stats(
+        &self,
+        ctx: &RequestContext,
+        database: String,
+        collection: String,
+    ) -> Result<CollectionIndexStats, Error> {
+        self.require(
+            ctx,
+            Resource::collection(database.clone(), collection.clone()),
+            Action::Find,
+        )
+        .await?;
+        self.call(ctx, Completion::Abandon, move |db| {
+            db.collection_index_stats(&database, &collection)
+        })
+        .await
+    }
+
+    /// Collects the statistics of a collection (FR-IDX-004, PD-803): one short engine call per
+    /// page, so that the pauses between them hold no thread. Dropped or past its deadline, the
+    /// run ends and stores nothing.
+    ///
+    /// # Errors
+    /// RGN-1030, RGN-5006, transaction errors that last.
+    pub async fn analyze(
+        &self,
+        ctx: &RequestContext,
+        database: String,
+        collection: String,
+    ) -> Result<CollectionStats, Error> {
+        self.analyze_until(ctx, database, collection, &AtomicBool::new(false))
+            .await
+    }
+
+    /// [`Self::analyze`], ended with RGN-5005 before the next page once `cancel` is set.
+    pub(crate) async fn analyze_until(
+        &self,
+        ctx: &RequestContext,
+        database: String,
+        collection: String,
+        cancel: &AtomicBool,
+    ) -> Result<CollectionStats, Error> {
+        self.require(
+            ctx,
+            Resource::collection(database.clone(), collection.clone()),
+            Action::CreateIndex,
+        )
+        .await?;
+        let mut run = self
+            .call(ctx, Completion::Abandon, move |db| {
+                db.start_analyze(&database, &collection, &StatsConfig::default())
+            })
+            .await?;
+        let mut failures = 0;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(super::cancelled());
+            }
+            let (back, step) = self
+                .call(ctx, Completion::Abandon, move |db| {
+                    let step = db.step_analyze(&mut run);
+                    Ok((run, step))
+                })
+                .await?;
+            run = back;
+            let pause = match step {
+                Ok(Some(pause)) => {
+                    failures = 0;
+                    pause
+                }
+                Ok(None) => break,
+                // A range moving or a node restarting does not waste what was read.
+                Err(e) if e.retryable() && failures < ANALYZE_RETRIES => {
+                    failures += 1;
+                    ANALYZE_RETRY_PAUSE
+                }
+                Err(e) => return Err(e),
+            };
+            self.deps.clock.sleep(pause).await;
+        }
+        self.call(ctx, Completion::Await, move |db| db.finish_analyze(run))
+            .await
+            .map(|outcome| outcome.stats)
     }
 
     /// Progress of an index build.
@@ -943,7 +1065,8 @@ impl SchemaService {
             Action::AlterCollection,
         )
         .await?;
-        self.call(ctx, Completion::Await, move |db| {
+        let target = format!("{database}.{collection}");
+        self.ddl(ctx, "set_validator", target, move |db| {
             // TTL and revision options are kept: only the validator changes.
             let current = db
                 .collection(&database, &collection)?
@@ -976,7 +1099,8 @@ impl SchemaService {
             Action::AlterCollection,
         )
         .await?;
-        self.call(ctx, Completion::Await, move |db| {
+        let target = format!("{database}.{collection}");
+        self.ddl(ctx, "remove_validator", target, move |db| {
             let current = db
                 .collection(&database, &collection)?
                 .ok_or_else(|| collection_not_found(&collection))?;

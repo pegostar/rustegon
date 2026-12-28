@@ -116,6 +116,9 @@ struct Node {
     id: u64,
     fs: Arc<SimFileSystem>,
     store: Arc<RaftStore>,
+    log: Arc<Mutex<LogStore>>,
+    /// The transport's clock.
+    clock: Arc<dyn Clock>,
     transport: Arc<PeerTransport>,
     tasks: Option<PeerTasks>,
     ticker: Option<tokio::task::JoinHandle<()>>,
@@ -200,7 +203,7 @@ async fn start_with(
         max_clock_offset: Duration::from_millis(500),
     });
     let opened = fs.clone();
-    let store = tokio::task::spawn_blocking({
+    let (store, log) = tokio::task::spawn_blocking({
         let transport = Arc::clone(&transport);
         move || {
             let engine = Arc::new(
@@ -212,7 +215,8 @@ async fn start_with(
                 archive_floor: None,
             };
             let log = LogStore::open(opened, Path::new(LOG_DIR), options).unwrap();
-            let store = Arc::new(RaftStore::new(engine, Arc::new(Mutex::new(log)), transport));
+            let log = Arc::new(Mutex::new(log));
+            let store = Arc::new(RaftStore::new(engine, Arc::clone(&log), transport));
             store
                 .open_range(&RangeOptions {
                     range_id: RANGE,
@@ -224,7 +228,7 @@ async fn start_with(
                     log_retention_entries: RETENTION,
                 })
                 .unwrap();
-            store
+            (store, log)
         }
     })
     .await
@@ -237,7 +241,7 @@ async fn start_with(
             cluster_ca: pki.anchors.clone(),
             listener,
             network: Arc::new(TokioNetwork),
-            clock: env_clock,
+            clock: Arc::clone(&env_clock),
             fs: fs.clone(),
             rng: Arc::new(OsRng),
         })
@@ -248,6 +252,8 @@ async fn start_with(
         id,
         fs,
         store,
+        log,
+        clock: env_clock,
         transport,
         tasks: Some(tasks),
         ticker: Some(ticker),
@@ -433,6 +439,53 @@ async fn send_raw_alpn(
     tls.write_all(frame).await.unwrap();
     tls.flush().await.unwrap();
     tls
+}
+
+/// PD-812: a node whose log is stuck in a sync still answers what shares the connection with
+/// the Raft messages waiting for it (clock probes here; range requests and forwarded calls in
+/// the tunnels), and takes the messages once the log goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pd_812_a_stuck_log_does_not_hold_up_the_rest_of_the_connection() {
+    let pki = Pki::new();
+    let (nodes, _) = cluster(&pki).await;
+    write(&nodes, 0, 1).await;
+    let l = leader(&nodes).unwrap();
+    let stuck = (l + 1) % nodes.len();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let log = Arc::clone(&nodes[stuck].log);
+    let holder = std::thread::spawn(move || {
+        let _held = log.lock().unwrap();
+        let _ = released.recv();
+    });
+    // Entries for the node that its log cannot take, and heartbeats behind them. Only the leader
+    // is asked: a look at the stuck store would wait for its log too.
+    write(&nodes[l..=l], 1, 5).await;
+    SystemClock::new().sleep(Duration::from_millis(300)).await;
+    let monitor = tokio::spawn(run_offset_monitor(
+        Arc::clone(&nodes[l].transport),
+        Arc::clone(&nodes[l].store),
+        Arc::clone(&nodes[l].clock),
+        Duration::from_millis(100),
+    ));
+    let probed = async {
+        let measured = |node: &Node| {
+            let now = node.clock.monotonic();
+            let samples = node.transport.clock_monitor().samples(now);
+            samples.iter().any(|(peer, _)| *peer == nodes[stuck].id)
+        };
+        while !measured(&nodes[l]) {
+            SystemClock::new().sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(5), probed).await;
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    monitor.abort();
+    assert!(answered.is_ok(), "no clock probe answered");
+    until("the node to catch up", || {
+        applied(&nodes[stuck]) >= applied(&nodes[l])
+    })
+    .await;
 }
 
 /// TC-TLS-002 (FR-TLS-001, FR-SEC-001): the peer identity is the certificate's, never the

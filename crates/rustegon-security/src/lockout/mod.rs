@@ -13,6 +13,10 @@
 //!   and a correct password does not unlock it.
 //! - A success clears the failure window and the escalation level; an administrator unlock
 //!   ([`LockoutTracker::unlock`]) clears everything.
+//! - The state is per node and in memory. An unlock reaches the other nodes through a record of
+//!   its time in the system keyspace ([`crate::authn::users::unlock_user`]): whoever refuses a
+//!   locked account first asks whether it was unlocked after it was locked
+//!   ([`LockoutTracker::locked_for`]).
 //! - The escalation level decays after `max_lock` without a new lockout, so idle entries can be
 //!   forgotten and memory is bounded by `max_tracked`.
 //!
@@ -82,6 +86,8 @@ pub enum FailureOutcome {
 struct Entry {
     /// Monotonic instants of the failures inside the window, oldest first (≤ `max_failures`).
     failures: VecDeque<Duration>,
+    /// Start of the current or last lockout.
+    locked_at: Duration,
     /// End of the current lockout.
     locked_until: Option<Duration>,
     /// Consecutive lockouts without a success (escalation level).
@@ -189,6 +195,15 @@ impl LockoutTracker {
             .is_some_and(|e| e.is_locked(now))
     }
 
+    /// How long ago the lock in force on `user` began; `None` when it is not locked.
+    #[must_use]
+    pub fn locked_for(&self, user: &str) -> Option<Duration> {
+        let now = self.clock.monotonic();
+        let entries = self.lock_entries();
+        let e = entries.get(&digest(user)).filter(|e| e.is_locked(now))?;
+        Some(now.saturating_sub(e.locked_at))
+    }
+
     /// Records a failed authentication of `user`.
     pub fn record_failure(&self, user: &str) -> FailureOutcome {
         if !self.policy.enabled {
@@ -221,6 +236,7 @@ impl LockoutTracker {
             .min(self.policy.max_lock);
         e.lock_count = e.lock_count.saturating_add(1);
         let until = now.saturating_add(duration);
+        e.locked_at = now;
         e.locked_until = Some(until);
         e.last_lock_end = until;
         e.failures.clear();

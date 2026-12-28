@@ -60,6 +60,8 @@ pub mod rpc {
     pub const TXN_ROLLBACK: &str = "/rustegon.v1.TransactionService/Rollback";
     pub const TXN_STATUS: &str = "/rustegon.v1.TransactionService/Status";
     pub const TXN_HEARTBEAT: &str = "/rustegon.v1.TransactionService/Heartbeat";
+    pub const TXN_LIST: &str = "/rustegon.v1.TransactionService/List";
+    pub const TXN_KILL: &str = "/rustegon.v1.TransactionService/Kill";
 
     pub const CREATE_DATABASE: &str = "/rustegon.v1.SchemaService/CreateDatabase";
     pub const DROP_DATABASE: &str = "/rustegon.v1.SchemaService/DropDatabase";
@@ -71,6 +73,8 @@ pub mod rpc {
     pub const LIST_COLLECTIONS: &str = "/rustegon.v1.SchemaService/ListCollections";
     pub const CREATE_INDEX: &str = "/rustegon.v1.SchemaService/CreateIndex";
     pub const DROP_INDEX: &str = "/rustegon.v1.SchemaService/DropIndex";
+    pub const INDEX_STATS: &str = "/rustegon.v1.SchemaService/IndexStats";
+    pub const ANALYZE: &str = "/rustegon.v1.SchemaService/Analyze";
     pub const LIST_INDEXES: &str = "/rustegon.v1.SchemaService/ListIndexes";
     pub const INDEX_BUILD_PROGRESS: &str = "/rustegon.v1.SchemaService/IndexBuildProgress";
     pub const GET_VALIDATOR: &str = "/rustegon.v1.SchemaService/GetValidator";
@@ -203,6 +207,16 @@ pub const REST_ENDPOINTS: &[RestEndpoint] = &[
         "/api/v1/cluster/nodes/{node_id}/decommission",
         rpc::UPDATE_SETTINGS,
     ),
+    // REST only (PD-781): the node's log files for the diagnostics bundle; logs can quote
+    // statements, hence the rule of the settings' changes.
+    ep("GET", "/api/v1/diagnostics/logs", rpc::UPDATE_SETTINGS),
+    // REST only (PD-777): the cluster version and its finalization, under the settings' rules.
+    ep("GET", "/api/v1/cluster/version", rpc::GET_SETTINGS),
+    ep(
+        "POST",
+        "/api/v1/cluster/version/finalize",
+        rpc::UPDATE_SETTINGS,
+    ),
     // REST only (PD-523): ranges and lease transfers, under the settings' rules.
     ep("GET", "/api/v1/cluster/ranges", rpc::GET_SETTINGS),
     ep(
@@ -261,6 +275,8 @@ pub const REST_ENDPOINTS: &[RestEndpoint] = &[
     ),
     // Transactions.
     ep("POST", "/api/v1/transactions", rpc::TXN_BEGIN),
+    ep("GET", "/api/v1/transactions", rpc::TXN_LIST),
+    ep("POST", "/api/v1/transactions/{txn_id}/kill", rpc::TXN_KILL),
     ep("GET", "/api/v1/transactions/{txn_id}", rpc::TXN_STATUS),
     ep(
         "POST",
@@ -336,6 +352,16 @@ pub const REST_ENDPOINTS: &[RestEndpoint] = &[
         "GET",
         "/api/v1/databases/{db}/collections/{coll}/indexes/{name}/progress",
         rpc::INDEX_BUILD_PROGRESS,
+    ),
+    ep(
+        "GET",
+        "/api/v1/databases/{db}/collections/{coll}/index-stats",
+        rpc::INDEX_STATS,
+    ),
+    ep(
+        "POST",
+        "/api/v1/databases/{db}/collections/{coll}/analyze",
+        rpc::ANALYZE,
     ),
     ep(
         "GET",

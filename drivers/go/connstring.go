@@ -196,15 +196,18 @@ func applyOptions(s *Settings, options string, hasOptions bool, user, password *
 			default:
 				return connErr("unknown value of option '" + key + "'")
 			}
-		case "retryreads", "retrywrites":
+		case "retryreads", "retrywrites", "discovertopology":
 			b, err := boolOpt(key, value)
 			if err != nil {
 				return err
 			}
-			if k == "retryreads" {
+			switch k {
+			case "retryreads":
 				s.RetryReads = b
-			} else {
+			case "retrywrites":
 				s.RetryWrites = b
+			default:
+				s.DiscoverTopology = b
 			}
 		default:
 			return connErr("unknown option '" + key + "'")

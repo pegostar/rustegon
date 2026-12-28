@@ -11,6 +11,8 @@
 FROM --platform=$BUILDPLATFORM node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20 AS gui
 WORKDIR /src/gui
 COPY gui/package.json gui/package-lock.json ./
+# Run by the postinstall script (PD-798).
+COPY gui/scripts/patch-monaco-dompurify.mjs ./scripts/
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY gui/ ./
 RUN npm run build

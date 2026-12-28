@@ -27,6 +27,8 @@ const (
 	TransactionService_Rollback_FullMethodName  = "/rustegon.v1.TransactionService/Rollback"
 	TransactionService_Status_FullMethodName    = "/rustegon.v1.TransactionService/Status"
 	TransactionService_Heartbeat_FullMethodName = "/rustegon.v1.TransactionService/Heartbeat"
+	TransactionService_List_FullMethodName      = "/rustegon.v1.TransactionService/List"
+	TransactionService_Kill_FullMethodName      = "/rustegon.v1.TransactionService/Kill"
 )
 
 // TransactionServiceClient is the client API for TransactionService service.
@@ -47,6 +49,11 @@ type TransactionServiceClient interface {
 	Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error)
 	// Keeps an idle transaction alive.
 	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
+	// Open transactions of every node: the caller's, or everyone's with `txn_kill` on `cluster`.
+	List(ctx context.Context, in *ListRequest, opts ...grpc.CallOption) (*ListResponse, error)
+	// Aborts an open transaction and releases its locks; the same rule as List. RGN-1030 for a
+	// transaction the caller may not see, as for an unknown one.
+	Kill(ctx context.Context, in *KillRequest, opts ...grpc.CallOption) (*KillResponse, error)
 }
 
 type transactionServiceClient struct {
@@ -107,6 +114,26 @@ func (c *transactionServiceClient) Heartbeat(ctx context.Context, in *HeartbeatR
 	return out, nil
 }
 
+func (c *transactionServiceClient) List(ctx context.Context, in *ListRequest, opts ...grpc.CallOption) (*ListResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListResponse)
+	err := c.cc.Invoke(ctx, TransactionService_List_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *transactionServiceClient) Kill(ctx context.Context, in *KillRequest, opts ...grpc.CallOption) (*KillResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(KillResponse)
+	err := c.cc.Invoke(ctx, TransactionService_Kill_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TransactionServiceServer is the server API for TransactionService service.
 // All implementations should embed UnimplementedTransactionServiceServer
 // for forward compatibility.
@@ -125,6 +152,11 @@ type TransactionServiceServer interface {
 	Status(context.Context, *StatusRequest) (*StatusResponse, error)
 	// Keeps an idle transaction alive.
 	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
+	// Open transactions of every node: the caller's, or everyone's with `txn_kill` on `cluster`.
+	List(context.Context, *ListRequest) (*ListResponse, error)
+	// Aborts an open transaction and releases its locks; the same rule as List. RGN-1030 for a
+	// transaction the caller may not see, as for an unknown one.
+	Kill(context.Context, *KillRequest) (*KillResponse, error)
 }
 
 // UnimplementedTransactionServiceServer should be embedded to have
@@ -148,6 +180,12 @@ func (UnimplementedTransactionServiceServer) Status(context.Context, *StatusRequ
 }
 func (UnimplementedTransactionServiceServer) Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Heartbeat not implemented")
+}
+func (UnimplementedTransactionServiceServer) List(context.Context, *ListRequest) (*ListResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method List not implemented")
+}
+func (UnimplementedTransactionServiceServer) Kill(context.Context, *KillRequest) (*KillResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Kill not implemented")
 }
 func (UnimplementedTransactionServiceServer) testEmbeddedByValue() {}
 
@@ -259,6 +297,42 @@ func _TransactionService_Heartbeat_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _TransactionService_List_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TransactionServiceServer).List(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TransactionService_List_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TransactionServiceServer).List(ctx, req.(*ListRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _TransactionService_Kill_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(KillRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TransactionServiceServer).Kill(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TransactionService_Kill_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TransactionServiceServer).Kill(ctx, req.(*KillRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TransactionService_ServiceDesc is the grpc.ServiceDesc for TransactionService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -285,6 +359,14 @@ var TransactionService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Heartbeat",
 			Handler:    _TransactionService_Heartbeat_Handler,
+		},
+		{
+			MethodName: "List",
+			Handler:    _TransactionService_List_Handler,
+		},
+		{
+			MethodName: "Kill",
+			Handler:    _TransactionService_Kill_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

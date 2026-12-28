@@ -146,6 +146,20 @@ tests:
     outcome:
       log: []
 
+  - id: TC-DRV-CONF-TXN-014
+    description: "The label of a transaction reaches the server, which takes at most 128 bytes."
+    covers: [Client.BeginTransaction]
+    operations:
+      - {object: client, name: beginTransaction, args: {options: {label: "nightly import"}}, saveAs: txn}
+      - {object: txn, name: insertOne, collection: log, args: {document: {"_id": 1}}}
+      - {object: txn, name: commit}
+      - object: client
+        name: beginTransaction
+        args: {options: {label: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!"}}
+        expect: {error: {code: 1001, exception: Client}}
+    outcome:
+      log: [{"_id": 1}]
+
   - id: TC-DRV-CONF-TXN-013
     description: "A read-only transaction reads committed data; options are passed to Begin."
     covers: [Client.BeginTransaction, Transaction.GetCollection, Transaction.Commit]

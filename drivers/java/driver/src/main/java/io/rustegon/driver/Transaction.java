@@ -3,6 +3,7 @@
 
 package io.rustegon.driver;
 
+import io.rustegon.driver.internal.ChannelPool;
 import io.rustegon.driver.internal.proto.CommitRequest;
 import io.rustegon.driver.internal.proto.HeartbeatRequest;
 import io.rustegon.driver.internal.proto.RollbackRequest;
@@ -50,11 +51,13 @@ public final class Transaction implements AutoCloseable {
     private final ScheduledFuture<?> heartbeat;
     private volatile State state = State.ACTIVE;
 
-    Transaction(RustegonClient client, Operations ops, String id, long heartbeatMillis) {
+    /** {@code node} coordinates the transaction: only it can serve its operations (R9). */
+    Transaction(RustegonClient client, Operations ops, String id, ChannelPool.Node node,
+            long heartbeatMillis) {
         this.client = client;
         this.ops = ops;
         this.id = id;
-        this.ctx = OpContext.NONE.withTxn(id);
+        this.ctx = OpContext.NONE.withTxn(id, node);
         this.heartbeat = heartbeatMillis <= 0 ? null : ops.every(heartbeatMillis, () -> beat(
                 heartbeatMillis));
     }
@@ -165,8 +168,10 @@ public final class Transaction implements AutoCloseable {
      * @throws RustegonException on failure
      */
     public TransactionOutcome resolve() {
+        // With its node gone the others answer from the transaction's record.
         return switch (ops.unary(TransactionServiceGrpc.getStatusMethod(), StatusRequest
-                .newBuilder().setTxnId(id).build(), Operations.Kind.NONE, ctx).getState()) {
+                .newBuilder().setTxnId(id).build(), Operations.Kind.NONE,
+                ctx.firstOn(ctx.node())).getState()) {
             case TRANSACTION_STATE_COMMITTED -> TransactionOutcome.COMMITTED;
             case TRANSACTION_STATE_ABORTED -> TransactionOutcome.ABORTED;
             default -> TransactionOutcome.UNKNOWN;

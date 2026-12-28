@@ -396,9 +396,14 @@ impl Printer {
                 self.kw("DROP INDEX ");
                 self.index_name(name);
             }
+            Statement::Analyze { collection } => {
+                self.kw("ANALYZE ");
+                self.qualified(collection);
+            }
             Statement::Show { target } => match target {
                 ShowTarget::Collections => self.kw("SHOW COLLECTIONS"),
                 ShowTarget::Transactions => self.kw("SHOW TRANSACTIONS"),
+                ShowTarget::Queries => self.kw("SHOW QUERIES"),
                 ShowTarget::Indexes { on } => {
                     self.kw("SHOW INDEXES ON ");
                     self.qualified(on);

@@ -19,7 +19,8 @@ import type { RDocument } from './codec/index.ts';
 import type { DocumentCodec } from './mapping/index.ts';
 import type { QueryOptions, TransactionOptions } from './options.ts';
 import { backoffMs, delayAtLeast, type OperationExecutor } from './transport/executor.ts';
-import { errorDetailOf, isServiceError } from './transport/calls.ts';
+import type { PoolNode } from './transport/channel-pool.ts';
+import { hasErrorDetail, isServiceError, neverConnected } from './transport/calls.ts';
 import {
   CommitOutcomeUnknownError,
   InvalidArgumentError,
@@ -39,16 +40,19 @@ type State = 'active' | 'committed' | 'unknown' | 'ended';
  */
 export class Transaction implements AsyncDisposable {
   readonly id: string;
+  /** @internal The node that coordinates the transaction: only it can serve its calls (R9). */
+  readonly node: PoolNode;
   private readonly executor: OperationExecutor;
   private readonly defaultDatabase: string | null;
   private state: State = 'active';
   private disposed = false;
   private heartbeat: NodeJS.Timeout | undefined;
 
-  private constructor(executor: OperationExecutor, defaultDatabase: string | null, id: string, heartbeatIntervalMs: number) {
+  private constructor(executor: OperationExecutor, defaultDatabase: string | null, id: string, node: PoolNode, heartbeatIntervalMs: number) {
     this.executor = executor;
     this.defaultDatabase = defaultDatabase;
     this.id = id;
+    this.node = node;
     if (heartbeatIntervalMs > 0) {
       this.heartbeat = setInterval(() => {
         this.sendHeartbeat().catch(() => {
@@ -75,13 +79,14 @@ export class Transaction implements AsyncDisposable {
               : AstIsolation.READ_COMMITTED,
       readOnly: options?.readOnly ?? false,
       writeConcern: concernOf(executor, options?.writeConcern),
+      label: options?.label,
     });
     // Follower and bounded-staleness reads exist only for read-only transactions (consistency.md).
     if (request.readOnly) {
       request.consistency = consistencyOf(executor, options?.readConsistency, options?.maxStalenessMs);
     }
-    const r = await executor.unary(TransactionService.method.begin, request, { kind: 'none', signal: options?.signal });
-    return new Transaction(executor, defaultDatabase, r.txnId, r.heartbeatIntervalMs);
+    const { value: r, node } = await executor.unaryLocated(TransactionService.method.begin, request, { kind: 'none', signal: options?.signal });
+    return new Transaction(executor, defaultDatabase, r.txnId, node, r.heartbeatIntervalMs);
   }
 
   /** @internal The id for an operation; throws once the transaction is closed. */
@@ -118,7 +123,7 @@ export class Transaction implements AsyncDisposable {
   async commit(options?: { signal?: AbortSignal }): Promise<void> {
     const id = this.idForOperation();
     try {
-      await this.executor.unary(TransactionService.method.commit, create(CommitRequestSchema, { txnId: id }), { kind: 'none', signal: options?.signal });
+      await this.executor.unary(TransactionService.method.commit, create(CommitRequestSchema, { txnId: id }), { kind: 'none', signal: options?.signal, only: this.node });
       this.leave('committed');
     } catch (e) {
       if (e instanceof CommitOutcomeUnknownError) {
@@ -147,13 +152,14 @@ export class Transaction implements AsyncDisposable {
   async rollback(options?: { signal?: AbortSignal }): Promise<void> {
     const id = this.idForOperation();
     this.leave('ended');
-    await this.executor.unary(TransactionService.method.rollback, create(RollbackRequestSchema, { txnId: id }), { kind: 'none', signal: options?.signal });
+    await this.executor.unary(TransactionService.method.rollback, create(RollbackRequestSchema, { txnId: id }), { kind: 'none', signal: options?.signal, only: this.node });
   }
 
   /** The outcome according to `TransactionService.Status` (ACTIVE/COMMITTING → `unknown`, never guessed). */
   async resolve(options?: { signal?: AbortSignal }): Promise<TransactionOutcome> {
     this.executor.throwIfClosed();
-    const r = await this.executor.unary(TransactionService.method.status, create(StatusRequestSchema, { txnId: this.id }), { kind: 'none', signal: options?.signal });
+    // With its node gone the others answer from the transaction's record.
+    const r = await this.executor.unary(TransactionService.method.status, create(StatusRequestSchema, { txnId: this.id }), { kind: 'none', signal: options?.signal, first: this.node });
     switch (r.state) {
       case TransactionState.COMMITTED:
         return 'committed';
@@ -172,7 +178,7 @@ export class Transaction implements AsyncDisposable {
     if (this.state === 'active') {
       this.leave('ended');
       try {
-        await this.executor.unary(TransactionService.method.rollback, create(RollbackRequestSchema, { txnId: this.id }), { kind: 'none' });
+        await this.executor.unary(TransactionService.method.rollback, create(RollbackRequestSchema, { txnId: this.id }), { kind: 'none', only: this.node });
       } catch (e) {
         // Best effort: the server rolls an abandoned transaction back when it expires.
         if (!(e instanceof RustegonError) && !(e instanceof InvalidStateError)) {
@@ -203,7 +209,7 @@ export class Transaction implements AsyncDisposable {
   }
 
   private sendHeartbeat(): Promise<unknown> {
-    return this.executor.unary(TransactionService.method.heartbeat, create(HeartbeatRequestSchema, { txnId: this.id }), { kind: 'none' });
+    return this.executor.unary(TransactionService.method.heartbeat, create(HeartbeatRequestSchema, { txnId: this.id }), { kind: 'none', only: this.node });
   }
 
   private leave(state: State): void {
@@ -233,15 +239,9 @@ export class Transaction implements AsyncDisposable {
  * those raised before the request left (connect timeout, refused or unresolvable connection).
  */
 function mayHaveReachedServer(e: RustegonError): boolean {
-  const cause = e.cause;
-  if (!isServiceError(cause)) {
-    return false; // Raised by the driver before any call (e.g. the connect timeout).
-  }
-  if (errorDetailOf(cause.metadata) !== undefined) {
-    return false; // An ErrorDetail answered: the server decided.
-  }
-  const text = `${e.message} ${cause.message}`;
-  return !/No connection established|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|Name resolution failed/i.test(text);
+  // Without a gRPC cause the driver raised it before any call (e.g. the connect timeout); with an
+  // ErrorDetail the server decided.
+  return isServiceError(e.cause) && !hasErrorDetail(e) && !neverConnected(e);
 }
 
 /** `withTransaction`: transactions.md §5, retry.yaml R6. */

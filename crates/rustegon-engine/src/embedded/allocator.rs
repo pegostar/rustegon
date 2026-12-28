@@ -21,12 +21,14 @@ use std::{collections::BTreeMap, time::Duration};
 
 use rustegon_catalog::{CatalogRead, Mutation};
 use rustegon_cluster::{
+    advertise::{ADVERTISE_PREFIX, AdvertiseRecord, advertise_key},
     allocator::{self, AllocatorOptions, Decision, NodeInfo, RangeReplicas},
     capacity::{CAPACITY_PREFIX, CapacityRecord, capacity_key},
     liveness::{NodeLiveness, NodeMembership},
     locality::{LOCALITY_PREFIX, LocalityRecord, locality_key},
     raft_replica::RaftStore,
     range_desc::{FIRST_RANGE_ID, MetaReader, RangeDescriptor},
+    space::{DiskRecord, DiskState},
     split_queue::BlockingWaiter,
 };
 use rustegon_common::Error;
@@ -66,7 +68,8 @@ pub struct AllocatorDone {
 
 impl EmbeddedDb {
     /// One allocator pass (module docs): `Ok(None)` when no range this node leases needs a
-    /// change, or on a single node.
+    /// replica change, or on a single node. A lease handed over first (rule 5b, PD-790) ends
+    /// the pass as `Ok(None)` too: the new leaseholder makes the replica change.
     ///
     /// # Errors
     /// The replica change's errors (retried at the next pass; a learner left behind is
@@ -97,6 +100,7 @@ impl EmbeddedDb {
         let capacities = self.capacities();
         // What the nodes declared themselves (PD-770); the configuration's entries win.
         let declared = self.localities();
+        let [short, slow] = [DiskState::ShortOfSpace, DiskState::Slow].map(|s| self.nodes_with(s));
         let (own_leases, _) = own_counts(store);
         let nodes: Vec<NodeInfo> = run
             .nodes
@@ -109,6 +113,8 @@ impl EmbeddedDb {
                     // A drain moves leases only and keeps replicas (distributed-architecture.md
                     // §2 "Drain"); a decommission moves the replicas away (PD-701).
                     leaving: record.is_some_and(|r| r.membership != NodeMembership::Active),
+                    short_of_space: short.contains(&id),
+                    slow_disk: slow.contains(&id),
                     locality: run
                         .localities
                         .get(&id)
@@ -144,6 +150,12 @@ impl EmbeddedDb {
             if decision == Decision::Keep {
                 continue;
             }
+            if let Decision::TransferLease(to) = decision {
+                if hand_lease_over(store, run.liveness, d.range_id, to) {
+                    return Ok(None);
+                }
+                continue;
+            }
             tracing::info!(range_id = d.range_id, ?decision, "allocator decision");
             let waiter = BlockingWaiter {
                 store,
@@ -151,12 +163,11 @@ impl EmbeddedDb {
                 deadline: self.clock.monotonic() + CHANGE_WAIT,
             };
             let descriptor = match decision {
-                Decision::Keep => continue,
+                Decision::Keep | Decision::TransferLease(_) => continue,
                 Decision::Add(n) => store.add_replica(d.range_id, n, &waiter),
                 Decision::Remove(n) => store.remove_replica(d.range_id, n, &waiter),
-                Decision::Move { from, to } => store
-                    .add_replica(d.range_id, to, &waiter)
-                    .and_then(|_| store.remove_replica(d.range_id, from, &waiter)),
+                // One joint change (ADR-051): never one voter more than the range keeps.
+                Decision::Move { from, to } => store.move_replica(d.range_id, from, to, &waiter),
             }
             .map_err(Error::from)?;
             // Meta1 follows at once; the leaseholders' re-assertion repairs a lost update.
@@ -247,6 +258,113 @@ impl EmbeddedDb {
         })
     }
 
+    /// Publishes the address this node announces to clients (`node.advertise`, DEC-067; empty:
+    /// none); writes nothing when the stored record already says it. Blocking; a no-op on a
+    /// single node.
+    ///
+    /// # Errors
+    /// The system transaction's errors (range 1 unavailable): the caller tries again.
+    pub fn publish_advertised(&self, node_id: u64, address: &str) -> Result<(), Error> {
+        if self.raft.is_none() {
+            return Ok(());
+        }
+        let key = advertise_key(node_id);
+        let value = AdvertiseRecord {
+            node_id,
+            address: address.to_owned(),
+        }
+        .encode();
+        self.system_transaction(|t| {
+            let stored = t.scan_prefix(&key)?;
+            if stored
+                .first()
+                .map_or(address.is_empty(), |(_, v)| *v == value)
+            {
+                return Ok(());
+            }
+            t.apply(vec![Mutation::Put {
+                key: key.clone(),
+                value: value.clone(),
+            }])
+        })
+    }
+
+    /// The address each node announces to clients, by node; an undecodable record is skipped
+    /// (it is a hint). Blocking.
+    ///
+    /// # Errors
+    /// The system transaction's errors (range 1 unavailable).
+    pub fn advertised(&self) -> Result<BTreeMap<u64, String>, Error> {
+        let rows = self.system_transaction(|t| t.scan_prefix(&ADVERTISE_PREFIX))?;
+        let records = rows.iter().filter_map(|(_, v)| {
+            AdvertiseRecord::decode(v)
+                .inspect_err(|e| tracing::warn!(error = %e, "advertised address record skipped"))
+                .ok()
+        });
+        Ok(records
+            .filter(|r| !r.address.is_empty())
+            .map(|r| (r.node_id, r.address))
+            .collect())
+    }
+
+    /// Publishes whether `state` holds for this node's disk (ADR-054, ADR-055), read by every
+    /// node's allocator and lease balancer; writes nothing when the stored record says it.
+    /// Blocking; a no-op on a single node.
+    ///
+    /// # Errors
+    /// The system transaction's errors (range 1 unavailable): the caller tries again.
+    pub fn publish_disk_state(
+        &self,
+        node_id: u64,
+        state: DiskState,
+        set: bool,
+    ) -> Result<(), Error> {
+        if self.raft.is_none() {
+            return Ok(());
+        }
+        let key = state.key(node_id);
+        let value = DiskRecord { node_id, set }.encode();
+        self.system_transaction(|t| {
+            let stored = t.scan_prefix(&key)?;
+            if stored.first().map_or(!set, |(_, v)| *v == value) {
+                return Ok(());
+            }
+            t.apply(vec![Mutation::Put {
+                key: key.clone(),
+                value: value.clone(),
+            }])
+        })
+    }
+
+    /// The nodes no lease goes to because of their disk: short of space or slow.
+    #[must_use]
+    pub fn nodes_with_unfit_disk(&self) -> Vec<u64> {
+        let mut nodes = self.nodes_with(DiskState::ShortOfSpace);
+        nodes.extend(self.nodes_with(DiskState::Slow));
+        nodes
+    }
+
+    /// The nodes for whose disk `state` holds, as they published it; an undecodable record is
+    /// skipped (it only steers placement) and an unreadable range 1 gives none.
+    fn nodes_with(&self, state: DiskState) -> Vec<u64> {
+        let rows = match self.system_transaction(|t| t.scan_prefix(&state.prefix())) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::debug!(error = %e, "disk state records not read");
+                return Vec::new();
+            }
+        };
+        rows.iter()
+            .filter_map(|(_, v)| match DiskRecord::decode(v) {
+                Ok(r) => r.set.then_some(r.node_id),
+                Err(e) => {
+                    tracing::warn!(error = %e, "disk state record skipped");
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Every node's declared locality (PD-770), by node; an undecodable record is skipped (it
     /// only steers placement) and an unreadable range 1 gives none.
     #[must_use]
@@ -317,6 +435,25 @@ impl EmbeddedDb {
             tracing::info!(range_id, ?verdict, "replica GC: stale replica destroyed");
         }
         done.len()
+    }
+}
+
+/// Starts the lease transfer of rule 5b (PD-790); `false` when it did not start, which must not
+/// hold up the pass's other ranges: a draining node would give the lease back at once, and a
+/// target that is not ready is tried again at the next pass.
+fn hand_lease_over(store: &RaftStore, liveness: &NodeLiveness, range_id: u64, to: u64) -> bool {
+    if EmbeddedDb::lease_excluded(liveness).contains(&to) {
+        return false;
+    }
+    match store.transfer_lease(range_id, to) {
+        Ok(()) => {
+            tracing::info!(range_id, to, "allocator: lease handed over before a move");
+            true
+        }
+        Err(e) => {
+            tracing::debug!(range_id, to, error = %e, "allocator: lease transfer not started");
+            false
+        }
     }
 }
 

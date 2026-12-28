@@ -5,6 +5,7 @@ syntax = "proto3";
 
 package rustegon.v1;
 
+import "rustegon/v1/backup.proto";
 import "rustegon/v1/common.proto";
 import "rustegon/v1/query_ast.proto";
 
@@ -22,6 +23,11 @@ service TransactionService {
   rpc Status(StatusRequest) returns (StatusResponse);
   // Keeps an idle transaction alive.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  // Open transactions of every node: the caller's, or everyone's with `txn_kill` on `cluster`.
+  rpc List(ListRequest) returns (ListResponse);
+  // Aborts an open transaction and releases its locks; the same rule as List. RGN-1030 for a
+  // transaction the caller may not see, as for an unknown one.
+  rpc Kill(KillRequest) returns (KillResponse);
 }
 
 // Request of TransactionService.Begin.
@@ -39,6 +45,8 @@ message BeginRequest {
   optional uint32 idle_timeout_ms = 5;
   // Write concern applied at commit.
   WriteConcern write_concern = 6;
+  // Name shown by List and `SHOW TRANSACTIONS`, at most 128 bytes.
+  optional string label = 7;
 }
 
 // Response of TransactionService.Begin.
@@ -105,4 +113,57 @@ message HeartbeatRequest {
 message HeartbeatResponse {
   // Time until the transaction expires without another heartbeat or operation.
   uint32 expires_in_ms = 1;
+}
+
+// Request of TransactionService.List.
+message ListRequest {}
+
+// An open transaction.
+message TransactionInfo {
+  // Transaction id.
+  string txn_id = 1;
+  // Label given at Begin.
+  optional string label = 2;
+  // Principal that began it.
+  optional string user = 3;
+  // Node that began it and holds it.
+  uint64 node_id = 4;
+  // Isolation level.
+  AstIsolation isolation = 5;
+  // ACTIVE, or COMMITTING once its commit started.
+  TransactionState state = 6;
+  // Start, milliseconds since the Unix epoch.
+  int64 start_unix_ms = 7;
+  // Time since the start.
+  uint64 duration_ms = 8;
+  // Read timestamp.
+  HlcTimestamp read_ts = 9;
+  // Provisional commit timestamp.
+  HlcTimestamp write_ts = 10;
+  // Distinct keys written.
+  uint64 keys_written = 11;
+  // Distinct ranges written to.
+  uint32 ranges = 12;
+  // Transaction whose lock it waits for.
+  optional string waiting_on = 13;
+}
+
+// Response of TransactionService.List.
+message ListResponse {
+  // Open transactions, oldest first.
+  repeated TransactionInfo transactions = 1;
+  // Nodes that did not answer: their transactions are missing.
+  repeated uint64 unreachable_nodes = 2;
+}
+
+// Request of TransactionService.Kill.
+message KillRequest {
+  // Transaction.
+  string txn_id = 1;
+}
+
+// Response of TransactionService.Kill.
+message KillResponse {
+  // False when its commit had started or it had ended: nothing was done.
+  bool killed = 1;
 }

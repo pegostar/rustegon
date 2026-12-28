@@ -23,7 +23,7 @@ use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashSet, VecDeque},
     ops::Bound,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering as AtomicOrdering},
     time::Duration,
 };
 
@@ -37,7 +37,7 @@ use rustegon_doc::{
 use rustegon_index::IndexHit;
 
 use super::{
-    ExecCtx,
+    ExecCtx, HeldBytes,
     project::project_plan,
     spill::{Merger, Reader, RunReader, RunWriter, SpillConfig, put_val, put_value},
 };
@@ -400,7 +400,7 @@ fn is_full_key_point(index: &IndexDescriptor, r: &KeyRange) -> bool {
 enum SourceState {
     Start,
     /// The documents range fragments selected for a `TopK` (PD-750 increment 3).
-    Fetched(VecDeque<Document>),
+    Fetched(HeldRows),
     Ids(VecDeque<Value>),
     Keys {
         next: Vec<u8>,
@@ -427,6 +427,8 @@ struct Source {
     cap: Option<usize>,
     /// The rows of a `TopK` may come from range fragments (no resume point to apply first).
     fragments: bool,
+    /// Documents to ask the store for next ([`page_after`]).
+    page: usize,
 }
 
 impl Source {
@@ -436,6 +438,7 @@ impl Source {
             state: SourceState::Start,
             cap,
             fragments,
+            page: FIRST_PAGE,
         }
     }
 
@@ -445,9 +448,8 @@ impl Source {
         if self.fragments
             && let Some(rows) = super::partials::pushed_top_rows(cx, &self.plan)?
         {
-            return Ok(SourceState::Fetched(
-                rows.into_iter().map(|(_, d)| d).collect(),
-            ));
+            let rows = rows.into_iter().map(|(_, d)| Value::Object(d)).collect();
+            return Ok(SourceState::Fetched(HeldRows::new(rows, &cx.opts.held)));
         }
         self.start()
     }
@@ -581,18 +583,14 @@ impl Operator for Source {
         match &mut self.state {
             SourceState::Start | SourceState::Done => return Ok(None),
             // Exhausted: the empty batch below ends the source.
-            SourceState::Fetched(docs) => {
-                let n = max_rows.min(docs.len());
-                out.extend(docs.drain(..n).map(|d| Row {
-                    value: Value::Object(d),
-                    recheck: false,
-                }));
-            }
+            SourceState::Fetched(rows) => out = rows.take(max_rows, max_bytes),
             SourceState::Ids(ids) => {
                 while out.len() < max_rows
+                    && bytes < max_bytes
                     && let Some(id) = ids.pop_front()
                 {
                     if let Some(d) = cx.store.get(coll, &id)? {
+                        bytes = bytes.saturating_add(approx_size_doc(&d));
                         out.push(Row {
                             value: Value::Object(d),
                             recheck: false,
@@ -605,7 +603,8 @@ impl Operator for Source {
                     self.state = SourceState::Done;
                     return Ok(None);
                 }
-                let (rows, resume) = cx.store.scan(coll, next, end, max_rows)?;
+                let page = max_rows.min(self.page);
+                let (rows, resume) = cx.store.scan(coll, next, end, page)?;
                 let (read, mut consumed) = (rows.len(), 0);
                 for (key, d) in rows {
                     // Resume after the last key consumed (rows beyond the byte budget are read
@@ -629,6 +628,9 @@ impl Operator for Source {
                 // `max_rows` rows when range fragments pause, so that the interrupt is checked).
                 if consumed == read {
                     *next = resume.unwrap_or_else(|| end.clone());
+                }
+                if consumed > 0 {
+                    self.page = page_after(consumed, bytes, max_bytes);
                 }
             }
             SourceState::Hits {
@@ -673,6 +675,66 @@ impl Operator for Source {
             return Ok(None);
         }
         Ok(Some(out))
+    }
+}
+
+/// Documents asked for before their size is known (PD-814).
+const FIRST_PAGE: usize = 128;
+
+/// The documents to ask for next, after `rows` of them had `bytes`: about `max_bytes` of them,
+/// since what a batch does not take is read again (PD-814).
+fn page_after(rows: usize, bytes: usize, max_bytes: usize) -> usize {
+    // One more: a page that ends just short of the budget would cost a round trip for a row.
+    max_bytes.saturating_mul(rows) / bytes.max(1) + 1
+}
+
+/// Rows a blocking stage has finished and still holds, counted in [`HeldBytes`] until they are
+/// taken or dropped (PD-814).
+pub(super) struct HeldRows {
+    rows: VecDeque<Value>,
+    bytes: usize,
+    total: HeldBytes,
+}
+
+impl HeldRows {
+    pub(super) fn new(rows: VecDeque<Value>, total: &HeldBytes) -> Self {
+        let bytes = rows.iter().map(approx_size).sum();
+        total.0.fetch_add(bytes, AtomicOrdering::Relaxed);
+        Self {
+            rows,
+            bytes,
+            total: total.clone(),
+        }
+    }
+
+    fn release(&mut self, bytes: usize) {
+        let bytes = bytes.min(self.bytes);
+        self.bytes -= bytes;
+        self.total.0.fetch_sub(bytes, AtomicOrdering::Relaxed);
+    }
+
+    /// The next batch, empty at the end: at most `max_rows` rows, ending with the one that
+    /// reaches `max_bytes`.
+    pub(super) fn take(&mut self, max_rows: usize, max_bytes: usize) -> Vec<Row> {
+        let (mut out, mut bytes) = (Vec::new(), 0usize);
+        while out.len() < max_rows
+            && bytes < max_bytes
+            && let Some(value) = self.rows.pop_front()
+        {
+            bytes = bytes.saturating_add(approx_size(&value));
+            out.push(Row {
+                value,
+                recheck: false,
+            });
+        }
+        self.release(bytes);
+        out
+    }
+}
+
+impl Drop for HeldRows {
+    fn drop(&mut self) {
+        self.release(self.bytes);
     }
 }
 
@@ -773,6 +835,12 @@ struct Keyed {
 }
 
 impl Keyed {
+    /// Approximate bytes, keys included: a long sort key is a second copy of the field.
+    fn size(&self) -> usize {
+        let keys = self.keys.iter().chain([&self.id]).flatten();
+        approx_size(&self.row) + keys.map(approx_size).sum::<usize>()
+    }
+
     fn order(&self, other: &Self) -> Ordering {
         order_by(&self.keys, &self.id, &other.keys, &other.id, &self.desc)
     }
@@ -797,7 +865,7 @@ impl Ord for Keyed {
 
 /// The output of a [`SortOp`] once its input is consumed.
 enum Sorted {
-    Memory(VecDeque<Value>),
+    Memory(HeldRows),
     /// Spilled: the merge of the sorted runs (FR-AGG-002).
     Runs(Merger<Keyed>),
 }
@@ -886,7 +954,7 @@ impl SortOp {
         while let Some(batch) = self.input.next_batch(cx)? {
             for r in batch {
                 let keyed = self.keyed(r.value, cx)?;
-                let size = approx_size(&keyed.row);
+                let size = keyed.size();
                 if let Some(n) = k {
                     // TopK: a max-heap of the best `k` rows; the worst is evicted.
                     heap.push(keyed);
@@ -894,10 +962,13 @@ impl SortOp {
                     if heap.len() > n
                         && let Some(evicted) = heap.pop()
                     {
-                        bytes = bytes.saturating_sub(approx_size(&evicted.row));
+                        bytes = bytes.saturating_sub(evicted.size());
                     }
-                    if spill.is_none() || bytes <= limit {
+                    if bytes <= limit {
                         continue;
+                    }
+                    if spill.is_none() {
+                        return Err(memory_exceeded("TopK").into());
                     }
                     // The `k` rows do not fit and disk use is allowed: sort externally from
                     // here on. The heap holds every row read so far that can still be among
@@ -927,10 +998,6 @@ impl SortOp {
             return Ok(Sorted::Runs(Merger::new(runs, |r| Self::decode(&desc, r))?));
         }
         if k.is_some() {
-            let kept: usize = heap.iter().map(|r| approx_size(&r.row)).sum();
-            if kept > limit {
-                return Err(memory_exceeded("TopK").into());
-            }
             all = heap.into_sorted_vec();
         } else {
             cx.interrupt.check()?;
@@ -938,7 +1005,8 @@ impl SortOp {
         }
         // The in-memory sort itself is not interruptible; check once it is done (FR-QL-008).
         cx.interrupt.check()?;
-        Ok(Sorted::Memory(all.into_iter().map(|k| k.row).collect()))
+        let rows = all.into_iter().map(|k| k.row).collect();
+        Ok(Sorted::Memory(HeldRows::new(rows, &cx.opts.held)))
     }
 }
 
@@ -955,14 +1023,10 @@ impl Operator for SortOp {
         let out: Vec<Row> = match self.sorted.as_mut() {
             None => return Ok(None),
             Some(Sorted::Memory(sorted)) => {
-                if sorted.is_empty() {
-                    return Ok(None);
-                }
                 // A cursor drains the sorted rows over several calls: keep honouring the
                 // interrupt.
                 cx.interrupt.check()?;
-                let n = max_rows.min(sorted.len());
-                sorted.drain(..n).map(row).collect()
+                sorted.take(max_rows, max_bytes)
             }
             Some(Sorted::Runs(merge)) => {
                 cx.interrupt.check()?;
@@ -981,7 +1045,10 @@ impl Operator for SortOp {
         };
         if out.is_empty() {
             // The merge is over: drop it, which removes its files.
-            self.sorted = Some(Sorted::Memory(VecDeque::new()));
+            self.sorted = Some(Sorted::Memory(HeldRows::new(
+                VecDeque::new(),
+                &cx.opts.held,
+            )));
             return Ok(None);
         }
         Ok(Some(out))

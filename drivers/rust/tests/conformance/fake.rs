@@ -53,6 +53,8 @@ const TOLERANCE: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone)]
 struct Call {
     rpc: String,
+    /// The listener the call came in through (README §8, `nodes`).
+    node: usize,
     request_id: String,
     has_timeout: bool,
     arrival: Instant,
@@ -68,15 +70,18 @@ struct State {
 }
 
 struct Fake {
+    /// The nodes GetServerInfo announces (README §8, `seeds`).
+    announced: Mutex<Vec<String>>,
     pool: DescriptorPool,
     grpc_of_code: HashMap<i64, String>,
     state: Mutex<State>,
 }
 
 impl Fake {
-    fn record(&self, rpc: &str, md: &tonic::metadata::MetadataMap) -> usize {
+    fn record(&self, node: usize, rpc: &str, md: &tonic::metadata::MetadataMap) -> usize {
         let call = Call {
             rpc: rpc.to_owned(),
+            node,
             request_id: md
                 .get("rgn-request-id")
                 .and_then(|v| v.to_str().ok())
@@ -332,6 +337,7 @@ type ReplyStream = std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, Status>> + 
 
 struct Handler {
     fake: Arc<Fake>,
+    node: usize,
     path: String,
 }
 
@@ -341,14 +347,15 @@ impl StreamingService<Bytes> for Handler {
     type Future = BoxFuture<Response<ReplyStream>, Status>;
 
     fn call(&mut self, req: Request<Streaming<Bytes>>) -> Self::Future {
-        let fake = Arc::clone(&self.fake);
+        let (fake, node) = (Arc::clone(&self.fake), self.node);
         let path = self.path.clone();
-        Box::pin(async move { handle(fake, &path, req).await })
+        Box::pin(async move { handle(fake, node, &path, req).await })
     }
 }
 
 async fn handle(
     fake: Arc<Fake>,
+    node: usize,
     path: &str,
     req: Request<Streaming<Bytes>>,
 ) -> Result<Response<ReplyStream>, Status> {
@@ -365,7 +372,7 @@ async fn handle(
     let metadata = req.metadata().clone();
     let mut stream = req.into_inner();
     if md.is_client_streaming() {
-        let i = fake.record(&rpc, &metadata);
+        let i = fake.record(node, &rpc, &metadata);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
             let ok = authenticate(&fake, &mut stream, &tx).await;
@@ -379,7 +386,7 @@ async fn handle(
         return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
     }
     let body = stream.message().await?.unwrap_or_default();
-    let i = fake.record(&rpc, &metadata);
+    let i = fake.record(node, &rpc, &metadata);
     let reply = fake.next(&rpc);
     if let Some(ms) = reply.as_ref().and_then(|r| r.int("delayMs")) {
         tokio::time::sleep(Duration::from_millis(u64::try_from(ms).unwrap_or(0))).await;
@@ -395,12 +402,18 @@ async fn handle(
             return Err(Status::new(crate::checks::grpc_code_of(name), name));
         }
     }
-    let msgs = fake
+    let mut msgs = fake
         .ok_replies(&rpc, &md, &body, reply.as_ref().map(|r| r.get("ok")))
         .map_err(|e| {
             fake.done(i, true);
             Status::internal(e)
         })?;
+    if rpc == "SessionService.GetServerInfo" && reply.is_none() {
+        let mut info = pb::GetServerInfoResponse::decode(msgs[0].clone()).unwrap();
+        info.node_addresses
+            .clone_from(&fake.announced.lock().unwrap());
+        msgs = vec![info.encode_to_vec().into()];
+    }
     fake.done(i, false);
     Ok(Response::new(Box::pin(tokio_stream::iter(
         msgs.into_iter().map(Ok),
@@ -509,7 +522,7 @@ const SERVICES: [&str; 7] = [
 ];
 
 #[derive(Clone)]
-struct Svc<const N: usize>(Arc<Fake>);
+struct Svc<const N: usize>(Arc<Fake>, usize);
 
 impl<const N: usize> NamedService for Svc<N> {
     const NAME: &'static str = SERVICES[N];
@@ -525,22 +538,23 @@ impl<const N: usize> Service<http::Request<Body>> for Svc<N> {
     }
 
     fn call(&mut self, req: http::Request<Body>) -> Self::Future {
-        let fake = Arc::clone(&self.0);
+        let (fake, node) = (Arc::clone(&self.0), self.1);
         Box::pin(async move {
             let path = req.uri().path().to_owned();
             let mut grpc = Grpc::new(Raw);
-            Ok(grpc.streaming(Handler { fake, path }, req).await)
+            Ok(grpc.streaming(Handler { fake, node, path }, req).await)
         })
     }
 }
 
 struct Running {
     fake: Arc<Fake>,
-    addr: SocketAddr,
-    stop: tokio::sync::oneshot::Sender<()>,
+    addrs: Vec<SocketAddr>,
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
-async fn start(script: &Yaml) -> Running {
+/// The fake server on `nodes` listeners.
+async fn start(script: &Yaml, nodes: usize) -> Running {
     let mut grpc_of_code = HashMap::new();
     for c in load("generated/errors.json").list("codes") {
         grpc_of_code.insert(c.int("code").unwrap_or(0), c.str_("grpc").to_owned());
@@ -550,6 +564,7 @@ async fn start(script: &Yaml) -> Running {
         map.insert(k.to_owned(), script.list(k).to_vec());
     }
     let fake = Arc::new(Fake {
+        announced: Mutex::default(),
         pool: DescriptorPool::decode(pb::FILE_DESCRIPTOR_SET).unwrap(),
         grpc_of_code,
         state: Mutex::new(State {
@@ -559,31 +574,35 @@ async fn start(script: &Yaml) -> Running {
             sessions: 0,
         }),
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, rx) = tokio::sync::oneshot::channel::<()>();
-    let f = Arc::clone(&fake);
-    tokio::spawn(async move {
-        let _ = tonic::transport::Server::builder()
-            .add_service(Svc::<0>(Arc::clone(&f)))
-            .add_service(Svc::<1>(Arc::clone(&f)))
-            .add_service(Svc::<2>(Arc::clone(&f)))
-            .add_service(Svc::<3>(Arc::clone(&f)))
-            .add_service(Svc::<4>(Arc::clone(&f)))
-            .add_service(Svc::<5>(Arc::clone(&f)))
-            .add_service(Svc::<6>(f))
-            .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(listener),
-                async {
-                    let _ = rx.await;
-                },
-            )
-            .await;
-    });
-    Running { fake, addr, stop }
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut addrs = Vec::new();
+    for node in 0..nodes {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addrs.push(listener.local_addr().unwrap());
+        let f = Arc::clone(&fake);
+        let mut stopped = stopped.clone();
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(Svc::<0>(Arc::clone(&f), node))
+                .add_service(Svc::<1>(Arc::clone(&f), node))
+                .add_service(Svc::<2>(Arc::clone(&f), node))
+                .add_service(Svc::<3>(Arc::clone(&f), node))
+                .add_service(Svc::<4>(Arc::clone(&f), node))
+                .add_service(Svc::<5>(Arc::clone(&f), node))
+                .add_service(Svc::<6>(f, node))
+                .serve_with_incoming_shutdown(
+                    tokio_stream::wrappers::TcpListenerStream::new(listener),
+                    async move {
+                        let _ = stopped.wait_for(|s| *s).await;
+                    },
+                )
+                .await;
+        });
+    }
+    Running { fake, addrs, stop }
 }
 
-// ------------------------------------------------------------------------ scenarios (R1–R8)
+// ------------------------------------------------------------------------ scenarios (R1–R10)
 
 /// `runRetryScenarios` (every scenario, or only `only`).
 pub async fn retry_scenarios(file: &str, only: Option<&str>) -> Result<(), String> {
@@ -593,9 +612,17 @@ pub async fn retry_scenarios(file: &str, only: Option<&str>) -> Result<(), Strin
         if only.is_some_and(|o| o != s.str_("name")) {
             continue;
         }
-        scenario(&root, s)
-            .await
-            .map_err(|e| format!("{}: {e}", s.str_("name")))?;
+        // With several nodes the driver's choice is random: a few rounds see each of them.
+        let rounds = match s.get("nodes") {
+            n if n.has("down") => 3,
+            n if n.has("up") => 8,
+            _ => 1,
+        };
+        for _ in 0..rounds {
+            scenario(&root, s)
+                .await
+                .map_err(|e| format!("{}: {e}", s.str_("name")))?;
+        }
         ran += 1;
     }
     if ran == 0 {
@@ -613,14 +640,32 @@ async fn scenario(root: &Yaml, s: &Yaml) -> Result<(), String> {
             defaults.get("settings").get(k)
         }
     };
-    let fake = start(s.get("server")).await;
+    let count = |k: &str, default| {
+        s.get("nodes")
+            .int(k)
+            .map_or(default, |n| usize::try_from(n).unwrap())
+    };
+    let fake = start(s.get("server"), count("up", 1)).await;
+    let mut endpoints: Vec<String> = fake.addrs.iter().map(ToString::to_string).collect();
+    if s.get("nodes").has("seeds") {
+        fake.fake.announced.lock().unwrap().clone_from(&endpoints);
+        endpoints = endpoints.into_iter().take(count("seeds", 1)).collect();
+    }
+    // Bound, so that nobody else takes the port, but never listening: connections are refused.
+    let mut down = Vec::new();
+    for _ in 0..count("down", 0) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoints.push(socket.local_addr().unwrap().to_string());
+        down.push(socket);
+    }
     let credential = if s.str_("credential") == "scram" {
         Credential::scram(SCRAM_USER, SCRAM_PASSWORD)
     } else {
         Credential::api_key("rgn_fake_key")
     };
     let settings = Settings::builder()
-        .endpoints([fake.addr.to_string()])
+        .endpoints(endpoints)
         .credential(credential)
         .retry_reads(setting("retryReads").as_bool().unwrap_or(true))
         .retry_writes(setting("retryWrites").as_bool().unwrap_or(true))
@@ -629,6 +674,7 @@ async fn scenario(root: &Yaml, s: &Yaml) -> Result<(), String> {
             u64::try_from(setting("operationTimeoutMs").as_i64().unwrap_or(30_000))
                 .unwrap_or(30_000),
         ))
+        .discover_topology(setting("discoverTopology").as_bool().unwrap_or(false))
         .default_database("fake")
         .connections_per_endpoint(1)
         .build()
@@ -642,10 +688,13 @@ async fn scenario(root: &Yaml, s: &Yaml) -> Result<(), String> {
     let ops = vec![Yaml::Hash(op)];
     let identity = |x: &str| x.to_owned();
     let run = Run::new(client.clone(), "fake", "c", &identity, "");
+    if s.has("before") {
+        let _ = run.run_ops(&[s.get("before").clone()], true).await;
+    }
     let r = run.run_ops(&ops, true).await;
     run.close().await;
     client.close().await;
-    let _ = fake.stop.send(());
+    let _ = fake.stop.send(true);
     if let Err(e) = r {
         return Err(format!("{e:?}"));
     }
@@ -676,6 +725,25 @@ async fn scenario(root: &Yaml, s: &Yaml) -> Result<(), String> {
         ids.dedup();
         if ids.len() != 1 || ids[0].is_empty() {
             return Err(format!("{rpc} request ids {ids:?}"));
+        }
+    }
+    let nodes_of = |rpcs: &[&str]| -> Vec<usize> {
+        let wanted = calls.iter().filter(|c| rpcs.contains(&c.rpc.as_str()));
+        wanted.map(|c| c.node).collect()
+    };
+    let one: Vec<&str> = expect
+        .list("oneNode")
+        .iter()
+        .filter_map(Yaml::as_str)
+        .collect();
+    let nodes = nodes_of(&one);
+    if nodes.windows(2).any(|w| w[0] != w[1]) {
+        return Err(format!("{one:?} went to nodes {nodes:?}"));
+    }
+    for rpc in expect.list("otherNode").iter().filter_map(Yaml::as_str) {
+        let nodes = nodes_of(&[rpc]);
+        if nodes.windows(2).any(|w| w[0] == w[1]) {
+            return Err(format!("{rpc} tried again on the same node: {nodes:?}"));
         }
     }
     if expect.is_true("grpcTimeoutSent")

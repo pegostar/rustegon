@@ -35,6 +35,7 @@
 )]
 
 mod checks;
+mod cluster;
 mod dsl;
 mod fake;
 mod fixture;

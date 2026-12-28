@@ -251,6 +251,14 @@ impl TraceContext {
     }
 }
 
+/// The `traceparent` a request to another node carries for `trace`. There are no spans to name
+/// as the parent (PD-059): a fixed valid id stands for them.
+#[must_use]
+pub fn traceparent_of(trace: &[u8; 16]) -> String {
+    let trace = rustegon_common::trace::hex(trace);
+    format!("00-{trace}-0000000000000001-00")
+}
+
 /// Parses a gRPC `grpc-timeout` value (gRPC over HTTP/2: 1–8 ASCII digits followed by one of
 /// `H M S m u n`).
 ///

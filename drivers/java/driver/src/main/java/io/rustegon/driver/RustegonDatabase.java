@@ -201,13 +201,13 @@ public final class RustegonDatabase {
     /** Executes a write statement; the number of documents it changed. */
     long executeWrite(AstStatement ast, Map<String, Value> params, OpContext context) {
         List<ResultBatch> batches = execute(ast, null, params, null, Operations.Kind.WRITE,
-                context);
+                context).value();
         return batches.isEmpty() ? 0 : batches.get(batches.size() - 1).getStats()
                 .getDocsAffected();
     }
 
-    private List<ResultBatch> execute(AstStatement ast, String rgql, Map<String, Value> params,
-            Integer batchSize, Operations.Kind kind, OpContext context) {
+    private Operations.Located<List<ResultBatch>> execute(AstStatement ast, String rgql,
+            Map<String, Value> params, Integer batchSize, Operations.Kind kind, OpContext context) {
         // One batch in the Execute stream, the rest through GetMore: a cursor then holds at
         // most one batch, and the stream is never retried after it delivered something (R3).
         ExecOptions.Builder o = ExecOptions.newBuilder().setMaxBatches(1)

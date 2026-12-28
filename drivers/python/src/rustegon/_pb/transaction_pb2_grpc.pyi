@@ -48,6 +48,12 @@ class TransactionServiceStub:
     """Current state of a transaction (resolves an unknown commit outcome)."""
     Heartbeat: _grpc.UnaryUnaryMultiCallable[_transaction_pb2.HeartbeatRequest, _transaction_pb2.HeartbeatResponse]
     """Keeps an idle transaction alive."""
+    List: _grpc.UnaryUnaryMultiCallable[_transaction_pb2.ListRequest, _transaction_pb2.ListResponse]
+    """Open transactions of every node: the caller's, or everyone's with `txn_kill` on `cluster`."""
+    Kill: _grpc.UnaryUnaryMultiCallable[_transaction_pb2.KillRequest, _transaction_pb2.KillResponse]
+    """Aborts an open transaction and releases its locks; the same rule as List. RGN-1030 for a
+    transaction the caller may not see, as for an unknown one.
+    """
 
 @_typing.type_check_only
 class TransactionServiceAsyncStub(TransactionServiceStub):
@@ -67,6 +73,12 @@ class TransactionServiceAsyncStub(TransactionServiceStub):
     """Current state of a transaction (resolves an unknown commit outcome)."""
     Heartbeat: _aio.UnaryUnaryMultiCallable[_transaction_pb2.HeartbeatRequest, _transaction_pb2.HeartbeatResponse]  # type: ignore[assignment]
     """Keeps an idle transaction alive."""
+    List: _aio.UnaryUnaryMultiCallable[_transaction_pb2.ListRequest, _transaction_pb2.ListResponse]  # type: ignore[assignment]
+    """Open transactions of every node: the caller's, or everyone's with `txn_kill` on `cluster`."""
+    Kill: _aio.UnaryUnaryMultiCallable[_transaction_pb2.KillRequest, _transaction_pb2.KillResponse]  # type: ignore[assignment]
+    """Aborts an open transaction and releases its locks; the same rule as List. RGN-1030 for a
+    transaction the caller may not see, as for an unknown one.
+    """
 
 class TransactionServiceServicer(metaclass=_abc_1.ABCMeta):
     """Interactive transactions (protocol.md §2; transaction-management.md). Operations join a
@@ -113,5 +125,23 @@ class TransactionServiceServicer(metaclass=_abc_1.ABCMeta):
         context: _ServicerContext,
     ) -> _typing.Union[_transaction_pb2.HeartbeatResponse, _abc.Awaitable[_transaction_pb2.HeartbeatResponse]]:
         """Keeps an idle transaction alive."""
+
+    @_abc_1.abstractmethod
+    def List(
+        self,
+        request: _transaction_pb2.ListRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_transaction_pb2.ListResponse, _abc.Awaitable[_transaction_pb2.ListResponse]]:
+        """Open transactions of every node: the caller's, or everyone's with `txn_kill` on `cluster`."""
+
+    @_abc_1.abstractmethod
+    def Kill(
+        self,
+        request: _transaction_pb2.KillRequest,
+        context: _ServicerContext,
+    ) -> _typing.Union[_transaction_pb2.KillResponse, _abc.Awaitable[_transaction_pb2.KillResponse]]:
+        """Aborts an open transaction and releases its locks; the same rule as List. RGN-1030 for a
+        transaction the caller may not see, as for an unknown one.
+        """
 
 def add_TransactionServiceServicer_to_server(servicer: TransactionServiceServicer, server: _typing.Union[_grpc.Server, _aio.Server]) -> None: ...

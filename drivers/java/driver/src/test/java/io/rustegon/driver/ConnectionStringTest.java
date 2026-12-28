@@ -289,6 +289,7 @@ public class ConnectionStringTest {
         out.put("retryWrites", s.retryWrites());
         out.put("maxRetries", (long) s.maxRetries());
         out.put("connectionsPerEndpoint", (long) s.connectionsPerEndpoint());
+        out.put("discoverTopology", s.discoverTopology());
         return out;
     }
 

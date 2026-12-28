@@ -359,6 +359,8 @@ impl Parser<'_> {
             ShowTarget::Collections
         } else if self.eat_kw("TRANSACTIONS") {
             ShowTarget::Transactions
+        } else if self.eat_kw("QUERIES") {
+            ShowTarget::Queries
         } else if self.eat_kw("INDEXES") {
             self.expect_kw("ON")?;
             ShowTarget::Indexes {

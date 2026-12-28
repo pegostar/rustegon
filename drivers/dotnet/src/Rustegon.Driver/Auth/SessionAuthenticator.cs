@@ -9,6 +9,7 @@ using Google.Protobuf;
 using Grpc.Core;
 using Rustegon.V1;
 using Rustegon.Driver.Errors;
+using Rustegon.Driver.Internal.Transport;
 
 namespace Rustegon.Driver.Internal.Auth;
 
@@ -45,6 +46,9 @@ internal sealed class SessionAuthenticator
     private readonly Lock _gate = new();
     private Task<SessionToken>? _login;
 
+    // The node _login runs on; changes with it.
+    private Node? _loginNode;
+
     internal SessionAuthenticator(RustegonCredential? credential, RustegonClientSettings settings)
     {
         _credential = credential;
@@ -58,8 +62,8 @@ internal sealed class SessionAuthenticator
     internal static string DriverVersion { get; } =
         typeof(SessionAuthenticator).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
 
-    /// <summary>The header value, or null for anonymous clients.</summary>
-    internal async ValueTask<string?> GetAuthorizationAsync(CallInvoker invoker, CancellationToken cancellationToken)
+    /// <summary>The header value, or null for anonymous clients; a login it needs runs on <paramref name="slot"/>.</summary>
+    internal async ValueTask<string?> GetAuthorizationAsync(ChannelPool.Slot slot, CancellationToken cancellationToken)
     {
         switch (_credential?.Mechanism)
         {
@@ -69,20 +73,34 @@ internal sealed class SessionAuthenticator
                 return "ApiKey " + _credential.Secret;
         }
 
-        Task<SessionToken> login;
-        lock (_gate)
+        while (true)
         {
-            if (_login is null || _login.IsFaulted || _login.IsCanceled
-                || (Completed(_login)?.IsExpiring(DateTimeOffset.UtcNow) ?? false))
+            Task<SessionToken> login;
+            Node? node;
+            lock (_gate)
             {
-                _login = LoginAsync(invoker);
+                if (_login is null || _login.IsFaulted || _login.IsCanceled
+                    || (Completed(_login)?.IsExpiring(DateTimeOffset.UtcNow) ?? false))
+                {
+                    _login = LoginAsync(slot.Invoker);
+                    _loginNode = slot.Node;
+                }
+
+                login = _login;
+                node = _loginNode;
             }
 
-            login = _login;
+            try
+            {
+                SessionToken token = await login.WaitAsync(cancellationToken).ConfigureAwait(false);
+                return "Bearer " + token.Token;
+            }
+            catch (RustegonException e) when (node != slot.Node && ErrorMapper.NeverConnected(e))
+            {
+                // The shared login ran on another caller's node, which cannot be reached: that says
+                // nothing about this caller's node (R9), so it logs in there.
+            }
         }
-
-        SessionToken token = await login.WaitAsync(cancellationToken).ConfigureAwait(false);
-        return "Bearer " + token.Token;
     }
 
     /// <summary>Drops the cached session if it is the one that produced <paramref name="authorization"/> (after RGN-4005).</summary>

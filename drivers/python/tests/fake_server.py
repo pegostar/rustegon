@@ -3,17 +3,20 @@
 """The in-process fake gRPC server of retry.yaml (drivers/conformance/README.md §8, PD-073) and
 the runner operation ``runRetryScenarios``: every scenario runs against a fresh fake server with
 a fresh client, then the outcome, call counts, request ids, deadlines and backoff delays are
-checked against the scenario (rules R1-R8 of the file header)."""
+checked against the scenario (rules R1-R10 of the file header)."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
+import itertools
 import os
+import socket
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,6 +60,7 @@ class Call:
     request_id: str | None
     deadline: bool
     arrival: float
+    node: int  # the listener the call came in through
     reply: float = 0.0
     failed: bool = False
 
@@ -110,30 +114,41 @@ class _Scram:
 
 
 class FakeServer:
-    """Serves every rustegon.v1 RPC on 127.0.0.1 (plain text); scripted replies per RPC."""
+    """Serves every rustegon.v1 RPC on 127.0.0.1 (plain text), on ``nodes`` listeners that share
+    the script and the record of calls; scripted replies per RPC."""
 
-    def __init__(self, script: Mapping[str, list[dict[str, Any]]]) -> None:
+    def __init__(self, script: Mapping[str, list[dict[str, Any]]], nodes: int = 1) -> None:
         self.script = {k: list(v) for k, v in script.items()}
         self.calls: list[Call] = []
         self._used: dict[str, int] = {}
-        self._server = grpc.aio.server()
+        self.announced: Sequence[str] = ()  # the nodeAddresses of the default GetServerInfo
+        self.ports: list[int] = []
+        self._servers = [self._listener(node) for node in range(nodes)]
+
+    @property
+    def port(self) -> int:
+        return self.ports[0]
+
+    def _listener(self, node: int) -> grpc.aio.Server:
+        server = grpc.aio.server()
         handlers: dict[str, dict[str, grpc.RpcMethodHandler[Any, Any]]] = {}
         for module in _MODULES:
             for service in module.DESCRIPTOR.services_by_name.values():
                 methods = handlers.setdefault(service.full_name, {})
                 for m in service.methods:
-                    methods[m.name] = self._handler(service.name, m)
-        self._server.add_generic_rpc_handlers(
-            tuple(grpc.method_handlers_generic_handler(s, h) for s, h in handlers.items())
-        )
-        self.port = self._server.add_insecure_port("127.0.0.1:0")
+                    methods[m.name] = self._handler(service.name, m, node)
+        server.add_generic_rpc_handlers(tuple(grpc.method_handlers_generic_handler(s, h) for s, h in handlers.items()))
+        self.ports.append(server.add_insecure_port("127.0.0.1:0"))
+        return server
 
     async def __aenter__(self) -> FakeServer:
-        await self._server.start()
+        for server in self._servers:
+            await server.start()
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        await self._server.stop(None)
+        for server in self._servers:
+            await server.stop(None)
 
     def count(self, rpc: str) -> int:
         return sum(1 for c in self.calls if c.rpc == rpc)
@@ -144,6 +159,8 @@ class FakeServer:
             n = self._used.get(rpc, 0)
             self._used[rpc] = n + 1
             return replies[min(n, len(replies) - 1)]  # the last reply repeats
+        if rpc == "SessionService.GetServerInfo":
+            return {"ok": {**_DEFAULTS[rpc]["ok"], "nodeAddresses": list(self.announced)}}
         if rpc in _DEFAULTS:
             return _DEFAULTS[rpc]
         if rpc == "DocumentService.Insert":
@@ -151,10 +168,11 @@ class FakeServer:
             return {"ok": {"results": [{"id": i} for i in ids]}}
         return {"ok": {}}
 
-    def _record(self, rpc: str, context: grpc.aio.ServicerContext[Any, Any]) -> Call:
+    def _record(self, rpc: str, context: grpc.aio.ServicerContext[Any, Any], node: int) -> Call:
         md = dict(context.invocation_metadata() or ())
         rid = md.get("rgn-request-id")
-        call = Call(rpc, rid if isinstance(rid, str) else None, context.time_remaining() is not None, time.monotonic())
+        deadline = context.time_remaining() is not None
+        call = Call(rpc, rid if isinstance(rid, str) else None, deadline, time.monotonic(), node)
         self.calls.append(call)
         return call
 
@@ -184,7 +202,7 @@ class FakeServer:
             await context.abort(status, d.name, trailing_metadata=(("grpc-status-details-bin", details),))
         return dict(reply["ok"])
 
-    def _handler(self, service: str, m: MethodDescriptor) -> grpc.RpcMethodHandler[Any, Any]:
+    def _handler(self, service: str, m: MethodDescriptor, node: int) -> grpc.RpcMethodHandler[Any, Any]:
         rpc = f"{service}.{m.name}"
         req = message_factory.GetMessageClass(m.input_type)
         resp = message_factory.GetMessageClass(m.output_type)
@@ -195,7 +213,7 @@ class FakeServer:
         if rpc == "AuthService.Authenticate":
 
             async def authenticate(requests: AsyncIterator[Any], context: grpc.aio.ServicerContext[Any, Any]) -> Any:
-                call = self._record(rpc, context)
+                call = self._record(rpc, context, node)
                 scram = _Scram()
                 first = await anext(requests)
                 bare, server_first = scram.first(first.payload.decode())
@@ -215,7 +233,7 @@ class FakeServer:
         if m.server_streaming:  # QueryService.Execute: one streamed response per scripted batch
 
             async def stream(request: Any, context: grpc.aio.ServicerContext[Any, Any]) -> Any:
-                call = self._record(rpc, context)
+                call = self._record(rpc, context, node)
                 ok = await self._answer(call, self._reply(rpc, request), context)
                 for batch in ok.get("batches", []):
                     yield make({"batch": batch})
@@ -223,7 +241,7 @@ class FakeServer:
             return grpc.unary_stream_rpc_method_handler(stream, req.FromString, resp.SerializeToString)
 
         async def unary(request: Any, context: grpc.aio.ServicerContext[Any, Any]) -> Any:
-            call = self._record(rpc, context)
+            call = self._record(rpc, context, node)
             return make(await self._answer(call, self._reply(rpc, request), context))
 
         return grpc.unary_unary_rpc_method_handler(unary, req.FromString, resp.SerializeToString)
@@ -250,19 +268,41 @@ async def run_retry_scenarios(relative: str = "retry.yaml") -> list[str]:
     root = load(relative)
     failures: list[str] = []
     for s in root["scenarios"]:
-        try:
-            d = await _scenario(s, root["defaults"])
-        except Exception as e:
-            d = f"{e!r}"
-        if d is not None:
-            failures.append(f"{s['name']}: {d}")
+        nodes = s.get("nodes")
+        # With several nodes the driver's choice is random: a few rounds see each of them.
+        for _ in range(1 if nodes is None else 3 if "down" in nodes else 8):
+            try:
+                d = await _scenario(s, root["defaults"])
+            except Exception as e:
+                d = f"{e!r}"
+            if d is not None:
+                failures.append(f"{s['name']}: {d}")
+                break
     return failures
+
+
+@contextlib.asynccontextmanager
+async def _refusing(count: int) -> AsyncIterator[list[int]]:
+    """Ports held by sockets that never listen, so that nobody else takes them: connections are refused."""
+    sockets = [socket.socket() for _ in range(count)]
+    try:
+        for s in sockets:
+            s.bind(("127.0.0.1", 0))
+        yield [s.getsockname()[1] for s in sockets]
+    finally:
+        for s in sockets:
+            s.close()
 
 
 async def _scenario(s: Mapping[str, Any], defaults: Mapping[str, Any]) -> str | None:
     settings = {**defaults["settings"], **(s.get("settings") or {})}
     expect = s["expect"]
-    async with FakeServer(s.get("server") or {}) as server:
+    nodes = s.get("nodes") or {}
+    async with FakeServer(s.get("server") or {}, nodes.get("up", 1)) as server, _refusing(nodes.get("down", 0)) as down:
+        up = server.ports
+        if "seeds" in nodes:
+            server.announced = [f"127.0.0.1:{p}" for p in up]
+            up = up[: nodes["seeds"]]
         credential = (
             Credential.scram(SCRAM_USER, SCRAM_PASSWORD)
             if s.get("credential") == "scram"
@@ -270,13 +310,14 @@ async def _scenario(s: Mapping[str, Any], defaults: Mapping[str, Any]) -> str | 
         )
         client = AsyncRustegonClient(
             ClientSettings(
-                hosts=[("127.0.0.1", server.port)],
+                hosts=[("127.0.0.1", p) for p in (*up, *down)],
                 database="fake",
                 credential=credential,
                 retry_reads=settings["retryReads"],
                 retry_writes=settings["retryWrites"],
                 max_retries=settings["maxRetries"],
                 operation_timeout=settings["operationTimeoutMs"] / 1000,
+                discover_topology=settings["discoverTopology"],
             )
         )
         op = dict(s["operation"])
@@ -285,6 +326,9 @@ async def _scenario(s: Mapping[str, Any], defaults: Mapping[str, Any]) -> str | 
             op["match"] = "subset"
         runner = OpRunner(client, "fake", "c", _Env())
         try:
+            if "before" in s:
+                with contextlib.suppress(Exception):  # whatever its outcome
+                    await runner.run(dict(s["before"]))
             await runner.run(op)
         except AssertionError as e:
             return f"outcome: {e}"
@@ -302,6 +346,13 @@ def _calls(server: FakeServer, expect: Mapping[str, Any], backoff: Mapping[str, 
         ids = {c.request_id or "" for c in server.calls if c.rpc == rpc}
         if len(ids) != 1 or "" in ids:
             return f"{rpc} request ids {ids}, expected one non-empty id"
+    one = [c.node for c in server.calls if c.rpc in (expect.get("oneNode") or [])]
+    if len(set(one)) > 1:
+        return f"{expect['oneNode']} went to nodes {one}"
+    for rpc in expect.get("otherNode") or []:
+        other = [c.node for c in server.calls if c.rpc == rpc]
+        if any(a == b for a, b in itertools.pairwise(other)):
+            return f"{rpc} tried again on the same node: {other}"
     if expect.get("grpcTimeoutSent"):
         missing = [c.rpc for c in server.calls if not c.deadline]
         if missing:

@@ -59,7 +59,9 @@ use rustegon_cluster::{
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     keyenc::{Direction, decode_element},
-    keyspace::{Family, NS_SYSTEM, NS_USER, ShardHash, is_valid_split, is_valid_split_in},
+    keyspace::{
+        Family, NS_SYSTEM, NS_USER, ShardHash, family_prefix, is_valid_split, is_valid_split_in,
+    },
 };
 
 use super::EmbeddedDb;
@@ -162,6 +164,19 @@ pub struct SplitDone {
     pub trigger: SplitTrigger,
 }
 
+/// A range holding a part of a collection ([`EmbeddedDb::collection_ranges`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionRange {
+    /// Range id.
+    pub range_id: u64,
+    /// First key of the part.
+    pub start: Vec<u8>,
+    /// Exclusive end of the part.
+    pub end: Vec<u8>,
+    /// Holder of the lease, as this node knows it; `None` too for a range it has no replica of.
+    pub leaseholder: Option<u64>,
+}
+
 fn single_node() -> Error {
     Error::new(
         ErrorCode::PreconditionFailed,
@@ -181,6 +196,42 @@ impl EmbeddedDb {
     #[must_use]
     pub fn split_stats(&self) -> &SplitStats {
         &self.splits
+    }
+
+    /// The ranges holding the documents and index entries of `database.collection`, in key
+    /// order (`SHOW RANGES`, FR-SHD-001, PD-805).
+    ///
+    /// # Errors
+    /// `RGN-2009` on a single node, `RGN-1030` (database or collection missing), routing and
+    /// transaction errors.
+    pub fn collection_ranges(
+        &self,
+        database: &str,
+        collection: &str,
+    ) -> Result<Vec<CollectionRange>, Error> {
+        let store = self.raft.as_ref().ok_or_else(single_node)?;
+        let coll = self.collection(database, collection)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                format!("collection {collection} not found"),
+            )
+            .with_detail("kind", "collection")
+        })?;
+        // Every key family of the collection: the prefix without the family byte.
+        let mut start = family_prefix(coll.database_id, coll.id, Family::Document);
+        start.pop();
+        let end = super::prefix_end(&start)
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "collection span without end"))?;
+        let parts = self.coord.router().ranges_for_span(&start, &end)?;
+        Ok(parts
+            .into_iter()
+            .map(|part| CollectionRange {
+                range_id: part.range.range_id(),
+                leaseholder: store.leaseholder(part.range.range_id()),
+                start: part.start,
+                end: part.end,
+            })
+            .collect())
     }
 
     /// A new cluster-unique range id (module docs, PD-571).

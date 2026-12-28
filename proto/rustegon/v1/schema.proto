@@ -37,6 +37,11 @@ service SchemaService {
   rpc ListIndexes(ListIndexesRequest) returns (ListIndexesResponse);
   // Progress of an index build.
   rpc IndexBuildProgress(IndexBuildProgressRequest) returns (IndexBuildProgressResponse);
+  // Size and use of the indexes of a collection.
+  rpc IndexStats(IndexStatsRequest) returns (IndexStatsResponse);
+  // Collects the statistics of a collection: index sizes, and what the optimizer plans with. It
+  // reads the whole collection at a limited rate; the request timeout bounds it.
+  rpc Analyze(AnalyzeRequest) returns (AnalyzeResponse);
   // Reads the validator of a collection.
   rpc GetValidator(GetValidatorRequest) returns (GetValidatorResponse);
   // Sets or replaces the validator of a collection (existing documents are not checked).
@@ -347,4 +352,58 @@ message RemoveValidatorRequest {
 message RemoveValidatorResponse {
   // False when the collection had no validator.
   bool removed = 1;
+}
+
+// Request of SchemaService.IndexStats.
+message IndexStatsRequest {
+  // Database.
+  string database = 1;
+  // Collection.
+  string collection = 2;
+}
+
+// Size and use of an index.
+message IndexStatistics {
+  // Index name.
+  string name = 1;
+  // Entries when last measured; absent if never.
+  optional uint64 entries = 2;
+  // Bytes of keys and values when last measured; absent if never.
+  optional uint64 bytes = 3;
+  // Point lookups since each node started.
+  uint64 lookups = 4;
+  // Range scans since each node started.
+  uint64 scans = 5;
+  // Entries read by both.
+  uint64 entries_read = 6;
+  // Last use, milliseconds since the Unix epoch; absent if not used since the nodes started.
+  optional int64 last_used_unix_ms = 7;
+}
+
+// Response of SchemaService.IndexStats.
+message IndexStatsResponse {
+  // Indexes, by name.
+  repeated IndexStatistics indexes = 1;
+  // When the sizes were measured (Analyze), milliseconds since the Unix epoch; absent if never.
+  optional int64 measured_unix_ms = 2;
+  // Nodes that did not answer: their use is missing.
+  repeated uint64 unreachable_nodes = 3;
+}
+
+// Request of SchemaService.Analyze.
+message AnalyzeRequest {
+  // Database.
+  string database = 1;
+  // Collection.
+  string collection = 2;
+}
+
+// Response of SchemaService.Analyze.
+message AnalyzeResponse {
+  // Documents read.
+  uint64 documents = 1;
+  // Their size in bytes.
+  uint64 bytes = 2;
+  // When the statistics were stored, milliseconds since the Unix epoch.
+  int64 measured_unix_ms = 3;
 }

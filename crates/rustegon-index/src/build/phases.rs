@@ -19,7 +19,7 @@ use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     Document, Value,
     json::{JsonMode, value_to_json},
-    keyspace::{Family, family_prefix, is_document_key},
+    keyspace::{Family, ShardHash, family_prefix, is_document_key},
     rdoc,
 };
 use rustegon_txn::{Txn, TxnError};
@@ -128,8 +128,6 @@ pub(super) fn apply(txn: &mut Txn, mutations: &[Mutation]) -> Result<(), TxnErro
 }
 
 /// Scanned `(key, value)` rows.
-type Rows = Vec<(Vec<u8>, bytes::Bytes)>;
-
 /// Up to `max` rows of `[span_start, end)` strictly after `cursor` (all of them from
 /// `span_start` without one).
 ///
@@ -137,13 +135,16 @@ type Rows = Vec<(Vec<u8>, bytes::Bytes)>;
 /// logical keys must not be a prefix of another key followed by `0x00` (the MVCC separator,
 /// data-model.md §3.2), and such a start key sorts among the cursor's own versions, which would
 /// return the cursor again.
-fn scan_after(
+///
+/// # Errors
+/// As [`Txn::scan`].
+pub fn scan_after(
     txn: &mut Txn,
     span_start: &[u8],
     cursor: Option<&[u8]>,
     end: &[u8],
     max: usize,
-) -> Result<Rows, TxnError> {
+) -> Result<Vec<(Vec<u8>, bytes::Bytes)>, TxnError> {
     let Some(c) = cursor else {
         return txn.scan(span_start, end, max);
     };
@@ -162,12 +163,39 @@ fn put_record(txn: &mut Txn, rec: &BuildRecord) -> Body<()> {
     Ok(Ok(()))
 }
 
-fn progress(ix: &IndexDescriptor, rec: &BuildRecord) -> BuildProgress {
+fn progress(coll: &CollectionDescriptor, ix: &IndexDescriptor, rec: &BuildRecord) -> BuildProgress {
     BuildProgress {
         state: ix.state,
         phase: rec.phase,
         docs_scanned: rec.docs_scanned,
         entries_written: rec.entries_written,
+        read_permille: read_permille(coll, ix.state, rec.cursor.as_deref()),
+    }
+}
+
+/// [`BuildProgress::read_permille`].
+fn read_permille(
+    coll: &CollectionDescriptor,
+    state: IndexState,
+    cursor: Option<&[u8]>,
+) -> Option<u16> {
+    match state {
+        IndexState::DeleteOnly | IndexState::WriteOnly => Some(0),
+        IndexState::Validating | IndexState::Public => Some(1000),
+        IndexState::Dropping => None,
+        IndexState::Backfilling => {
+            if coll.shard_key.shard_hash() != ShardHash::Hashed {
+                return None;
+            }
+            let Some(cursor) = cursor else {
+                return Some(0);
+            };
+            // Document keys: family prefix, then the 16-bit hash bucket.
+            let at = family_prefix(coll.database_id, coll.id, Family::Document).len();
+            let bucket = cursor.get(at..at + 2)?;
+            let bucket = u32::from(u16::from_be_bytes([bucket[0], bucket[1]]));
+            u16::try_from(bucket * 1000 / 65_536).ok()
+        }
     }
 }
 
@@ -239,7 +267,7 @@ pub(super) fn step_body(
             rec.error.get_or_insert_with(|| CANCELLED.to_owned());
             req!(put_record(txn, &rec)?);
             Ok(Ok(Outcome::Progress {
-                progress: progress(&ix, &rec),
+                progress: progress(&coll, &ix, &rec),
                 docs: 0,
                 bytes: 0,
             }))
@@ -260,7 +288,7 @@ fn advance(
     let (next, m) = req!(catalog(txn, |r| transition_index(r, coll, ix, to))?);
     apply(txn, &m)?;
     Ok(Ok(Outcome::Progress {
-        progress: progress(&next, rec),
+        progress: progress(coll, &next, rec),
         docs: 0,
         bytes: 0,
     }))
@@ -368,7 +396,7 @@ fn backfill_batch(
     }
     req!(put_record(txn, &rec)?);
     Ok(Ok(Outcome::Progress {
-        progress: progress(&ix, &rec),
+        progress: progress(coll, &ix, &rec),
         docs,
         bytes,
     }))
@@ -493,7 +521,13 @@ fn cleanup(
     rec.cursor = rows.last().map(|(k, _)| k.clone());
     req!(put_record(txn, &rec)?);
     Ok(Ok(Outcome::Progress {
-        progress: progress(ix, &rec),
+        progress: BuildProgress {
+            state: ix.state,
+            phase: rec.phase,
+            docs_scanned: rec.docs_scanned,
+            entries_written: rec.entries_written,
+            read_permille: None,
+        },
         docs: 0,
         bytes: 0,
     }))

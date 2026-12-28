@@ -161,6 +161,7 @@ fn tc_ttl_003_sweeper_deletes_expired_documents_physically_in_batches() {
     assert_eq!(e.count("FROM s"), 10);
     // A limited pass stops early and says so.
     let first = e.db.ttl_sweep(SWEEP_BATCH).unwrap();
+    assert_eq!(e.db.ttl_deleted(), first.deleted);
     assert_eq!(first.deleted, SWEEP_BATCH as u64);
     assert!(first.more);
     let rest = e.db.ttl_sweep(usize::MAX).unwrap();

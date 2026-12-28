@@ -120,6 +120,11 @@ pub enum Statement {
         /// Index.
         name: IndexName,
     },
+    /// `ANALYZE db.coll`: collects the statistics of a collection (FR-IDX-004, PD-803).
+    Analyze {
+        /// Collection.
+        collection: QualifiedName,
+    },
     /// `SHOW …`.
     Show {
         /// What is listed.
@@ -664,6 +669,8 @@ pub enum ShowTarget {
     },
     /// `SHOW TRANSACTIONS`.
     Transactions,
+    /// `SHOW QUERIES`.
+    Queries,
 }
 
 /// Target of `KILL`.

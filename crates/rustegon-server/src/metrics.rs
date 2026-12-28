@@ -42,7 +42,10 @@
 use std::{
     collections::BTreeMap,
     fmt::{self, Write as _},
-    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -257,6 +260,7 @@ pub struct ServerMetrics {
     pitr: Mutex<Option<Arc<PitrMetrics>>>,
     clocks: Mutex<Option<ClockOffsets>>,
     xdc: Mutex<Option<XdcLags>>,
+    slow_disk: AtomicBool,
 }
 
 impl fmt::Debug for ServerMetrics {
@@ -300,6 +304,17 @@ impl ServerMetrics {
     /// (ADR-049 point 11); the family is always declared.
     pub fn register_xdc_lag(&self, lags: XdcLags) {
         *self.xdc.lock().unwrap_or_else(PoisonError::into_inner) = Some(lags);
+    }
+
+    /// Says whether this node's disk is slow (`rustegon_node_slow_disk`, ADR-055).
+    pub fn set_slow_disk(&self, slow: bool) {
+        self.slow_disk.store(slow, Ordering::Relaxed);
+    }
+
+    /// What [`ServerMetrics::set_slow_disk`] said last.
+    #[must_use]
+    pub fn slow_disk(&self) -> bool {
+        self.slow_disk.load(Ordering::Relaxed)
     }
 
     /// Starts timing a request on `route`; the returned guard records it when finished, or as
@@ -462,6 +477,12 @@ fn write_node(out: &mut Exposition, services: &Services) {
         "1 when the node reports ready on /api/v1/health/ready, else 0.",
         u8::from(crate::health::status(services) == crate::health::ReadyStatus::Ready),
     );
+    out.gauge(
+        "rustegon_node_slow_disk",
+        "1 while the syncs of this node's Raft log stay above cluster.slow_disk_ms and it hands \
+         its leases over, else 0.",
+        u8::from(services.metrics().slow_disk()),
+    );
     let executor = &services.deps().executor;
     out.gauge(
         "rustegon_executor_in_flight",
@@ -527,6 +548,7 @@ async fn write_security(out: &mut Exposition, services: &Services, security: &Se
 }
 
 /// Data-plane registries, transaction outcomes and storage statistics.
+#[allow(clippy::too_many_lines)] // one family after another, nothing to share
 async fn write_data(out: &mut Exposition, services: &Services, data: &DataServices) {
     {
         out.gauge(
@@ -583,6 +605,25 @@ async fn write_data(out: &mut Exposition, services: &Services, data: &DataServic
             "Range merges this node performed.",
             engine.split_stats().merges(),
         );
+        out.counter(
+            "rustegon_raft_proposals",
+            "Commands and leases this node proposed as a Raft leader (0 on a single node).",
+            engine.raft_proposals(),
+        );
+        out.counter(
+            "rustegon_ttl_deleted",
+            "Expired documents this node deleted (the TTL loop runs on one node at a time).",
+            engine.ttl_deleted(),
+        );
+        // No label: index names are user data. No sample without a build.
+        out.family(
+            "rustegon_index_build_progress_ratio",
+            "gauge",
+            "How far the least advanced index build of this node has read its collection, 0 to 1.",
+        );
+        if let Some(ratio) = engine.index_build_ratio() {
+            out.sample("rustegon_index_build_progress_ratio", &[], Float(ratio));
+        }
         // An atomic of the Raft store, no lock (PD-684).
         if let Some(store) = engine.raft_store() {
             out.counter(
@@ -604,16 +645,28 @@ async fn write_data(out: &mut Exposition, services: &Services, data: &DataServic
                     engine.storage_metrics().families(),
                     engine.replication_lag_samples(),
                     engine.range_count(),
+                    engine.quarantined_ranges(),
+                    engine.leader_ranges(),
                 ))
             })
             .await;
         match storage {
-            Ok((families, lag, ranges)) => {
+            Ok((families, lag, ranges, quarantined, led)) => {
                 write_replication_lag(out, &lag);
                 out.gauge(
                     "rustegon_ranges",
                     "Ranges this node holds a replica of (1 on a single node).",
                     ranges,
+                );
+                out.gauge(
+                    "rustegon_ranges_quarantined",
+                    "Ranges out of service here until rebuilt from their leader (corrupt data).",
+                    quarantined,
+                );
+                out.gauge(
+                    "rustegon_raft_leader_ranges",
+                    "Ranges this node leads (1 on a single node).",
+                    led,
                 );
                 for (name, value) in families {
                     match name.strip_suffix("_total") {

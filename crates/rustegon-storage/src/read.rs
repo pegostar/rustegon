@@ -20,6 +20,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::{
+    corrupt::{CorruptBlocks, CorruptSpan, Hidden},
     error::{Result, StorageError},
     iter::{InternalIterator, MergingIterator},
     key::{InternalKey, MAX_SEQNO, ParsedKey, SeqNo, ValueKind, compare_internal, seek_key},
@@ -95,20 +96,25 @@ impl ReadView {
     /// # Errors
     /// I/O and corruption errors opening the SSTs.
     pub fn iterator(&self, snapshot: SeqNo) -> Result<DbIterator> {
-        let (mut children, tombstones) = self.memtable_sources();
-        for file in self.version.files(0) {
-            children.push(Box::new(self.tables.get(file.number)?.new_iterator()));
+        let mut children = self.memtable_cursors();
+        let hidden = self.hidden(snapshot, None)?;
+        let needed = |f: &&Arc<FileMeta>| !self.tables.skips(f, &hidden);
+        for file in self.version.files(0).iter().filter(needed) {
+            let it = self.tables.reader(file)?.new_iterator();
+            children.push(Box::new(it.hidden_by(&hidden, file)));
         }
         for level in 1..NUM_LEVELS {
-            let files = self.version.files(level);
+            let files = self.version.files(level).iter().filter(needed);
+            let files: Vec<_> = files.cloned().collect();
             if !files.is_empty() {
                 children.push(Box::new(LevelIterator::new(
-                    files.to_vec(),
+                    files,
                     Arc::clone(&self.tables),
+                    Arc::clone(&hidden),
                 )));
             }
         }
-        self.db_iterator(children, &tombstones, snapshot, None)
+        Ok(self.db_iterator(children, &hidden, snapshot, None))
     }
 
     /// A user-key iterator at `snapshot` over the user keys in `[lower, upper)`.
@@ -131,15 +137,21 @@ impl ReadView {
         prefix: Option<&[u8]>,
         snapshot: SeqNo,
     ) -> Result<DbIterator> {
-        let (mut children, tombstones) = self.memtable_sources();
-        // Range tombstones come from the whole version (`db_iterator`), so a file left out
+        let mut children = self.memtable_cursors();
+        let within = Some((lower.to_vec(), upper.to_vec()));
+        let hidden = self.hidden(snapshot, within)?;
+        // Range tombstones come from the whole version (`hidden`), so a file left out
         // here hides none of them.
         let overlaps =
             |f: &FileMeta| f.largest.user_key() >= lower && f.smallest.user_key() < upper;
-        let mut add = |file: &FileMeta| -> Result<()> {
-            let reader = self.tables.get(file.number)?;
+        let mut add = |file: &Arc<FileMeta>| -> Result<()> {
+            if self.tables.skips(file, &hidden) {
+                return Ok(());
+            }
+            let reader = self.tables.reader(file)?;
             if prefix.is_none_or(|p| reader.may_contain_prefix(p)) {
-                children.push(Box::new(reader.new_iterator()));
+                let it = reader.new_iterator().hidden_by(&hidden, file);
+                children.push(Box::new(it));
             }
             Ok(())
         };
@@ -155,48 +167,76 @@ impl ReadView {
             }
         }
         let bounds = Some((lower.to_vec(), upper.to_vec()));
-        self.db_iterator(children, &tombstones, snapshot, bounds)
+        Ok(self.db_iterator(children, &hidden, snapshot, bounds))
     }
 
-    /// The memtable cursors and the range tombstones of the memtables.
-    fn memtable_sources(&self) -> (Vec<Box<dyn InternalIterator>>, Vec<RangeTombstone>) {
+    fn memtable_cursors(&self) -> Vec<Box<dyn InternalIterator>> {
         let mut children: Vec<Box<dyn InternalIterator>> = Vec::new();
-        let mut tombstones = Vec::new();
         for memtable in &self.memtables {
             children.push(Box::new(memtable.cursor()));
-            tombstones.extend(memtable.range_tombstones());
         }
-        (children, tombstones)
+        children
     }
 
-    /// An iterator merging `children`, under the range tombstones of the memtables and those
-    /// of the files of the version.
-    fn db_iterator(
+    /// The range tombstones of the memtables and of every file of the version, as a reader at
+    /// `snapshot` sees them; `within`: [`Hidden::within`]. Those of a file with damaged metadata
+    /// are missing: whoever needs a key they could cover needs that file, and fails on it.
+    pub(crate) fn hidden(
         &self,
-        children: Vec<Box<dyn InternalIterator>>,
-        memtable_tombstones: &[RangeTombstone],
         snapshot: SeqNo,
-        bounds: Option<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<DbIterator> {
-        let sst_tombstones = self.version.range_tombstones(|| {
+        within: Option<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Arc<Hidden>> {
+        let mut memtables = Vec::new();
+        for memtable in &self.memtables {
+            memtables.extend(memtable.range_tombstones());
+        }
+        let tables = self.version.range_tombstones(|| {
             let mut out = Vec::new();
             for (_, file) in self.version.all_files() {
-                out.extend_from_slice(self.tables.get(file.number)?.range_tombstones());
+                match self.tables.reader(file) {
+                    Ok(reader) => out.extend_from_slice(reader.range_tombstones()),
+                    Err(_) if self.tables.is_damaged(file) => {}
+                    Err(e) => return Err(e),
+                }
             }
             Ok(out)
         })?;
-        Ok(DbIterator {
+        Ok(Arc::new(Hidden {
+            memtables,
+            tables,
+            up_to: snapshot,
+            within,
+        }))
+    }
+
+    /// The blocks of `corrupt` in this version whose keys a reader at `snapshot` needs.
+    pub(crate) fn corrupt_spans(
+        &self,
+        corrupt: &CorruptBlocks,
+        snapshot: SeqNo,
+    ) -> Result<Vec<CorruptSpan>> {
+        let hidden = self.hidden(snapshot, None)?;
+        Ok(corrupt.needed(self.version.all_files().map(|(_, f)| f), &hidden))
+    }
+
+    /// An iterator merging `children`, under the range tombstones `hidden`.
+    fn db_iterator(
+        &self,
+        children: Vec<Box<dyn InternalIterator>>,
+        hidden: &Hidden,
+        snapshot: SeqNo,
+        bounds: Option<(Vec<u8>, Vec<u8>)>,
+    ) -> DbIterator {
+        let tombstones = hidden.memtables.iter().chain(hidden.tables.iter());
+        DbIterator {
             inner: MergingIterator::new(children),
-            tombstones: FragmentedTombstones::new(
-                memtable_tombstones.iter().chain(sst_tombstones.iter()),
-                snapshot,
-            ),
+            tombstones: FragmentedTombstones::new(tombstones, snapshot),
             snapshot,
             forward: true,
             current: None,
             bounds,
             _view: self.clone(),
-        })
+        }
     }
 
     fn feed_file(
@@ -206,7 +246,12 @@ impl ReadView {
         snapshot: SeqNo,
         resolver: &mut Resolver,
     ) -> Result<Option<Resolved>> {
-        let reader = self.tables.get(file.number)?;
+        // Every version here is deleted by a tombstone of a newer source: the key is resolved
+        // without reading the file, whose block may be corrupt (`corrupt.rs`).
+        if resolver.cutoff > file.largest_seqno {
+            return resolver.push(0, ValueKind::Delete, Bytes::new());
+        }
+        let reader = self.tables.reader(file)?;
         // Tombstones apply whatever the point filter says.
         resolver.cover(covering(reader.range_tombstones(), user_key, snapshot));
         if !reader.may_contain_key(user_key) {
@@ -320,15 +365,17 @@ impl Resolver {
 struct LevelIterator {
     files: Vec<Arc<FileMeta>>,
     tables: Arc<TableCache>,
+    hidden: Arc<Hidden>,
     index: usize,
     current: Option<SstIterator>,
 }
 
 impl LevelIterator {
-    fn new(files: Vec<Arc<FileMeta>>, tables: Arc<TableCache>) -> Self {
+    fn new(files: Vec<Arc<FileMeta>>, tables: Arc<TableCache>, hidden: Arc<Hidden>) -> Self {
         Self {
             files,
             tables,
+            hidden,
             index: 0,
             current: None,
         }
@@ -337,8 +384,9 @@ impl LevelIterator {
     fn open(&mut self, index: usize) -> Result<&mut SstIterator> {
         self.current = None;
         self.index = index;
-        let number = self.files[index].number;
-        Ok(self.current.insert(self.tables.get(number)?.new_iterator()))
+        let file = &self.files[index];
+        let it = self.tables.reader(file)?.new_iterator();
+        Ok(self.current.insert(it.hidden_by(&self.hidden, file)))
     }
 
     fn skip_forward(&mut self) -> Result<()> {

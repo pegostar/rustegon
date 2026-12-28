@@ -22,6 +22,13 @@ public sealed class RustegonClientSettings
     /// <summary>Seed endpoints as <c>host[:port]</c> (IPv6 in brackets: <c>[::1]:7700</c>).</summary>
     public IList<string> Endpoints => _endpoints;
 
+    /// <summary>
+    /// Also use the nodes the cluster announces (<c>GetServerInfo</c>, asked at most once a minute
+    /// after a successful call), not only <see cref="Endpoints"/> (default true, connstring.yaml).
+    /// The TLS settings apply to every node alike.
+    /// </summary>
+    public bool DiscoverTopology { get; set; } = true;
+
     /// <summary>The credential; null for anonymous calls (only <c>Ping</c>/<c>GetServerInfo</c> are anonymous).</summary>
     public RustegonCredential? Credential { get; set; }
 

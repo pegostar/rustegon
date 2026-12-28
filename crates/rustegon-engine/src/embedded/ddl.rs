@@ -3,8 +3,8 @@
 
 //! The DDL subset of RGQL (query-language.md §11) the embedded API executes through its
 //! catalog methods: `CREATE DATABASE`, `CREATE COLLECTION [WITH (…)]`, `ALTER COLLECTION … SET
-//! (…)`, `CREATE [UNIQUE] INDEX` (options `sparse`, `partial`, `hidden`, `include`) and
-//! `DROP INDEX`. Collection options (M8a, *Provisional* PD-280, PD-283):
+//! (…)`, `CREATE [UNIQUE] INDEX` (options `sparse`, `partial`, `hidden`, `include`), `ALTER
+//! INDEX … SET HIDDEN | VISIBLE`, `DROP INDEX`, `DROP COLLECTION` and `DROP DATABASE`. Collection options (M8a, *Provisional* PD-280, PD-283):
 //! - `ttl`: a duration (`'30 days'`, or seconds as an integer > 0) = default TTL, `true` = TTL on
 //!   with `_expiresAt` only, `false` / `null` = off (FR-TTL-001);
 //! - `ttl_reset_on_update`: bool, the default TTL counts from `_updatedAt` (needs `ttl`);
@@ -37,7 +37,7 @@ use rustegon_cdc::{
     Scope,
     subscription::{DEFAULT_ACK_TIMEOUT, MAX_BATCH, Mode, SubscriptionSpec},
 };
-use rustegon_common::Error;
+use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{
     Document, Value,
     keyspace::{Family, ShardHash, family_prefix},
@@ -66,7 +66,10 @@ pub fn is_ddl(stmt: &Statement) -> bool {
             | Statement::CreateCollection { .. }
             | Statement::AlterCollection { .. }
             | Statement::CreateIndex(_)
+            | Statement::AlterIndex { .. }
             | Statement::DropIndex { .. }
+            | Statement::DropCollection { .. }
+            | Statement::DropDatabase { .. }
             | Statement::CreateChangeSubscription { .. }
     )
 }
@@ -187,6 +190,21 @@ pub(super) fn run(
             let database = name.collection.database.as_deref().unwrap_or(session_db);
             db.drop_index(database, &name.collection.name, &name.index)?;
         }
+        Statement::AlterIndex { name, hidden } => {
+            let database = name.collection.database.as_deref().unwrap_or(session_db);
+            db.set_index_hidden(database, &name.collection.name, &name.index, *hidden)?;
+        }
+        Statement::DropCollection { name } => {
+            let database = name.database.as_deref().unwrap_or(session_db);
+            if !db.drop_collection(database, &name.name)? {
+                return Err(not_found("collection", &name.name));
+            }
+        }
+        Statement::DropDatabase { name } => {
+            if !db.drop_database(name)? {
+                return Err(not_found("database", name));
+            }
+        }
         Statement::CreateChangeSubscription { name, on, filter } => {
             let database = on.database.as_deref().unwrap_or(session_db);
             let spec = SubscriptionSpec {
@@ -204,6 +222,11 @@ pub(super) fn run(
         _ => return Err(unsupported("this DDL statement", "a later milestone")),
     }
     Ok(QueryResult::default())
+}
+
+/// The error of the drop RPCs for an object that does not exist.
+fn not_found(kind: &str, name: &str) -> Error {
+    Error::new(ErrorCode::NotFound, format!("{kind} {name} not found")).with_detail("kind", kind)
 }
 
 /// The split keys of `ALTER COLLECTION … SPLIT AT` / `UNSPLIT AT` (distributed-architecture.md

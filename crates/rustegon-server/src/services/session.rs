@@ -63,7 +63,7 @@ impl SessionService {
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: format!("{PROTOCOL_MAJOR}.{PROTOCOL_MINOR}"),
             features: self.node.features.clone(),
-            node_addresses: self.node.client_addresses.clone(),
+            node_addresses: self.node.client_addresses.get(),
         })
     }
 }

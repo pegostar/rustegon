@@ -245,6 +245,8 @@ impl Executor {
         drop(waiting);
 
         let task_token = token.clone();
+        // Its log lines and its requests to other nodes carry the trace id (NFR-OBS-001).
+        let trace = Some(*ctx.trace().trace_id.as_bytes());
         let mut task = tokio::task::spawn_blocking(move || {
             // The permit lives as long as the closure, also after the handler gave up on it,
             // so abandoned work still counts against the bound.
@@ -258,7 +260,11 @@ impl Executor {
             // cut-off leader answers outcome unknown at the deadline instead of holding the
             // request (and, with `Completion::Await`, its handler) forever.
             let at = task_token.deadline().map(|d| d.at);
-            rustegon_engine::with_deadline(at, || rustegon_engine::settled(|| work(&task_token)))
+            rustegon_common::trace::scope(trace, || {
+                rustegon_engine::with_deadline(at, || {
+                    rustegon_engine::settled(|| work(&task_token))
+                })
+            })
         });
 
         let joined = tokio::select! {

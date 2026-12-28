@@ -484,6 +484,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cluster/version": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The cluster version of a rolling upgrade (FR-OPS-004, PD-777; rule of `GetSettings`,
+         *     `cluster_view`), on any node, single node included: the version every node may rely on, the
+         *     version each member's binary runs, and the members that keep the answering node from
+         *     finalizing. While the cluster version is below the binaries', the previous version can
+         *     still be put back on any node.
+         */
+        get: operations["getClusterVersion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/cluster/version/finalize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Finalizes a rolling upgrade at the answering node's binary version (FR-OPS-004, PD-777;
+         *     rule of `UpdateSettings`, `cluster_manage`). **Not reversible**: afterwards a node on the
+         *     previous version no longer starts. RGN-2009 (`details.blocked_by`) while a member that is
+         *     not decommissioned runs another version or has not reported one; answers the current
+         *     versions unchanged when there is nothing to finalize.
+         */
+        post: operations["finalizeClusterVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cursors/{cursor_id}": {
         parameters: {
             query?: never;
@@ -589,6 +635,27 @@ export interface paths {
         head?: never;
         /** Changes collection options (`SchemaService.AlterCollection`). */
         patch: operations["alterCollection"];
+        trace?: never;
+    };
+    "/api/v1/databases/{db}/collections/{coll}/analyze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Collects the statistics of a collection: index sizes, and what the optimizer plans with
+         *     (`SchemaService.Analyze`). Reads the whole collection at a limited rate and answers at the
+         *     end; `X-RGN-Timeout-Ms` bounds it.
+         */
+        post: operations["analyzeCollection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/databases/{db}/collections/{coll}/bulk": {
@@ -774,6 +841,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/databases/{db}/collections/{coll}/index-stats": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Size and use of the indexes of a collection (`SchemaService.IndexStats`). */
+        get: operations["getIndexStats"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/databases/{db}/collections/{coll}/indexes": {
         parameters: {
             query?: never;
@@ -874,6 +958,28 @@ export interface paths {
         put?: never;
         /** Runs a statement and returns its first batch (`QueryService.Execute`, module docs). */
         post: operations["executeQuery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/diagnostics/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The newest bytes of the answering node's JSON log files, whole lines, oldest first, for
+         *     the diagnostics bundle (FR-OPS-006, PD-781; rule of `UpdateSettings`, `cluster_manage`:
+         *     logs can quote statements). Secrets are never logged (`Redacted`), so nothing is removed
+         *     here. RGN-1001 for a `maxBytes` of 0 or above 1 GiB.
+         */
+        get: operations["getRecentLogs"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1223,7 +1329,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Lists the open transactions of every node: the caller's, or everyone's with `txn_kill` on
+         *     `cluster` (`TransactionService.List`).
+         */
+        get: operations["listTransactions"];
         put?: never;
         /** Begins an interactive transaction (`TransactionService.Begin`). */
         post: operations["beginTransaction"];
@@ -1278,6 +1388,23 @@ export interface paths {
         put?: never;
         /** Keeps an idle transaction alive (`TransactionService.Heartbeat`). */
         post: operations["heartbeatTransaction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/transactions/{txn_id}/kill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Kills an open transaction and releases its locks (`TransactionService.Kill`). */
+        post: operations["killTransaction"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1388,6 +1515,24 @@ export interface components {
             setOptions?: Record<string, never>;
             /** @description Options to remove. */
             unsetOptions?: string[];
+        };
+        /** @description `POST …/analyze` response. */
+        AnalyzeResponse: {
+            /**
+             * Format: int64
+             * @description Their size in bytes.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Documents read.
+             */
+            documents: number;
+            /**
+             * Format: int64
+             * @description When the statistics were stored, milliseconds since the Unix epoch.
+             */
+            measuredUnixMs: number;
         };
         /** @description An API key (never its secret). */
         ApiKeyJson: {
@@ -1589,6 +1734,8 @@ export interface components {
              */
             idleTimeoutMs?: number | null;
             isolation?: components["schemas"]["IsolationName"] | null;
+            /** @description Name shown when transactions are listed (at most 128 bytes). */
+            label?: string | null;
             priority?: components["schemas"]["PriorityName"] | null;
             /** @description Read-only transaction. */
             readOnly?: boolean;
@@ -1817,6 +1964,19 @@ export interface components {
             nodeId: number;
             /** @description Its ranges, by range id. */
             ranges: components["schemas"]["ClusterRangeJson"][];
+        };
+        /** @description `GET /cluster/version` and `POST /cluster/version/finalize` (FR-OPS-004, PD-777). */
+        ClusterVersionResponse: {
+            /** @description The answering node's binary version. */
+            binaryVersion: string;
+            /** @description The members that do not run the answering node's binary version. */
+            blockedBy: number[];
+            /** @description The cluster version, `major.minor`: what every node may rely on. */
+            clusterVersion: string;
+            /** @description The cluster version is below the answering node's and no member blocks a finalization. */
+            finalizable: boolean;
+            /** @description Every member that is not decommissioned. */
+            nodes: components["schemas"]["NodeVersionJson"][];
         };
         /** @description A collection. */
         CollectionJson: {
@@ -2321,6 +2481,53 @@ export interface components {
          * @enum {string}
          */
         IndexStateName: "building" | "ready" | "failed" | "hidden";
+        /** @description Size and use of an index. */
+        IndexStatistics: {
+            /**
+             * Format: int64
+             * @description Bytes of keys and values when last measured; absent if never.
+             */
+            bytes?: number | null;
+            /**
+             * Format: int64
+             * @description Entries when last measured; absent if never.
+             */
+            entries?: number | null;
+            /**
+             * Format: int64
+             * @description Entries read by both.
+             */
+            entriesRead: number;
+            /**
+             * Format: int64
+             * @description Last use, milliseconds since the Unix epoch; absent if not used since the nodes started.
+             */
+            lastUsedUnixMs?: number | null;
+            /**
+             * Format: int64
+             * @description Point lookups since each node started.
+             */
+            lookups: number;
+            /** @description Index name. */
+            name: string;
+            /**
+             * Format: int64
+             * @description Range scans since each node started.
+             */
+            scans: number;
+        };
+        /** @description `GET …/index-stats` response. */
+        IndexStatsResponse: {
+            /** @description Indexes, by name. */
+            indexes: components["schemas"]["IndexStatistics"][];
+            /**
+             * Format: int64
+             * @description When the sizes were measured, milliseconds since the Unix epoch; absent if never.
+             */
+            measuredUnixMs?: number | null;
+            /** @description Nodes that did not answer: their use is missing. */
+            unreachableNodes: number[];
+        };
         /** @description `POST …/documents` body. */
         InsertRequest: {
             /** @description Documents to insert atomically (extended JSON; `_id` generated when absent). */
@@ -2343,6 +2550,11 @@ export interface components {
         /** @description `DELETE /cursors/{id}` response. */
         KillCursorResponse: {
             /** @description `false` if the cursor was unknown or already closed. */
+            killed: boolean;
+        };
+        /** @description `POST /transactions/{id}/kill` response. */
+        KillTransactionResponse: {
+            /** @description False when its commit had started or it had ended: nothing was done. */
             killed: boolean;
         };
         /** @description Valid leases one node holds (AC-MM-003). */
@@ -2450,6 +2662,21 @@ export interface components {
          * @enum {string}
          */
         NodeMembershipJson: "active" | "decommissioning" | "decommissioned";
+        /** @description One member of `GET /cluster/version`. */
+        NodeVersionJson: {
+            /**
+             * Format: int64
+             * @description Node id.
+             */
+            nodeId: number;
+            /**
+             * Format: int64
+             * @description Since when it runs that version.
+             */
+            sinceUnixMs?: number | null;
+            /** @description The `major.minor` version its binary runs; absent: it has not published one yet. */
+            version?: string | null;
+        };
         /** @description `GET /api/v1/ping` response (empty object, like gRPC `PingResponse`). */
         PingResponse: Record<string, never>;
         /**
@@ -2867,6 +3094,57 @@ export interface components {
             /** @description The subscriptions whose scope the caller can see, in name order. */
             subscriptions: components["schemas"]["SubscriptionJson"][];
         };
+        /** @description An open transaction. */
+        TransactionInfo: {
+            /**
+             * Format: int64
+             * @description Milliseconds since the start.
+             */
+            durationMs: number;
+            /** @description Isolation level. */
+            isolation: components["schemas"]["IsolationName"];
+            /**
+             * Format: int64
+             * @description Distinct keys written.
+             */
+            keysWritten: number;
+            /** @description Label given when it began. */
+            label?: string | null;
+            /**
+             * Format: int64
+             * @description Node that began it and holds it.
+             */
+            nodeId: number;
+            /**
+             * Format: int32
+             * @description Distinct ranges written to.
+             */
+            ranges: number;
+            /** @description Read timestamp. */
+            readTs: components["schemas"]["HlcJson"];
+            /**
+             * Format: int64
+             * @description Start, milliseconds since the Unix epoch.
+             */
+            startUnixMs: number;
+            /** @description `active`, or `committing` once its commit started. */
+            state: components["schemas"]["TransactionState"];
+            /** @description Transaction id. */
+            txnId: string;
+            /** @description Principal that began it. */
+            user?: string | null;
+            /** @description Transaction whose lock it waits for. */
+            waitingOn?: string | null;
+            /** @description Provisional commit timestamp. */
+            writeTs: components["schemas"]["HlcJson"];
+        };
+        /** @description `GET /transactions` response. */
+        TransactionList: {
+            /** @description Open transactions, oldest first. */
+            transactions: components["schemas"]["TransactionInfo"][];
+            /** @description Nodes that did not answer: their transactions are missing. */
+            unreachableNodes: number[];
+        };
         /**
          * @description Transaction state.
          * @enum {string}
@@ -2935,6 +3213,8 @@ export interface components {
             password?: string | null;
             /** @description New role grants, replacing the old ones (revokes sessions). */
             roles?: components["schemas"]["RoleGrantJson"][] | null;
+            /** @description End a lockout after failed logins, on every node. */
+            unlock?: boolean;
             /** @description X.509 subject (cannot change: it is the name). */
             x509Subject?: string | null;
         };
@@ -4238,6 +4518,76 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getClusterVersion: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The versions. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterVersionResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    finalizeClusterVersion: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The versions after the finalization. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClusterVersionResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     killCursor: {
         parameters: {
             query?: never;
@@ -4672,6 +5022,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EmptyResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    analyzeCollection: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What was read. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnalyzeResponse"];
                 };
             };
             default: components["responses"]["Error"];
@@ -5398,6 +5788,46 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getIndexStats: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Database. */
+                db: string;
+                /** @description Collection. */
+                coll: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The indexes. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IndexStatsResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     listIndexes: {
         parameters: {
             query?: never;
@@ -5814,6 +6244,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BatchResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getRecentLogs: {
+        parameters: {
+            query?: {
+                /** @description Most bytes to return (default 67108864, at most 1073741824). */
+                maxBytes?: number;
+            };
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description JSON log lines. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": string;
                 };
             };
             default: components["responses"]["Error"];
@@ -6706,6 +7174,41 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listTransactions: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The open transactions. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransactionList"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     beginTransaction: {
         parameters: {
             query?: never;
@@ -6854,6 +7357,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HeartbeatResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    killTransaction: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Client-generated UUIDv7 that makes retries idempotent (protocol.md §5.1); generated by the server when absent. */
+                "rgn-request-id"?: components["parameters"]["rgn-request-id"];
+                /** @description W3C Trace Context; an invalid value is ignored and a new trace is started. */
+                traceparent?: components["parameters"]["traceparent"];
+                /** @description Request timeout in milliseconds (1 to 8 decimal digits); becomes the request deadline (protocol.md §5.2). An expired deadline fails with RGN-5006. */
+                "x-rgn-timeout-ms"?: components["parameters"]["x-rgn-timeout-ms"];
+                /** @description Interactive transaction the request runs in (at most 256 visible ASCII bytes). */
+                "rgn-txn-id"?: components["parameters"]["rgn-txn-id"];
+                /** @description Causality token from an earlier response, for session consistency (at most 4 KiB of visible ASCII). */
+                "rgn-causality-token"?: components["parameters"]["rgn-causality-token"];
+            };
+            path: {
+                /** @description Transaction id. */
+                txn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Whether it was killed. */
+            200: {
+                headers: {
+                    "rgn-causality-token": components["headers"]["rgn-causality-token"];
+                    "rgn-node-id": components["headers"]["rgn-node-id"];
+                    "rgn-server-time": components["headers"]["rgn-server-time"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KillTransactionResponse"];
                 };
             };
             default: components["responses"]["Error"];

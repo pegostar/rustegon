@@ -5,10 +5,17 @@ Description=Rustegon Database
 Documentation=file:///usr/share/doc/rustegon/README.md
 After=network-online.target time-sync.target
 Wants=network-online.target time-sync.target
+# With RestartSec=10 the default limit (5 starts in 10 s) is never reached: a broken disk would
+# restart the node for ever (ADR-053).
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
-# rustegond does not call sd_notify yet (PD-054): readiness is `rustegon health --ready`.
-Type=simple
+# rustegond reports READY=1 once both listeners serve and STOPPING=1 when it drains (PD-780).
+Type=notify
+NotifyAccess=main
+# The first start derives the bootstrap administrator's key before it serves.
+TimeoutStartSec=180
 User=rustegon
 Group=rustegon
 # Optional settings, e.g. RUSTEGON_INITIAL_ADMIN_PASSWORD_FILE for the first start.
@@ -34,6 +41,22 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 CapabilityBoundingSet=
+# TC-INS-006: `systemd-analyze security rustegon` at most 2.5.
+PrivateUsers=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+# TCP listeners and peers; AF_UNIX for the readiness notification.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
 ReadWritePaths=/var/lib/rustegon /var/log/rustegon
 ReadOnlyPaths=/etc/rustegon
 

@@ -73,6 +73,9 @@ pub struct Cursor<'db> {
 pub struct OwnedCursor {
     db: Arc<EmbeddedDb>,
     core: CursorCore,
+    /// Listed as a running query until the cursor drops.
+    #[allow(dead_code)] // Held for its drop.
+    running: Option<super::RunningQuery>,
 }
 
 /// Where a cursor reads from.
@@ -176,6 +179,7 @@ impl EmbeddedDb {
         Ok(OwnedCursor {
             db: Arc::clone(self),
             core,
+            running: None,
         })
     }
 }
@@ -200,7 +204,7 @@ impl OwnedCursor {
             .with_cancel(cancel.flag())
             .with_cancel(shared.cancel_flag());
         let pushed = pushdown(&db, stmt, database, params);
-        let inner = {
+        let inner = rustegon_txn::with_cancel(exec.interrupt.cancel_flags(), || {
             let mut store = QueryTxn {
                 db: &db,
                 txn,
@@ -213,8 +217,8 @@ impl OwnedCursor {
                 params,
                 &exec,
                 options.resume_token.as_deref(),
-            )?
-        };
+            )
+        })?;
         let core = CursorCore {
             snapshot: Snapshot::Shared(shared),
             inner,
@@ -224,7 +228,23 @@ impl OwnedCursor {
             done: false,
             pushed,
         };
-        Ok(Self { db, core })
+        Ok(Self {
+            db,
+            core,
+            running: None,
+        })
+    }
+
+    /// Bytes of the rows its blocking stages hold until they are read (PD-814).
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.core.exec.held.get()
+    }
+
+    /// Keeps `running` registered until the cursor drops. Its stop flag must be one of the
+    /// interrupt the cursor was opened with.
+    pub fn set_running(&mut self, running: super::RunningQuery) {
+        self.running = Some(running);
     }
 
     /// The next batch (`getMore`); see [`Cursor::next_batch`]. A cursor opened in a
@@ -291,6 +311,12 @@ impl OwnedCursor {
 }
 
 impl Cursor<'_> {
+    /// Bytes of the rows its blocking stages hold until they are read (PD-814).
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.core.exec.held.get()
+    }
+
     /// The next batch (`getMore`); after the last batch (`exhausted`) the transaction is
     /// committed and further calls return empty exhausted batches.
     ///
@@ -355,7 +381,8 @@ impl CursorCore {
             if let Some(ts) = options.read_at {
                 txn.read_at(ts).map_err(txn_error)?;
             }
-            let opened = {
+            // Opening reads, and may wait for a lock.
+            let opened = rustegon_txn::with_cancel(exec.interrupt.cancel_flags(), || {
                 let mut store = QueryTxn {
                     db,
                     txn: &mut txn,
@@ -369,7 +396,7 @@ impl CursorCore {
                     &exec,
                     options.resume_token.as_deref(),
                 )
-            };
+            });
             match opened {
                 Ok(inner) => {
                     return Ok(Self {
@@ -399,6 +426,12 @@ impl CursorCore {
     }
 
     fn next_batch(&mut self, db: &EmbeddedDb) -> Result<CursorBatch, Error> {
+        rustegon_txn::with_cancel(self.exec.interrupt.cancel_flags(), || {
+            self.next_cancellable(db)
+        })
+    }
+
+    fn next_cancellable(&mut self, db: &EmbeddedDb) -> Result<CursorBatch, Error> {
         if self.done {
             return Ok(CursorBatch {
                 exhausted: true,

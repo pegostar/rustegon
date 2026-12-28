@@ -46,8 +46,8 @@
 //!
 //! # Replica moves (`rebalance`; FR-SHD-003, PD-670, PD-671)
 //! The split/merge workload on 4 nodes whose ranges split off also change replicas at random
-//! steps (`RaftStore::add_replica` / `remove_replica` on the range's leader, add-then-remove,
-//! one change at a time): a range on all 4 nodes loses one, a range on 3 moves a voter to the
+//! steps on the range's leader (`RaftStore::remove_replica`, and `move_replica`: a learner, then
+//! one joint change, ADR-051): a range on all 4 nodes loses one, a range on 3 moves a voter to the
 //! fourth node (created there for its leader's message, filled by a snapshot), a learner left
 //! by an interrupted move is removed. Merges of ranges on different replicas are refused
 //! before any freeze (counted as failed admin steps). The convergence and leftover checks
@@ -152,6 +152,8 @@ const LIVENESS: Duration = Duration::from_millis(50);
 const STALL_TICK: Duration = Duration::from_millis(10);
 /// Chance, per mille and per step, of a power loss and restart of a random node.
 const RESTART_PER_MILLE: u64 = 15;
+/// Chance, per mille and per step, of a flipped bit (`bit_flips`).
+const BIT_FLIP_PER_MILLE: u64 = 40;
 /// Chance, per mille, that a plan touches another range (`cross_range`).
 const CROSS_PER_MILLE: u64 = 150;
 /// Largest hit count a seeded fault-point crash is armed at.
@@ -208,6 +210,9 @@ pub struct MultiRangeConfig {
     /// Two gateways with schema lease caches and schema changes during the run
     /// ([`super::schema`]; implies `cross_range`).
     pub schema_changes: bool,
+    /// Bits flip in the SSTs of one node, chosen by the seed (NFR-REL-003, ADR-052): the
+    /// others keep a healthy copy, as nothing repairs a range whose every copy is damaged.
+    pub bit_flips: bool,
     /// A lost schema drain is waited out (`false` only in the checker's negative control).
     pub schema_drain_waits: bool,
 }
@@ -230,6 +235,7 @@ impl MultiRangeConfig {
             rebalance: false,
             epoch_leases: false,
             schema_changes: false,
+            bit_flips: false,
             schema_drain_waits: true,
         }
     }
@@ -390,6 +396,8 @@ impl MultiRangeStats {
         a.transfers += b.transfers;
         a.restarts += b.restarts;
         a.fault_crashes += b.fault_crashes;
+        a.damaged_blocks += b.damaged_blocks;
+        a.rebuilt += b.rebuilt;
         a.stuck_steps += b.stuck_steps;
         a.replicas_collected += b.replicas_collected;
         a.stalls += b.stalls;
@@ -532,6 +540,7 @@ impl Driver {
             ranges: config.ranges,
             faults: config.faults,
             placement: config.rebalance,
+            bit_flips: config.bit_flips,
         };
         let cluster = if config.epoch_leases {
             Cluster::with_epoch_leases(cluster_config, Arc::clone(&clock))
@@ -728,11 +737,19 @@ impl Driver {
     /// The coordinator over every range of a run that splits and merges (module docs): a
     /// [`DynamicRouter`] over [`SimLayout`].
     fn global_dynamic(&mut self) -> Result<TxnCoordinator, String> {
+        // A range of the snapshot may be merged away while its leader is awaited (the merge
+        // applies during the pumps): then a new snapshot (seed 0x162 waited for it for good).
         let mut leaders = Vec::new();
-        for d in self.cluster.current_descriptors() {
-            let (node, _) = self.cluster.wait_leader(d.range_id)?;
-            self.cluster.record_event(d.range_id, node);
-            leaders.push((d.range_id, node));
+        'snapshot: for _ in 0..FINAL_READ_ATTEMPTS {
+            leaders.clear();
+            for d in self.cluster.current_descriptors() {
+                let Some((node, _)) = self.cluster.wait_leader_or_gone(d.range_id)? else {
+                    continue 'snapshot;
+                };
+                self.cluster.record_event(d.range_id, node);
+                leaders.push((d.range_id, node));
+            }
+            break;
         }
         let layout = SimLayout(Arc::clone(&self.cluster));
         let router = DynamicRouter::new(
@@ -929,6 +946,13 @@ impl Driver {
             if views.iter().all(|v| *v == layout) {
                 return Ok(());
             }
+            // Time moves between attempts, as between the final reads: `converge` returns
+            // without a pump once the replicas agree, and a leader of range 1 left handing its
+            // leadership to a replica that never got the `MsgTimeoutNow` refuses every meta1
+            // write until raft-rs aborts the transfer, an election timeout later (seed 0x16).
+            for _ in 0..FINAL_READ_PUMPS {
+                self.cluster.pump();
+            }
         }
         Err("meta1 in range 1 does not converge to the layout".into())
     }
@@ -977,9 +1001,8 @@ impl Driver {
         } else if !outside.is_empty() && !others.is_empty() {
             let to = outside[self.admin.index(outside.len())];
             let from = others[self.admin.index(others.len())];
-            store
-                .add_replica(range, to, &waiter)
-                .and_then(|_| store.remove_replica(range, from, &waiter))
+            // A move is one joint change (ADR-051), as the allocator makes it.
+            store.move_replica(range, from, to, &waiter)
         } else {
             return;
         };
@@ -1215,6 +1238,11 @@ impl Driver {
             let nodes = self.cluster.nodes();
             let node = nodes[self.faults.index(nodes.len())];
             self.restart(node)?;
+        }
+        if self.config.bit_flips && self.faults.chance(BIT_FLIP_PER_MILLE) {
+            let nodes = self.cluster.nodes();
+            let node = nodes[usize::try_from(self.config.seed).unwrap_or(0) % nodes.len()];
+            self.cluster.damage(node, &self.faults);
         }
         if self.config.split_merge {
             // Time passes at every step, not only while a proposal waits: a step whose

@@ -53,6 +53,9 @@ pub(super) fn routes() -> OpenApiRouter<RestState> {
         .routes(routes!(drain_node))
         .routes(routes!(undrain_node))
         .routes(routes!(decommission_node))
+        .routes(routes!(get_cluster_version))
+        .routes(routes!(get_recent_logs))
+        .routes(routes!(finalize_cluster_version))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -177,6 +180,9 @@ pub struct UpdateUserRequest {
     /// X.509 subject (cannot change: it is the name).
     #[serde(default)]
     pub x509_subject: Option<String>,
+    /// End a lockout after failed logins, on every node.
+    #[serde(default)]
+    pub unlock: bool,
 }
 
 /// Empty success body.
@@ -406,6 +412,15 @@ fn setting_out(s: SettingInfo) -> SettingJson {
     }
 }
 
+/// `GET /diagnostics/logs` query parameters.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct LogsQuery {
+    /// Most bytes to return (default 67108864, at most 1073741824).
+    pub max_bytes: Option<u64>,
+}
+
 /// `GET /settings` query parameters.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -544,6 +559,54 @@ pub struct ClusterMembersResponse {
     pub joint: bool,
     /// The configuration and the answering node's peer list, by node id.
     pub members: Vec<ClusterMemberJson>,
+}
+
+/// One member of `GET /cluster/version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeVersionJson {
+    /// Node id.
+    pub node_id: u64,
+    /// The `major.minor` version its binary runs; absent: it has not published one yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Since when it runs that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_unix_ms: Option<i64>,
+}
+
+/// `GET /cluster/version` and `POST /cluster/version/finalize` (FR-OPS-004, PD-777).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterVersionResponse {
+    /// The cluster version, `major.minor`: what every node may rely on.
+    pub cluster_version: String,
+    /// The answering node's binary version.
+    pub binary_version: String,
+    /// The cluster version is below the answering node's and no member blocks a finalization.
+    pub finalizable: bool,
+    /// The members that do not run the answering node's binary version.
+    pub blocked_by: Vec<u64>,
+    /// Every member that is not decommissioned.
+    pub nodes: Vec<NodeVersionJson>,
+}
+
+fn version_out(v: crate::services::admin::ClusterVersionStatus) -> ClusterVersionResponse {
+    ClusterVersionResponse {
+        cluster_version: v.cluster_version,
+        binary_version: v.binary_version,
+        finalizable: v.finalizable,
+        blocked_by: v.blocked_by,
+        nodes: v
+            .nodes
+            .into_iter()
+            .map(|n| NodeVersionJson {
+                node_id: n.node_id,
+                version: n.version,
+                since_unix_ms: n.since_unix_ms,
+            })
+            .collect(),
+    }
 }
 
 /// `PUT /cluster/members/{node_id}` body.
@@ -754,6 +817,7 @@ async fn update_user(
             disabled: body.disabled,
             must_change_password: body.must_change_password,
             x509_subject: body.x509_subject,
+            unlock: body.unlock,
         };
         state.services.admin().update_user(&ctx, update).await
     }
@@ -1490,4 +1554,99 @@ async fn transfer_range_lease(
         .await
         .map_err(ApiError::on(&ctx))?;
     Ok(Reply::passthrough(range_out(range), &ctx))
+}
+
+/// The cluster version of a rolling upgrade (FR-OPS-004, PD-777; rule of `GetSettings`,
+/// `cluster_view`), on any node, single node included: the version every node may rely on, the
+/// version each member's binary runs, and the members that keep the answering node from
+/// finalizing. While the cluster version is below the binaries', the previous version can
+/// still be put back on any node.
+#[utoipa::path(
+    get,
+    path = "/api/v1/cluster/version",
+    tag = "admin",
+    operation_id = "getClusterVersion",
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The versions.", body = ClusterVersionResponse))
+)]
+async fn get_cluster_version(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+) -> Result<Reply<ClusterVersionResponse>, ApiError> {
+    let version = state
+        .services
+        .admin()
+        .cluster_version(&ctx)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(version_out(version), &ctx))
+}
+
+/// Finalizes a rolling upgrade at the answering node's binary version (FR-OPS-004, PD-777;
+/// rule of `UpdateSettings`, `cluster_manage`). **Not reversible**: afterwards a node on the
+/// previous version no longer starts. RGN-2009 (`details.blocked_by`) while a member that is
+/// not decommissioned runs another version or has not reported one; answers the current
+/// versions unchanged when there is nothing to finalize.
+#[utoipa::path(
+    post,
+    path = "/api/v1/cluster/version/finalize",
+    tag = "admin",
+    operation_id = "finalizeClusterVersion",
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((status = 200, description = "The versions after the finalization.", body = ClusterVersionResponse))
+)]
+async fn finalize_cluster_version(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+) -> Result<Reply<ClusterVersionResponse>, ApiError> {
+    let version = state
+        .services
+        .admin()
+        .finalize_cluster_version(&ctx)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    Ok(Reply::passthrough(version_out(version), &ctx))
+}
+
+/// The newest bytes of the answering node's JSON log files, whole lines, oldest first, for
+/// the diagnostics bundle (FR-OPS-006, PD-781; rule of `UpdateSettings`, `cluster_manage`:
+/// logs can quote statements). Secrets are never logged (`Redacted`), so nothing is removed
+/// here. RGN-1001 for a `maxBytes` of 0 or above 1 GiB.
+#[utoipa::path(
+    get,
+    path = "/api/v1/diagnostics/logs",
+    tag = "admin",
+    operation_id = "getRecentLogs",
+    params(LogsQuery),
+    security(("bearer" = []), ("apiKey" = []), ("sessionCookie" = [])),
+    responses((
+        status = 200,
+        description = "JSON log lines.",
+        content_type = "application/x-ndjson",
+        body = String
+    ))
+)]
+async fn get_recent_logs(
+    State(state): State<RestState>,
+    Ctx(ctx): Ctx,
+    QueryParams(q): QueryParams<LogsQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse as _;
+    let lines = state
+        .services
+        .admin()
+        .recent_logs(&ctx, q.max_bytes)
+        .await
+        .map_err(ApiError::on(&ctx))?;
+    let mut response = lines.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/x-ndjson"),
+    );
+    headers.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }

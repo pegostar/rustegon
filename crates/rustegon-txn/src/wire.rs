@@ -32,6 +32,7 @@ use rustegon_mvcc::{
 };
 
 use crate::{
+    IndexUse, Isolation, KillOutcome, QueryInfo, TxnInfo,
     deadlock::WaitEdge,
     error::TxnError,
     eval::{CommitRequest, RangeRequest, RangeResponse, ReadRequest, WriteRequest},
@@ -487,10 +488,101 @@ fn put_record_request(w: &mut Vec<u8>, req: &RangeRequest) {
             put_bytes(w, update);
         }
         RangeRequest::SchemaDrain { commit_ts, keys } => put_schema_drain(w, *commit_ts, keys),
+        RangeRequest::ListTxns => w.push(29),
+        RangeRequest::KillTxn { txn_id, only } => put_kill_txn(w, txn_id, only.as_deref()),
+        RangeRequest::IndexUse(ids) => {
+            w.push(31);
+            put_list(w, ids, |w, id| put_u32(w, *id));
+        }
+        RangeRequest::ListQueries => w.push(32),
+        RangeRequest::KillQuery(number) => {
+            w.push(33);
+            put_u64(w, *number);
+        }
         RangeRequest::Fragment { read, stages } => put_fragment(w, read, stages),
         RangeRequest::ExportAt { .. } => put_export_at(w, req),
         RangeRequest::ExportChanges { .. } => put_export_changes(w, req),
     }
+}
+
+/// A kill (PD-800): `30 ‖ txn id 16 ‖ opt<user bytes>`; the listing is the bare tag 29. Both
+/// were added to frame v1 (an older node refuses them as unknown tags).
+fn put_kill_txn(w: &mut Vec<u8>, txn_id: &TxnId, only: Option<&str>) {
+    w.push(30);
+    w.extend_from_slice(txn_id);
+    put_opt(w, only, |w, user| put_bytes(w, user.as_bytes()));
+}
+
+/// What became of a kill (PD-800): `23 ‖ u8`.
+fn put_kill_outcome(w: &mut Vec<u8>, outcome: KillOutcome) {
+    w.push(23);
+    w.push(match outcome {
+        KillOutcome::Killed => 1,
+        KillOutcome::TooLate => 2,
+        KillOutcome::Unknown => 3,
+    });
+}
+
+/// Running queries (PD-805; request 32 is the bare tag, 33 `number u64`): `25 ‖ list<number u64 ‖
+/// opt<user> ‖ database ‖ statement ‖ start ms u64 ‖ opt<txn id 16>>`.
+fn put_queries(w: &mut Vec<u8>, queries: &[QueryInfo]) {
+    w.push(25);
+    put_list(w, queries, |w, q| {
+        put_u64(w, q.number);
+        put_opt(w, q.user.as_deref(), |w, s| put_bytes(w, s.as_bytes()));
+        put_bytes(w, q.database.as_bytes());
+        put_bytes(w, q.statement.as_bytes());
+        put_u64(w, q.start_ms);
+        put_opt(w, q.txn, |w, id| w.extend_from_slice(&id));
+    });
+}
+
+/// The clock of a member that retired the keys of a schema drain (ADR-046): `19 ‖ ts`.
+fn put_drained(w: &mut Vec<u8>, ts: Timestamp) {
+    w.push(19);
+    put_ts(w, ts);
+}
+
+/// Whether a query was told to stop (PD-805): `26 ‖ u8`.
+fn put_query_stopped(w: &mut Vec<u8>, stopped: bool) {
+    w.push(26);
+    put_bool(w, stopped);
+}
+
+/// Index usage counters (PD-803; request 31 is `list<index id u32>`): `24 ‖ list<index id u32 ‖
+/// lookups u64 ‖ scans u64 ‖ rows u64 ‖ opt<last used ms u64>>`.
+fn put_index_use(w: &mut Vec<u8>, uses: &[IndexUse]) {
+    w.push(24);
+    put_list(w, uses, |w, u| {
+        put_u32(w, u.index_id);
+        put_u64(w, u.lookups);
+        put_u64(w, u.scans);
+        put_u64(w, u.rows);
+        put_opt(w, u.last_used_ms, put_u64);
+    });
+}
+
+/// Open transactions (PD-800): `22 ‖ list<id 16 ‖ opt<user> ‖ opt<label> ‖ isolation u8 ‖
+/// committing u8 ‖ start ts ‖ read ts ‖ write ts ‖ keys u64 ‖ ranges u32 ‖ opt<waiting on 16>>`.
+fn put_txns(w: &mut Vec<u8>, txns: &[TxnInfo]) {
+    w.push(22);
+    put_list(w, txns, |w, t| {
+        w.extend_from_slice(&t.id);
+        put_opt(w, t.user.as_deref(), |w, s| put_bytes(w, s.as_bytes()));
+        put_opt(w, t.label.as_deref(), |w, s| put_bytes(w, s.as_bytes()));
+        w.push(match t.isolation {
+            Isolation::Serializable => 1,
+            Isolation::Snapshot => 2,
+            Isolation::ReadCommitted => 3,
+        });
+        put_bool(w, t.committing);
+        put_ts(w, t.start_ts);
+        put_ts(w, t.read_ts);
+        put_ts(w, t.write_ts);
+        put_u64(w, t.keys_written);
+        put_u32(w, t.ranges);
+        put_opt(w, t.waiting_on, |w, id| w.extend_from_slice(&id));
+    });
 }
 
 /// Write concern `all` (PD-769): `28 ‖ limit_ms u32`, added to frame v1 (an older node refuses
@@ -666,10 +758,12 @@ fn put_response(w: &mut Vec<u8>, resp: &RangeResponse) {
             w.push(18);
             put_keys(w, entries);
         }
-        RangeResponse::Drained(ts) => {
-            w.push(19);
-            put_ts(w, *ts);
-        }
+        RangeResponse::Drained(ts) => put_drained(w, *ts),
+        RangeResponse::Txns(txns) => put_txns(w, txns),
+        RangeResponse::Kill(outcome) => put_kill_outcome(w, *outcome),
+        RangeResponse::IndexUse(uses) => put_index_use(w, uses),
+        RangeResponse::Queries(queries) => put_queries(w, queries),
+        RangeResponse::QueryStopped(stopped) => put_query_stopped(w, *stopped),
         // PD-750 increment 4b: `20 ‖ rows ‖ fenced ‖ opt<resume key>`.
         RangeResponse::FragmentRows {
             rows,
@@ -1013,10 +1107,7 @@ impl Reader<'_> {
             23 => RangeRequest::MetaPut {
                 update: self.bytes()?,
             },
-            24 => RangeRequest::SchemaDrain {
-                commit_ts: self.ts()?,
-                keys: self.keys()?,
-            },
+            24 => self.schema_drain()?,
             25 => RangeRequest::Fragment {
                 read: self.read()?,
                 stages: self.bytes()?,
@@ -1024,7 +1115,94 @@ impl Reader<'_> {
             26 => self.export_at()?,
             27 => self.export_changes()?,
             28 => self.await_voters()?,
+            t => return self.admin_request(t),
+        })
+    }
+
+    /// The node-level requests about what runs on a node (`crate::admin`).
+    fn admin_request(&mut self, tag: u8) -> DecodeResult<RangeRequest> {
+        Ok(match tag {
+            29 => RangeRequest::ListTxns,
+            30 => self.kill_txn()?,
+            31 => RangeRequest::IndexUse(self.list(Self::u32)?),
+            32 => RangeRequest::ListQueries,
+            33 => RangeRequest::KillQuery(self.u64()?),
             t => return Err(malformed(format!("unknown request tag {t}"))),
+        })
+    }
+
+    fn text(&mut self) -> DecodeResult<String> {
+        String::from_utf8(self.bytes()?).map_err(|_| malformed("text is not UTF-8"))
+    }
+
+    /// A schema drain, tag 24 (`put_schema_drain`).
+    fn schema_drain(&mut self) -> DecodeResult<RangeRequest> {
+        Ok(RangeRequest::SchemaDrain {
+            commit_ts: self.ts()?,
+            keys: self.keys()?,
+        })
+    }
+
+    /// A kill, tag 30 (`put_kill_txn`).
+    fn kill_txn(&mut self) -> DecodeResult<RangeRequest> {
+        Ok(RangeRequest::KillTxn {
+            txn_id: self.txn_id()?,
+            only: self.opt(Self::text)?,
+        })
+    }
+
+    /// The outcome of response tag 23 (`put_kill_outcome`).
+    fn kill_outcome(&mut self) -> DecodeResult<KillOutcome> {
+        match self.u8()? {
+            1 => Ok(KillOutcome::Killed),
+            2 => Ok(KillOutcome::TooLate),
+            3 => Ok(KillOutcome::Unknown),
+            t => Err(malformed(format!("unknown kill outcome {t}"))),
+        }
+    }
+
+    /// A query of response tag 25 (`put_queries`).
+    fn query_info(&mut self) -> DecodeResult<QueryInfo> {
+        Ok(QueryInfo {
+            number: self.u64()?,
+            user: self.opt(Self::text)?,
+            database: self.text()?,
+            statement: self.text()?,
+            start_ms: self.u64()?,
+            txn: self.opt(Self::txn_id)?,
+        })
+    }
+
+    /// An index of response tag 24 (`put_index_use`).
+    fn index_use(&mut self) -> DecodeResult<IndexUse> {
+        Ok(IndexUse {
+            index_id: self.u32()?,
+            lookups: self.u64()?,
+            scans: self.u64()?,
+            rows: self.u64()?,
+            last_used_ms: self.opt(Self::u64)?,
+        })
+    }
+
+    /// An open transaction of response tag 22 (`put_txns`).
+    fn txn_info(&mut self) -> DecodeResult<TxnInfo> {
+        Ok(TxnInfo {
+            id: self.txn_id()?,
+            user: self.opt(Self::text)?,
+            label: self.opt(Self::text)?,
+            isolation: match self.u8()? {
+                1 => Isolation::Serializable,
+                2 => Isolation::Snapshot,
+                3 => Isolation::ReadCommitted,
+                t => return Err(malformed(format!("unknown isolation {t}"))),
+            },
+            committing: self.bool()?,
+            start_ts: self.ts()?,
+            read_ts: self.ts()?,
+            write_ts: self.ts()?,
+            keys_written: self.u64()?,
+            ranges: self.u32()?,
+            waiting_on: self.opt(Self::txn_id)?,
         })
     }
 
@@ -1131,6 +1309,11 @@ impl Reader<'_> {
                 rows: self.list(|r| Ok((r.bytes()?, r.opt(Self::bytes)?.map(Bytes::from))))?,
                 resume: self.opt(Self::bytes)?,
             },
+            22 => RangeResponse::Txns(self.list(Self::txn_info)?),
+            23 => RangeResponse::Kill(self.kill_outcome()?),
+            24 => RangeResponse::IndexUse(self.list(Self::index_use)?),
+            25 => RangeResponse::Queries(self.list(Self::query_info)?),
+            26 => RangeResponse::QueryStopped(self.bool()?),
             t => return Err(malformed(format!("unknown response tag {t}"))),
         })
     }

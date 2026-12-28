@@ -133,6 +133,12 @@ impl fmt::Debug for Hlc {
 }
 
 impl Hlc {
+    /// The physical clock the HLC reads.
+    #[must_use]
+    pub fn clock(&self) -> &dyn Clock {
+        &*self.clock
+    }
+
     /// A clock without a persisted bound, starting at the physical time.
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Self {

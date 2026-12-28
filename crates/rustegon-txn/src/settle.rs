@@ -18,7 +18,10 @@
 
 use std::{
     cell::{Cell, RefCell},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -37,6 +40,8 @@ thread_local! {
     static OWED: RefCell<Option<Vec<Owed>>> = const { RefCell::new(None) };
     /// The deadline of the request this thread runs ([`with_deadline`]).
     static DEADLINE: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// The flags that cancel the statement this thread runs ([`with_cancel`]).
+    static CANCEL: RefCell<Vec<Arc<AtomicBool>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` as a request that ends at `deadline`, a monotonic instant of the clock the store
@@ -55,6 +60,27 @@ pub fn with_deadline<T>(deadline: Option<Duration>, f: impl FnOnce() -> T) -> T 
     }
     let _restore = Restore(DEADLINE.replace(deadline));
     f()
+}
+
+/// Runs `f` as a statement that any of `flags` cancels: a wait for another transaction's lock
+/// ends with [`TxnError::Cancelled`] at its next slice (`KILL QUERY`, FR-QL-008, PD-805). The
+/// transaction stays active. Nested calls override the outer flags until they return.
+pub fn with_cancel<T>(flags: Vec<Arc<AtomicBool>>, f: impl FnOnce() -> T) -> T {
+    /// Restores the outer flags, also when `f` panics.
+    struct Restore(Vec<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CANCEL.set(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(CANCEL.replace(flags));
+    f()
+}
+
+/// Whether the statement of this thread was cancelled ([`with_cancel`]).
+pub(crate) fn statement_cancelled() -> bool {
+    // Relaxed: the flag carries no data; seeing it one slice late is allowed.
+    CANCEL.with_borrow(|flags| flags.iter().any(|f| f.load(Ordering::Relaxed)))
 }
 
 /// The deadline of [`with_deadline`] on this thread, if any.

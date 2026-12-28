@@ -354,6 +354,51 @@
     {
       "expect": {
         "ok": {
+          "measuredUnixMs": "<volatile>"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "analyze a collection",
+      "request": {
+        "collection": "items",
+        "database": "shop"
+      },
+      "rpc": "rustegon.v1.SchemaService/Analyze",
+      "volatile": [
+        "measuredUnixMs"
+      ]
+    },
+    {
+      "expect": {
+        "ok": {
+          "indexes": [
+            {
+              "bytes": "0",
+              "entries": "0",
+              "name": "by_sku"
+            }
+          ],
+          "measuredUnixMs": "<volatile>"
+        }
+      },
+      "metadata": {
+        "authorization": "Bearer ${token}"
+      },
+      "name": "index statistics",
+      "request": {
+        "collection": "items",
+        "database": "shop"
+      },
+      "rpc": "rustegon.v1.SchemaService/IndexStats",
+      "volatile": [
+        "measuredUnixMs"
+      ]
+    },
+    {
+      "expect": {
+        "ok": {
           "dropped": true
         }
       },

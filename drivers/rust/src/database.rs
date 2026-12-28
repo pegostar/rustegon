@@ -19,7 +19,7 @@ use crate::{
     },
     settings::{ReadConsistency, WriteConcern},
     transaction::Transaction,
-    transport::{Attempt, CallSpec, Executor, Failure, MAX_MESSAGE_SIZE, OpKind, unary},
+    transport::{Attempt, CallSpec, Executor, Failure, MAX_MESSAGE_SIZE, Node, On, OpKind, unary},
 };
 
 /// Where operations run: a database of a client, optionally inside a transaction.
@@ -48,16 +48,18 @@ impl DataContext {
     }
 
     /// Inside a transaction nothing is retried alone (R2) and sessions do not apply.
-    pub(crate) fn spec<'o>(&self, kind: OpKind, o: &'o OpOptions) -> CallSpec<'o> {
-        if self.txn.is_some() {
+    pub(crate) fn spec<'o>(&'o self, kind: OpKind, o: &'o OpOptions) -> CallSpec<'o> {
+        if let Some(t) = &self.txn {
             CallSpec {
                 kind: OpKind::NoRetry,
+                on: On::Only(t.node()),
                 timeout: o.timeout,
                 session: None,
             }
         } else {
             CallSpec {
                 kind,
+                on: On::Any,
                 timeout: o.timeout,
                 session: o.session.as_ref(),
             }
@@ -103,16 +105,16 @@ impl DataContext {
     }
 
     /// `QueryService.Execute`, every batch of the stream (an error after the first batch is
-    /// never retried, R3).
+    /// never retried, R3), and the node that has the rest.
     pub(crate) async fn execute(
         &self,
         mut req: ExecuteRequest,
         spec: CallSpec<'_>,
-    ) -> Result<Vec<ResultBatch>> {
+    ) -> Result<(Vec<ResultBatch>, Arc<Node>)> {
         req.txn_id = self.txn_id();
         let req = &req;
         self.exec
-            .run(spec, |a: Attempt| async move {
+            .run_located(spec, |a: Attempt| async move {
                 let mut stream = QueryServiceClient::new(a.channel.clone())
                     .max_decoding_message_size(MAX_MESSAGE_SIZE)
                     .max_encoding_message_size(MAX_MESSAGE_SIZE)
@@ -128,6 +130,7 @@ impl DataContext {
                             return Err(Failure {
                                 error: Error::from_status(&s),
                                 delivered: !batches.is_empty(),
+                                sent: true,
                             });
                         }
                     }
@@ -166,7 +169,7 @@ impl DataContext {
             }),
             txn_id: None,
         };
-        let batches = self.execute(req, self.spec(OpKind::Write, o)).await?;
+        let (batches, _) = self.execute(req, self.spec(OpKind::Write, o)).await?;
         Ok(batches
             .iter()
             .filter_map(|b| b.stats.as_ref())

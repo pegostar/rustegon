@@ -74,6 +74,8 @@ const NONCE_LEN: usize = 24;
 /// Domain separation of the fake salt derivation; `v1` versions the derivation (changing it
 /// changes every unknown user's salt, which is harmless but should be deliberate).
 const FAKE_SALT_DOMAIN: &[u8] = b"rustegon/scram/fake-salt/v1\0";
+/// Domain separation of the continuation token key.
+const CURSOR_TOKEN_DOMAIN: &[u8] = b"rustegon/cursor-token/v1\0";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -275,6 +277,13 @@ impl FakeSaltKey {
     #[must_use]
     pub const fn expose(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    /// The key that seals continuation tokens, the same on every node (PD-804):
+    /// `HMAC(key, domain)`, from which this key cannot be computed back.
+    #[must_use]
+    pub fn cursor_token_key(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(hmac(&self.0, CURSOR_TOKEN_DOMAIN))
     }
 
     /// The fake salt of `user`: `HMAC(key, domain || user)[..SALT_LEN]`.

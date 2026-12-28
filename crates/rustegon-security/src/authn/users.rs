@@ -20,7 +20,7 @@
 //!   starting with [`X509_PREFIX`] are certificate users (`x509:CN=…`, [`crate::authn::x509`])
 //!   and cannot have a password; [`NODE_PREFIX`] is reserved for cluster node principals.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustegon_catalog::{CatalogRead, Mutation};
 use rustegon_doc::{Document, Value};
@@ -34,7 +34,7 @@ use crate::authn::{
     scram::{CredentialState, FakeSaltKey, ScramCredentials},
     session,
     settings::AuthnSettings,
-    store::{SystemTxn, user_key, user_prefix},
+    store::{SystemTxn, unlock_key, user_key, user_prefix},
 };
 
 /// Version of the user record format.
@@ -511,7 +511,49 @@ pub fn drop_user(txn: &mut dyn SystemTxn, name: &str) -> AuthnResult<()> {
     }])?;
     session::revoke_user_sessions(txn, name)?;
     crate::authn::apikey::delete_user_keys(txn, name)?;
+    txn.apply(vec![Mutation::Delete {
+        key: unlock_key(name),
+    }])?;
     Ok(())
+}
+
+/// Format version of the unlock record (`store.rs`).
+const UNLOCK_FORMAT_VERSION: u8 = 1;
+
+/// Unlocks `name` as of `now` on every node (FR-SEC-006): a lock begun before `now` no longer
+/// counts, wherever it is held ([`crate::lockout`]).
+///
+/// # Errors
+/// `NotFound`, store errors.
+pub fn unlock_user(txn: &mut dyn SystemTxn, name: &str, now: SystemTime) -> AuthnResult<()> {
+    require_user(txn, name)?;
+    let nanos = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut value = vec![UNLOCK_FORMAT_VERSION];
+    value.extend(u64::try_from(nanos).unwrap_or(u64::MAX).to_be_bytes());
+    txn.apply(vec![Mutation::Put {
+        key: unlock_key(name),
+        value,
+    }])?;
+    Ok(())
+}
+
+/// When an administrator last unlocked `name`; `None` if never (or by a record this version
+/// cannot read: the lock then stands).
+///
+/// # Errors
+/// Store errors.
+pub fn unlocked_at(txn: &dyn CatalogRead, name: &str) -> AuthnResult<Option<SystemTime>> {
+    let record = txn.get(&unlock_key(name))?;
+    Ok(record.and_then(|v| match v.split_first() {
+        Some((&UNLOCK_FORMAT_VERSION, at)) => {
+            let nanos = u64::from_be_bytes(at.try_into().ok()?);
+            UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))
+        }
+        _ => None,
+    }))
 }
 
 /// What the SCRAM server needs for `name` ([`CredentialState`]).

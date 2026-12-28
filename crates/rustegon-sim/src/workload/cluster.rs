@@ -44,6 +44,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
+    io,
     path::Path,
     rc::Rc,
     sync::{
@@ -58,20 +59,26 @@ use rustegon_cluster::{
     raft_replica::{RaftStore, RangeOptions, Transport},
     range_desc::{RangeDescriptor, init_descriptors, pre_split},
 };
-use rustegon_mvcc::Hlc;
+use rustegon_mvcc::{Hlc, mvcc_filter_options};
 use rustegon_raft::{
     LogStore, LogStoreOptions, SnapshotStatus,
     group::{Membership, PeerMessage},
     settings::DEFAULT_LOG_RETENTION_ENTRIES,
 };
-use rustegon_sim_api::{Clock, FaultAction, FaultHook, fault::FaultGuard};
+use rustegon_sim_api::{Clock, FaultAction, FaultHook, FileSystem, OpenMode, fault::FaultGuard};
+use rustegon_storage::{
+    EngineOptions, LsmEngine, StorageError,
+    compaction::CompactionOptions,
+    ingest::MemFile,
+    sst::{SstReader, SstReaderOptions},
+};
 
 use super::{
     clock::SimClock,
     rng::{SimRng, mix},
     store::{
-        Epochs, LOG_DIR, NODE_OFFSET_STEP, NodeClock, PUMP_STEP, SIM_CLOCK_OFFSET, SIM_LEASE,
-        SIM_LIVENESS, liveness_step, lock, open_engine, user_keys,
+        Epochs, LOG_DIR, LSM_DIR, NODE_OFFSET_STEP, NodeClock, PUMP_STEP, SIM_CLOCK_OFFSET,
+        SIM_LEASE, SIM_LIVENESS, liveness_step, lock, open_engine_with, user_keys,
     },
 };
 use crate::{CrashMode, SimFileSystem};
@@ -118,6 +125,9 @@ pub struct ClusterConfig {
     /// the first message of a range it does not hold, as `rustegond` does, and the checks
     /// compare each range on its members only.
     pub placement: bool,
+    /// Bits of SST blocks may flip ([`Cluster::damage`]; NFR-REL-003, ADR-052): blocks are a
+    /// few entries long, so that one holds user data only.
+    pub bit_flips: bool,
 }
 
 /// The split key at database `db` (`0x03 ‖ tenant ‖ db_id`, a database boundary of the user
@@ -173,6 +183,10 @@ pub struct ClusterStats {
     pub restarts: u64,
     /// Nodes crashed by a fault point.
     pub fault_crashes: u64,
+    /// SST blocks damaged ([`Cluster::damage`]).
+    pub damaged_blocks: u64,
+    /// Snapshots installed by the stores of the end of the run (`bit_flips`).
+    pub rebuilt: u64,
     /// Steps that turned the cluster calm because they pumped too long.
     pub stuck_steps: u64,
     /// Stale replicas destroyed by replica GC (`placement`, PD-700).
@@ -411,7 +425,11 @@ impl Cluster {
 
     fn open_node(&self, id: u64) -> Result<(), Box<dyn Error>> {
         let fs = self.disks.get(&id).ok_or("no such node")?;
-        let engine = open_engine(fs)?;
+        let mut compaction = CompactionOptions::default();
+        if self.config.bit_flips {
+            compaction.writer.block_size = 64;
+        }
+        let engine = open_engine_with(fs, compaction)?;
         let log = LogStore::open(fs.clone(), Path::new(LOG_DIR), LogStoreOptions::default())?;
         let descriptors = init_descriptors(
             &engine,
@@ -447,17 +465,17 @@ impl Cluster {
             epochs.views.insert(id, view);
             epochs.next.remove(&id);
         }
-        if self.config.placement {
-            store = store.with_replica_template(RangeOptions {
-                range_id: 0,
-                replica_id: id,
-                bootstrap: Membership::default(),
-                election_ticks: 10 + 3 * usize::try_from(id % self.config.nodes)?,
-                heartbeat_ticks: 2,
-                election_jitter_ticks: 1,
-                log_retention_entries: DEFAULT_LOG_RETENTION_ENTRIES,
-            });
-        }
+        // Always, as in `rustegond`: a node that lost a range (a merge it missed, collected by
+        // replica GC) gets it back from its leader's messages (PD-776).
+        store = store.with_replica_template(RangeOptions {
+            range_id: 0,
+            replica_id: id,
+            bootstrap: Membership::default(),
+            election_ticks: 10 + 3 * usize::try_from(id % self.config.nodes)?,
+            heartbeat_ticks: 2,
+            election_jitter_ticks: 1,
+            log_retention_entries: DEFAULT_LOG_RETENTION_ENTRIES,
+        });
         let store = Arc::new(store);
         let n = self.config.nodes;
         for descriptor in descriptors {
@@ -603,6 +621,30 @@ impl Cluster {
         ))
     }
 
+    /// As [`Cluster::wait_leader`], but `Ok(None)` once `range` is gone from the layout (merged
+    /// away while waiting): a caller iterating over a snapshot of the descriptors takes a new one.
+    ///
+    /// # Errors
+    /// No leader within [`LEAD_PUMPS`] for a range that still exists.
+    pub fn wait_leader_or_gone(&self, range: u64) -> Result<Option<(u64, Arc<RaftStore>)>, String> {
+        for _ in 0..LEAD_PUMPS {
+            if let Some(found) = self.leader(range) {
+                return Ok(Some(found));
+            }
+            if !self
+                .current_descriptors()
+                .iter()
+                .any(|d| d.range_id == range)
+            {
+                return Ok(None);
+            }
+            self.pump();
+        }
+        Err(format!(
+            "range {range} elected no leader in {LEAD_PUMPS} pumps"
+        ))
+    }
+
     /// Power loss of node `id` (unsynced bytes torn by `seed` in `mode`) and its restart. The
     /// caller must hold no reference to its store (coordinators on it are dropped first): a
     /// store must not outlive the power loss of its disk.
@@ -618,6 +660,88 @@ impl Cluster {
         self.record(1, id, seed);
         self.open_node(id)
             .map_err(|e| format!("node {id} did not reopen after a power loss: {e}"))
+    }
+
+    /// Flips one bit in a flushed SST of node `id`, in a block of replicated system or user
+    /// data, under the running store; `false` when no such block was found. A node whose own
+    /// range-id-local keys are damaged does not reopen, which is another failure: the operator
+    /// replaces it.
+    pub fn damage(&self, id: u64, rng: &SimRng) -> bool {
+        let (Some(fs), Some(store)) = (self.disks.get(&id), self.store(id)) else {
+            return false;
+        };
+        if store.engine().flush().is_err() {
+            return false;
+        }
+        let Ok(paths) = fs.read_dir(Path::new(LSM_DIR)) else {
+            return false;
+        };
+        let ssts: Vec<_> = paths
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "sst"))
+            .collect();
+        for _ in 0..20 {
+            if ssts.is_empty() {
+                return false;
+            }
+            let path = &ssts[rng.index(ssts.len())];
+            let Ok(mut bytes) = read_file(fs, path) else {
+                return false;
+            };
+            let at = rng.index(bytes.len());
+            bytes[at] ^= 1 << rng.below(8);
+            if only_replicated_data_lost(&bytes) {
+                let written = fs
+                    .open(path, OpenMode::Truncate)
+                    .and_then(|mut f| f.append(&bytes).and_then(|()| f.sync_data()));
+                if written.is_err() {
+                    // Only a halted disk refuses: the node is about to lose power.
+                    return false;
+                }
+                lock(&self.stats).damaged_blocks += 1;
+                self.record(11, id, at as u64);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reads every key of every node, as a scrub would, until no node meets a corrupt block and
+    /// every range is back in service.
+    fn scrub(&self) -> Result<(), String> {
+        for _ in 0..LEAD_PUMPS / 10 {
+            // A replica of a range that moved away waits for no snapshot, but for its removal.
+            self.collect_replica_garbage();
+            let stores = lock(&self.stores).clone();
+            let healthy = stores.values().all(|s| {
+                s.quarantined_ranges() == 0
+                    && read_everything(s.engine()).is_ok()
+                    && s.engine().corrupt_spans().is_ok_and(|c| c.is_empty())
+            });
+            if healthy {
+                lock(&self.stats).rebuilt = stores.values().map(|s| s.snapshots_installed()).sum();
+                return Ok(());
+            }
+            drop(stores);
+            for _ in 0..10 {
+                self.pump();
+            }
+        }
+        let needed: Vec<_> = lock(&self.stores)
+            .iter()
+            .map(|(id, s)| {
+                (
+                    *id,
+                    read_everything(s.engine()).err(),
+                    s.engine().corrupt_spans(),
+                    s.engine().metrics().corrupt_blocks,
+                )
+            })
+            .collect();
+        Err(format!(
+            "a corrupt block was not recovered in {LEAD_PUMPS} pumps: {needed:?}:{}",
+            self.unsettled()
+        ))
     }
 
     /// One unit of simulated time (module docs).
@@ -914,10 +1038,19 @@ impl Cluster {
     /// No convergence within [`LEAD_PUMPS`], or replicas at one position with other data.
     pub fn converge(&self) -> Result<(), String> {
         self.calm();
+        if self.config.bit_flips {
+            self.scrub()?;
+        }
         if self.config.placement {
             return self.converge_members();
         }
-        for _ in 0..LEAD_PUMPS {
+        for pump in 0..LEAD_PUMPS {
+            // As `rustegond` runs replica GC beside its split queue (PD-700): a node that missed
+            // a merge keeps the subsumed range, which blocks the range that took its keys
+            // (PD-776, seed 0x27).
+            if pump % GC_PUMPS == 0 {
+                self.collect_replica_garbage();
+            }
             let stores = lock(&self.stores).clone();
             // The same ranges everywhere (splits and merges, PD-547), each at one position.
             let mut layouts = stores.values().map(|s| {
@@ -957,6 +1090,45 @@ impl Cluster {
     }
 }
 
+/// Reads every key of `engine`, replicated or not.
+fn read_everything(engine: &LsmEngine) -> Result<(), StorageError> {
+    let mut it = engine.iterator(None)?;
+    it.seek_to_first()?;
+    while it.valid() {
+        it.next()?;
+    }
+    Ok(())
+}
+
+fn read_file(fs: &SimFileSystem, path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs.open(path, OpenMode::Read)?;
+    let mut bytes = vec![0; usize::try_from(file.size()?).map_err(io::Error::other)?];
+    file.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
+}
+
+/// Whether the SST `bytes` opens, reads up to replicated system data (`0x02`) or further, and
+/// fails there: exactly one damaged block, past every range-id-local key.
+fn only_replicated_data_lost(bytes: &[u8]) -> bool {
+    let file = Box::new(MemFile::from_bytes(bytes.to_vec()));
+    // The engine's own reader options: a filter it would load is checked too.
+    let options = SstReaderOptions {
+        block_cache: None,
+        ..mvcc_filter_options(EngineOptions::default()).reader
+    };
+    let Ok(reader) = SstReader::open(file, options) else {
+        return false;
+    };
+    let mut it = reader.new_iterator();
+    let mut past_local = false;
+    let mut step = it.seek_to_first();
+    while step.is_ok() && it.valid() {
+        past_local = it.key().first().is_some_and(|b| *b >= 0x02);
+        step = it.next();
+    }
+    past_local && step.is_err_and(|e| e.is_corruption())
+}
+
 /// Pumps between two replica GC passes while converging (`placement`).
 const GC_PUMPS: u64 = 20;
 
@@ -965,9 +1137,6 @@ impl Cluster {
     /// of the ranges' replicas ([`Cluster::current_descriptors`]: committed states only, the
     /// newest the nodes know of). The workload also runs it between its steps.
     pub fn collect_replica_garbage(&self) {
-        if !self.config.placement {
-            return;
-        }
         let layout = self.current_descriptors();
         let doomed = lock(&self.doomed).clone();
         let stores: Vec<(u64, Arc<RaftStore>)> = lock(&self.stores)

@@ -454,7 +454,7 @@ pub const SLOW_QUERY: Duration = Duration::from_millis(100);
 /// whole call up to the response headers (`duration_ms`; a unary handler has finished by then,
 /// a streaming one has produced its first message). PD-233: tells server time from the time a
 /// client measures. Method names and user names only, never document contents.
-fn log_slow(method: &str, trace_id: &str, user: &str, admit: Duration, total: Duration) {
+pub(super) fn log_slow(method: &str, trace_id: &str, user: &str, admit: Duration, total: Duration) {
     if total >= SLOW_QUERY {
         tracing::warn!(
             target: "slow_query",

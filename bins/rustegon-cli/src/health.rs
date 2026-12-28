@@ -33,7 +33,18 @@ const LISTEN_HTTP_ENV: &str = "RUSTEGON__LISTEN__HTTP";
 /// Variable of the data directory (`node.data_dir`).
 const DATA_DIR_ENV: &str = "RUSTEGON__NODE__DATA_DIR";
 /// Largest response read (the health bodies are a few bytes).
-const MAX_RESPONSE: u64 = 64 * 1024;
+pub(crate) const MAX_RESPONSE: u64 = 64 * 1024;
+
+/// The image's mode variable (`rustegond --config-from-env`, docker.md §2).
+const MODE_ENV: &str = "RUSTEGON_MODE";
+
+/// Whether the node serves TLS as far as the environment says: `--tls` /
+/// `RUSTEGON__SECURITY__TLS`, or cluster mode, where TLS is on without being set (ADR-034) —
+/// without this the image's health check asked a cluster node in plain text and never
+/// reported it healthy (PD-784).
+fn tls_on(flag: bool, mode: Option<&str>) -> bool {
+    flag || mode == Some("cluster")
+}
 
 /// `rustegon health`.
 #[derive(Debug, Args)]
@@ -98,9 +109,10 @@ pub fn run(args: &HealthArgs) -> CliResult<()> {
                 .and_then(port_of)
         })
         .unwrap_or(7780);
+    let mode = std::env::var(MODE_ENV).ok();
     let ca = match &args.ca {
         Some(ca) => Some(ca.clone()),
-        None if args.tls => Some(local_ca()?),
+        None if tls_on(args.tls, mode.as_deref()) => Some(local_ca()?),
         None => None,
     };
     let path = if args.ready {
@@ -120,7 +132,7 @@ pub fn run(args: &HealthArgs) -> CliResult<()> {
         .map_err(|e| io_err("runtime", &e))?;
     let name = args.host.trim_start_matches('[').trim_end_matches(']');
     let request = format!("GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
-    let response = runtime.block_on(exchange(name, addr, ca.as_deref(), &request))?;
+    let response = runtime.block_on(exchange(name, addr, ca.as_deref(), &request, MAX_RESPONSE))?;
     let status = response.lines().next().unwrap_or_default();
     if status.split(' ').nth(1) == Some("200") {
         out(&format!("{path}: {status}"))
@@ -139,12 +151,13 @@ pub(crate) fn bracketed(host: &str) -> String {
 
 /// Sends `request` (an HTTP/1.1 request with `Connection: close`) to `addr`, on TLS verified
 /// against `ca` for server name `name` when `ca` is given, else plain; returns the response
-/// (at most [`MAX_RESPONSE`] bytes).
+/// (at most `max` bytes).
 pub(crate) async fn exchange(
     name: &str,
     addr: SocketAddr,
     ca: Option<&Path>,
     request: &str,
+    max: u64,
 ) -> CliResult<String> {
     let name = name.to_owned();
     let conn: Box<dyn Connection> = TokioNetwork
@@ -178,7 +191,7 @@ pub(crate) async fn exchange(
     stream.flush().await.map_err(|e| io_err(addr, &e))?;
     let mut response = Vec::new();
     (&mut stream)
-        .take(MAX_RESPONSE)
+        .take(max)
         .read_to_end(&mut response)
         .await
         .map_err(|e| io_err(addr, &e))?;
@@ -188,6 +201,15 @@ pub(crate) async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TC-INS-008 (PD-784): the health check of a cluster node uses TLS without being told.
+    #[test]
+    fn tc_ins_008_health_uses_tls_in_cluster_mode() {
+        assert!(tls_on(false, Some("cluster")));
+        assert!(tls_on(true, None));
+        assert!(!tls_on(false, Some("single-node")));
+        assert!(!tls_on(false, None));
+    }
 
     #[test]
     fn tc_ins_007_health_port_from_listen_address() {

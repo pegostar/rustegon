@@ -55,6 +55,8 @@
       "GET /api/v1/restore-status",
       "GET /api/v1/health/ready"
     ],
+    "/cluster/nodes": ["GET /api/v1/cluster/members", "GET /api/v1/cluster/ranges"],
+    "/cluster/ranges": ["GET /api/v1/cluster/ranges"],
     "/settings": ["GET /api/v1/settings", "PATCH /api/v1/settings", "POST /api/v1/node/restart"],
     "/data": [
       "GET /api/v1/databases",
@@ -140,6 +142,10 @@
     "GET /api/v1/transactions/{txn_id}": "Data plane: interactive transactions; the GUI transaction mode moves with S12 (PD-126, PD-137 (g)).",
     "POST /api/v1/transactions/{txn_id}/commit": "Data plane: interactive transactions; the GUI transaction mode moves with S12 (PD-126, PD-137 (g)).",
     "POST /api/v1/transactions/{txn_id}/heartbeat": "Data plane: interactive transactions; the GUI transaction mode moves with S12 (PD-126, PD-137 (g)).",
+    "GET /api/v1/transactions": "Operations: listing and killing open transactions is done through RGQL, gRPC and REST in 1.0; no console screen (FR-TXN-010, DEC-063).",
+    "POST /api/v1/transactions/{txn_id}/kill": "Operations: listing and killing open transactions is done through RGQL, gRPC and REST in 1.0; no console screen (FR-TXN-010, DEC-063).",
+    "GET /api/v1/databases/{db}/collections/{coll}/index-stats": "Operations: index statistics are served through gRPC and REST in 1.0; no console screen (FR-IDX-004, PD-803).",
+    "POST /api/v1/databases/{db}/collections/{coll}/analyze": "Operations: statistics are collected through RGQL, gRPC and REST in 1.0; no console screen (FR-IDX-004, PD-803).",
     "POST /api/v1/transactions/{txn_id}/rollback": "Data plane: interactive transactions; the GUI transaction mode moves with S12 (PD-126, PD-137 (g)).",
     "PATCH /api/v1/databases/{db}/collections/{coll}/documents/{id}": "Data plane bulk/partial access used by drivers; the document editor replaces documents with PUT + If-Match (PD-133).",
     "POST /api/v1/databases/{db}/collections/{coll}/bulk": "Data plane bulk/partial access used by drivers; the document editor replaces documents with PUT + If-Match (PD-133).",
@@ -148,13 +154,14 @@
     "GET /api/v1/databases/{db}/collections/{coll}": "No editable database/collection settings in R1: S05/S06 scope (PD-133, PD-146).",
     "PATCH /api/v1/databases/{db}/collections/{coll}": "No editable database/collection settings in R1: S05/S06 scope (PD-133, PD-146).",
     "POST /api/v1/databases/{db}/collections/{coll}/import": "Bulk import is a CLI/driver flow (rustegon import, FR-BLK-002, DEC-030); no GUI screen in M7a.",
-    "GET /api/v1/cluster/members": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet.",
-    "PUT /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet.",
-    "DELETE /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI node screen is S19 (angular-gui.md), not built yet.",
-    "GET /api/v1/cluster/ranges": "Range and lease listing (FR-MM-002, PD-523), an operator REST call in M6; the GUI ranges screen is S20 (angular-gui.md), not built yet.",
-    "POST /api/v1/cluster/ranges/{range_id}/lease": "Lease transfer (FR-MM-002, PD-521, PD-523), an operator REST call in M6; the GUI ranges screen is S20 (angular-gui.md), not built yet.",
-    "POST /api/v1/cluster/nodes/{node_id}/drain": "Node drain (FR-OPS-005, PD-701), an operator REST call in M6; the GUI nodes screen (drain/decommission actions) is not built yet.",
-    "POST /api/v1/cluster/nodes/{node_id}/undrain": "Ends a node drain (FR-OPS-005, PD-701), an operator REST call and `rustegon node undrain` in M6; the GUI nodes screen (drain/decommission actions) is not built yet.",
-    "POST /api/v1/cluster/nodes/{node_id}/decommission": "Node decommission (FR-OPS-005, PD-701), an operator REST call in M6; the GUI nodes screen (drain/decommission actions) is not built yet."
+    "PUT /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI nodes screen (S19) is read only in 1.0 (DEC-059).",
+    "DELETE /api/v1/cluster/members/{node_id}": "Raft membership API (FR-REP-001, PD-381), an operator REST call in M5; the GUI nodes screen (S19) is read only in 1.0 (DEC-059).",
+    "POST /api/v1/cluster/ranges/{range_id}/lease": "Lease transfer (FR-MM-002, PD-521, PD-523), an operator REST call in M6; the GUI ranges screen (S20) is read only in 1.0 (DEC-059).",
+    "POST /api/v1/cluster/nodes/{node_id}/drain": "Node drain (FR-OPS-005, PD-701), an operator REST call in M6; the GUI nodes screen (S19) is read only in 1.0 (DEC-059).",
+    "POST /api/v1/cluster/nodes/{node_id}/undrain": "Ends a node drain (FR-OPS-005, PD-701), an operator REST call and `rustegon node undrain` in M6; the GUI nodes screen (S19) is read only in 1.0 (DEC-059).",
+    "POST /api/v1/cluster/nodes/{node_id}/decommission": "Node decommission (FR-OPS-005, PD-701), an operator REST call in M6; the GUI nodes screen (S19) is read only in 1.0 (DEC-059).",
+    "GET /api/v1/cluster/version": "Cluster version of a rolling upgrade (FR-OPS-004, PD-777), an operator REST call and `rustegon cluster status` in M14; the GUI nodes screen (S19) shows no versions in 1.0 (DEC-059).",
+    "POST /api/v1/cluster/version/finalize": "Finalization of a rolling upgrade (FR-OPS-004, PD-777), an operator REST call and `rustegon cluster finalize-upgrade` in M14; the GUI nodes screen (S19) shows no versions in 1.0 (DEC-059).",
+    "GET /api/v1/diagnostics/logs": "Recent log lines for `rustegon debug zip` (FR-OPS-006, PD-781), a CLI call in M14; the console's \"Generate debug bundle\" (S18) is not part of 1.0."
   }
 }

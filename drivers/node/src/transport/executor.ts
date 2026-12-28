@@ -4,11 +4,23 @@
 import * as grpc from '@grpc/grpc-js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomInt } from 'node:crypto';
-import type { DescMessage, DescMethod, MessageShape } from '@bufbuild/protobuf';
-import { ChannelPool, type Slot } from './channel-pool.ts';
-import { CAUSALITY_TOKEN_HEADER, REQUEST_ID_HEADER, clientStreamCall, errorFromServiceError, isServiceError, newRequestId, serverStreamCall, unaryCall } from './calls.ts';
-import { SessionAuthenticator } from '../auth/session.ts';
-import { InvalidStateError, RateLimitedError, RustegonError } from '../errors/errors.ts';
+import { create, type DescMessage, type DescMethod, type MessageShape } from '@bufbuild/protobuf';
+import { GetServerInfoRequestSchema, SessionService } from '../generated/rustegon/v1/session_pb.js';
+import { ChannelPool, type PoolNode, type Slot } from './channel-pool.ts';
+import {
+  CAUSALITY_TOKEN_HEADER,
+  REQUEST_ID_HEADER,
+  clientStreamCall,
+  errorFromServiceError,
+  hasErrorDetail,
+  isServiceError,
+  neverConnected,
+  newRequestId,
+  serverStreamCall,
+  unaryCall,
+} from './calls.ts';
+import { SessionAuthenticator, raceAbort } from '../auth/session.ts';
+import { InvalidStateError, RateLimitedError, RustegonError, UnavailableError, clientInfo } from '../errors/errors.ts';
 import type { ResolvedSettings } from '../settings.ts';
 import type { ClientSession } from '../session.ts';
 
@@ -21,7 +33,29 @@ export interface CallSpec {
   readonly timeoutMs?: number | undefined;
   readonly session?: ClientSession | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** The node that holds the operation's transaction or cursor: no other can serve it (R9). */
+  readonly only?: PoolNode | undefined;
+  /** The node that knows most about it: any other when that one cannot be reached (R9). */
+  readonly first?: PoolNode | undefined;
 }
+
+/** A result and the node it came from: what the call opened (transaction, cursor) lives there. */
+export interface Located<T> {
+  readonly value: T;
+  readonly node: PoolNode;
+}
+
+/** One attempt, as its body sees it. */
+interface Attempt {
+  /** Set by the body when the attempt cannot be repeated. */
+  noRetry: boolean;
+}
+
+type Body<T> = (slot: Slot, md: grpc.Metadata, options: grpc.CallOptions, attempt: Attempt) => Promise<T>;
+
+/** Topology discovery (R10): how often, and how long a call may wait for it. */
+const DISCOVERY_PERIOD_MS = 60_000;
+const DISCOVERY_TIMEOUT_MS = 5_000;
 
 /** retry.yaml backoff: full jitter, base 10 ms, factor 2, cap 1 s. */
 export const BACKOFF_BASE_MS = 10;
@@ -31,6 +65,17 @@ export const BACKOFF_CAP_MS = 1_000;
 export function backoffMs(attempt: number): number {
   const ceiling = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempt - 1));
   return randomInt(Math.floor(ceiling) + 1);
+}
+
+/** RGN-3004: the node is shutting down. */
+const NODE_DRAINING = 3004;
+
+/**
+ * Whether a write that was sent and failed with `e` may still have been applied (R9): the answer
+ * was lost, or the server itself does not know (RGN-3002, RGN-2006).
+ */
+function mayHaveBeenApplied(e: RustegonError): boolean {
+  return !hasErrorDetail(e) || e.code === 3002 || e.code === 2006;
 }
 
 /** Sleeps at least `ms` (timers may fire a little early on some platforms). */
@@ -45,13 +90,15 @@ export async function delayAtLeast(ms: number, signal?: AbortSignal): Promise<vo
 
 /**
  * Runs gRPC calls with the driver's policy: authentication, request id, deadline, causality
- * token, error mapping and the retry rules R1–R8 of retry.yaml.
+ * token, error mapping and the rules R1–R10 of retry.yaml.
  */
 export class OperationExecutor {
   readonly pool: ChannelPool;
   readonly auth: SessionAuthenticator;
   readonly settings: ResolvedSettings;
   private closed = false;
+  /** When the next topology discovery is due (R10). */
+  private discoveryDue = 0;
 
   constructor(settings: ResolvedSettings) {
     this.settings = settings;
@@ -80,7 +127,7 @@ export class OperationExecutor {
 
   /** Logs in now (Client.Create: credentials are checked when the client connects). */
   async connect(signal?: AbortSignal): Promise<void> {
-    await this.run({ kind: 'none', signal }, (slot) => this.auth.authorization(slot.client, signal));
+    await this.run({ kind: 'none', signal }, (slot) => this.auth.authorization(slot, signal));
   }
 
   async unary<I extends DescMessage, O extends DescMessage>(
@@ -88,6 +135,15 @@ export class OperationExecutor {
     request: MessageShape<I>,
     call: CallSpec,
   ): Promise<MessageShape<O>> {
+    return (await this.unaryLocated(method, request, call)).value;
+  }
+
+  /** `unary`, also returning the node that answered. */
+  async unaryLocated<I extends DescMessage, O extends DescMessage>(
+    method: DescMethod & { input: I; output: O; methodKind: 'unary' },
+    request: MessageShape<I>,
+    call: CallSpec,
+  ): Promise<Located<MessageShape<O>>> {
     return this.run(call, async (slot, md, options) => {
       const r = await unaryCall(slot.client, method, request, md, options, call.signal);
       call.session?.observe(r.trailers);
@@ -104,20 +160,21 @@ export class OperationExecutor {
     requests: AsyncIterable<MessageShape<I>>,
     call: CallSpec,
   ): Promise<MessageShape<O>> {
-    return this.run(call, async (slot, md, options, attempt) => {
+    const { value } = await this.run(call, async (slot, md, options, attempt) => {
       attempt.noRetry = true;
       const r = await clientStreamCall(slot.client, method, requests, md, options, call.signal);
       call.session?.observe(r.trailers);
       return r.value;
     });
+    return value;
   }
 
-  /** A server stream read to the end; never retried once a message arrived (R3). */
+  /** A server stream read to the end, and its node; never retried once a message arrived (R3). */
   async serverStream<I extends DescMessage, O extends DescMessage>(
     method: DescMethod & { input: I; output: O; methodKind: 'server_streaming' },
     request: MessageShape<I>,
     call: CallSpec,
-  ): Promise<MessageShape<O>[]> {
+  ): Promise<Located<MessageShape<O>[]>> {
     return this.run(call, async (slot, md, options, attempt) => {
       const received: MessageShape<O>[] = [];
       try {
@@ -138,14 +195,41 @@ export class OperationExecutor {
    * `open` gets the attempt's channel and headers, starts the call without a deadline and
    * resolves once the server accepted it. `call.timeoutMs` bounds the retries only.
    */
-  openStream<T>(call: CallSpec, open: (client: grpc.Client, md: grpc.Metadata) => Promise<T>): Promise<T> {
-    return this.run(call, (slot, md) => open(slot.client, md));
+  async openStream<T>(call: CallSpec, open: (client: grpc.Client, md: grpc.Metadata) => Promise<T>): Promise<T> {
+    return (await this.run(call, (slot, md) => open(slot.client, md))).value;
   }
 
-  private async run<T>(
-    call: CallSpec,
-    body: (slot: Slot, md: grpc.Metadata, options: grpc.CallOptions, attempt: { noRetry: boolean }) => Promise<T>,
-  ): Promise<T> {
+  private async run<T>(call: CallSpec, body: Body<T>): Promise<Located<T>> {
+    const r = await this.runRetrying(call, body);
+    if (this.settings.discoverTopology && Date.now() >= this.discoveryDue) {
+      this.discoveryDue = Date.now() + DISCOVERY_PERIOD_MS;
+      await this.discover(call.signal);
+    }
+    return r;
+  }
+
+  /**
+   * Asks a node for the addresses the cluster announces (R10); never rejects. Done by a call and
+   * not by a timer: the client would need a background task for one short call a minute.
+   */
+  private async discover(signal: AbortSignal | undefined): Promise<void> {
+    const ignore = (): void => undefined;
+    const method = SessionService.method.getServerInfo;
+    const work = this.runRetrying({ kind: 'none', timeoutMs: DISCOVERY_TIMEOUT_MS }, (slot, md, options) =>
+      unaryCall(slot.client, method, create(GetServerInfoRequestSchema), md, options),
+    ).then(({ value }) => {
+      // A single node, or an older server, announces nothing.
+      if (value.value.nodeAddresses.length > 0) {
+        this.pool.announce(value.value.nodeAddresses);
+      }
+    }, ignore);
+    // The wait is bounded apart from the call, which may join a login with a longer timeout. A
+    // caller that cancels stops waiting too: its operation has already succeeded.
+    const bounded = raceAbort(work, AbortSignal.timeout(DISCOVERY_TIMEOUT_MS)).catch(ignore);
+    await raceAbort(bounded, signal).catch(ignore);
+  }
+
+  private async runRetrying<T>(call: CallSpec, body: Body<T>): Promise<Located<T>> {
     this.throwIfClosed();
     call.signal?.throwIfAborted();
     // One id for every attempt: a resent write after a lost reply is deduplicated by the server
@@ -155,15 +239,33 @@ export class OperationExecutor {
     let retries = 0;
     let reauthenticated = false;
     let failed: Slot | undefined;
+    let otherNode = false;
+    let only = call.only ?? call.first;
+    // Nodes this operation could not reach.
+    const unreached = new Set<PoolNode>();
+    // The failure of a write that may have been applied: only its node can tell (R9).
+    let unknown: RustegonError | undefined;
+    /** Whether the operation may go on to a node it has not tried when `node` cannot be reached. */
+    const canMove = (node: PoolNode): boolean =>
+      call.only === undefined && unknown === undefined && Date.now() < deadline && this.pool.nodes.some((n) => n !== node && !unreached.has(n));
     for (;;) {
-      const slot = this.pool.acquire(failed);
+      const slot = this.pool.acquire({ only, unreached, avoid: failed, otherNode });
+      const node = slot.node;
       let authorization: string | undefined;
-      const attempt = { noRetry: false };
+      const attempt: Attempt = { noRetry: false };
+      let connected = false;
+      let sent = false;
       let failure: RustegonError;
       slot.inFlight++;
       try {
-        await this.pool.ensureConnected(slot, call.signal);
-        authorization = await this.auth.authorization(slot.client, call.signal);
+        // With one node, `connectTimeoutMs` alone bounds the wait for its connection.
+        const until = this.pool.nodes.length > 1 ? deadline : Infinity;
+        if (!(await this.pool.ensureConnected(slot, until, call.signal)) && canMove(node)) {
+          // Not left to the call to find out: an import would have consumed its input by then.
+          throw new UnavailableError({ ...clientInfo(3002), retryable: true }, `could not connect to ${node.address}`);
+        }
+        connected = true;
+        authorization = await this.auth.authorization(slot, call.signal);
         const md = new grpc.Metadata();
         md.set(REQUEST_ID_HEADER, requestId);
         if (authorization !== undefined) {
@@ -173,7 +275,10 @@ export class OperationExecutor {
         if (token !== undefined) {
           md.set(CAUSALITY_TOKEN_HEADER, token);
         }
-        return await body(slot, md, { deadline }, attempt);
+        sent = true;
+        const value = await body(slot, md, { deadline }, attempt);
+        node.reached();
+        return { value, node };
       } catch (e) {
         if (call.signal?.aborted === true) {
           // The caller's cancellation is reported with its own reason (errors-map.yaml header).
@@ -191,13 +296,38 @@ export class OperationExecutor {
         slot.inFlight--;
       }
       failed = slot;
+      const unreachable = !connected || neverConnected(failure);
+      if (unreachable || failure.code === NODE_DRAINING) {
+        node.eject();
+      } else {
+        node.reached();
+      }
+      if (unreachable) {
+        if (unknown !== undefined) {
+          // The only node that knew whether the write was applied is gone.
+          throw unknown;
+        }
+        if (!attempt.noRetry && canMove(node)) {
+          // Nothing was sent: not a retry, whatever the operation.
+          unreached.add(node);
+          only = undefined;
+          continue;
+        }
+        unreached.clear();
+      }
       if (attempt.noRetry || !(await this.shouldRetry(call, failure, authorization, deadline, ++retries, reauthenticated))) {
         throw failure;
       }
       if (failure.code === 4005) {
         reauthenticated = true;
         retries--;
+        continue;
       }
+      if (call.kind === 'write' && sent && !unreachable && mayHaveBeenApplied(failure)) {
+        only = node;
+        unknown = failure;
+      }
+      otherNode = true;
     }
   }
 

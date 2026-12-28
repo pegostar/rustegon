@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -19,14 +20,16 @@ namespace Rustegon.Driver.Internal.Transport;
 /// The client's gRPC channels: <see cref="RustegonClientSettings.ConnectionsPerEndpoint"/>
 /// channels per endpoint, each over its own <see cref="SocketsHttpHandler"/> (dotnet-driver.md §3,
 /// protocol.md §5.3: HTTP/2 keepalive 30 s / 10 s, several HTTP/2 connections when the server's
-/// stream limit is reached). Calls pick a channel by power-of-two-choices on in-flight requests.
+/// stream limit is reached). Calls pick a channel by power-of-two-choices on in-flight requests,
+/// among the nodes retry.yaml R9 allows. The nodes are the endpoints of the settings plus those the
+/// cluster announces (R10).
 /// </summary>
 /// <remarks>
-/// Thread-safe. The slot array is immutable after construction; each slot's in-flight counter is
+/// Thread-safe. The slot array is replaced as a whole by <see cref="Announced"/>; each slot's in-flight counter is
 /// changed only with <see cref="Interlocked"/> and read without a lock (a stale read merely makes
 /// a slightly worse choice). A failed connection is retried by the channel itself
 /// (exponential backoff from 1 s, capped at <see cref="MaxReconnectBackoff"/>); calls made
-/// meanwhile fail fast as Unavailable. Endpoint ejection and topology refresh come with M5.
+/// meanwhile fail fast as Unavailable.
 /// </remarks>
 internal sealed class ChannelPool : IDisposable
 {
@@ -46,7 +49,21 @@ internal sealed class ChannelPool : IDisposable
     /// <summary>Message size limit: documents are ≤ 16 MiB, bulk requests ≤ 48 MiB (protocol.md §5.4).</summary>
     private const int MaxMessageSize = 64 * 1024 * 1024;
 
-    private readonly Slot[] _slots;
+    private readonly RustegonClientSettings _settings;
+    private readonly TlsMaterial _tls;
+    private readonly HttpMessageHandler? _handler;
+    private readonly RustegonInterceptor _interceptor;
+    private readonly int _seeds;
+    private readonly Lock _gate = new();
+
+    // Every node ever used, the seeds first; guarded by _gate. One that is no longer announced stays:
+    // its transactions and cursors still need its channels.
+    // shortcut: those channels close with the client; count their users if clusters ever change addresses often.
+    private readonly List<Node> _known = [];
+
+    // The channels of the current nodes.
+    private Slot[] _slots;
+    private bool _disposed;
 
     /// <param name="endpoints">The endpoints.</param>
     /// <param name="settings">The settings.</param>
@@ -55,20 +72,75 @@ internal sealed class ChannelPool : IDisposable
     /// retry.yaml, PD-073) used instead of sockets; null in production.</param>
     internal ChannelPool(IReadOnlyList<Endpoint> endpoints, RustegonClientSettings settings, TlsMaterial tls, HttpMessageHandler? handler = null)
     {
-        var interceptor = new RustegonInterceptor(settings.DefaultOperationTimeout);
-        var slots = new List<Slot>();
+        _settings = settings;
+        _tls = tls;
+        _handler = handler;
+        _interceptor = new RustegonInterceptor(settings.DefaultOperationTimeout);
+        _seeds = endpoints.Count;
         foreach (Endpoint e in endpoints)
         {
-            for (int i = 0; i < settings.ConnectionsPerEndpoint; i++)
-            {
-                GrpcChannel channel = handler is null
-                    ? CreateChannel(e, settings, tls)
-                    : GrpcChannel.ForAddress(new Uri($"http://{e.Authority}"), new GrpcChannelOptions { HttpHandler = handler, DisposeHttpClient = false });
-                slots.Add(new Slot(e, channel, channel.Intercept(interceptor)));
-            }
+            _known.Add(CreateNode(e));
         }
 
-        _slots = [.. slots];
+        _slots = [.. _known.SelectMany(n => n.Slots)];
+    }
+
+    private Node CreateNode(Endpoint endpoint)
+    {
+        var node = new Node(endpoint) { Slots = new Slot[_settings.ConnectionsPerEndpoint] };
+        for (int i = 0; i < node.Slots.Length; i++)
+        {
+            GrpcChannel channel = _handler is null
+                ? CreateChannel(endpoint, _settings, _tls)
+                : GrpcChannel.ForAddress(new Uri($"http://{endpoint.Authority}"), new GrpcChannelOptions { HttpHandler = _handler, DisposeHttpClient = false });
+            node.Slots[i] = new Slot(node, channel, channel.Intercept(_interceptor));
+        }
+
+        return node;
+    }
+
+    /// <summary>
+    /// Makes the discovered nodes those of <paramref name="addresses"/> that are no seeds (R10); one
+    /// already known keeps its channels. What is no address is skipped.
+    /// </summary>
+    internal void Announced(IEnumerable<string> addresses)
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            List<Node> nodes = _known[.._seeds];
+            foreach (string address in addresses)
+            {
+                try
+                {
+                    Endpoint e = Endpoint.Parse(ConnectionString.ParseHost(address));
+                    bool Same(Node n) => string.Equals(n.Endpoint.Authority, e.Authority, StringComparison.OrdinalIgnoreCase);
+                    if (nodes.Exists(Same))
+                    {
+                        continue;
+                    }
+
+                    Node? node = _known.Find(Same);
+                    if (node is null)
+                    {
+                        node = CreateNode(e);
+                        _known.Add(node);
+                    }
+
+                    nodes.Add(node);
+                }
+                catch (Exception e) when (e is ArgumentException or UriFormatException)
+                {
+                    // Not an address: the others are still good.
+                }
+            }
+
+            Volatile.Write(ref _slots, [.. nodes.SelectMany(n => n.Slots)]);
+        }
     }
 
     private static GrpcChannel CreateChannel(Endpoint endpoint, RustegonClientSettings settings, TlsMaterial tls)
@@ -126,20 +198,38 @@ internal sealed class ChannelPool : IDisposable
     }
 
     /// <summary>Picks a channel (power of two choices on in-flight calls) and counts the call in.</summary>
+    /// <param name="only">The node that must serve the call, or null for any.</param>
+    /// <param name="unreached">Nodes the operation could not reach.</param>
     /// <param name="avoid">The channel of a failed previous attempt: a retry goes to another one when
     /// there is one, so a channel still in its reconnect backoff (e.g. after a node restart, PD-119)
     /// does not fail the retry too.</param>
-    internal Lease Acquire(Slot? avoid = null)
+    /// <param name="otherNode">Prefer another node than the one of <paramref name="avoid"/>, not only another channel.</param>
+    internal Lease Acquire(Node? only = null, List<Node>? unreached = null, Slot? avoid = null, bool otherNode = false)
     {
-        Slot chosen;
-        if (_slots.Length == 1)
+        long now = Environment.TickCount64;
+        Slot[] slots = only?.Slots ?? Volatile.Read(ref _slots);
+        if (unreached is { Count: > 0 })
         {
-            chosen = _slots[0];
+            slots = Prefer(slots, s => !unreached.Contains(s.Node));
         }
-        else
+
+        // With every node ejected the choice is between all of them: one may be back.
+        slots = Prefer(slots, s => !s.Node.IsEjected(now));
+        if (avoid is not null)
         {
-            Slot a = Pick(avoid);
-            Slot b = Pick(avoid);
+            if (otherNode)
+            {
+                slots = Prefer(slots, s => s.Node != avoid.Node);
+            }
+
+            slots = Prefer(slots, s => s != avoid);
+        }
+
+        Slot chosen = slots[0];
+        if (slots.Length > 1)
+        {
+            Slot a = slots[RandomNumberGenerator.GetInt32(slots.Length)];
+            Slot b = slots[RandomNumberGenerator.GetInt32(slots.Length)];
             chosen = Volatile.Read(ref b.InFlight) < Volatile.Read(ref a.InFlight) ? b : a;
         }
 
@@ -147,21 +237,18 @@ internal sealed class ChannelPool : IDisposable
         return new Lease(chosen);
     }
 
-    private Slot Pick(Slot? avoid)
-    {
-        if (avoid is null)
-        {
-            return _slots[RandomNumberGenerator.GetInt32(_slots.Length)];
-        }
+    /// <summary>The slots to keep, or all of them when none is (no copy when nothing is left out).</summary>
+    private static Slot[] Prefer(Slot[] slots, Predicate<Slot> keep) =>
+        Array.TrueForAll(slots, keep) || Array.FindAll(slots, keep) is not { Length: > 0 } kept ? slots : kept;
 
-        // Uniform over the other slots: skip the avoided index by shifting the ones after it.
-        int i = RandomNumberGenerator.GetInt32(_slots.Length - 1);
-        int avoided = Array.IndexOf(_slots, avoid);
-        return _slots[avoided >= 0 && i >= avoided ? i + 1 : i];
-    }
+    /// <summary>Whether a node is left that is not in <paramref name="unreached"/>.</summary>
+    internal bool HasOthers(List<Node> unreached) => Array.Exists(Volatile.Read(ref _slots), s => !unreached.Contains(s.Node));
 
-    /// <summary>Number of channels: <see cref="RustegonClientSettings.ConnectionsPerEndpoint"/> per endpoint, fixed at construction.</summary>
-    internal int ChannelCount => _slots.Length;
+    /// <summary>The current nodes, those of the settings first.</summary>
+    internal IReadOnlyList<Node> Nodes => [.. Volatile.Read(ref _slots).Select(s => s.Node).Distinct()];
+
+    /// <summary>Number of channels: <see cref="RustegonClientSettings.ConnectionsPerEndpoint"/> per node.</summary>
+    internal int ChannelCount => Volatile.Read(ref _slots).Length;
 
     /// <summary>Calls currently counted in on any channel (a snapshot; 0 when the client is idle).</summary>
     internal int InFlight
@@ -169,7 +256,7 @@ internal sealed class ChannelPool : IDisposable
         get
         {
             int n = 0;
-            foreach (Slot s in _slots)
+            foreach (Slot s in Volatile.Read(ref _slots))
             {
                 n += Volatile.Read(ref s.InFlight);
             }
@@ -181,23 +268,27 @@ internal sealed class ChannelPool : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        foreach (Slot s in _slots)
+        lock (_gate)
         {
-            s.Channel.Dispose();
+            _disposed = true;
+            foreach (Slot s in _known.SelectMany(n => n.Slots))
+            {
+                s.Channel.Dispose();
+            }
         }
     }
 
     /// <summary>One channel and its in-flight counter.</summary>
     internal sealed class Slot
     {
-        internal Slot(Endpoint endpoint, GrpcChannel channel, CallInvoker invoker)
+        internal Slot(Node node, GrpcChannel channel, CallInvoker invoker)
         {
-            Endpoint = endpoint;
+            Node = node;
             Channel = channel;
             Invoker = invoker;
         }
 
-        internal Endpoint Endpoint { get; }
+        internal Node Node { get; }
 
         internal GrpcChannel Channel { get; }
 
@@ -220,8 +311,6 @@ internal sealed class ChannelPool : IDisposable
         }
 
         internal CallInvoker Invoker => _slot.Invoker;
-
-        internal Endpoint Endpoint => _slot.Endpoint;
 
         internal Slot Slot => _slot;
 

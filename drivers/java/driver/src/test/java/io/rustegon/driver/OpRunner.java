@@ -617,6 +617,9 @@ final class OpRunner {
         if (m.get("maxRetryTimeMs") instanceof Number n) {
             o = o.maxRetryTime(Duration.ofMillis(n.longValue()));
         }
+        if (m.get("label") instanceof String label) {
+            o = o.label(label);
+        }
         return o;
     }
 

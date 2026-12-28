@@ -58,11 +58,15 @@ use rustegon_security::authn::scram::TLS_EXPORTER_LEN;
 use rustegon_sim_api::Connection;
 use tonic::metadata::MetadataMap;
 
-use super::metadata::{GRPC_TIMEOUT, context_from_metadata, status_of};
+use super::metadata::{GRPC_TIMEOUT, TRACEPARENT, context_from_metadata, status_of};
 use crate::{
     ConnectionInfo,
     security::service_of,
-    services::{ServiceDeps, deadline_exceeded},
+    services::{
+        ServiceDeps,
+        context::{TraceContext, traceparent_of},
+        deadline_exceeded,
+    },
 };
 
 /// Where a forwarded call goes (module docs).
@@ -444,6 +448,13 @@ impl Forwarder {
             }
             None => FORWARD_WAIT,
         };
+        // The client's, or the one generated here: both nodes log the same (NFR-OBS-001).
+        let sent = parts.headers.get(TRACEPARENT).and_then(|v| v.to_str().ok());
+        if sent.and_then(TraceContext::parse).is_none()
+            && let Ok(v) = HeaderValue::from_str(&traceparent_of(ctx.trace().trace_id.as_bytes()))
+        {
+            parts.headers.insert(TRACEPARENT, v);
+        }
         parts.headers.remove(FORWARDED_CONNECTION);
         if let Some(v) = conn.and_then(|c| HeaderValue::from_str(&encode_connection(c)).ok()) {
             parts.headers.insert(FORWARDED_CONNECTION, v);

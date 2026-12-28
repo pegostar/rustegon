@@ -660,6 +660,23 @@ fn tc_drv_conf_data_files_are_well_formed() {
                 );
             }
         }
+        let up = s["nodes"].get("up").map_or(1, |n| n.as_u64().unwrap());
+        assert!(up >= 1, "retry.yaml: {name}: nodes.up");
+        for key in ["oneNode", "otherNode"] {
+            let Some(rpcs) = s["expect"].get(key).and_then(Json::as_array) else {
+                continue;
+            };
+            assert!(
+                up > 1,
+                "retry.yaml: {name}: {key} proves nothing on one node"
+            );
+            for rpc in rpcs {
+                assert!(
+                    s["expect"]["calls"].get(rpc.as_str().unwrap()).is_some(),
+                    "retry.yaml: {name}: {key}: `{rpc}` not in calls"
+                );
+            }
+        }
         for (rpc, replies) in s
             .get("server")
             .and_then(Json::as_object)

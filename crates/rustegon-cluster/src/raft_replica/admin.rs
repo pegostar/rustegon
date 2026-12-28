@@ -977,6 +977,8 @@ impl RaftStore {
             // The engine refuses flushes until reopened (`LsmEngine::flush`); the log is kept
             // so the reopened store sees one consistent replica (method docs).
             inner.failed = true;
+            let cause = "flushing the deletion of a range failed";
+            let _ = self.failure.set(cause.to_owned());
         }
         locked(&self.snapshots.ranges).remove(&range_id);
         locked(&self.serving).remove(&range_id);

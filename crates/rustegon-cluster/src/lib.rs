@@ -7,6 +7,7 @@
 //! [`rustegon_mvcc::Replica`]; M5 adds the Raft replica ([`raft_replica`]) and the peer transport
 //! between nodes ([`peer`]); the cluster services arrive in M6.
 
+pub mod advertise;
 pub mod allocator;
 pub mod capacity;
 pub mod clock_offset;
@@ -28,8 +29,10 @@ pub mod range_split;
 pub mod replica_gc;
 pub mod replica_tombstone;
 pub mod replication_lag;
+pub mod space;
 pub mod split_queue;
 pub mod staging;
+pub mod version;
 
 /// The fault points of this crate (`rustegon_sim_api::fault`, PD-490), for harnesses that
 /// enumerate them: the apply path of a committed entry and the proposal path of a leader.

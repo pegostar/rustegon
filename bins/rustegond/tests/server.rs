@@ -715,6 +715,190 @@ fn nfr_rel_002_rustegond_restart_preserves_data_and_rolls_back_open_transactions
     assert!(daemon.stop().success());
 }
 
+/// NFR-REL-004, ADR-054 point 2: a node below `storage.min_free_space` refuses client writes,
+/// deletes and new objects with `RGN-5003`, and goes on reading and dropping, ready.
+#[test]
+fn nfr_rel_004_rustegond_short_of_space_refuses_writes_and_serves_reads() {
+    let env = Env::new();
+    let password_file = env.root.path().join("admin.pw");
+    std::fs::write(&password_file, format!("{PASSWORD}\n")).unwrap();
+    let daemon = env.start(&[
+        "--admin-password-file",
+        &password_file.display().to_string(),
+    ]);
+    runtime().block_on(async {
+        let channel = tls_channel(&env.pki, daemon.grpc).await;
+        let (token, _) = login(&channel, "admin", PASSWORD).await;
+        let mut schema = SchemaServiceClient::new(channel.clone());
+        let database = CreateDatabaseRequest {
+            name: "shop".into(),
+            ..CreateDatabaseRequest::default()
+        };
+        schema
+            .create_database(authed(database, &token))
+            .await
+            .unwrap();
+        schema
+            .create_collection(authed(collection_request("items"), &token))
+            .await
+            .unwrap();
+        DocumentServiceClient::new(channel)
+            .insert(authed(insert_request(1), &token))
+            .await
+            .unwrap();
+    });
+    assert!(daemon.stop().success());
+
+    let limit = format!("storage.min_free_space={}", i64::MAX);
+    let daemon = env.start(&["--set", &limit]);
+    runtime().block_on(async {
+        let channel = tls_channel(&env.pki, daemon.grpc).await;
+        // Sessions are the node's own writes.
+        let (token, _) = login(&channel, "admin", PASSWORD).await;
+        let mut documents = DocumentServiceClient::new(channel.clone());
+        let mut schema = SchemaServiceClient::new(channel);
+        let id = pb::Value {
+            rdoc_value: rdoc::encode_value(&Value::Int64(1)).unwrap(),
+        };
+        let delete = pb::DeleteRequest {
+            database: "shop".into(),
+            collection: "items".into(),
+            id: Some(id.clone()),
+            ..pb::DeleteRequest::default()
+        };
+        let refused = [
+            documents
+                .insert(authed(insert_request(2), &token))
+                .await
+                .map(drop),
+            documents.delete(authed(delete, &token)).await.map(drop),
+            schema
+                .create_collection(authed(collection_request("more"), &token))
+                .await
+                .map(drop),
+        ];
+        for answer in refused {
+            let e = answer.unwrap_err();
+            assert_eq!(e.code(), tonic::Code::ResourceExhausted, "{e}");
+            assert!(e.message().contains("min_free_space"), "{e}");
+        }
+        let get = pb::GetRequest {
+            database: "shop".into(),
+            collection: "items".into(),
+            id: Some(id),
+            ..pb::GetRequest::default()
+        };
+        let found = documents.get(authed(get, &token)).await.unwrap();
+        assert!(found.into_inner().document.is_some());
+        let (status, _) = rest_get(&env.pki, daemon.http, "/api/v1/health/ready").await;
+        assert!(status.contains("200"), "{status}");
+        // What frees space is allowed.
+        let unwanted = pb::DropCollectionRequest {
+            database: "shop".into(),
+            name: "items".into(),
+            ..pb::DropCollectionRequest::default()
+        };
+        schema
+            .drop_collection(authed(unwanted, &token))
+            .await
+            .unwrap();
+    });
+    assert!(daemon.stop().success());
+}
+
+fn collection_request(name: &str) -> pb::CreateCollectionRequest {
+    pb::CreateCollectionRequest {
+        database: "shop".into(),
+        name: name.into(),
+        ..pb::CreateCollectionRequest::default()
+    }
+}
+
+/// Inserts `{_id: id}` into `shop.items` outside a transaction.
+fn insert_request(id: i64) -> pb::InsertRequest {
+    let mut d = Document::new();
+    d.insert("_id", Value::Int64(id));
+    pb::InsertRequest {
+        database: "shop".into(),
+        collection: "items".into(),
+        documents: vec![pb::Document {
+            rdoc: rdoc::encode(&d).unwrap(),
+        }],
+        ..pb::InsertRequest::default()
+    }
+}
+
+/// TC-CHAOS-011, NFR-REL-003, ADR-053: a node whose log sync fails exits with code 3 without a
+/// drain or a flush, names the cause once, and holds every acknowledged write when it is started
+/// again. The fault switch exists in debug builds only (`slow_io.rs`).
+#[cfg(debug_assertions)]
+#[test]
+fn tc_chaos_011_rustegond_exits_when_a_log_sync_fails_and_keeps_acknowledged_writes() {
+    let env = Env::new();
+    let password_file = env.root.path().join("admin.pw");
+    std::fs::write(&password_file, format!("{PASSWORD}\n")).unwrap();
+    let switch = env.root.path().join("fail-sync");
+    let mut cmd = env.command(&[
+        "--admin-password-file",
+        &password_file.display().to_string(),
+    ]);
+    cmd.env("RGN_TEST_FAIL_SYNC", &switch);
+    let mut daemon = Daemon::spawn(cmd);
+    let acknowledged = runtime().block_on(async {
+        let channel = tls_channel(&env.pki, daemon.grpc).await;
+        let (token, _) = login(&channel, "admin", PASSWORD).await;
+        let mut schema = SchemaServiceClient::new(channel.clone());
+        let database = CreateDatabaseRequest {
+            name: "shop".into(),
+            ..CreateDatabaseRequest::default()
+        };
+        schema
+            .create_database(authed(database, &token))
+            .await
+            .unwrap();
+        schema
+            .create_collection(authed(collection_request("items"), &token))
+            .await
+            .unwrap();
+        let mut documents = DocumentServiceClient::new(channel);
+        for id in 0..20 {
+            documents
+                .insert(authed(insert_request(id), &token))
+                .await
+                .unwrap();
+        }
+        std::fs::write(&switch, "rlog").unwrap();
+        // Never acknowledged: the sync it waits for fails.
+        let refused = documents.insert(authed(insert_request(20), &token)).await;
+        assert!(refused.is_err(), "acknowledged without a sync");
+        20
+    });
+    let failed_at = Instant::now();
+    assert_eq!(daemon.wait().code(), Some(3));
+    assert!(failed_at.elapsed() < Duration::from_secs(10));
+    let lines = env.log_lines();
+    let said = |msg: &str| lines.iter().filter(|l| l["msg"] == msg).count();
+    let failure = lines.iter().find(|l| l["msg"] == "rustegond failed");
+    let failure = failure.expect("the cause is logged").to_string();
+    assert!(failure.contains("injected sync failure"), "{failure}");
+    assert_eq!(said("rustegond failed"), 1);
+    assert_eq!(said("memtables flushed"), 0, "nothing is written any more");
+
+    std::fs::remove_file(&switch).unwrap();
+    let daemon = env.start(&[]);
+    runtime().block_on(async {
+        let channel = tls_channel(&env.pki, daemon.grpc).await;
+        let (token, _) = login(&channel, "admin", PASSWORD).await;
+        let mut documents = DocumentServiceClient::new(channel);
+        for id in 0..acknowledged {
+            // Its key is taken: the write survived.
+            let again = documents.insert(authed(insert_request(id), &token)).await;
+            assert_eq!(again.unwrap_err().code(), tonic::Code::AlreadyExists);
+        }
+    });
+    assert!(daemon.stop().success());
+}
+
 /// Inserts `{_id: id}` into `shop.items` within transaction `txn`.
 async fn insert_in(channel: &Channel, token: &str, txn: &str, id: i64) {
     let mut d = Document::new();
@@ -1073,14 +1257,19 @@ fn tc_ops_001_rustegond_startup_errors_name_the_reason() {
     assert!(stderr.contains("cannot bind"), "{stderr}");
 }
 
-/// PD-054: the continuation-token key is created once in the data directory and reused.
+/// PD-054, PD-804: a configured continuation-token key file is created once and reused; by
+/// default there is none.
 #[test]
 fn pd_054_rustegond_keeps_cursor_token_key_across_restarts() {
     let env = Env::new();
     let key_file = env.data_dir().join("cursor-token.key");
     assert!(env.start(&[]).stop().success());
+    assert!(!key_file.exists());
+    let setting = format!("security.cursor_token_key_file={}", key_file.display());
+    let configured = ["--set", setting.as_str()];
+    assert!(env.start(&configured).stop().success());
     let first = std::fs::read(&key_file).unwrap();
     assert_eq!(first.len(), 65);
-    assert!(env.start(&[]).stop().success());
+    assert!(env.start(&configured).stop().success());
     assert_eq!(std::fs::read(&key_file).unwrap(), first);
 }

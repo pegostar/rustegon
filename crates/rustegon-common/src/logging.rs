@@ -202,7 +202,9 @@ impl JsonLayer {
         obj.insert("node_id".into(), self.node_id.clone().into());
         obj.insert("channel".into(), channel.into());
         obj.insert("msg".into(), fields.message.unwrap_or_default().into());
-        obj.insert("trace_id".into(), fields.trace_id.into());
+        // An event inside a request need not name its trace (NFR-OBS-001).
+        let trace = || crate::trace::current().map(|t| crate::trace::hex(&t));
+        obj.insert("trace_id".into(), fields.trace_id.or_else(trace).into());
         obj.insert("target".into(), target.into());
         for (key, value) in fields.fields {
             // Reserved names keep their meaning; a colliding event field is kept under a prefix.
@@ -610,6 +612,10 @@ mod tests {
             |_| {
                 info!(user = "bob", count = 3, "hello {}", "world");
                 warn!(target: "audit", trace_id = "4bf92f3577b34da6", ts = "x", "audited");
+                crate::trace::scope(Some([0xAB; 16]), || {
+                    info!("in a request");
+                    info!(trace_id = "own", "names its own");
+                });
             },
         );
         assert_eq!(files.len(), 1);
@@ -617,7 +623,9 @@ mod tests {
             .iter()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[2]["trace_id"], "ab".repeat(16));
+        assert_eq!(lines[3]["trace_id"], "own");
         let first = &lines[0];
         assert_eq!(first["ts"], "2026-11-02T23:59:00.000000Z");
         assert_eq!(first["level"], "INFO");

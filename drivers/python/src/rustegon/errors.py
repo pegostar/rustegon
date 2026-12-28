@@ -44,6 +44,11 @@ __all__ = [
 class RustegonException(Exception):
     """Base class of every Rustegon error (``Base`` in errors-map.yaml)."""
 
+    # For the retry policy (retry.yaml R9): the error carries the server's ``ErrorDetail``; no
+    # connection could be opened, so nothing was sent.
+    _answered = False
+    _unconnected = False
+
     def __init__(
         self,
         message: str,

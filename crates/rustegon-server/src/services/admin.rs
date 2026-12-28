@@ -90,6 +90,25 @@ pub struct UserUpdate {
     pub must_change_password: Option<bool>,
     /// X.509 subject (cannot change: it is the name).
     pub x509_subject: Option<String>,
+    /// End a lockout after failed logins, on every node (FR-SEC-006).
+    pub unlock: bool,
+}
+
+impl UserUpdate {
+    /// Whether it ends the user's sessions (`users::set_*`: the credential epoch changes).
+    fn revokes_sessions(&self) -> bool {
+        self.password.is_some() || self.roles.is_some() || self.disabled == Some(true)
+    }
+
+    /// Whether it changes the user, not only its lockout.
+    fn changes(&self) -> bool {
+        self.password.is_some()
+            || self.roles.is_some()
+            || self.disabled.is_some()
+            || self.must_change_password.is_some()
+            || self.x509_subject.is_some()
+            || !self.unlock
+    }
 }
 
 /// A role as reported by the service.
@@ -268,6 +287,66 @@ pub struct ClusterRanges {
     pub lease_counts: Vec<(u64, u64)>,
 }
 
+/// One member as `GET /cluster/version` reports it (PD-777).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeVersionStatus {
+    /// Node id.
+    pub node_id: u64,
+    /// The `major.minor` it published; `None`: nothing yet.
+    pub version: Option<String>,
+    /// Since when it runs that version (Unix ms).
+    pub since_unix_ms: Option<i64>,
+}
+
+/// The cluster version and what stands between it and a finalization (PD-777;
+/// database-engine.md §8.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterVersionStatus {
+    /// The cluster version, `major.minor`.
+    pub cluster_version: String,
+    /// The answering node's binary version.
+    pub binary_version: String,
+    /// Every member that is not decommissioned.
+    pub nodes: Vec<NodeVersionStatus>,
+    /// The members that do not run the answering node's binary version.
+    pub blocked_by: Vec<u64>,
+    /// The cluster version is below the answering node's and nothing blocks the finalization.
+    pub finalizable: bool,
+}
+
+/// Default size of `GET /diagnostics/logs` (PD-781): 64 MiB.
+pub const LOGS_DEFAULT_BYTES: u64 = 64 << 20;
+/// Largest size `GET /diagnostics/logs` accepts: 1 GiB.
+pub const LOGS_MAX_BYTES: u64 = 1 << 30;
+
+/// The node's own log files, for the diagnostics bundle (FR-OPS-006, PD-781), installed by
+/// `rustegond` ([`crate::services::Services::with_logs`]).
+pub trait LogsControl: Send + Sync + 'static {
+    /// The newest bytes of the node's JSON log files, at most `max_bytes`: whole lines,
+    /// oldest first. Blocking.
+    ///
+    /// # Errors
+    /// RGN-5001 when the log directory cannot be read.
+    fn recent(&self, max_bytes: u64) -> Result<Vec<u8>, Error>;
+}
+
+/// The process side of the cluster version API (PD-777), installed by `rustegond` in both
+/// modes ([`crate::services::Services::with_cluster_version`]). Both calls block.
+pub trait ClusterVersionControl: Send + Sync + 'static {
+    /// The version records as range 1's leaseholder has them.
+    ///
+    /// # Errors
+    /// RGN-3001/3002 while range 1 is not served.
+    fn status(&self) -> Result<ClusterVersionStatus, Error>;
+
+    /// Finalizes the cluster at the answering node's binary version.
+    ///
+    /// # Errors
+    /// RGN-2009 (`details.blocked_by`) while a member does not run it; RGN-5007 when this
+    /// binary may not serve the cluster; as [`ClusterVersionControl::status`].
+    fn finalize(&self) -> Result<ClusterVersionStatus, Error>;
+}
+
 /// The process side of the cluster membership API (PD-380), installed by `rustegond` in
 /// cluster mode ([`crate::services::Services::with_cluster_control`]). The changes block until
 /// they are in force or a bounded wait ends: the service runs them on the blocking pool.
@@ -364,6 +443,8 @@ pub struct AdminService {
     control: Option<Arc<dyn NodeControl>>,
     cluster: Option<Arc<dyn ClusterControl>>,
     kek: Option<Arc<dyn KekControl>>,
+    version: Option<Arc<dyn ClusterVersionControl>>,
+    logs: Option<Arc<dyn LogsControl>>,
 }
 
 impl std::fmt::Debug for AdminService {
@@ -373,6 +454,8 @@ impl std::fmt::Debug for AdminService {
             .field("restartable", &self.control.is_some())
             .field("cluster", &self.cluster.is_some())
             .field("kek_rotation", &self.kek.is_some())
+            .field("cluster_version", &self.version.is_some())
+            .field("logs", &self.logs.is_some())
             .finish()
     }
 }
@@ -509,6 +592,8 @@ impl AdminService {
             control: None,
             cluster: None,
             kek: None,
+            version: None,
+            logs: None,
         }
     }
 
@@ -525,6 +610,89 @@ impl AdminService {
     pub(crate) fn with_cluster(mut self, cluster: Arc<dyn ClusterControl>) -> Self {
         self.cluster = Some(cluster);
         self
+    }
+
+    pub(crate) fn with_logs(mut self, logs: Arc<dyn LogsControl>) -> Self {
+        self.logs = Some(logs);
+        self
+    }
+
+    /// The newest bytes of this node's log files, whole JSON lines, oldest first (FR-OPS-006,
+    /// PD-781; rule of `UpdateSettings`, `cluster_manage`: logs can quote statements).
+    /// `max_bytes`: [`LOGS_DEFAULT_BYTES`] when absent, at most [`LOGS_MAX_BYTES`].
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003; RGN-1001 for a size of 0 or above the maximum; RGN-2009
+    /// `not_supported` without a [`LogsControl`]; as [`LogsControl::recent`].
+    pub async fn recent_logs(
+        &self,
+        ctx: &RequestContext,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>, Error> {
+        // Authorization first: the size is looked at only for a caller allowed to read logs.
+        let sec = self.guard(ctx, "UpdateSettings").await?;
+        Self::admin_op(sec, ctx)?;
+        let max_bytes = max_bytes.unwrap_or(LOGS_DEFAULT_BYTES);
+        if max_bytes == 0 || max_bytes > LOGS_MAX_BYTES {
+            return Err(invalid(format!("maxBytes must be 1..={LOGS_MAX_BYTES}"))
+                .with_detail("field", "maxBytes"));
+        }
+        let logs = self
+            .logs
+            .clone()
+            .ok_or_else(|| not_supported("reading the log files"))?;
+        blocking(move || logs.recent(max_bytes)).await
+    }
+
+    pub(crate) fn with_version(mut self, version: Arc<dyn ClusterVersionControl>) -> Self {
+        self.version = Some(version);
+        self
+    }
+
+    fn version(&self) -> Result<Arc<dyn ClusterVersionControl>, Error> {
+        self.version
+            .clone()
+            .ok_or_else(|| not_supported("the cluster version API"))
+    }
+
+    /// The cluster version, every member's version and what blocks a finalization (PD-777;
+    /// rule of `GetSettings`, `cluster_view`).
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003; as [`ClusterVersionControl::status`].
+    pub async fn cluster_version(
+        &self,
+        ctx: &RequestContext,
+    ) -> Result<ClusterVersionStatus, Error> {
+        self.guard(ctx, "GetSettings").await?;
+        let version = self.version()?;
+        blocking(move || version.status()).await
+    }
+
+    /// Finalizes a rolling upgrade (PD-777; rule of `UpdateSettings`, `cluster_manage`): the
+    /// previous version cannot come back afterwards. Audited as `settings_change` with
+    /// `details.op = finalize_upgrade`.
+    ///
+    /// # Errors
+    /// RGN-4001/4002/4003; as [`ClusterVersionControl::finalize`].
+    pub async fn finalize_cluster_version(
+        &self,
+        ctx: &RequestContext,
+    ) -> Result<ClusterVersionStatus, Error> {
+        let sec = self.guard(ctx, "UpdateSettings").await?;
+        Self::admin_op(sec, ctx)?;
+        let version = self.version()?;
+        let result = blocking(move || version.finalize()).await;
+        let (outcome, target) = match &result {
+            Ok(status) => (AuditOutcome::Success, status.cluster_version.clone()),
+            Err(_) => (AuditOutcome::Failure, String::new()),
+        };
+        let event = sec
+            .event(ctx, AuditEventKind::SettingsChange, outcome)
+            .detail("op", "finalize_upgrade")
+            .detail("target", target);
+        sec.audit_or_log(event).await;
+        result
     }
 
     fn cluster(&self) -> Result<Arc<dyn ClusterControl>, Error> {
@@ -740,7 +908,7 @@ impl AdminService {
     }
 
     /// `RotateKek` (security.md §6.2, PD-763): the KEK of the node's pending `[storage]`
-    /// becomes its active KEK, online. Audited as `settings_change` with `details.op =
+    /// becomes its active KEK, online. Audited as `key_operation` with `details.op =
     /// kek_rotate` and, on success, the KEK ids (key check values, never key material).
     ///
     /// # Errors
@@ -757,7 +925,7 @@ impl AdminService {
         let mut event = sec
             .event(
                 ctx,
-                AuditEventKind::SettingsChange,
+                AuditEventKind::KeyOperation,
                 if result.is_ok() {
                     AuditOutcome::Success
                 } else {
@@ -932,6 +1100,8 @@ impl AdminService {
         let now = sec.clock().wall();
         let rng = Arc::clone(sec.rng());
         let target = update.name.clone();
+        let (unlock, changes) = (update.unlock, update.changes());
+        let revokes = update.revokes_sessions();
         // The PBKDF2 of a new password runs before the transaction (`Security::compute`).
         let credentials = match update.password.clone() {
             Some(pw) => {
@@ -987,11 +1157,22 @@ impl AdminService {
                     };
                     user = users::set_password_change(t, name, change, now)?;
                 }
+                if update.unlock {
+                    users::unlock_user(t, name, now)?;
+                }
                 Ok(user_info(&user))
             })
             .await?;
-        sec.key_cache().invalidate_user(&target);
-        Self::audited(sec, ctx, AuditEventKind::UserChange, "update", &target).await;
+        if unlock {
+            Self::audited(sec, ctx, AuditEventKind::AccountUnlocked, "unlock", &target).await;
+        }
+        if changes {
+            sec.key_cache().invalidate_user(&target);
+            Self::audited(sec, ctx, AuditEventKind::UserChange, "update", &target).await;
+        }
+        if revokes {
+            Self::audited(sec, ctx, AuditEventKind::SessionRevoked, "update", &target).await;
+        }
         Ok(updated)
     }
 
@@ -1015,6 +1196,7 @@ impl AdminService {
         .await?;
         sec.key_cache().invalidate_user(name);
         Self::audited(sec, ctx, AuditEventKind::UserChange, "drop", name).await;
+        Self::audited(sec, ctx, AuditEventKind::SessionRevoked, "drop", name).await;
         Ok(())
     }
 
@@ -1032,7 +1214,7 @@ impl AdminService {
     ) -> Result<(), Error> {
         let sec = self.guard(ctx, "ChangePassword").await?;
         let user = ctx.require_principal()?.user.clone();
-        sec.lockout().check(&user)?;
+        sec.check_lockout(ctx, &user).await?;
         let settings = sec.authn_settings();
         let rng = Arc::clone(sec.rng());
         let now = sec.clock().wall();
@@ -1107,6 +1289,14 @@ impl AdminService {
             sec,
             ctx,
             AuditEventKind::UserChange,
+            "change_password",
+            &user,
+        )
+        .await;
+        Self::audited(
+            sec,
+            ctx,
+            AuditEventKind::SessionRevoked,
             "change_password",
             &user,
         )

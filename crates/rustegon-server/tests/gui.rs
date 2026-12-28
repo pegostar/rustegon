@@ -62,7 +62,7 @@ fn services() -> Services {
         NodeIdentity {
             node_id: 7,
             features: vec![],
-            client_addresses: vec![],
+            client_addresses: vec![].into(),
         },
     )
 }

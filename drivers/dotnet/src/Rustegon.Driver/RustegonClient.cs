@@ -106,12 +106,12 @@ public sealed class RustegonClient : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// Logs in now instead of at the first operation (<c>Client.Create</c> of the conformance
-    /// suite: wrong credentials and a required password change surface here).
+    /// suite: wrong credentials and a required password change surface here), on any node that can be reached.
     /// </summary>
-    internal async Task ConnectAsync(CancellationToken cancellationToken = default)
+    internal Task ConnectAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        _ = await _auth.GetAuthorizationAsync(_executor.AnyInvoker(), cancellationToken).ConfigureAwait(false);
+        return _executor.LoginAsync(cancellationToken);
     }
 
     /// <summary>A database handle (no I/O).</summary>

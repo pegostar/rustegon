@@ -60,6 +60,7 @@ pub use import::{
     import_channel,
 };
 pub use principal::{Anonymous, PrincipalResolver};
+pub(crate) use query::txn_age_ms;
 pub use query::{
     ExecuteInput, ExecuteStream, ExplainInput, QueryOptions, QueryService, QueryStats, QueryText,
     ResultBatch, Warning,
@@ -100,8 +101,39 @@ impl std::fmt::Debug for ServiceDeps {
     }
 }
 
+/// The addresses `GetServerInfo` announces (DEC-067), shared with the task that keeps them.
+#[derive(Debug, Clone, Default)]
+pub struct ClientAddresses(Arc<std::sync::RwLock<Vec<String>>>);
+
+impl ClientAddresses {
+    /// Replaces the list.
+    pub fn set(&self, addresses: Vec<String>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = addresses;
+    }
+
+    /// The list now.
+    #[must_use]
+    pub fn get(&self) -> Vec<String> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl From<Vec<String>> for ClientAddresses {
+    fn from(addresses: Vec<String>) -> Self {
+        let list = Self::default();
+        list.set(addresses);
+        list
+    }
+}
+
 /// What this node reports about itself.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeIdentity {
     /// Node id, sent in the `rgn-node-id` response trailer.
     pub node_id: u64,
@@ -109,7 +141,7 @@ pub struct NodeIdentity {
     /// services are actually served may be listed.
     pub features: Vec<String>,
     /// Client endpoints (`host:port`) of the cluster nodes, for topology-aware drivers.
-    pub client_addresses: Vec<String>,
+    pub client_addresses: ClientAddresses,
 }
 
 /// A network in [`Services`] (the trait object has no `Debug`).
@@ -417,6 +449,22 @@ impl Services {
     #[must_use]
     pub fn with_cluster_control(mut self, cluster: Arc<dyn admin::ClusterControl>) -> Self {
         self.admin = self.admin.clone().with_cluster(cluster);
+        self
+    }
+
+    /// Installs the reader of the node's log files (`rustegond`, PD-781): without one
+    /// `/diagnostics/logs` answers RGN-2009 `not_supported`.
+    #[must_use]
+    pub fn with_logs(mut self, logs: Arc<dyn admin::LogsControl>) -> Self {
+        self.admin = self.admin.clone().with_logs(logs);
+        self
+    }
+
+    /// Installs the cluster version API of the process (`rustegond`, PD-777): without one
+    /// `/cluster/version` answers RGN-5007.
+    #[must_use]
+    pub fn with_cluster_version(mut self, version: Arc<dyn admin::ClusterVersionControl>) -> Self {
+        self.admin = self.admin.clone().with_version(version);
         self
     }
 

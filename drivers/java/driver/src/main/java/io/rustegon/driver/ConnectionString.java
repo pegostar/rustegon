@@ -45,7 +45,7 @@ import java.util.Optional;
  *       {@code apiKey} alone implies {@code APIKEY} and is refused with the other mechanisms;
  *   <li>{@code appName}, {@code connectTimeoutMs}, {@code operationTimeoutMs},
  *       {@code connectionsPerEndpoint} (1-64), {@code retryReads}, {@code retryWrites},
- *       {@code maxRetries} (0-10);
+ *       {@code maxRetries} (0-10), {@code discoverTopology};
  *   <li>{@code readConsistency} ({@code linearizable}, {@code bounded_staleness},
  *       {@code follower}), {@code maxStalenessMs} (required by {@code bounded_staleness}),
  *       {@code writeConcern} ({@code majority},
@@ -64,7 +64,8 @@ public final class ConnectionString {
     private static final List<String> OPTIONS = List.of("tls", "tlsCaFile",
             "tlsCertificateFile", "tlsKeyFile", "tlsServerName", "authMechanism", "apiKey", "appName",
             "connectTimeoutMs", "operationTimeoutMs", "connectionsPerEndpoint", "retryReads",
-            "retryWrites", "maxRetries", "readConsistency", "maxStalenessMs", "writeConcern");
+            "retryWrites", "maxRetries", "discoverTopology", "readConsistency", "maxStalenessMs",
+            "writeConcern");
 
     private final List<String> endpoints;
     private final String user;
@@ -412,6 +413,8 @@ public final class ConnectionString {
         option("retryReads").ifPresent(v -> b.retryReads(bool(v, "retryReads")));
         option("retryWrites").ifPresent(v -> b.retryWrites(bool(v, "retryWrites")));
         option("maxRetries").ifPresent(v -> b.maxRetries(parseInt(v, "maxRetries")));
+        option("discoverTopology")
+                .ifPresent(v -> b.discoverTopology(bool(v, "discoverTopology")));
         option("readConsistency").ifPresent(v -> b.readConsistency(
                 enumValue(ReadConsistency.class, v, "readConsistency")));
         option("maxStalenessMs").ifPresent(v -> b.maxStaleness(millis(v, "maxStalenessMs")));

@@ -427,6 +427,34 @@ impl Security {
         &self.lockout
     }
 
+    /// Refuses an attempt of `user` while its account is locked, unless an administrator
+    /// unlocked it, on any node, after this node locked it (`rustegon_security::lockout`).
+    ///
+    /// # Errors
+    /// `RGN-4007`; store errors.
+    pub async fn check_lockout(&self, ctx: &RequestContext, user: &str) -> Result<(), Error> {
+        let Err(locked) = self.lockout.check(user) else {
+            return Ok(());
+        };
+        let name = user.to_owned();
+        let unlocked = self
+            .transact(ctx, Completion::Abandon, move |t| {
+                Ok(authn::users::unlocked_at(t, &name)?)
+            })
+            .await?;
+        // Ages, not instants: the lock is on this node's monotonic clock, the unlock on the
+        // wall clock of the node that served it.
+        let age = unlocked.and_then(|at| self.clock.wall().duration_since(at).ok());
+        match (self.lockout.locked_for(user), age) {
+            (Some(lock), Some(unlock)) if unlock <= lock => {
+                self.lockout.unlock(user);
+                Ok(())
+            }
+            (None, _) => Ok(()),
+            _ => Err(locked),
+        }
+    }
+
     /// The verified API key cache.
     #[must_use]
     pub fn key_cache(&self) -> &VerifiedKeyCache {
@@ -570,6 +598,26 @@ impl Security {
         if let Err(e) = self.audit(event).await {
             tracing::error!(event = %kind, error = %e, "audit record could not be written");
         }
+    }
+
+    /// Audits the outcome of an operation that was carried out or failed (`details.op`,
+    /// `details.target`: names only, never values).
+    pub async fn audit_outcome(
+        &self,
+        ctx: &RequestContext,
+        kind: AuditEventKind,
+        op: &str,
+        target: &str,
+        done: bool,
+    ) {
+        let outcome = if done {
+            AuditOutcome::Success
+        } else {
+            AuditOutcome::Failure
+        };
+        let event = self.event(ctx, kind, outcome);
+        self.audit_or_log(event.detail("op", op).detail("target", target))
+            .await;
     }
 
     /// Checks `action` on `resource` for the request's principal; a denial is audited

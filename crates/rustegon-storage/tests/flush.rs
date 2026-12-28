@@ -24,7 +24,7 @@ use proptest::prelude::*;
 use rustegon_sim::SimFileSystem;
 use rustegon_sim_api::{File, FileSystem, OpenMode, StdFileSystem};
 use rustegon_storage::{
-    Memtable, StorageError, ValueKind, flush_memtable,
+    EngineOptions, LsmEngine, Memtable, StorageError, ValueKind, WriteBatch, flush_memtable,
     sst::{SstReader, SstReaderOptions, SstWriterOptions},
     version::{VersionSet, parse_file_name, sst_file_name},
 };
@@ -479,6 +479,7 @@ fn manifest_write_failure_keeps_sst_and_poisons_set_until_reopen() {
     });
     let fs: Arc<dyn FileSystem> = wrapper.clone();
     let mut versions = VersionSet::create(Arc::clone(&fs), dir).unwrap();
+    let failure = versions.failure();
     wrapper.armed.store(true, Ordering::SeqCst);
 
     let err = flush_memtable(
@@ -491,6 +492,7 @@ fn manifest_write_failure_keeps_sst_and_poisons_set_until_reopen() {
     )
     .unwrap_err();
     assert!(matches!(err, StorageError::Io(_)), "{err}");
+    assert!(failure.get().is_some());
     let sst = dir.join(sst_file_name(2));
     assert!(sim.open(&sst, OpenMode::Read).is_ok(), "SST must be kept");
 
@@ -518,4 +520,24 @@ fn manifest_write_failure_keeps_sst_and_poisons_set_until_reopen() {
             .unwrap()
             .contains(&sst)
     );
+}
+
+/// ADR-053 point 1, at the engine: what its owner asks before stopping the process.
+#[test]
+fn nfr_rel_003_the_engine_reports_a_failed_manifest_write_and_no_failed_sst() {
+    let sim = Arc::new(SimFileSystem::new());
+    let fs = Arc::new(FailManifestAppendFs {
+        sim: Arc::clone(&sim),
+        armed: AtomicBool::new(false),
+    });
+    let engine = LsmEngine::open(fs.clone(), Path::new("/db"), EngineOptions::default()).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(b"k", b"v".to_vec());
+    engine.write(&batch).unwrap();
+    sim.fail_next_syncs(1);
+    assert!(engine.flush().is_err());
+    assert_eq!(engine.failure(), None);
+    fs.armed.store(true, Ordering::SeqCst);
+    assert!(engine.flush().is_err());
+    assert!(engine.failure().unwrap().contains("MANIFEST"));
 }

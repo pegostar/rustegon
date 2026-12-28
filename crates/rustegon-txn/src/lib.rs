@@ -60,6 +60,7 @@
 //! Timestamps come from the HLC; durations (liveness, maximum duration) from the injected
 //! [`rustegon_sim_api::Clock`]'s monotonic time, so tests drive them deterministically.
 
+pub mod admin;
 pub mod config;
 mod conflict;
 mod coordinator;
@@ -69,6 +70,7 @@ pub mod eval;
 mod fault;
 pub mod fragment;
 mod gc;
+mod latch;
 pub mod load;
 pub mod lock_table;
 pub mod range;
@@ -83,6 +85,7 @@ mod txn;
 mod uncertainty;
 mod wire;
 
+pub use admin::{IndexUse, KillOutcome, QueryInfo, TxnAdmin, TxnInfo};
 pub use config::{
     AccessMode, Isolation, Priority, TxnConfig, TxnOptions, WRITE_CONCERN_ALL_TIMEOUT,
 };
@@ -100,7 +103,7 @@ pub use range::{
 pub use schema_lease::{
     DrainPeers, DueKeys, SCHEMA_LEASE, SchemaLeaseCache, decode_drained, encode_drain,
 };
-pub use settle::{in_settled_scope, request_deadline, settled, with_deadline};
+pub use settle::{in_settled_scope, request_deadline, settled, with_cancel, with_deadline};
 pub use stats::{RestartReason, TxnStatsSnapshot};
 pub use txn::{CommitDeadline, Txn, WriteFence};
 pub use wire::RANGE_RPC_VERSION;

@@ -470,6 +470,7 @@ class OpRunner:
             isolation=IsolationLevel(m["isolation"]) if "isolation" in m else None,
             read_only=bool(m.get("readOnly")),
             max_retry_time=m["maxRetryTimeMs"] / 1000 if "maxRetryTimeMs" in m else 120.0,
+            label=m.get("label"),
         )
 
     def _params(self, args: Mapping[str, Any]) -> dict[str, Any]:

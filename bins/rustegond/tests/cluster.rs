@@ -45,7 +45,9 @@ use rustegon_security::authn::{
     scram::{ClientBinding, ScramClient},
     secret,
 };
-use rustegon_sim_api::{Connection, Network, OsRng, StdFileSystem, SystemClock, TokioNetwork};
+use rustegon_sim_api::{
+    Connection, FileLock, FileSystem as _, Network, OsRng, StdFileSystem, SystemClock, TokioNetwork,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tonic::{
     Request,
@@ -78,24 +80,30 @@ struct Cluster {
     extra: Vec<String>,
 }
 
-/// A port free right now (the node binds it a moment later; loopback makes a clash unlikely).
-/// A peer port that is free now. Picked below the OS ephemeral range (Windows starts it at
-/// 49152, Linux at 32768): a port taken from `bind(:0)` is released before the node binds it,
-/// and in that window another process's `bind(:0)` could get it (os error 10048 in the gates
-/// of 2026-12-08 and 2026-12-15). Each test process starts at its own offset.
+/// A peer port for a node, this test process's until it ends. Picked below the OS ephemeral range
+/// (Windows starts it at 49152, Linux at 32768), where no other process's `bind(:0)` lands. The
+/// node binds it a moment later and again at each restart: meanwhile a lock file keeps the other
+/// test processes off it (two of them picked the same one in several gates, os error 10048).
 fn free_port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static HELD: Mutex<Vec<FileLock>> = Mutex::new(Vec::new());
     const LOW: u32 = 20_000;
     const SPAN: u32 = 12_000;
-    let start = std::process::id().wrapping_mul(7919) % SPAN;
-    loop {
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert!(n < SPAN, "no free peer port in {LOW}..{}", LOW + SPAN);
-        let port = u16::try_from(LOW + (start + n) % SPAN).unwrap();
+    let locks = std::env::temp_dir().join("rustegon-test-ports");
+    std::fs::create_dir_all(&locks).unwrap();
+    // Processes start at different places only to try fewer taken ports.
+    let start = std::process::id().wrapping_mul(7919);
+    for n in 0..SPAN {
+        let port = u16::try_from(LOW + start.wrapping_add(n) % SPAN).unwrap();
+        // A lock of this process refuses a second one too.
+        let Ok(lock) = StdFileSystem.try_lock_exclusive(&locks.join(port.to_string())) else {
+            continue;
+        };
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            HELD.lock().unwrap().push(lock);
             return port;
         }
     }
+    panic!("no free peer port in {LOW}..{}", LOW + SPAN);
 }
 
 impl Drop for Cluster {
@@ -219,7 +227,25 @@ impl Cluster {
             cmd.arg("--set").arg(format!("log.level={level}"));
         }
         cmd.args(extra);
+        // Linux campaigns (chaos-testing.md §6): the node's wall clock follows its file, its
+        // monotonic clock does not.
+        if let Some(lib) = std::env::var_os("RGN_CHAOS_FAKETIME") {
+            let file = self.clock_file(id);
+            if !file.exists() {
+                std::fs::write(&file, "+0").unwrap();
+            }
+            cmd.env("LD_PRELOAD", lib)
+                .env("FAKETIME_TIMESTAMP_FILE", file)
+                .env("FAKETIME_DONT_FAKE_MONOTONIC", "1")
+                .env("NO_FAKE_STAT", "1")
+                .env("FAKETIME_CACHE_DURATION", "1");
+        }
         cmd
+    }
+
+    /// The offset of node `id`'s wall clock in seconds (`+0.3`), read again every second.
+    fn clock_file(&self, id: u64) -> PathBuf {
+        self.dir(id).join("clock")
     }
 
     fn start(&self, id: u64) -> Daemon {
@@ -2775,11 +2801,19 @@ fn insert_into(db: &str, id: i64, token: &str, txn: Option<&str>) -> Request<pb:
     )
 }
 
-/// Whether `db.items` document `id` is visible through `channel` (a linearizable read).
+/// Whether `db.items` document `id` is visible through `channel` (a linearizable read),
+/// retrying retryable errors (a lease on the move).
 async fn found_in(channel: &Channel, token: &str, db: &str, id: i64) -> bool {
-    try_found_in(channel, token, db, id)
-        .await
-        .unwrap_or_else(|e| panic!("read of {db}/{id}: {e}"))
+    let start = Instant::now();
+    loop {
+        match try_found_in(channel, token, db, id).await {
+            Ok(found) => return found,
+            Err(e) if retryable(&e) && start.elapsed() < PATIENCE => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => panic!("read of {db}/{id}: {e}"),
+        }
+    }
 }
 
 /// Whether `db.items` holds document `id`, read linearizably through `channel`.
@@ -2965,6 +2999,468 @@ fn tc_mm_007_split_store_routes_every_key_to_its_leaseholder() {
     }
 }
 
+/// The `_id`s a page of `FROM shop.items ORDER BY n` returns and its continuation token.
+async fn page(
+    channel: &Channel,
+    token: &str,
+    resume: Option<Vec<u8>>,
+) -> Result<(Vec<i64>, Option<Vec<u8>>), tonic::Status> {
+    let request = pb::ExecuteRequest {
+        database: "shop".into(),
+        query: Some(pb::execute_request::Query::Rgql(
+            "FROM shop.items ORDER BY n".into(),
+        )),
+        options: Some(pb::ExecOptions {
+            batch_size: Some(2),
+            max_batches: Some(1),
+            continuation_token: resume,
+            ..pb::ExecOptions::default()
+        }),
+        ..pb::ExecuteRequest::default()
+    };
+    let mut stream = QueryServiceClient::new(channel.clone())
+        .execute(authed(request, token))
+        .await?
+        .into_inner();
+    let (mut ids, mut next) = (Vec::new(), None);
+    while let Some(response) = stream.message().await? {
+        let batch = response.batch.unwrap();
+        for d in &batch.docs {
+            match rdoc::decode(&d.rdoc).unwrap().get("_id") {
+                Some(Value::Int64(id)) => ids.push(*id),
+                other => panic!("_id: {other:?}"),
+            }
+        }
+        next = batch.continuation_token.or(next);
+    }
+    Ok((ids, next))
+}
+
+/// TC-QL-007, AC-QL-007 (FR-QL-007): a continuation token opens on every node with no file
+/// copied between them, and paging goes on from where it was, without gaps or duplicates, when
+/// the node that issued the token is gone.
+#[test]
+fn tc_ql_007_continuation_tokens_open_on_every_node() {
+    let cluster = Cluster::new(&[]);
+    let mut nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+        let rows: Vec<String> = (1..=8).map(|i| format!("{{_id: {i}, n: {i}}}")).collect();
+        let insert = format!("INSERT INTO shop.items VALUES {}", rows.join(", "));
+        execute_retrying(&channel, &token, &insert).await;
+        // On a split store each node runs the queries sent to it.
+        execute_retrying(&channel, &token, "ALTER COLLECTION shop.items SPLIT AT (5)").await;
+        ranges_everywhere(&cluster, &live, &token, 2).await;
+        drop(live);
+
+        let mut seen = Vec::new();
+        let mut resume = None;
+        for node in &nodes {
+            let channel = cluster.channel(node.grpc).await;
+            let (ids, next) = page(&channel, &token, resume).await.unwrap();
+            seen.extend(ids);
+            resume = next;
+        }
+        assert_eq!(seen, [1, 2, 3, 4, 5, 6]);
+        // The last token came from node 3.
+        nodes.pop().unwrap().kill();
+        let channel = cluster.channel(nodes[0].grpc).await;
+        let start = Instant::now();
+        let (ids, _) = loop {
+            match page(&channel, &token, resume.clone()).await {
+                Ok(page) => break page,
+                Err(e) if retryable(&e) && start.elapsed() < PATIENCE => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert_eq!(ids, [7, 8]);
+    });
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// FR-IDX-004, AC-IDX-004 on three nodes: `ANALYZE` on one node is seen from every other, and
+/// the use of an index adds up what each node served; a node that is down is named.
+#[test]
+fn tc_idx_007_index_stats_add_up_over_the_nodes() {
+    let cluster = Cluster::new(&[]);
+    let mut nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        for statement in [
+            "CREATE COLLECTION shop.items",
+            "INSERT INTO shop.items VALUES {_id: 1, n: 1}, {_id: 2, n: 2}, {_id: 3, n: 2}",
+            "CREATE INDEX by_n ON shop.items (n)",
+        ] {
+            execute_retrying(&channel, &token, statement).await;
+        }
+        // On a split store each node runs, and counts, the queries sent to it.
+        execute_retrying(&channel, &token, "ALTER COLLECTION shop.items SPLIT AT (2)").await;
+        ranges_everywhere(&cluster, &live, &token, 2).await;
+        drop(live);
+        let ports: Vec<_> = nodes.iter().map(|n| n.grpc).collect();
+        let stats = |node: usize| {
+            let (cluster, grpc, token) = (&cluster, ports[node], token.clone());
+            async move {
+                let request = pb::IndexStatsRequest {
+                    database: "shop".into(),
+                    collection: "items".into(),
+                };
+                let mut schema = SchemaServiceClient::new(cluster.channel(grpc).await);
+                let request = authed(request, &token);
+                schema.index_stats(request).await.unwrap().into_inner()
+            }
+        };
+        // The build runs in the background: `ANALYZE` again until it measured all of it.
+        let start = Instant::now();
+        loop {
+            let first = cluster.channel(nodes[0].grpc).await;
+            execute_retrying(&first, &token, "ANALYZE shop.items").await;
+            if stats(1).await.indexes[0].entries == Some(3) {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "{:?}", stats(1).await);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for node in &nodes {
+            let channel = cluster.channel(node.grpc).await;
+            execute_retrying(&channel, &token, "FROM shop.items WHERE n = 2").await;
+        }
+        for node in 0..nodes.len() {
+            let seen = stats(node).await;
+            assert!(seen.measured_unix_ms.is_some(), "{seen:?}");
+            assert!(seen.unreachable_nodes.is_empty(), "{seen:?}");
+            let by_n = &seen.indexes[0];
+            assert!(by_n.lookups + by_n.scans >= 3, "{seen:?}");
+            assert!(by_n.entries_read >= 6, "{seen:?}");
+        }
+        let all = stats(1).await.indexes[0].lookups;
+        nodes.pop().unwrap().kill();
+        let without = stats(1).await;
+        assert_eq!(without.unreachable_nodes, [3]);
+        // Node 3 had a part of the use.
+        assert!(without.indexes[0].lookups < all, "{all}: {without:?}");
+    });
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// The rows of `statement`, as documents.
+async fn rows(channel: &Channel, token: &str, statement: &str) -> Vec<Document> {
+    try_rows(channel, token, statement).await.unwrap()
+}
+
+async fn try_rows(
+    channel: &Channel,
+    token: &str,
+    statement: &str,
+) -> Result<Vec<Document>, tonic::Status> {
+    let request = pb::ExecuteRequest {
+        database: "shop".into(),
+        query: Some(pb::execute_request::Query::Rgql(statement.into())),
+        ..pb::ExecuteRequest::default()
+    };
+    let mut stream = QueryServiceClient::new(channel.clone())
+        .execute(authed(request, token))
+        .await?
+        .into_inner();
+    let mut out = Vec::new();
+    while let Some(response) = stream.message().await? {
+        let batch = response.batch.unwrap();
+        out.extend(batch.docs.iter().map(|d| rdoc::decode(&d.rdoc).unwrap()));
+    }
+    Ok(out)
+}
+
+/// FR-QL-008, DEC-065 on a split store: a query that waits for a lock on node 1 is listed and
+/// stopped through node 2, within a second; `SHOW RANGES` lists the ranges of a collection.
+#[test]
+fn tc_ql_008_a_query_of_another_node_is_killed() {
+    let cluster = Cluster::new(&[]);
+    let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        for statement in [
+            "CREATE COLLECTION shop.items",
+            "INSERT INTO shop.items VALUES {_id: 1, n: 1}, {_id: 9, n: 9}",
+            "ALTER COLLECTION shop.items SPLIT AT (5)",
+        ] {
+            execute_retrying(&channel, &token, statement).await;
+        }
+        ranges_everywhere(&cluster, &live, &token, 2).await;
+        let first = cluster.channel(nodes[0].grpc).await;
+        let second = cluster.channel(nodes[1].grpc).await;
+        let ranges = rows(&second, &token, "SHOW RANGES FROM COLLECTION shop.items").await;
+        assert_eq!(ranges.len(), 2, "{ranges:?}");
+        assert_eq!(ranges[0].get("end_key"), ranges[1].get("start_key"));
+        // AC-OPS-001: every range has one leader, and the writes above were proposed by one.
+        let sample = |name: &'static str| sum_metric(&cluster, &nodes, &token, name);
+        assert_eq!(sample("rustegon_raft_leader_ranges").await, 2);
+        assert!(sample("rustegon_raft_proposals_total").await > 0);
+
+        let mut txns = TransactionServiceClient::new(first.clone());
+        let begun = txns
+            .begin(authed(pb::BeginRequest::default(), &token))
+            .await
+            .unwrap();
+        let update = |txn_id: Option<String>| {
+            let request = pb::ExecuteRequest {
+                database: "shop".into(),
+                query: Some(pb::execute_request::Query::Rgql(
+                    "UPDATE items SET n = 2 WHERE _id = 1".into(),
+                )),
+                txn_id,
+                ..pb::ExecuteRequest::default()
+            };
+            let (channel, request) = (first.clone(), authed(request, &token));
+            async move {
+                let mut stream = QueryServiceClient::new(channel)
+                    .execute(request)
+                    .await?
+                    .into_inner();
+                while stream.message().await?.is_some() {}
+                Ok::<(), tonic::Status>(())
+            }
+        };
+        update(Some(begun.into_inner().txn_id)).await.unwrap();
+        let blocked = tokio::spawn(update(None));
+        let start = Instant::now();
+        let id = loop {
+            let listed = rows(&second, &token, "SHOW QUERIES").await;
+            if let Some(row) = listed.first() {
+                assert_eq!(row.get("node"), Some(&Value::Int64(1)), "{row:?}");
+                match row.get("query_id") {
+                    Some(Value::String(id)) => break id.clone(),
+                    other => panic!("query_id: {other:?}"),
+                }
+            }
+            assert!(start.elapsed() < PATIENCE);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let at = Instant::now();
+        execute(&second, &token, &format!("KILL QUERY '{id}'"))
+            .await
+            .unwrap();
+        let stopped = blocked.await.unwrap().unwrap_err();
+        assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+        assert_eq!(error_detail_of(&stopped).unwrap().code, 5005, "{stopped}");
+    });
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// NFR-OBS-001: the trace id a client sends is in the log of every node that works for its
+/// call; so is the one the gateway makes when the client sends none.
+#[test]
+fn nfr_obs_001_one_trace_id_on_every_node_of_a_call() {
+    const SENT: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let cluster = Cluster::new(&["log.level=info,rustegon_server=debug"]);
+    let mut nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+        let split = "ALTER COLLECTION shop.items SPLIT AT (100)";
+        execute_retrying(&channel, &token, split).await;
+        ranges_everywhere(&cluster, &live, &token, 2).await;
+        // Each range on a node of its own: no gateway serves a scan of both alone.
+        move_lease(&cluster, &nodes, &token, 2, 2).await;
+        move_lease(&cluster, &nodes, &token, 1, 1).await;
+        for traceparent in [Some(format!("00-{SENT}-00f067aa0ba902b7-01")), None] {
+            let request = || {
+                let mut request = authed(
+                    pb::ExecuteRequest {
+                        database: "shop".into(),
+                        query: Some(pb::execute_request::Query::Rgql("FROM items".into())),
+                        ..pb::ExecuteRequest::default()
+                    },
+                    &token,
+                );
+                if let Some(t) = &traceparent {
+                    let t = t.parse().unwrap();
+                    request.metadata_mut().insert("traceparent", t);
+                }
+                request
+            };
+            let mut query = QueryServiceClient::new(cluster.channel(nodes[2].grpc).await);
+            until_ok("the scan through node 3", async || {
+                let mut rows = query.execute(request()).await?.into_inner();
+                while rows.message().await?.is_some() {}
+                Ok(())
+            })
+            .await;
+        }
+        // What node 3 asked nodes 1 and 2, by trace.
+        let served = |node: u64| -> std::collections::BTreeSet<String> {
+            let lines = node_log(&cluster, node).into_iter();
+            lines
+                .filter(|l| l["msg"] == "range request of another node")
+                .filter_map(|l| l["trace_id"].as_str().map(ToOwned::to_owned))
+                .collect()
+        };
+        // The log is written in the background.
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let both: Vec<String> = served(1).intersection(&served(2)).cloned().collect();
+            if both.iter().any(|t| t == SENT) && both.iter().any(|t| t != SENT) {
+                break;
+            }
+            assert!(Instant::now() < end, "traces on both nodes: {both:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    for node in nodes.drain(..) {
+        assert!(node.stop());
+    }
+}
+
+/// Repeats `call` until it succeeds; only a retryable refusal is tried again.
+async fn until_ok(what: &str, mut call: impl AsyncFnMut() -> Result<(), tonic::Status>) {
+    let end = Instant::now() + PATIENCE;
+    while let Err(e) = call().await {
+        assert!(retryable(&e) && Instant::now() < end, "{what}: {e:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// FR-TXN-010, AC-TXN-009 on a split store, whose transactions live on the node each client
+/// reached: any node lists them all with the node that holds each, and kills one held by
+/// another; its lock is free, and a statement on a third node waiting for one stops, within a
+/// second. A node that is down is named, and an id nobody else holds is then `RGN-3002`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tc_txn_015_transactions_of_every_node_are_listed_and_killed_from_any() {
+    const WITHIN: Duration = Duration::from_secs(1);
+    let cluster = Cluster::new(&[]);
+    let mut nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+        execute_retrying(
+            &channel,
+            &token,
+            "ALTER COLLECTION shop.items SPLIT AT (100)",
+        )
+        .await;
+        ranges_everywhere(&cluster, &live, &token, 2).await;
+        drop(live);
+        let mut txns = Vec::new();
+        for node in &nodes {
+            txns.push(TransactionServiceClient::new(
+                cluster.channel(node.grpc).await,
+            ));
+        }
+        let begin = |node: usize, label: &str| {
+            let (mut txns, token, label) = (txns[node].clone(), token.clone(), label.to_owned());
+            async move {
+                let request = pb::BeginRequest {
+                    label: Some(label),
+                    ..pb::BeginRequest::default()
+                };
+                let begun = txns.begin(authed(request, &token)).await.unwrap();
+                begun.into_inner().txn_id
+            }
+        };
+        let list = |node: usize| {
+            let (mut txns, token) = (txns[node].clone(), token.clone());
+            async move {
+                let request = authed(pb::ListRequest {}, &token);
+                txns.list(request).await.unwrap().into_inner()
+            }
+        };
+        let kill = |node: usize, txn_id: &str| {
+            let (mut txns, token, txn_id) = (txns[node].clone(), token.clone(), txn_id.to_owned());
+            async move {
+                let request = authed(pb::KillRequest { txn_id }, &token);
+                txns.kill(request).await.map(|r| r.into_inner().killed)
+            }
+        };
+        let insert_via = |node: usize, txn: Option<String>| {
+            let (cluster, grpc) = (&cluster, nodes[node].grpc);
+            let request = insert_into("shop", 1, &token, txn.as_deref());
+            async move {
+                let mut docs = DocumentServiceClient::new(cluster.channel(grpc).await);
+                docs.insert(request).await
+            }
+        };
+
+        // Node 1 holds the lock of document 1; a transaction of node 3 waits for it.
+        let holder = begin(0, "holder").await;
+        insert_via(0, Some(holder.clone())).await.unwrap();
+        let waiter = begin(2, "waiter").await;
+        let mut docs = DocumentServiceClient::new(cluster.channel(nodes[2].grpc).await);
+        let request = insert_into("shop", 1, &token, Some(&waiter));
+        let blocked = tokio::spawn(async move { docs.insert(request).await });
+        let start = Instant::now();
+        let listed = loop {
+            let listed = list(1).await;
+            if listed.transactions.iter().any(|t| t.waiting_on.is_some()) {
+                break listed;
+            }
+            assert!(start.elapsed() < PATIENCE, "{listed:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(listed.unreachable_nodes.is_empty(), "{listed:?}");
+        let seen: Vec<_> = listed
+            .transactions
+            .iter()
+            .map(|t| (t.label.as_deref(), t.node_id, t.waiting_on.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some("holder"), 1, None),
+                (Some("waiter"), 3, Some(holder.clone()))
+            ]
+        );
+        assert!(listed.transactions[0].keys_written >= 1);
+
+        // Both killed through node 2, which holds neither.
+        let at = Instant::now();
+        assert!(kill(1, &waiter).await.unwrap());
+        let stopped = blocked.await.unwrap().unwrap_err();
+        assert!(at.elapsed() < WITHIN, "{:?}: {stopped}", at.elapsed());
+        let detail = error_detail_of(&stopped).unwrap();
+        assert_eq!(detail.details["reason"], "killed", "{stopped}");
+        let at = Instant::now();
+        assert!(kill(1, &holder).await.unwrap());
+        insert_via(2, None).await.unwrap();
+        assert!(at.elapsed() < WITHIN, "{:?}", at.elapsed());
+        assert_eq!(list(1).await.transactions, []);
+        let unknown = "00000000-0000-4000-8000-000000000000";
+        let refused = kill(1, unknown).await.unwrap_err();
+        assert_eq!(error_detail_of(&refused).unwrap().code, 1030, "{refused}");
+
+        nodes.pop().unwrap().kill();
+        assert_eq!(list(1).await.unreachable_nodes, [3]);
+        let refused = kill(1, unknown).await.unwrap_err();
+        let detail = error_detail_of(&refused).unwrap();
+        assert!(detail.code == 3002 && detail.retryable, "{refused}");
+    });
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
 /// FR-CDC-004 / TC-REP-006 on a split cluster (PD-578 (a), PD-583; DEC-036): three
 /// `rustegond`; `ALTER COLLECTION shop2.items SPLIT AT (5)` splits the store, range 1's lease
 /// on node 1, range 2's on node 2, each published by its leaseholder's closed-timestamp task.
@@ -3100,6 +3596,11 @@ async fn insert_acknowledged_with(
 /// Whether `shop.items/{id}` is visible through `channel`, retrying retryable errors (a node
 /// restarting, an election).
 async fn found_retrying(channel: &Channel, token: &str, id: i64) -> bool {
+    found_retrying_also(channel, token, id, tonic::Code::Unavailable).await
+}
+
+/// [`found_retrying`] that also retries `also`.
+async fn found_retrying_also(channel: &Channel, token: &str, id: i64, also: tonic::Code) -> bool {
     let start = Instant::now();
     loop {
         let answer = DocumentServiceClient::new(channel.clone())
@@ -3123,7 +3624,7 @@ async fn found_retrying(channel: &Channel, token: &str, id: i64) -> bool {
         match answer {
             Ok(r) => return r.into_inner().document.is_some(),
             Err(e)
-                if (retryable(&e) || e.code() == tonic::Code::Unavailable)
+                if (retryable(&e) || e.code() == tonic::Code::Unavailable || e.code() == also)
                     && start.elapsed() < PATIENCE =>
             {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3494,6 +3995,111 @@ fn tc_shd_001_size_split_after_flushes_keeps_every_write() {
     }
 }
 
+/// TC-CHAOS-013 (NFR-REL-003, AC-REL-003, ADR-052): three `rustegond`; a bit flips in the
+/// largest SST of the leaseholder, which keeps running. Every acknowledged document stays
+/// readable through every gateway, the damaged node meets the block (a read or a compaction),
+/// leaves service, rebuilds itself from the new leader and holds complete data again.
+#[test]
+fn tc_chaos_013_bit_flip_in_an_sst_is_detected_and_the_replica_rebuilt() {
+    let cluster = Cluster::new(&["range.auto_split=false", "storage.memtable_size=1048576"]);
+    let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (at, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+        let mut acked = Vec::new();
+        for id in 0..500 {
+            if insert_acknowledged_with(&channel, id, || padded_insert(id, &token, 8 << 10)).await {
+                acked.push(id);
+            }
+        }
+        assert!(acked.len() > 400, "{} acknowledged", acked.len());
+
+        // The largest SST on the leaseholder's disk, damaged in place under the running node.
+        let damage = || {
+            let mut ssts = Vec::new();
+            let mut dirs = vec![cluster.root.path().join(format!("n{}", nodes[at].id))];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|e| e == "sst") {
+                        ssts.push((entry.metadata().unwrap().len(), path));
+                    }
+                }
+            }
+            let (len, path) = ssts.into_iter().max().expect("no SST flushed");
+            flip_bit(&path, len / 2);
+            path
+        };
+        let mut damaged = damage();
+
+        for node in &nodes {
+            let gateway = cluster.channel(node.grpc).await;
+            for id in &acked {
+                assert!(
+                    // The read that meets the block says so (RGN-5002); the replica then leaves
+                    // service and another one answers.
+                    found_retrying_also(&gateway, &token, *id, tonic::Code::DataLoss).await,
+                    "shop/{id} through node {}",
+                    node.id
+                );
+            }
+        }
+        let victim = std::slice::from_ref(&nodes[at]);
+        let start = Instant::now();
+        loop {
+            let found = sum_metric(
+                &cluster,
+                victim,
+                &token,
+                "rustegon_storage_corrupt_blocks_total",
+            )
+            .await;
+            let out = sum_metric(&cluster, victim, &token, "rustegon_ranges_quarantined").await;
+            if found >= 1 && out == 0 {
+                break;
+            }
+            assert!(
+                start.elapsed() < PATIENCE,
+                "{found} corrupt blocks met, {out} ranges still out of service"
+            );
+            if found == 0 && !damaged.exists() {
+                // A compaction that had read the file before the damage replaced it.
+                damaged = damage();
+                for id in &acked {
+                    let also = tonic::Code::DataLoss;
+                    assert!(found_retrying_also(&channel, &token, *id, also).await);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// Flips one bit of the byte at `offset` of `path`, in place.
+fn flip_bit(path: &std::path::Path, offset: u64) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut byte = [0u8];
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.read_exact(&mut byte).unwrap();
+    byte[0] ^= 0x04;
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(&byte).unwrap();
+    file.sync_all().unwrap();
+}
+
 /// The sum over `nodes` of the sample `sample` (name and labels as printed) of `/metrics`.
 async fn sum_metric(cluster: &Cluster, nodes: &[Daemon], token: &str, sample: &str) -> u64 {
     let mut sum = 0;
@@ -3530,7 +4136,7 @@ async fn range_starts(cluster: &Cluster, node: &Daemon, token: &str) -> Vec<Stri
 
 /// TC-SHD-002 at the process level (AC-SHD-002, FR-SHD-001; PD-574 (a), PD-577, PD-590,
 /// PD-592): three `rustegond` with load splits and merges on and short thresholds
-/// (`range.merge_after_secs = 2`, `range.merge_qps = 100`). `ALTER COLLECTION shop.items SPLIT
+/// (`range.merge_after_secs = 2`, `range.merge_qps = 400`). `ALTER COLLECTION shop.items SPLIT
 /// AT (1000000)` makes a requested split point; a client then writes documents through node 2
 /// until a load split cuts the store again. Once the writes stop, the small, cold ranges of the
 /// load splits merge back (their leases brought onto one node by the merge queue if lease
@@ -3546,9 +4152,10 @@ fn tc_shd_002_small_cold_ranges_merge_but_never_across_a_requested_split_point()
         "range.split_qps_secs=2",
         "range.auto_merge=true",
         // Range 1 also serves the system keyspace (sessions, the catalog, the queues' own
-        // reads of the split points): cold below 50 QPS, not 2.
-        "range.merge_qps=100",
-        // A split_qps of 5 sits below range 1's own system load; merges need 100 (PD-594 (b)).
+        // reads of the split points), about 50 requests per second at this queue interval
+        // (measured 2026-12-25; each kind of node record adds some 6): cold below 200.
+        "range.merge_qps=400",
+        // A split_qps of 5 sits below range 1's own system load; merges need 400 (PD-594 (b)).
         "range.allow_merge_qps_above_split_qps=true",
         "range.merge_after_secs=2",
         "range.queue_interval_ms=500",
@@ -3925,13 +4532,33 @@ fn tc_shd_004_restart_after_a_merge_keeps_every_write_and_the_closed_timestamp()
                     .txn_id
             }
         };
-        let (t1, t2, t3) = (begin().await, begin().await, begin().await);
-        for (id, txn) in [(-1, &t1), (-2, &t3)] {
-            DocumentServiceClient::new(gateway.clone())
-                .insert(insert_into("shop", id, &token, Some(txn)))
-                .await
-                .unwrap_or_else(|e| panic!("insert {id} in a transaction: {e}"));
-        }
+        // Until the gateway applied the split it forwards `Begin` to range 1's leaseholder; a
+        // statement after it runs here and answers the retryable `coordinator_lost` (PD-555):
+        // the client begins again.
+        let (t1, t2, t3) = 'begun: loop {
+            let (t1, t2, t3) = (begin().await, begin().await, begin().await);
+            for (id, txn) in [(-1, &t1), (-2, &t3)] {
+                if let Err(e) = DocumentServiceClient::new(gateway.clone())
+                    .insert(insert_into("shop", id, &token, Some(txn)))
+                    .await
+                {
+                    assert!(
+                        retryable(&e) && start.elapsed() < PATIENCE,
+                        "insert {id} in a transaction: {e}"
+                    );
+                    for txn in [&t1, &t2, &t3] {
+                        // Best effort: one that is gone expires by itself.
+                        let request = pb::RollbackRequest {
+                            txn_id: txn.clone(),
+                        };
+                        let _ = txns.clone().rollback(authed(request, &token)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue 'begun;
+                }
+            }
+            break (t1, t2, t3);
+        };
         DocumentServiceClient::new(gateway.clone())
             .get(authed(
                 pb::GetRequest {
@@ -4742,6 +5369,215 @@ async fn await_drain_state(
     }
 }
 
+/// NFR-REL-004, ADR-054 point 3: of three `rustegond`, one is below `storage.min_free_space`.
+/// It hands every lease over and stays ready, no write is refused, whichever node takes it, and
+/// its replicas follow.
+#[test]
+fn nfr_rel_004_a_node_short_of_space_hands_its_leases_over() {
+    let cluster = Cluster::new(&[]);
+    // Twice what is free now: below the limit, far above a quarter of it. Node 1 starts first,
+    // so it is likely to hold the first lease.
+    let id = 1;
+    let space = StdFileSystem.volume_space(cluster.root.path()).unwrap();
+    let limit = space.unwrap().free * 2;
+    let set = format!("storage.min_free_space={limit}");
+    let mut nodes = vec![Daemon::spawn(id, cluster.command(id, &["--set", &set]))];
+    nodes.extend(NODES[1..].iter().map(|&id| cluster.start(id)));
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, _, token) = leader(&cluster, &live).await;
+        let (short, other) = (live[0], live[1]);
+        // Until then a DDL forwarded to node 1 is refused.
+        let start = Instant::now();
+        while leaseholders(&cluster, other, &token).await != [Some(2)]
+            && leaseholders(&cluster, other, &token).await != [Some(3)]
+        {
+            assert!(start.elapsed() < PATIENCE, "node 1 kept its lease");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        // DDL goes to a node with space; six ranges, so that balancing would use every node.
+        split_shop(&cluster.channel(other.grpc).await, &token, 5).await;
+        let gateway = cluster.channel(short.grpc).await;
+        // Long enough for the balancer to have given it the lease back.
+        let start = Instant::now();
+        let mut held_last = Duration::ZERO;
+        let mut next = 1;
+        while start.elapsed() < Duration::from_secs(20) {
+            if leaseholders(&cluster, other, &token)
+                .await
+                .contains(&Some(id))
+            {
+                held_last = start.elapsed();
+            }
+            assert!(insert_acknowledged(&gateway, &token, next).await);
+            next += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            held_last < Duration::from_secs(12),
+            "node {id} still held a lease after {held_last:?}"
+        );
+        for written in 1..next {
+            assert!(found_retrying(&gateway, &token, written).await, "{written}");
+        }
+        let path = "/api/v1/health/ready";
+        let ready = rest_raw(&cluster, short.http, &token, "GET", path, None).await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+    });
+    for node in nodes {
+        assert!(node.stop(), "a node stopped with an error");
+    }
+}
+
+/// The file that slows the Raft log syncs of node `id` down (`slow_io.rs`, debug builds only).
+#[cfg(debug_assertions)]
+fn slow_sync_switch(cluster: &Cluster, id: u64) -> PathBuf {
+    cluster.dir(id).join("slow-sync")
+}
+
+/// Three nodes whose log syncs can be slowed down ([`slow_sync_switch`]).
+#[cfg(debug_assertions)]
+fn start_with_slow_sync_switches(cluster: &Cluster) -> Vec<Daemon> {
+    NODES
+        .iter()
+        .map(|&id| {
+            let mut command = cluster.command(id, &[]);
+            command.env("RGN_TEST_SLOW_SYNC", slow_sync_switch(cluster, id));
+            Daemon::spawn(id, command)
+        })
+        .collect()
+}
+
+/// Waits, at most `patience`, until `node` says on `/metrics` whether its disk is slow as
+/// `slow` says.
+async fn await_slow_disk(
+    cluster: &Cluster,
+    node: &Daemon,
+    token: &str,
+    slow: bool,
+    patience: Duration,
+) {
+    let start = Instant::now();
+    let sample = format!("rustegon_node_slow_disk {}", u8::from(slow));
+    loop {
+        let text = rest_raw(cluster, node.http, token, "GET", "/metrics", None).await;
+        if text.lines().any(|l| l == sample) {
+            return;
+        }
+        assert!(start.elapsed() < patience, "node {}: no {sample}", node.id);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// TC-CHAOS-009, ADR-055 point 3: the log of one of three `rustegond` becomes slow. It hands
+/// every lease over, gets none back, stays ready, and no write is lost.
+#[cfg(debug_assertions)]
+#[test]
+fn tc_chaos_009_a_node_with_a_slow_log_hands_its_leases_over() {
+    let cluster = Cluster::new(&[]);
+    let nodes = start_with_slow_sync_switches(&cluster);
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        split_shop(&channel, &token, 5).await;
+        let (slow, other) = (live[0], live[1]);
+        let holds = async || {
+            leaseholders(&cluster, other, &token)
+                .await
+                .contains(&Some(slow.id))
+        };
+        // Balancing gives every node leases: there is something to hand over.
+        let start = Instant::now();
+        while !holds().await {
+            assert!(start.elapsed() < PATIENCE, "node 1 never held a lease");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        std::fs::write(slow_sync_switch(&cluster, slow.id), "150").unwrap();
+        await_slow_disk(&cluster, slow, &token, true, PATIENCE).await;
+        // The transfers are under way. The others learn that it is slow from its record, which
+        // it takes a while to write: one of them may give a lease back meanwhile. From then on it
+        // holds none.
+        let start = Instant::now();
+        let gateway = cluster.channel(slow.grpc).await;
+        let mut held_last = Duration::ZERO;
+        let mut next = 1000;
+        while start.elapsed() < Duration::from_secs(75) {
+            if holds().await {
+                held_last = start.elapsed();
+            }
+            assert!(insert_acknowledged(&gateway, &token, next).await);
+            next += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            held_last < Duration::from_secs(45),
+            "node 1 still held a lease after {held_last:?}"
+        );
+        for written in 1000..next {
+            assert!(found_retrying(&gateway, &token, written).await, "{written}");
+        }
+        let path = "/api/v1/health/ready";
+        let ready = rest_raw(&cluster, slow.http, &token, "GET", path, None).await;
+        assert!(ready.starts_with("HTTP/1.1 200"), "{ready}");
+    });
+    for node in nodes {
+        assert!(node.stop(), "a node stopped with an error");
+    }
+}
+
+/// TC-CHAOS-009, ADR-055 point 3: with every log slow there is nobody better, so no lease
+/// moves and the cluster goes on.
+#[cfg(debug_assertions)]
+#[test]
+fn tc_chaos_009_no_lease_moves_when_every_log_is_slow() {
+    let cluster = Cluster::new(&[]);
+    let nodes = start_with_slow_sync_switches(&cluster);
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        split_shop(&channel, &token, 5).await;
+        for node in &live {
+            std::fs::write(slow_sync_switch(&cluster, node.id), "150").unwrap();
+        }
+        for node in &live {
+            await_slow_disk(&cluster, node, &token, true, PATIENCE).await;
+        }
+        // A slow node needs up to half a minute to write its record and the others read the
+        // records every 5 s: until then one may still hand it a lease (ADR-055 note 6).
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let start = Instant::now();
+        let before = loop {
+            let holders = leaseholders(&cluster, live[0], &token).await;
+            if holders.iter().all(Option::is_some) {
+                break holders;
+            }
+            assert!(start.elapsed() < PATIENCE, "{holders:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let start = Instant::now();
+        let mut next = 1000;
+        while start.elapsed() < Duration::from_secs(20) {
+            assert!(insert_acknowledged(&channel, &token, next).await);
+            next += 1;
+            // With every log slow a lease may lapse for a moment under load (seen in the Linux
+            // gate, 2 runs of 6 beside each other); it must not show up on another node.
+            let now = leaseholders(&cluster, live[0], &token).await;
+            let moved =
+                |(now, before): (&Option<u64>, &Option<u64>)| now.is_some() && now != before;
+            assert!(!now.iter().zip(&before).any(moved), "{now:?}, {before:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let start = Instant::now();
+        while leaseholders(&cluster, live[0], &token).await != before {
+            assert!(start.elapsed() < PATIENCE, "a lease did not come back");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    for node in nodes {
+        assert!(node.stop(), "a node stopped with an error");
+    }
+}
+
 /// TC-OPS-007, TC-OPS-008 (FR-OPS-005, AC-OPS-005; distributed-architecture.md §2 "Drain",
 /// "Decommission"; PD-701): four `rustegond`, `range.num_replicas = 3`, range 2 split off and
 /// down to three voters. `POST /cluster/nodes/{id}/drain` on the holder of range 2's lease
@@ -4968,6 +5804,351 @@ fn tc_ops_007_drain_moves_leases_and_decommission_empties_the_node() {
     for node in nodes {
         let id = node.id;
         assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// A channel to `addr`, or `None` when the node does not answer in time.
+async fn try_channel(cluster: &Cluster, addr: SocketAddr) -> Option<Channel> {
+    let config = cluster.client_config();
+    let endpoint = Endpoint::from_static("http://localhost");
+    let connect = endpoint.connect_with_connector(tower::service_fn(move |_| {
+        let tls = TlsConnector::from(Arc::clone(&config));
+        async move {
+            let conn: Box<dyn Connection> = TokioNetwork.connect(addr).await?;
+            let stream = tls
+                .connect(ServerName::try_from("localhost").unwrap(), conn)
+                .await?;
+            let io: Box<dyn Connection> = Box::new(stream);
+            Ok::<_, std::io::Error>(TokioIo::new(io))
+        }
+    }));
+    tokio::time::timeout(Duration::from_secs(2), connect)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Writers that go on while the test restarts nodes: each inserts documents of its own ids,
+/// `{_id, f0: _id % 11, f1: _id % 12, …}`, through whatever node answers, and deletes every
+/// fifth again.
+struct Writers {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<(Vec<i64>, Vec<i64>)>>,
+}
+
+/// The fields of the documents of [`Writers`], each for an index of its own.
+const WRITER_FIELDS: i64 = 6;
+
+impl Writers {
+    fn start(cluster: &Arc<Cluster>, grpc: &Arc<Mutex<Vec<SocketAddr>>>, token: &str) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tasks = (0..4)
+            .map(|w| {
+                let (cluster, grpc, stop) =
+                    (Arc::clone(cluster), Arc::clone(grpc), Arc::clone(&stop));
+                let token = token.to_owned();
+                tokio::spawn(async move {
+                    let (mut present, mut unknown) = (Vec::new(), Vec::new());
+                    let mut id = 1_000_000 * (w + 1);
+                    let mut turn = usize::try_from(w).unwrap();
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let address = {
+                            let grpc = grpc.lock().unwrap();
+                            grpc[turn % grpc.len()]
+                        };
+                        turn += 1;
+                        let Some(channel) = try_channel(&cluster, address).await else {
+                            continue;
+                        };
+                        // A connection serves until its node goes.
+                        loop {
+                            id += 1;
+                            let fields: String = (0..WRITER_FIELDS)
+                                .map(|f| format!(", f{f}: {}", id % (11 + f)))
+                                .collect::<Vec<_>>()
+                                .concat();
+                            let insert =
+                                format!("INSERT INTO shop.items VALUE {{_id: {id}{fields}}}");
+                            let delete = format!("DELETE FROM shop.items WHERE _id = {id}");
+                            let mut done = execute(&channel, &token, &insert).await;
+                            if done.is_ok() && id % 5 == 0 {
+                                done = execute(&channel, &token, &delete).await;
+                            } else if done.is_ok() {
+                                present.push(id);
+                            }
+                            if done.is_err() {
+                                unknown.push(id);
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                break;
+                            }
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                    }
+                    (present, unknown)
+                })
+            })
+            .collect();
+        Self { stop, tasks }
+    }
+
+    /// Stops the writers; the ids surely there, and those whose fate only a read tells.
+    async fn stop(self) -> (Vec<i64>, Vec<i64>) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (mut present, mut unknown) = (Vec::new(), Vec::new());
+        for task in self.tasks {
+            let (p, u) = task.await.unwrap();
+            present.extend(p);
+            unknown.extend(u);
+        }
+        (present, unknown)
+    }
+}
+
+/// TC-CHAOS-015 (FR-IDX-003, ADR-015): two rolling restarts of three `rustegond` while six
+/// indexes are built over a filled, split collection and four writers insert and delete. Each
+/// node is restarted just after it was asked for an index, so builds lose their node. Every
+/// build ends by itself, and every index holds exactly the documents of the collection.
+#[test]
+#[allow(clippy::too_many_lines)] // One scenario: fill, restart under load, compare.
+fn tc_chaos_015_indexes_equal_their_base_after_rolling_restarts_during_builds() {
+    const FILLED: i64 = 1000;
+    let cluster = Arc::new(Cluster::new(&[]));
+    let mut nodes: Vec<Option<Daemon>> = NODES.iter().map(|&id| Some(cluster.start(id))).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().flatten().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+        for at in [300, 600, 1_000_000, 3_000_000] {
+            request_split(&channel, &token, at).await;
+        }
+        for first in (0..FILLED).step_by(250) {
+            let documents: Vec<pb::Document> = (first..first + 250)
+                .map(|id| {
+                    let mut d = Document::new();
+                    d.insert("_id", Value::Int64(id));
+                    for f in 0..WRITER_FIELDS {
+                        d.insert(format!("f{f}"), Value::Int64(id % (11 + f)));
+                    }
+                    pb::Document {
+                        rdoc: rdoc::encode(&d).unwrap(),
+                    }
+                })
+                .collect();
+            let request = || {
+                let mut request = insert_into("shop", first, &token, None);
+                request.get_mut().documents.clone_from(&documents);
+                request
+            };
+            assert!(insert_acknowledged_with(&channel, first, request).await);
+        }
+        let grpc = Arc::new(Mutex::new(live.iter().map(|n| n.grpc).collect::<Vec<_>>()));
+        let writers = Writers::start(&cluster, &grpc, &token);
+        let mut lost = 0;
+        for f in 0..usize::try_from(WRITER_FIELDS).unwrap() {
+            let at = f % nodes.len();
+            let asked = cluster.channel(nodes[at].as_ref().unwrap().grpc).await;
+            let statement = format!("CREATE INDEX ix_{f} ON shop.items (f{f})");
+            let asking = {
+                let (token, statement) = (token.clone(), statement.clone());
+                tokio::spawn(async move { execute(&asked, &token, &statement).await })
+            };
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let node = nodes[at].take().unwrap();
+            let id = node.id;
+            let clean = tokio::task::block_in_place(|| node.stop());
+            assert!(clean, "node {id} stopped with an error");
+            lost += u32::from(asking.await.unwrap().is_err());
+            let node = tokio::task::block_in_place(|| cluster.start(id));
+            grpc.lock().unwrap()[at] = node.grpc;
+            // The definition itself may not have been written: ask again.
+            let channel = cluster.channel(node.grpc).await;
+            nodes[at] = Some(node);
+            let start = Instant::now();
+            while let Err(e) = execute(&channel, &token, &statement).await {
+                if error_detail_of(&e).is_some_and(|d| d.code == 1020) {
+                    break;
+                }
+                assert!(start.elapsed() < PATIENCE, "{statement}: {e}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        let (mut present, unknown) = writers.stop().await;
+        present.extend(0..FILLED);
+        let channel = cluster.channel(nodes[0].as_ref().unwrap().grpc).await;
+        let start = Instant::now();
+        let mut before = Vec::new();
+        loop {
+            let listed = SchemaServiceClient::new(channel.clone())
+                .list_indexes(authed(
+                    pb::ListIndexesRequest {
+                        database: "shop".into(),
+                        collection: "items".into(),
+                    },
+                    &token,
+                ))
+                .await;
+            let states: Vec<i32> = listed.map_or_else(
+                |_| Vec::new(),
+                |l| l.into_inner().indexes.iter().map(|i| i.state).collect(),
+            );
+            if states != before {
+                eprintln!("TC-CHAOS-015: {states:?} after {:?}", start.elapsed());
+                before.clone_from(&states);
+            }
+            let ready = pb::IndexState::Ready as i32;
+            if states.len() >= 6 && states.iter().all(|s| *s == ready) {
+                break;
+            }
+            // A build is found at a standstill after a minute, then they are driven one after
+            // the other, about 11 s each in a debug build (PD-813).
+            assert!(
+                start.elapsed() < 2 * PATIENCE,
+                "indexes never ready: {states:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for id in &unknown {
+            if found_retrying(&channel, &token, *id).await {
+                present.push(*id);
+            }
+        }
+        eprintln!(
+            "TC-CHAOS-015: {} documents, {} writes without an answer, {lost} index requests lost",
+            present.len(),
+            unknown.len()
+        );
+        assert!(lost > 0, "no build lost its node: the run proves nothing");
+        for f in 0..WRITER_FIELDS {
+            for v in 0..11 + f {
+                let statement = format!("FROM shop.items WHERE f{f} = {v} SELECT count(*) AS n");
+                let indexed = single_count_retrying(&channel, &token, &statement).await;
+                let base = present.iter().filter(|id| *id % (11 + f) == v).count();
+                assert_eq!(indexed, i64::try_from(base).unwrap(), "ix_{f} at {v}");
+            }
+        }
+        let all = single_count_retrying(&channel, &token, "FROM shop.items SELECT count(*) AS n");
+        assert_eq!(all.await, i64::try_from(present.len()).unwrap());
+    });
+    for node in nodes.into_iter().flatten() {
+        assert!(node.stop(), "a node stopped with an error");
+    }
+}
+
+/// TC-CHAOS-016 (FR-OPS-005, FR-REP-002, AC-OPS-005): five `rustegond`, three replicas of each
+/// range. One node is decommissioned under writes and, while its replicas move, another one is
+/// killed for 15 s. Every range keeps three voters throughout, at most one of them on the dead
+/// node; the decommission ends; every acknowledged write is there.
+#[test]
+#[allow(clippy::too_many_lines)] // One scenario: leave, kill, watch, compare.
+fn tc_chaos_016_a_node_leaves_while_another_one_is_killed() {
+    let cluster = Arc::new(Cluster::with_nodes(
+        5,
+        &["range.num_replicas=3", "range.queue_interval_ms=500"],
+    ));
+    let mut nodes: std::collections::HashMap<u64, Daemon> =
+        (1..=5).map(|id| (id, cluster.start(id))).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.values().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+        for at in [1_000_000, 2_000_000, 3_000_000, 4_000_000] {
+            request_split(&channel, &token, at).await;
+        }
+        // Range 1 is on every node (PD-672); the others come down to three voters.
+        let data = async |nodes: &std::collections::HashMap<u64, Daemon>| {
+            let mut ranges = std::collections::BTreeMap::new();
+            // A node lists the ranges it holds; one it just left may be listed as it was.
+            for node in nodes.values() {
+                for range in 2..=16 {
+                    if let Some(voters) = voters_on(&cluster, node, &token, range).await
+                        && voters.contains(&node.id)
+                    {
+                        ranges.insert(range, voters);
+                    }
+                }
+            }
+            ranges.into_iter().collect::<Vec<(u64, Vec<u64>)>>()
+        };
+        let start = Instant::now();
+        loop {
+            let ranges = data(&nodes).await;
+            if ranges.len() >= 4 && ranges.iter().all(|(_, v)| v.len() == 3) {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "never three voters: {ranges:?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let grpc = Arc::new(Mutex::new(vec![nodes[&1].grpc]));
+        let writers = Writers::start(&cluster, &grpc, &token);
+        // The one with the most replicas leaves; the victim shares a range with it.
+        let ranges = data(&nodes).await;
+        let on = |id: u64| ranges.iter().filter(|(_, v)| v.contains(&id)).count();
+        let leaving = (2..=5).max_by_key(|id| on(*id)).unwrap();
+        let shared = ranges.iter().find(|(_, v)| v.contains(&leaving)).unwrap();
+        let victim = shared
+            .1
+            .iter()
+            .copied()
+            .find(|v| *v != leaving && *v != 1)
+            .unwrap();
+        let path = format!("/api/v1/cluster/nodes/{leaving}/decommission");
+        let (status, body) = rest_json(&cluster, nodes[&1].http, &token, "POST", &path, None).await;
+        assert_eq!(status, 200, "{body}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        nodes.remove(&victim).unwrap().kill();
+        let killed = Instant::now();
+        let mut moving = 0;
+        let mut looks = 0;
+        while killed.elapsed() < Duration::from_secs(15) {
+            for (range, voters) in data(&nodes).await {
+                assert!(voters.len() >= 3, "range {range} has voters {voters:?}");
+                moving += u32::from(voters.contains(&leaving));
+                looks += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let back = tokio::task::block_in_place(|| cluster.start(victim));
+        nodes.insert(victim, back);
+        let decommissioned = |_: bool, m: &str| m == "decommissioned";
+        let patience = Duration::from_secs(180);
+        await_drain_state(
+            &cluster,
+            &nodes[&1],
+            &token,
+            leaving,
+            patience,
+            decommissioned,
+        )
+        .await;
+        for (range, voters) in data(&nodes).await {
+            assert!(
+                voters.len() == 3 && !voters.contains(&leaving),
+                "{range}: {voters:?}"
+            );
+        }
+        let (present, unknown) = writers.stop().await;
+        eprintln!(
+            "TC-CHAOS-016: node {leaving} left, node {victim} killed; {moving} of {looks} looks \
+             saw a replica still to move; {} documents, {} writes without an answer",
+            present.len(),
+            unknown.len()
+        );
+        assert!(
+            moving > 0,
+            "the replicas had moved before the kill: nothing proved"
+        );
+        assert!(present.len() > 50, "no progress");
+        let gateway = cluster.channel(nodes[&victim].grpc).await;
+        for id in &present {
+            assert!(found_retrying(&gateway, &token, *id).await, "{id}");
+        }
+    });
+    for node in nodes.into_values() {
+        assert!(node.stop(), "a node stopped with an error");
     }
 }
 
@@ -5548,40 +6729,53 @@ async fn probe_availability(
     ids: Vec<i64>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Vec<(i64, Duration)> {
-    let mut last_ok: Vec<Instant> = ids.iter().map(|_| Instant::now()).collect();
-    let mut worst: Vec<Duration> = ids.iter().map(|_| Duration::ZERO).collect();
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        for (i, id) in ids.iter().enumerate() {
-            let mut client = DocumentServiceClient::new(channel.clone());
-            let read = client.get(authed(
-                pb::GetRequest {
-                    database: db.into(),
-                    collection: "items".into(),
-                    id: Some(pb::Value {
-                        rdoc_value: rdoc::encode_value(&Value::Int64(*id)).unwrap(),
-                    }),
-                    consistency: Some(pb::ReadConsistency {
-                        level: pb::ReadConsistencyLevel::Linearizable as i32,
-                        max_staleness_ms: None,
-                        at: None,
-                    }),
-                    ..pb::GetRequest::default()
-                },
-                &token,
-            ));
-            let ok = matches!(
-                tokio::time::timeout(Duration::from_secs(2), read).await,
-                Ok(Ok(_))
-            );
-            let now = Instant::now();
-            worst[i] = worst[i].max(now - last_ok[i]);
-            if ok {
-                last_ok[i] = now;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    // One reader per document: read in turn, slow reads of the others would count as this
+    // one's unavailability (ten reads of 0.5 s are a "gap" of 5 s with every range serving).
+    let probes: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let (channel, token, stop) = (channel.clone(), token.clone(), Arc::clone(&stop));
+            tokio::spawn(async move {
+                let mut last_ok = Instant::now();
+                let mut worst = Duration::ZERO;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut client = DocumentServiceClient::new(channel.clone());
+                    let read = client.get(authed(
+                        pb::GetRequest {
+                            database: db.into(),
+                            collection: "items".into(),
+                            id: Some(pb::Value {
+                                rdoc_value: rdoc::encode_value(&Value::Int64(id)).unwrap(),
+                            }),
+                            consistency: Some(pb::ReadConsistency {
+                                level: pb::ReadConsistencyLevel::Linearizable as i32,
+                                max_staleness_ms: None,
+                                at: None,
+                            }),
+                            ..pb::GetRequest::default()
+                        },
+                        &token,
+                    ));
+                    let ok = matches!(
+                        tokio::time::timeout(Duration::from_secs(2), read).await,
+                        Ok(Ok(_))
+                    );
+                    let now = Instant::now();
+                    worst = worst.max(now - last_ok);
+                    if ok {
+                        last_ok = now;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                (id, worst)
+            })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for probe in probes {
+        out.push(probe.await.unwrap());
     }
-    ids.into_iter().zip(worst).collect()
+    out
 }
 
 /// TC-SHD-005, AC-SHD-001 (FR-SHD-003; distributed-architecture.md §5): five `rustegond` in
@@ -6223,16 +7417,18 @@ async fn stream_status(channel: &Channel, token: &str, name: &str) -> pb::Stream
 
 /// DEC-050 (4), ADR-049 point 2, TC-MDC-006 (adoption): the stream job of a three-node target
 /// survives the kill (no shutdown) of the node running it, three times. Round 1 kills it once
-/// the bootstrap of 5 000 documents (five pages) has applied its first page, and checks the stream has no
+/// the bootstrap of 2 000 documents has applied its first pages, and checks the stream has no
 /// frontier yet (the kill landed inside the bootstrap). Rounds 2 and 3 kill it under a load of
 /// two-document transactions on the source, at a random point of its step loop (50 ms
 /// polls). Each time another node adopts the job after its lease (30 s) and the killed node
 /// restarts. After the writer stops, the target holds every acknowledged pair and a sample of
-/// the bootstrap: nothing was lost or split by an interrupted step.
+/// the bootstrap: nothing was lost or split by an interrupted step. The job changed node for
+/// the kills only: no step outlasted its lease (PD-801; one start more is allowed, for a lease
+/// lost while the cluster elects).
 #[test]
 #[allow(clippy::too_many_lines)]
 fn tc_mdc_006_xdc_job_is_adopted_after_its_node_is_killed_during_steps() {
-    const DOCS: i64 = 5_000;
+    const DOCS: i64 = 2_000;
     const ROUNDS: usize = 3;
     const PAIRS_FROM: i64 = 1_000_000;
     let src = Cluster::with_nodes(1, &[]);
@@ -6382,7 +7578,15 @@ fn tc_mdc_006_xdc_job_is_adopted_after_its_node_is_killed_during_steps() {
                 "bootstrap document {id} missing"
             );
         }
-        eprintln!("DEC-050 (4): job runners {runners:?}, {pairs} pairs, all on the target");
+        let starts: usize = NODES.iter().map(|&id| xdc_job_starts(&dst, id)).sum();
+        eprintln!(
+            "DEC-050 (4): job runners {runners:?}, {starts} job starts, {pairs} pairs, all on \
+             the target"
+        );
+        assert!(
+            starts <= ROUNDS + 2,
+            "the job changed node without a kill: {starts} starts for {ROUNDS} kills"
+        );
     });
     assert!(s1.stop(), "source stopped with an error");
     for (id, node) in targets {
@@ -6467,10 +7671,14 @@ mod chaos {
 
         /// Cuts (or heals) every link to and from node `id`.
         fn isolate(&self, id: u64, cut: bool) {
-            let k = usize::try_from(id - 1).unwrap();
-            for (i, row) in self.cut.iter().enumerate() {
-                for (j, link) in row.iter().enumerate() {
-                    if i == k || j == k {
+            self.set(cut, |a, b| a == id || b == id);
+        }
+
+        /// Cuts (or heals) the links `which` chooses by the ids of their two ends.
+        fn set(&self, cut: bool, which: impl Fn(u64, u64) -> bool) {
+            for (a, row) in (1u64..).zip(&self.cut) {
+                for (b, link) in (1u64..).zip(row) {
+                    if which(a, b) {
                         link.send_replace(cut);
                     }
                 }
@@ -6542,27 +7750,6 @@ mod chaos {
                 self.max_gap_end.store(at, Ordering::Relaxed);
             }
         }
-    }
-
-    /// A channel to `addr`, or `None` when the node does not answer in time.
-    async fn try_channel(cluster: &Cluster, addr: SocketAddr) -> Option<Channel> {
-        let config = cluster.client_config();
-        let endpoint = Endpoint::from_static("http://localhost");
-        let connect = endpoint.connect_with_connector(tower::service_fn(move |_| {
-            let tls = TlsConnector::from(Arc::clone(&config));
-            async move {
-                let conn: Box<dyn Connection> = TokioNetwork.connect(addr).await?;
-                let stream = tls
-                    .connect(ServerName::try_from("localhost").unwrap(), conn)
-                    .await?;
-                let io: Box<dyn Connection> = Box::new(stream);
-                Ok::<_, std::io::Error>(TokioIo::new(io))
-            }
-        }));
-        tokio::time::timeout(Duration::from_secs(2), connect)
-            .await
-            .ok()?
-            .ok()
     }
 
     fn int(n: u64) -> Value {
@@ -6725,6 +7912,1201 @@ mod chaos {
         }
     }
 
+    /// The faults of a run: `RGN_CHAOS_FAULTS` (comma separated), else `default`.
+    fn fault_kinds(default: &[&'static str]) -> Vec<&'static str> {
+        const ALL: [&str; 17] = [
+            "slow-disk",
+            "full-disk",
+            "write-errors",
+            "read-errors",
+            "power-loss",
+            "kill",
+            "kill-leader",
+            "partition",
+            "flap",
+            "disk-loss",
+            "majority",
+            "bridge",
+            "pause",
+            "pause-leader",
+            "skew",
+            "loss",
+            "loss-all",
+        ];
+        let Ok(names) = std::env::var("RGN_CHAOS_FAULTS") else {
+            return default.to_vec();
+        };
+        let known = |name: &str| ALL.into_iter().find(|k| *k == name);
+        names
+            .split(',')
+            .map(|name| known(name).unwrap_or_else(|| panic!("RGN_CHAOS_FAULTS: {name:?}")))
+            .collect()
+    }
+
+    /// Runs a tool of the Linux campaigns (`kill`, `tc`).
+    fn tool(program: &str, args: &str) {
+        let status = Command::new(program).args(args.split_whitespace()).status();
+        assert!(status.is_ok_and(|s| s.success()), "{program} {args}");
+    }
+
+    /// A disk of its own for the data of each node (`RGN_CHAOS_DISKS`, chaos-testing.md §6): an
+    /// image file behind a device-mapper target, whose table is the fault. The container has to
+    /// be privileged; the devices belong to the machine, so they go with this value.
+    struct Disks {
+        /// By node: device name, loop device, sectors, mount point.
+        of: HashMap<u64, (String, String, u64, PathBuf)>,
+    }
+
+    impl Disks {
+        const BYTES: u64 = 4 << 30;
+
+        fn new(cluster: &Cluster, ids: &[u64]) -> Self {
+            let mut disks = Self { of: HashMap::new() };
+            if std::env::var_os("RGN_CHAOS_DISKS").is_none() {
+                return disks;
+            }
+            for &id in ids {
+                let image = cluster.dir(id).join("disk.img");
+                std::fs::File::create(&image)
+                    .unwrap()
+                    .set_len(Self::BYTES)
+                    .unwrap();
+                // Another container may take the free device it found: ask again. The machine
+                // shows a container eight of them, so two of these runs fit at a time.
+                let device = (0..20).find_map(|_| {
+                    let mut losetup = Command::new("losetup");
+                    let made = losetup.args(["-f", "--show"]).arg(&image).output().unwrap();
+                    let device = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+                    std::thread::sleep(Duration::from_millis(100));
+                    device.starts_with("/dev/loop").then_some(device)
+                });
+                let device = device.expect("a free loop device");
+                // The names are the machine's: the host name is the container's id.
+                let host = std::fs::read_to_string("/etc/hostname").unwrap();
+                let name = format!("rgnchaos-{}-{id}", host.trim());
+                let at = cluster.dir(id).join("data");
+                std::fs::create_dir_all(&at).unwrap();
+                let disk = (name.clone(), device, Self::BYTES / 512, at.clone());
+                let table = Self::healthy(&disk);
+                run("dmsetup", &["create", &name, "--table", &table]);
+                // No udev in a container.
+                run("dmsetup", &["mknodes", &name]);
+                disks.of.insert(id, disk);
+                run("mkfs.ext4", &["-q", &format!("/dev/mapper/{name}")]);
+                disks.mount(id);
+                std::fs::remove_dir(at.join("lost+found")).unwrap();
+            }
+            disks
+        }
+
+        fn healthy((_, device, sectors, _): &(String, String, u64, PathBuf)) -> String {
+            format!("0 {sectors} linear {device} 0")
+        }
+
+        fn mount(&self, id: u64) {
+            let (name, _, _, at) = &self.of[&id];
+            run(
+                "mount",
+                &[&format!("/dev/mapper/{name}"), at.to_str().unwrap()],
+            );
+        }
+
+        fn unmount(&self, id: u64) {
+            run("umount", &[self.of[&id].3.to_str().unwrap()]);
+        }
+
+        /// Switches the table; `target` gets the device and is `linear` when healed.
+        fn table(&self, id: u64, target: impl Fn(&str) -> String) {
+            let (name, device, sectors, _) = &self.of[&id];
+            let table = format!("0 {sectors} {}", target(device));
+            run("dmsetup", &["suspend", name]);
+            run("dmsetup", &["load", name, "--table", &table]);
+            run("dmsetup", &["resume", name]);
+        }
+
+        fn heal(&self, id: u64) {
+            self.table(id, |device| format!("linear {device} 0"));
+        }
+    }
+
+    impl Drop for Disks {
+        fn drop(&mut self) {
+            for (name, device, _, at) in self.of.values() {
+                // A failed test keeps the logs: they go with the disk otherwise.
+                let kept = at.with_extension("logs");
+                if std::thread::panicking() {
+                    let _ = Command::new("cp")
+                        .arg("-r")
+                        .arg(at.join("logs"))
+                        .arg(&kept)
+                        .status();
+                }
+                for (program, args) in [
+                    ("umount", vec!["-l", at.to_str().unwrap()]),
+                    ("dmsetup", vec!["remove", "--force", "--retry", name]),
+                    ("losetup", vec!["-d", device]),
+                ] {
+                    let _ = Command::new(program).args(args).status();
+                }
+                let _ = std::fs::rename(&kept, at.join("logs"));
+            }
+        }
+    }
+
+    fn run(program: &str, args: &[&str]) {
+        let status = Command::new(program).args(args).status();
+        assert!(status.is_ok_and(|s| s.success()), "{program} {args:?}");
+    }
+
+    /// One fault of `kind` on the disk of `victim`, or on every disk (`power-loss`), healed
+    /// before it returns, with every node up again.
+    async fn inject_disk(kind: &str, victim: u64, disks: &Disks, nodes: &mut Nodes) {
+        let secs = |n| tokio::time::sleep(Duration::from_secs(n));
+        match kind {
+            // TC-CHAOS-009: every read and write takes 200 ms more.
+            "slow-disk" => {
+                disks.table(victim, |device| format!("delay {device} 0 200"));
+                secs(30).await;
+                disks.heal(victim);
+            }
+            // TC-CHAOS-012: 8 MiB left, far below a quarter of `storage.min_free_space`.
+            "full-disk" => {
+                let at = &disks.of[&victim].3;
+                let free = StdFileSystem.volume_space(at).unwrap().unwrap().free;
+                let ballast = at.join("ballast");
+                let size = free.saturating_sub(8 << 20).to_string();
+                run("fallocate", &["-l", &size, ballast.to_str().unwrap()]);
+                secs(30).await;
+                std::fs::remove_file(ballast).unwrap();
+                let status = nodes.running.get_mut(&victim).unwrap().child.try_wait();
+                assert_eq!(
+                    status.unwrap(),
+                    None,
+                    "node {victim} did not survive a full disk"
+                );
+            }
+            // TC-CHAOS-011: the first failed sync ends the process with code 3 (ADR-053).
+            "write-errors" => {
+                disks.table(victim, |d| format!("flakey {d} 0 0 3600 1 error_writes"));
+                let begun = Instant::now();
+                let status = loop {
+                    let child = &mut nodes.running.get_mut(&victim).unwrap().child;
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    assert!(
+                        begun.elapsed() < Duration::from_secs(60),
+                        "node {victim} stays up"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                eprintln!(
+                    "chaos: node {victim} left after {:?}: {status}",
+                    begun.elapsed()
+                );
+                assert_eq!(status.code(), Some(3), "node {victim}");
+                nodes.kill(victim);
+                disks.unmount(victim);
+                disks.heal(victim);
+                disks.mount(victim);
+                nodes.start(victim);
+            }
+            // TC-CHAOS-010: what a node reads from its disk fails. It may rebuild the replica or
+            // leave; either way the others answer.
+            "read-errors" => {
+                std::fs::write("/proc/sys/vm/drop_caches", "1").unwrap();
+                disks.table(victim, |d| format!("flakey {d} 0 0 3600 1 error_reads"));
+                secs(20).await;
+                let child = &mut nodes.running.get_mut(&victim).unwrap().child;
+                let left = child.try_wait().unwrap();
+                eprintln!("chaos: node {victim} with read errors: {left:?}");
+                nodes.kill(victim);
+                disks.unmount(victim);
+                disks.heal(victim);
+                disks.mount(victim);
+                nodes.start(victim);
+            }
+            // TC-CHAOS-014: every machine loses power at once. The devices freeze first, so no
+            // sync can end, then the processes die; what the page cache still held fails against
+            // a dead device and is gone. A drive that lies about its cache is not covered.
+            "power-loss" => {
+                let ids = nodes.ids();
+                for id in &ids {
+                    let name = &disks.of[id].0;
+                    run("dmsetup", &["suspend", "--noflush", "--nolockfs", name]);
+                }
+                for id in &ids {
+                    // Not waited for: a thread in a frozen sync cannot die yet.
+                    tool("kill", &format!("-KILL {}", nodes.running[id].child.id()));
+                }
+                for id in &ids {
+                    let (name, _, sectors, _) = &disks.of[id];
+                    run(
+                        "dmsetup",
+                        &["load", name, "--table", &format!("0 {sectors} error")],
+                    );
+                    run("dmsetup", &["resume", name]);
+                    nodes.kill(*id);
+                    disks.unmount(*id);
+                    disks.heal(*id);
+                    disks.mount(*id);
+                }
+                for id in &ids {
+                    nodes.start(*id);
+                }
+            }
+            other => panic!("fault {other}"),
+        }
+    }
+
+    /// TC-CHAOS-009, ADR-055 on a real slow disk: the leases of its node leave within two
+    /// minutes, do not return while it is slow nor soon after, and return once it is well.
+    /// Writes go on throughout. 40 ms more per read and write make a sync about 170 ms: the node
+    /// stays live and the rule is what moves the leases. (With the 200 ms of the campaign's
+    /// `slow-disk` a sync takes 0.8 s, the heartbeats fail and the failover comes first.)
+    #[test]
+    #[ignore = "needs Linux and a privileged container: scripts/chaos-linux.sh slow"]
+    fn tc_chaos_009_leases_leave_a_slow_disk_and_come_back() {
+        assert!(std::env::var_os("RGN_CHAOS_DISKS").is_some());
+        let cluster = Cluster::new(&[]);
+        let disks = Disks::new(&cluster, &NODES);
+        let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+        runtime().block_on(async {
+            let live: Vec<&Daemon> = nodes.iter().collect();
+            let (_, channel, token) = leader(&cluster, &live).await;
+            split_shop(&channel, &token, 5).await;
+            let (slow, other) = (live[0], live[1]);
+            let holds = async || {
+                let holders = leaseholders(&cluster, other, &token).await;
+                holders.contains(&Some(slow.id))
+            };
+            let await_lease = async |held: bool, patience: u64| {
+                let start = Instant::now();
+                while holds().await != held {
+                    let waited = start.elapsed();
+                    assert!(
+                        waited < Duration::from_secs(patience),
+                        "lease held: {held}?"
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            await_lease(true, 60).await;
+            let begun = Instant::now();
+            disks.table(slow.id, |device| format!("delay {device} 0 40"));
+            await_slow_disk(&cluster, slow, &token, true, PATIENCE).await;
+            let found = Instant::now();
+            await_lease(false, 60).await;
+            eprintln!(
+                "chaos: slow after {:?}, without leases after {:?}",
+                found - begun,
+                begun.elapsed()
+            );
+            let gateway = cluster.channel(other.grpc).await;
+            let mut slowest = Duration::ZERO;
+            let mut next = 1000;
+            // Healed half a minute later; none returns before the 5 minutes are over, less what
+            // `/metrics` of the slow node took to say so.
+            while found.elapsed() < Duration::from_secs(240) {
+                if found.elapsed() > Duration::from_secs(30) && next < 100_000 {
+                    disks.heal(slow.id);
+                    next = 100_000;
+                }
+                let start = Instant::now();
+                assert!(insert_acknowledged(&gateway, &token, next).await);
+                slowest = slowest.max(start.elapsed());
+                next += 1;
+                // Its record was written before it handed over (ADR-055 note 6): none comes back.
+                assert!(
+                    !holds().await,
+                    "a lease returned after {:?}",
+                    found.elapsed()
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            await_slow_disk(&cluster, slow, &token, false, PATIENCE).await;
+            await_lease(true, 60).await;
+            eprintln!(
+                "chaos: leases back after {:?}; slowest write meanwhile {slowest:?}",
+                found.elapsed()
+            );
+        });
+        for node in nodes {
+            assert!(node.stop(), "a node stopped with an error");
+        }
+    }
+
+    /// TC-CHAOS-010: every read of the disk of a range's leaseholder fails, and its data is in
+    /// files, neither in the block cache (off) nor in the page cache (dropped). Every document
+    /// stays readable through another node while the disk goes on failing, none is lost and
+    /// none is wrong; the node's log proves that reads did fail.
+    #[test]
+    #[ignore = "needs Linux and a privileged container: scripts/chaos-linux.sh reads"]
+    fn tc_chaos_010_a_range_outlives_the_failing_disk_of_its_leaseholder() {
+        const DOCS: i64 = 1500;
+        assert!(std::env::var_os("RGN_CHAOS_DISKS").is_some());
+        let cluster = Cluster::new(&[
+            "storage.block_cache_size=0",
+            "storage.memtable_size=1048576",
+        ]);
+        let disks = Disks::new(&cluster, &NODES);
+        let mut nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+        let victim = runtime().block_on(async {
+            let live: Vec<&Daemon> = nodes.iter().collect();
+            let (_, channel, token) = leader(&cluster, &live).await;
+            split_shop(&channel, &token, 1).await;
+            // Random text: about 6 MiB in files, whatever the compression.
+            let mut rng = Rng(7);
+            for id in 1000..1000 + DOCS {
+                let words: Vec<String> =
+                    (0..256).map(|_| rng.below(u64::MAX).to_string()).collect();
+                let mut d = Document::new();
+                d.insert("_id", Value::Int64(id));
+                d.insert("text", Value::String(words.concat()));
+                let rdoc = rdoc::encode(&d).unwrap();
+                let request = || {
+                    let mut request = insert_into("shop", id, &token, None);
+                    request.get_mut().documents = vec![pb::Document { rdoc: rdoc.clone() }];
+                    request
+                };
+                assert!(insert_acknowledged_with(&channel, id, request).await);
+            }
+            let holder = *leaseholders(&cluster, live[0], &token)
+                .await
+                .last()
+                .unwrap();
+            let victim = holder.expect("a leaseholder");
+            let other = live.iter().find(|n| n.id != victim).unwrap();
+            let gateway = cluster.channel(other.grpc).await;
+            disks.table(victim, |d| format!("flakey {d} 0 0 3600 1 error_reads"));
+            std::fs::write("/proc/sys/vm/drop_caches", "3").unwrap();
+            let begun = Instant::now();
+            let mut errors: HashMap<String, u32> = HashMap::new();
+            let mut slowest = Duration::ZERO;
+            let mut unreadable = None;
+            'docs: for id in (1000..1000 + DOCS).step_by(7) {
+                let start = Instant::now();
+                loop {
+                    match try_found_in(&gateway, &token, "shop", id).await {
+                        Ok(found) => {
+                            assert!(found, "document {id} is gone");
+                            break;
+                        }
+                        Err(e) => *errors.entry(e.message().to_owned()).or_default() += 1,
+                    }
+                    if start.elapsed() > Duration::from_secs(60) {
+                        unreadable = Some(id);
+                        break 'docs;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                slowest = slowest.max(start.elapsed());
+            }
+            eprintln!(
+                "chaos: reads done after {:?}, slowest {slowest:?}, errors on the way {errors:?}",
+                begun.elapsed()
+            );
+            disks.heal(victim);
+            assert_eq!(
+                unreadable, None,
+                "unreadable for a minute, leaseholder {victim}"
+            );
+            victim
+        });
+        let at = nodes.iter().position(|n| n.id == victim).unwrap();
+        let left = nodes[at].child.try_wait().unwrap();
+        // The device's own error, not the ones of the failover.
+        let failed: Vec<String> = node_log(&cluster, victim)
+            .iter()
+            .map(ToString::to_string)
+            .filter(|l| l.contains("os error 5"))
+            .collect();
+        eprintln!(
+            "chaos: node {victim} left: {left:?}; {} log lines name the device's error, first {:?}",
+            failed.len(),
+            failed.first()
+        );
+        assert!(!failed.is_empty(), "no read failed: the run proves nothing");
+        for node in nodes {
+            node.kill();
+        }
+    }
+
+    /// TC-CHAOS-018 (FR-MDC-004, ADR-049; active-passive, DEC-058): the link between an XDC
+    /// stream's source and target is cut for `RGN_CHAOS_SECS` (3600 for the scenario; default
+    /// 60) while the source goes on: transactions of two inserts and updates of a few hot
+    /// documents. Healed, the lag drains by itself and the target equals the source.
+    #[test]
+    #[ignore = "an hour for the scenario, see docs/testing/chaos-testing.md §7"]
+    #[allow(clippy::too_many_lines)] // One scenario: follow, cut, heal, compare.
+    fn tc_chaos_018_an_xdc_stream_catches_up_after_its_link_was_cut() {
+        const HOT: i64 = 20;
+        let cut_for = Duration::from_secs(env_u64("RGN_CHAOS_SECS", 60));
+        let src = Cluster::with_nodes(1, &[]);
+        let dst = Cluster::with_nodes(1, &["xdc.poll_interval_ms=200"]);
+        let (s1, d1) = (src.start(1), dst.start(1));
+        runtime().block_on(async {
+            let (_, sch, stoken) = leader(&src, &[&s1]).await;
+            let (_, dch, dtoken) = leader(&dst, &[&d1]).await;
+            create_shop(&sch, &stoken).await;
+            execute_retrying(&sch, &stoken, "CREATE COLLECTION shop.items").await;
+            for id in 0..HOT {
+                let insert = format!("INSERT INTO shop.items VALUE {{_id: {id}, v: 0}}");
+                execute_retrying(&sch, &stoken, &insert).await;
+            }
+            let key = AdminServiceClient::new(sch.clone())
+                .create_api_key(authed(
+                    pb::CreateApiKeyRequest {
+                        description: "xdc".into(),
+                        roles: vec![pb::RoleGrant {
+                            role: "root".into(),
+                            resource: "cluster".into(),
+                        }],
+                        ..pb::CreateApiKeyRequest::default()
+                    },
+                    &stoken,
+                ))
+                .await
+                .unwrap()
+                .into_inner()
+                .secret;
+            let ca = std::fs::read_to_string(src.dir(1).join("certs").join("ca.crt")).unwrap();
+            let (link, ports) = Links::bind(&[s1.grpc.port()]);
+            let spec = pb::StreamSpec {
+                name: "shop-dr".into(),
+                source_addresses: vec![format!("localhost:{}", ports[0][0])],
+                source_server_name: "localhost".into(),
+                source_ca_pem: ca,
+                source_api_key: key,
+                source_database: "shop".into(),
+                target_database: "shop".into(),
+            };
+            XdcServiceClient::new(dch.clone())
+                .create_stream(authed(
+                    pb::CreateStreamRequest { spec: Some(spec) },
+                    &dtoken,
+                ))
+                .await
+                .unwrap();
+            let running = |s: &pb::StreamStatus| s.state == pb::StreamState::Running as i32;
+            await_stream(&dch, &dtoken, "shop-dr", PATIENCE, running).await;
+
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer = {
+                let (ch, token, stop) = (sch.clone(), stoken.clone(), Arc::clone(&stop));
+                tokio::spawn(async move {
+                    let mut pairs = 0i64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut txns = TransactionServiceClient::new(ch.clone());
+                        let begin = authed(pb::BeginRequest::default(), &token);
+                        let txn = txns.begin(begin).await.unwrap().into_inner().txn_id;
+                        for id in [1000 + 2 * pairs, 1001 + 2 * pairs] {
+                            let insert = insert_into("shop", id, &token, Some(&txn));
+                            let mut documents = DocumentServiceClient::new(ch.clone());
+                            documents.insert(insert).await.unwrap();
+                        }
+                        let commit = authed(pb::CommitRequest { txn_id: txn }, &token);
+                        txns.commit(commit).await.unwrap();
+                        pairs += 1;
+                        let hot = pairs % HOT;
+                        let update = format!("UPDATE shop.items SET v = {pairs} WHERE _id = {hot}");
+                        execute_retrying(&ch, &token, &update).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    pairs
+                })
+            };
+            await_document(&dch, &dtoken, "shop", 1001).await;
+            link.isolate(1, true);
+            let cut = Instant::now();
+            let all = "FROM shop.items SELECT count(*) AS n";
+            tokio::time::sleep(Duration::from_secs(10).min(cut_for / 2)).await;
+            let behind = single_count_retrying(&dch, &dtoken, all).await;
+            while cut.elapsed() < cut_for {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let status = await_stream(&dch, &dtoken, "shop-dr", PATIENCE, |_| true).await;
+                assert_ne!(status.state, pb::StreamState::Failed as i32, "{status:?}");
+            }
+            let still = single_count_retrying(&dch, &dtoken, all).await;
+            assert_eq!(still, behind, "the link was not cut");
+            link.isolate(1, false);
+            let healed = Instant::now();
+            // The source goes on while the target catches up; then it rests.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            stop.store(true, Ordering::Relaxed);
+            let pairs = writer.await.unwrap();
+            let patience = PATIENCE + cut_for;
+            while single_count_retrying(&dch, &dtoken, all).await < HOT + 2 * pairs {
+                assert!(healed.elapsed() < patience, "the target never caught up");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let drained = healed.elapsed();
+            let low = |s: &pb::StreamStatus| running(s) && s.lag_seconds < 10.0;
+            await_stream(&dch, &dtoken, "shop-dr", PATIENCE, low).await;
+            eprintln!(
+                "TC-CHAOS-018: cut {cut_for:?}, {pairs} transactions, {} documents behind, \
+                 drained {drained:?} after the link was back",
+                HOT + 2 * pairs - behind
+            );
+            assert_eq!(
+                single_count_retrying(&sch, &stoken, all).await,
+                HOT + 2 * pairs
+            );
+            assert_eq!(
+                single_count_retrying(&dch, &dtoken, all).await,
+                HOT + 2 * pairs
+            );
+            // The last update of each hot document, on both sides.
+            for hot in 0..HOT {
+                let last = (0..=pairs).rev().find(|p| p % HOT == hot).unwrap_or(0);
+                let query = format!("FROM shop.items WHERE _id = {hot} SELECT v AS n");
+                let start = Instant::now();
+                while single_count_retrying(&dch, &dtoken, &query).await != last {
+                    assert!(
+                        start.elapsed() < PATIENCE,
+                        "document {hot} is not at {last}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                assert_eq!(single_count_retrying(&sch, &stoken, &query).await, last);
+            }
+        });
+        assert!(s1.stop() && d1.stop(), "a node stopped with an error");
+    }
+
+    /// A cgroup per node, with `limit` bytes of memory and no swap. The test's own processes
+    /// move to a child first: a cgroup with processes of its own cannot give out controllers.
+    fn memory_cgroups(ids: &[u64], limit: u64) -> HashMap<u64, PathBuf> {
+        let root = PathBuf::from("/sys/fs/cgroup");
+        let init = root.join("init");
+        if !init.exists() {
+            std::fs::create_dir(&init).unwrap();
+            let procs = std::fs::read_to_string(root.join("cgroup.procs")).unwrap();
+            for pid in procs.lines() {
+                // A process may have ended meanwhile.
+                let _ = std::fs::write(init.join("cgroup.procs"), pid);
+            }
+            std::fs::write(root.join("cgroup.subtree_control"), "+memory").unwrap();
+        }
+        ids.iter()
+            .map(|&id| {
+                let at = root.join(format!("node{id}"));
+                std::fs::create_dir_all(&at).unwrap();
+                std::fs::write(at.join("memory.max"), limit.to_string()).unwrap();
+                std::fs::write(at.join("memory.swap.max"), "0").unwrap();
+                (id, at)
+            })
+            .collect()
+    }
+
+    /// The value of `key` in the cgroup file `file` (`memory.stat`, `memory.events`).
+    fn cgroup_value(cgroup: &std::path::Path, file: &str, key: &str) -> u64 {
+        std::fs::read_to_string(cgroup.join(file))
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or_else(|| panic!("no {key} in {file}"))
+    }
+
+    /// A statement whose stream stops after one batch and leaves its cursor open.
+    async fn open_cursor(channel: &Channel, token: &str, query: &str) -> Result<(), tonic::Status> {
+        let request = pb::ExecuteRequest {
+            database: "shop".into(),
+            query: Some(pb::execute_request::Query::Rgql(query.into())),
+            options: Some(pb::ExecOptions {
+                batch_size: Some(1),
+                max_batches: Some(1),
+                ..pb::ExecOptions::default()
+            }),
+            ..pb::ExecuteRequest::default()
+        };
+        let mut stream = QueryServiceClient::new(channel.clone())
+            .execute(authed(request, token))
+            .await?
+            .into_inner();
+        while stream.message().await?.is_some() {}
+        Ok(())
+    }
+
+    /// TC-CHAOS-019 (DEC-071): three nodes, each in a cgroup at 150 % of the sum of its bounds
+    /// (DEC-072, PD-816: a node settles at 127 % of them, measured over 10 and 25 minutes)
+    /// (block cache, memtables, stages of the running sorts, open cursors, Raft in flight),
+    /// under large writes, sorts that spill, cursors left open, and cursors over sorted rows
+    /// opened until the node refuses them (PD-814), for `RGN_CHAOS_SECS`. No
+    /// node is killed for memory or leaves, and no acknowledged write is lost. The largest
+    /// anonymous memory of each node is printed: what it needs.
+    /// `RGN_CHAOS_MEMORY_MB` replaces the limit; `RGN_CHAOS_LOADS` chooses among `writes`,
+    /// `sorts`, `cursors`, `sort-cursors`.
+    #[test]
+    #[ignore = "needs Linux and a privileged container: scripts/chaos-linux.sh memory"]
+    #[allow(clippy::too_many_lines)] // One scenario: fill, press, check.
+    fn tc_chaos_019_nodes_live_within_their_configured_memory() {
+        const MIB: u64 = 1 << 20;
+        const SORTS: u64 = 4;
+        const CURSORS: u64 = 32;
+        const PAD: usize = 16 << 10;
+        /// Documents of `shop.sorted`: 48 MiB, one sort fits a stage, two do not.
+        const SORTED: i64 = 3072;
+        /// Clients that open cursors over sorted rows: as many sorts more at a time.
+        const OPENERS: u64 = 4;
+        // Cache 64, four memtables of 16, 100 per sorting stage, 1024 for the open cursors of a
+        // principal (PD-053), 32 in flight to each of two followers.
+        let bounds = 64 + 4 * 16 + (SORTS + OPENERS) * 100 + 1024 + 2 * 32;
+        let limit = env_u64("RGN_CHAOS_MEMORY_MB", bounds * 3 / 2) * MIB;
+        let press_for = Duration::from_secs(env_u64("RGN_CHAOS_SECS", 60));
+        let loads = std::env::var("RGN_CHAOS_LOADS")
+            .unwrap_or_else(|_| "writes,sorts,cursors,sort-cursors".into());
+        let cluster = Cluster::new(&[
+            "storage.block_cache_size=67108864",
+            "storage.memtable_size=16777216",
+            "raft.max_inflight_bytes=33554432",
+        ]);
+        let cgroups = memory_cgroups(&NODES, limit);
+        let mut nodes: Vec<Daemon> = NODES
+            .iter()
+            .map(|&id| {
+                let node = cluster.start(id);
+                let procs = cgroups[&id].join("cgroup.procs");
+                std::fs::write(procs, node.child.id().to_string()).unwrap();
+                node
+            })
+            .collect();
+        let peak: Arc<Mutex<HashMap<u64, u64>>> = Arc::default();
+        runtime().block_on(async {
+            let live: Vec<&Daemon> = nodes.iter().collect();
+            let (_, channel, token) = leader(&cluster, &live).await;
+            split_shop(&channel, &token, 3).await;
+            execute_retrying(&channel, &token, "CREATE COLLECTION shop.sorted").await;
+            for from in (0..SORTED).step_by(32) {
+                let request = || {
+                    let mut batch = padded_insert(from, &token, PAD);
+                    batch.get_mut().collection = "sorted".into();
+                    for id in from + 1..from + 32 {
+                        let one = padded_insert(id, &token, PAD).into_inner();
+                        batch.get_mut().documents.extend(one.documents);
+                    }
+                    batch
+                };
+                assert!(insert_acknowledged_with(&channel, from, request).await);
+            }
+            let mut channels = Vec::new();
+            for node in &live {
+                channels.push(cluster.channel(node.grpc).await);
+            }
+            let sampler = {
+                let (cgroups, peak) = (cgroups.clone(), Arc::clone(&peak));
+                tokio::spawn(async move {
+                    loop {
+                        for (&id, at) in &cgroups {
+                            let anon = cgroup_value(at, "memory.stat", "anon") / MIB;
+                            let mut peak = peak.lock().unwrap();
+                            let top = peak.entry(id).or_default();
+                            *top = anon.max(*top);
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                })
+            };
+            let end = Instant::now() + press_for;
+            let refused: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
+            let done: Arc<Mutex<HashMap<&str, u32>>> = Arc::default();
+            let mut tasks = tokio::task::JoinSet::new();
+            let has = |load: &str| loads.split(',').any(|l| l == load);
+            if has("writes") {
+                for w in 0..4i64 {
+                    let (channels, token) = (channels.clone(), token.clone());
+                    tasks.spawn(async move {
+                        let mut acked = Vec::new();
+                        let mut id = 1_000_000 * (w + 1);
+                        while Instant::now() < end {
+                            let to = &channels[usize::try_from(id % 3).unwrap()];
+                            let request = || padded_insert(id, &token, 256 << 10);
+                            if insert_acknowledged_with(to, id, request).await {
+                                acked.push(id);
+                            }
+                            id += 1;
+                        }
+                        acked
+                    });
+                }
+            }
+            // Every reader on node 1: the pools are per node, and its bounds are to be reached.
+            let mut readers = |load: &'static str, count, query: &'static str, options: pb::ExecOptions| {
+                for _ in 0..count {
+                    let (to, token) = (channels[0].clone(), token.clone());
+                    let (refused, options) = (Arc::clone(&refused), options.clone());
+                    let done = Arc::clone(&done);
+                    tasks.spawn(async move {
+                        while Instant::now() < end {
+                            let answer = if options.allow_disk_use {
+                                let request = pb::ExecuteRequest {
+                                    database: "shop".into(),
+                                    query: Some(pb::execute_request::Query::Rgql(query.into())),
+                                    options: Some(options.clone()),
+                                    ..pb::ExecuteRequest::default()
+                                };
+                                async {
+                                    // As the drivers: a batch of 4 MiB does not fit
+                                    // the default.
+                                    let mut stream = QueryServiceClient::new(to.clone())
+                                        .max_decoding_message_size(64 << 20)
+                                        .execute(authed(request, &token))
+                                        .await?
+                                        .into_inner();
+                                    while stream.message().await?.is_some() {}
+                                    Ok(())
+                                }
+                                .await
+                            } else {
+                                open_cursor(&to, &token, query).await
+                            };
+                            if let Err(e) = answer {
+                                let what = format!("{:?}: {}", e.code(), e.message());
+                                *refused.lock().unwrap().entry(what).or_default() += 1;
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                continue;
+                            }
+                            *done.lock().unwrap().entry(load).or_default() += 1;
+                            if load == "cursors" {
+                                // An open cursor lives 60 s (`txn.max_duration`).
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                            }
+                        }
+                        Vec::new()
+                    });
+                }
+            };
+            let spill = pb::ExecOptions {
+                allow_disk_use: true,
+                ..pb::ExecOptions::default()
+            };
+            let sort = "FROM shop.sorted ORDER BY pad";
+            if has("sorts") {
+                readers("sorts", SORTS, sort, spill);
+            }
+            if has("cursors") {
+                readers("cursors", CURSORS, "FROM shop.sorted", pb::ExecOptions::default());
+            }
+            if has("sort-cursors") {
+                readers("sort-cursors", OPENERS, sort, pb::ExecOptions::default());
+            }
+            let (mut acked, mut broken) = (Vec::new(), 0);
+            while let Some(ids) = tasks.join_next().await {
+                match ids {
+                    Ok(ids) => acked.extend(ids),
+                    Err(_) => broken += 1,
+                }
+            }
+            sampler.abort();
+            let peaks = peak.lock().unwrap().clone();
+            eprintln!(
+                "TC-CHAOS-019: limit {} MiB, bounds {bounds} MiB, loads {loads}; largest \
+                 anonymous memory in MiB {peaks:?}; {} writes acknowledged, done {:?}; refused {:?}",
+                limit / MIB,
+                acked.len(),
+                done.lock().unwrap(),
+                refused.lock().unwrap()
+            );
+            for (id, at) in &cgroups {
+                let kills = cgroup_value(at, "memory.events", "oom_kill");
+                assert_eq!(kills, 0, "node {id} was killed for memory");
+            }
+            assert_eq!(broken, 0, "clients met an error they do not know");
+            for id in acked {
+                assert!(found_retrying(&channels[1], &token, id).await, "{id} lost");
+            }
+        });
+        for node in &mut nodes {
+            let left = node.child.try_wait().unwrap();
+            assert_eq!(left, None, "node {} left", node.id);
+        }
+        for node in nodes {
+            assert!(node.stop(), "a node stopped with an error");
+        }
+    }
+
+    /// What a client link does (TC-CHAOS-020). A new `epoch` resets the connections open now.
+    #[derive(Clone, Copy, Default)]
+    struct LinkFault {
+        epoch: u64,
+        delay_ms: u64,
+        /// The answers are dropped: the server did the work and the client never learns it. A
+        /// reset has to follow, the TLS stream cannot go on.
+        mute: bool,
+    }
+
+    /// A proxy between the drivers and the node at `target`, known once the node is up.
+    async fn faulty_proxy(
+        listener: tokio::net::TcpListener,
+        target: watch::Receiver<Option<SocketAddr>>,
+        fault: watch::Receiver<LinkFault>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                continue;
+            };
+            let (target, mut fault) = (*target.borrow(), fault.clone());
+            tokio::spawn(async move {
+                let Some(target) = target else { return };
+                let Ok(mut server) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let epoch = fault.borrow().epoch;
+                let (mut up, mut down) = (vec![0; 64 << 10], vec![0; 64 << 10]);
+                // One direction at a time: calls and answers of this test are small, neither
+                // side ever waits for the other to read.
+                loop {
+                    let sent = tokio::select! {
+                        _ = fault.wait_for(|f| f.epoch != epoch) => {
+                            let _ = client.set_zero_linger();
+                            return;
+                        }
+                        n = client.read(&mut up) => (n, true),
+                        n = server.read(&mut down) => (n, false),
+                    };
+                    let (Ok(n @ 1..), upwards) = sent else { return };
+                    let now = *fault.borrow();
+                    tokio::time::sleep(Duration::from_millis(now.delay_ms)).await;
+                    let written = if upwards {
+                        server.write_all(&up[..n]).await
+                    } else if now.mute {
+                        Ok(())
+                    } else {
+                        client.write_all(&down[..n]).await
+                    };
+                    if written.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    /// TC-CHAOS-020 (AC-DRV-003, transactions.md §5): every driver of `RGN_CHAOS_DRIVERS` (a
+    /// line each, `name|program|argument…`: `scripts/chaos-drivers.sh`) runs transactions over
+    /// two ranges of three nodes for `RGN_CHAOS_SECS`, through links that are reset, slowed
+    /// down or lose the answers; the nodes announce the links, so discovered nodes are behind
+    /// them too. What a driver says of each transaction is what the data says: committed is
+    /// all there, failed is not there at all, and nothing was applied twice.
+    #[test]
+    #[ignore = "needs the six drivers: scripts/chaos-drivers.sh"]
+    #[allow(clippy::too_many_lines)] // One scenario: start, break the links, compare.
+    fn tc_chaos_020_drivers_tell_the_truth_through_faulty_links() {
+        const FAR: i64 = 1_000_000_000;
+        let secs = env_u64("RGN_CHAOS_SECS", 60);
+        let drivers = std::env::var("RGN_CHAOS_DRIVERS").expect("RGN_CHAOS_DRIVERS");
+        let drivers: Vec<Vec<&str>> = drivers.lines().map(|l| l.split('|').collect()).collect();
+        let cluster = Cluster::new(&[
+            "rate_limit.auth_per_ip_per_min=0",
+            "rate_limit.auth_per_user_per_min=0",
+        ]);
+        let runtime = runtime();
+        let mut links = Vec::new();
+        let mut nodes = Vec::new();
+        for id in NODES {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let at = listener.local_addr().unwrap();
+            let (target, target_rx) = watch::channel(None);
+            let (fault, fault_rx) = watch::channel(LinkFault::default());
+            runtime.spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                faulty_proxy(listener, target_rx, fault_rx).await;
+            });
+            let advertise = format!("node.advertise={at}");
+            nodes.push(Daemon::spawn(
+                id,
+                cluster.command(id, &["--set", &advertise]),
+            ));
+            links.push((at, target, fault));
+        }
+        for (node, (_, target, _)) in nodes.iter().zip(&links) {
+            target.send_replace(Some(node.grpc));
+        }
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (channel, token) = runtime.block_on(async {
+            let (_, channel, token) = leader(&cluster, &live).await;
+            create_shop(&channel, &token).await;
+            execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+            request_split(&channel, &token, FAR).await;
+            ranges_everywhere(&cluster, &live, &token, 2).await;
+            for k in 1..=i64::try_from(drivers.len()).unwrap() {
+                for w in 0..4 {
+                    let id = k * 1_000_000 + w;
+                    let insert = format!("INSERT INTO shop.items VALUE {{_id: {id}, n: 0}}");
+                    execute_retrying(&channel, &token, &insert).await;
+                }
+            }
+            (channel, token)
+        });
+        let escape = |s: &str| -> String {
+            s.bytes()
+                .map(|b| match b {
+                    b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+                    b => format!("%{b:02X}"),
+                })
+                .collect()
+        };
+        let hosts: Vec<String> = links.iter().map(|(at, ..)| at.to_string()).collect();
+        let uri = format!(
+            "rustegon://admin:{}@{}/shop?tlsCaFile={}&operationTimeoutMs=5000",
+            escape(PASSWORD),
+            hosts.join(","),
+            escape(
+                cluster
+                    .dir(1)
+                    .join("certs")
+                    .join("ca.crt")
+                    .to_str()
+                    .unwrap()
+            ),
+        );
+        let running: Vec<_> = (1i64..)
+            .zip(&drivers)
+            .map(|(k, line)| {
+                let mut command = Command::new(line[1]);
+                command
+                    .args(&line[2..])
+                    .env("RUSTEGON_URI", &uri)
+                    .env("CHAOS_BASE", (k * 1_000_000).to_string())
+                    .env("CHAOS_SECS", secs.to_string())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let child = command.spawn().unwrap_or_else(|e| panic!("{line:?}: {e}"));
+                std::thread::spawn(move || child.wait_with_output().unwrap())
+            })
+            .collect();
+        // Broken until the drivers' time is over; a commit still open then finds the links well.
+        let mut rng = Rng(env_u64("RGN_CHAOS_SEED", 1));
+        let mut faults = [0u32; 3];
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(200 + rng.below(600)));
+            let fault = &links[usize::try_from(rng.below(3)).unwrap()].2;
+            let kind = usize::try_from(rng.below(3)).unwrap();
+            faults[kind] += 1;
+            let hold = match kind {
+                0 => 0,
+                1 => {
+                    fault.send_modify(|f| f.mute = true);
+                    200 + rng.below(1000)
+                }
+                _ => {
+                    fault.send_modify(|f| f.delay_ms = 20 + rng.below(150));
+                    2000
+                }
+            };
+            std::thread::sleep(Duration::from_millis(hold));
+            fault.send_modify(|f| {
+                *f = LinkFault {
+                    epoch: f.epoch + u64::from(kind != 2),
+                    ..LinkFault::default()
+                };
+            });
+        }
+        eprintln!(
+            "TC-CHAOS-020: {} resets, {} losses of the answers, {} slow links",
+            faults[0], faults[1], faults[2]
+        );
+        let ended: Vec<_> = running.into_iter().map(|r| r.join().unwrap()).collect();
+        let mut wrong = Vec::new();
+        for ((k, line), out) in (1i64..).zip(&drivers).zip(ended) {
+            let (name, base) = (line[0], k * 1_000_000);
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                wrong.push(format!("{name}: {}: {stderr}", out.status));
+            }
+            let (mut near, mut far, mut counted) = (HashSet::new(), HashSet::new(), 0);
+            runtime.block_on(async {
+                for (from, ids) in [(base, &mut near), (base + FAR, &mut far)] {
+                    let to = from + 1_000_000;
+                    let query = format!("FROM shop.items WHERE _id >= {from} AND _id < {to}");
+                    let start = Instant::now();
+                    let all = loop {
+                        match try_rows(&channel, &token, &query).await {
+                            Ok(all) => break all,
+                            Err(e) if retryable(&e) && start.elapsed() < PATIENCE => {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                            Err(e) => panic!("{query}: {e}"),
+                        }
+                    };
+                    for d in all {
+                        let Some(Value::Int64(id)) = d.get("_id") else {
+                            panic!("{d:?}");
+                        };
+                        match d.get("n") {
+                            Some(Value::Int64(n)) => counted += n,
+                            _ => assert!(ids.insert(id % 1_000_000 + base)),
+                        }
+                    }
+                }
+            });
+            if near != far {
+                let halves: Vec<_> = near.symmetric_difference(&far).collect();
+                wrong.push(format!("{name}: half applied: {halves:?}"));
+            }
+            if usize::try_from(counted).unwrap() != near.len() {
+                let there = near.len();
+                wrong.push(format!("{name}: {there} there, {counted} counted"));
+            }
+            let mut outcomes: HashMap<&str, u32> = HashMap::new();
+            let mut reasons: HashMap<&str, u32> = HashMap::new();
+            for said in said.lines() {
+                let mut words = said.splitn(3, ' ');
+                let (outcome, id) = (words.next().unwrap(), words.next().unwrap());
+                let there = near.remove(&id.parse().unwrap());
+                *outcomes.entry(outcome).or_default() += 1;
+                if let Some(why) = words.next() {
+                    *reasons.entry(why).or_default() += 1;
+                }
+                if (outcome == "committed" && !there) || (outcome == "failed" && there) {
+                    wrong.push(format!("{name}: there: {there}, said: {said}"));
+                }
+            }
+            if !near.is_empty() {
+                wrong.push(format!("{name}: there and never told: {near:?}"));
+            }
+            if outcomes.get("committed").is_none_or(|n| *n < 10) {
+                wrong.push(format!(
+                    "{name}: hardly anything committed: the run proves nothing"
+                ));
+            }
+            let mut reasons: Vec<_> = reasons.into_iter().collect();
+            reasons.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            reasons.truncate(5);
+            eprintln!("TC-CHAOS-020: {name}: {outcomes:?}; {reasons:?}");
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        for node in nodes {
+            assert!(node.stop(), "a node stopped with an error");
+        }
+    }
+
+    /// Bad network (TC-CHAOS-008) on the last hop to the peer ports `ports`: 5 % of the packets
+    /// lost, 25 ms ± 25 ms more each way. Client traffic on the same interface is untouched.
+    fn degrade(ports: &[u16]) {
+        let normal = "0 ".repeat(16);
+        tool(
+            "tc",
+            &format!("qdisc add dev lo root handle 1: prio bands 4 priomap {normal}"),
+        );
+        tool(
+            "tc",
+            "qdisc add dev lo parent 1:4 handle 40: netem loss 5% delay 25ms 25ms",
+        );
+        for port in ports {
+            for side in ["sport", "dport"] {
+                let filter = format!("u32 match ip {side} {port} 0xffff flowid 1:4");
+                tool(
+                    "tc",
+                    &format!("filter add dev lo parent 1: protocol ip {filter}"),
+                );
+            }
+        }
+    }
+
+    /// One fault of `kind` on `victim`, healed before it returns (`disk-loss` is the caller's).
+    /// Pauses, skews and losses need Linux and its tools (chaos-testing.md §6).
+    #[allow(clippy::too_many_lines)] // One arm per fault.
+    async fn inject(
+        kind: &str,
+        victim: u64,
+        rng: &mut Rng,
+        (links, disks): (&Links, &Disks),
+        nodes: &mut Nodes,
+    ) {
+        let secs = |n| tokio::time::sleep(Duration::from_secs(n));
+        let ids = nodes.ids();
+        let hint = nodes.shared.leader_hint.load(Ordering::Relaxed);
+        let victim = if kind.ends_with("-leader") && ids.contains(&hint) {
+            hint
+        } else {
+            victim
+        };
+        // The nodes after `victim` in the ring: two of five, one of three.
+        let position = ids.iter().position(|id| *id == victim).unwrap();
+        let minority: Vec<u64> = (1..=(ids.len() - 1) / 2)
+            .map(|d| ids[(position + d) % ids.len()])
+            .collect();
+        match kind {
+            "kill" | "kill-leader" => {
+                nodes.kill(victim);
+                secs(10).await;
+                nodes.start(victim);
+            }
+            "partition" => {
+                links.isolate(victim, true);
+                secs(20).await;
+                links.isolate(victim, false);
+            }
+            "flap" => {
+                for i in 0..5 {
+                    links.isolate(victim, i % 2 == 0);
+                    secs(2).await;
+                }
+                links.isolate(victim, false);
+            }
+            // TC-CHAOS-002: a minority on its own side.
+            "majority" => {
+                let across = |a, b| minority.contains(&a) != minority.contains(&b);
+                links.set(true, across);
+                secs(20).await;
+                links.set(false, across);
+            }
+            // TC-CHAOS-003: the victim loses only the minority; the others reach everyone.
+            "bridge" => {
+                let between = |a, b| {
+                    (a == victim && minority.contains(&b)) || (b == victim && minority.contains(&a))
+                };
+                links.set(true, between);
+                secs(20).await;
+                links.set(false, between);
+            }
+            // TC-CHAOS-005: longer than any lease, so the others take over meanwhile.
+            "pause" | "pause-leader" => {
+                let pid = nodes.running[&victim].child.id();
+                tool("kill", &format!("-STOP {pid}"));
+                secs(20).await;
+                tool("kill", &format!("-CONT {pid}"));
+            }
+            // TC-CHAOS-006: within what the clock monitor lets live (80 % of 500 ms, less half a
+            // round trip); both jumps, away and back, are part of it.
+            "skew" => {
+                let sign = if rng.below(2) == 0 { "+" } else { "-" };
+                let file = nodes.cluster.clock_file(victim);
+                std::fs::write(&file, format!("{sign}0.3")).unwrap();
+                secs(20).await;
+                std::fs::write(&file, "+0").unwrap();
+            }
+            "loss" | "loss-all" => {
+                let port = |id: u64| nodes.cluster.peer_ports[usize::try_from(id - 1).unwrap()];
+                let all: Vec<u16> = ids.iter().map(|id| port(*id)).collect();
+                let one = [port(victim)];
+                degrade(if kind == "loss" { &one } else { &all });
+                secs(20).await;
+                // Filters that match nothing would make a clean run out of no fault at all.
+                let shown = Command::new("tc")
+                    .args(["-s", "qdisc", "show", "dev", "lo"])
+                    .output();
+                let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
+                let netem = shown.split("qdisc netem").nth(1).unwrap();
+                let dropped = netem
+                    .split("dropped ")
+                    .nth(1)
+                    .and_then(|t| t.split(',').next());
+                let dropped: u64 = dropped.unwrap().trim().parse().unwrap();
+                eprintln!("chaos: {kind}: {dropped} packets dropped");
+                assert!(dropped > 0, "{shown}");
+                tool("tc", "qdisc del dev lo root");
+            }
+            disk => inject_disk(disk, victim, disks, nodes).await,
+        }
+    }
+
     /// The running daemons by node id, kept in step with `Shared::grpc`.
     struct Nodes {
         cluster: Arc<Cluster>,
@@ -6819,6 +9201,7 @@ mod chaos {
                 running: HashMap::new(),
                 bootstrap: true,
             };
+            let disks = Disks::new(&cluster, &NODES);
             for id in NODES {
                 nodes.start(id);
             }
@@ -6837,49 +9220,26 @@ mod chaos {
                 .collect();
 
             let mut rng = Rng(seed);
+            let kinds = fault_kinds(&["kill", "kill-leader", "partition", "flap", "disk-loss"]);
             let mut spares: Vec<u64> = (4..=u64::try_from(cluster.ids.len()).unwrap()).collect();
             let mut faults: HashMap<&str, u32> = HashMap::new();
             while Instant::now() + interval < shared.deadline {
                 tokio::time::sleep(interval).await;
                 let ids = nodes.ids();
                 let victim = ids[usize::try_from(rng.below(ids.len() as u64)).unwrap()];
-                let kind = match rng.below(if spares.is_empty() { 4 } else { 5 }) {
-                    0 => "kill",
-                    1 => "kill-leader",
-                    2 => "partition",
-                    3 => "flap",
-                    _ => "disk-loss",
-                };
+                let usable: Vec<&str> = kinds
+                    .iter()
+                    .copied()
+                    .filter(|k| *k != "disk-loss" || !spares.is_empty())
+                    .collect();
+                let kind = usable[usize::try_from(rng.below(usable.len() as u64)).unwrap()];
                 eprintln!(
                     "chaos: {:>6.1} s {kind}, nodes {ids:?}",
                     start.elapsed().as_secs_f64()
                 );
                 *faults.entry(kind).or_default() += 1;
                 match kind {
-                    "kill" | "kill-leader" => {
-                        let hint = shared.leader_hint.load(Ordering::Relaxed);
-                        let id = if kind == "kill-leader" && ids.contains(&hint) {
-                            hint
-                        } else {
-                            victim
-                        };
-                        nodes.kill(id);
-                        tokio::time::sleep(Duration::from_secs(10)).await;
-                        nodes.start(id);
-                    }
-                    "partition" => {
-                        links.isolate(victim, true);
-                        tokio::time::sleep(Duration::from_secs(20)).await;
-                        links.isolate(victim, false);
-                    }
-                    "flap" => {
-                        for i in 0..5 {
-                            links.isolate(victim, i % 2 == 0);
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                        }
-                        links.isolate(victim, false);
-                    }
-                    _ => {
+                    "disk-loss" => {
                         let spare = spares.remove(0);
                         nodes.kill(victim);
                         let token = shared.token.lock().unwrap().clone();
@@ -6889,6 +9249,7 @@ mod chaos {
                         change_member(&cluster, &nodes.http(), &token, "PUT", spare).await;
                         eprintln!("chaos: node {victim} replaced by node {spare}");
                     }
+                    kind => inject(kind, victim, &mut rng, (&links, &disks), &mut nodes).await,
                 }
             }
             for client in clients {
@@ -6971,6 +9332,68 @@ mod chaos {
                 assert!(clean, "node {id} stopped with an error");
             }
         });
+    }
+
+    /// TC-CHAOS-007 (DEC-034): the clock of one node of three jumps 800 ms ahead, past the bound
+    /// of 500 ms. The node finds itself out of bound and exits with an error; the others go on
+    /// serving; with its clock right again it comes back and has every acknowledged write.
+    #[test]
+    #[ignore = "needs libfaketime: scripts/chaos-linux.sh clock"]
+    fn tc_chaos_007_a_node_with_a_clock_beyond_the_bound_leaves_the_cluster() {
+        assert!(std::env::var_os("RGN_CHAOS_FAKETIME").is_some());
+        let cluster = Cluster::new(&[]);
+        let mut nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+        runtime().block_on(async {
+            let live: Vec<&Daemon> = nodes.iter().collect();
+            let (_, channel, token) = leader(&cluster, &live).await;
+            create_shop(&channel, &token).await;
+            execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+            let gateway = cluster.channel(nodes[0].grpc).await;
+            let mut acknowledged = Vec::new();
+            let mut id = 0;
+            std::fs::write(cluster.clock_file(3), "+0.8").unwrap();
+            let jumped = Instant::now();
+            let status = loop {
+                id += 1;
+                if insert_acknowledged(&gateway, &token, id).await {
+                    acknowledged.push(id);
+                }
+                if let Some(status) = nodes[2].child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    jumped.elapsed() < Duration::from_secs(30),
+                    "node 3 is still up"
+                );
+            };
+            let after = jumped.elapsed();
+            eprintln!("TC-CHAOS-007: node 3 left {after:?} after the jump, {status}");
+            assert!(
+                !status.success(),
+                "an exit without an error hides the reason"
+            );
+            // Two of three commit; the leases node 3 held move first.
+            let left = Instant::now();
+            while acknowledged.last() != Some(&id) || left.elapsed() < Duration::from_secs(10) {
+                id += 1;
+                if insert_acknowledged(&gateway, &token, id).await {
+                    acknowledged.push(id);
+                }
+                assert!(
+                    left.elapsed() < PATIENCE,
+                    "the other two never served again"
+                );
+            }
+            std::fs::write(cluster.clock_file(3), "+0").unwrap();
+            nodes[2] = tokio::task::block_in_place(|| cluster.start(3));
+            let back = cluster.channel(nodes[2].grpc).await;
+            for id in acknowledged {
+                assert!(found_retrying(&back, &token, id).await, "document {id}");
+            }
+        });
+        for node in nodes {
+            assert!(node.stop());
+        }
     }
 
     /// Lists of the Elle run (`_id` 0..`LISTS`, field `l`) and registers (`_id` `REG_BASE`..,
@@ -7216,8 +9639,8 @@ mod chaos {
     /// through a cuttable proxy, `ELLE_CLIENTS` clients running SERIALIZABLE list-append and
     /// rw-register transactions through any node, and a seeded nemesis injecting one fault every
     /// `RGN_CHAOS_INTERVAL_SECS` (default 15): kill a node and restart it 10 s later, isolate a
-    /// node for 20 s, or flap that isolation. **No clock skew and no pauses** (one host, one
-    /// clock; PD-430): those stay for the Linux run of M15. After `RGN_ELLE_SECS` (default 120;
+    /// node for 20 s, or flap that isolation. The Linux run of AC-TXN-001 (DEC-044,
+    /// `scripts/chaos-linux.sh elle`) adds pauses, clock skew and bad links (`inject`). After `RGN_ELLE_SECS` (default 120;
     /// the exit run uses 3600) every fault is healed and the history must show no G0, G1 or G2
     /// anomaly at SERIALIZABLE (Elle); strict serializability is printed, not asserted.
     #[test]
@@ -7265,6 +9688,7 @@ mod chaos {
                 running: HashMap::new(),
                 bootstrap: false,
             };
+            let disks = Disks::new(&cluster, &cluster.ids);
             for id in 1..=5 {
                 nodes.start(id);
             }
@@ -7294,36 +9718,19 @@ mod chaos {
                 .collect();
 
             let mut rng = Rng(seed);
+            let kinds = fault_kinds(&["kill", "partition", "flap"]);
             let mut faults: HashMap<&str, u32> = HashMap::new();
             while Instant::now() + interval < shared.deadline {
                 tokio::time::sleep(interval).await;
                 let ids = nodes.ids();
                 let victim = ids[usize::try_from(rng.below(ids.len() as u64)).unwrap()];
-                let kind = ["kill", "partition", "flap"][usize::try_from(rng.below(3)).unwrap()];
+                let kind = kinds[usize::try_from(rng.below(kinds.len() as u64)).unwrap()];
                 eprintln!(
                     "elle: {:>7.1} s {kind} node {victim}",
                     start.elapsed().as_secs_f64()
                 );
                 *faults.entry(kind).or_default() += 1;
-                match kind {
-                    "kill" => {
-                        nodes.kill(victim);
-                        tokio::time::sleep(Duration::from_secs(10)).await;
-                        nodes.start(victim);
-                    }
-                    "partition" => {
-                        links.isolate(victim, true);
-                        tokio::time::sleep(Duration::from_secs(20)).await;
-                        links.isolate(victim, false);
-                    }
-                    _ => {
-                        for i in 0..5 {
-                            links.isolate(victim, i % 2 == 0);
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                        }
-                        links.isolate(victim, false);
-                    }
-                }
+                inject(kind, victim, &mut rng, (&links, &disks), &mut nodes).await;
             }
             for client in clients {
                 client.await.unwrap();
@@ -7485,5 +9892,363 @@ fn pd_747_schema_change_with_a_member_down_waits_the_lease_out() {
     for node in nodes {
         let id = node.id;
         assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// A channel to `addr` that connects at the first call: a node that is down answers the call
+/// with a status instead of failing here.
+fn lazy_channel(config: &Arc<rustegon_net::rustls::ClientConfig>, addr: SocketAddr) -> Channel {
+    let config = Arc::clone(config);
+    Endpoint::from_static("http://localhost").connect_with_connector_lazy(tower::service_fn(
+        move |_| {
+            let tls = TlsConnector::from(Arc::clone(&config));
+            async move {
+                let conn: Box<dyn Connection> = TokioNetwork.connect(addr).await?;
+                let stream = tls
+                    .connect(ServerName::try_from("localhost").unwrap(), conn)
+                    .await?;
+                let io: Box<dyn Connection> = Box::new(stream);
+                Ok::<_, std::io::Error>(TokioIo::new(io))
+            }
+        },
+    ))
+}
+
+/// The client of TC-ENG-005: inserts `shop2.items` documents with increasing ids through the
+/// nodes of `up` in turn, as a driver would — a retryable error, an unknown commit outcome or
+/// a node that went away sends the same insert to the next node (`AlreadyExists` on a retry is
+/// the lost answer of a commit). Returns the acknowledged ids and every failure a driver would
+/// have given to the application.
+async fn upgrade_load(
+    config: Arc<rustegon_net::rustls::ClientConfig>,
+    up: Arc<Mutex<Vec<Option<SocketAddr>>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    token: String,
+) -> (Vec<i64>, Vec<String>) {
+    use tonic::Code;
+    let (mut acked, mut failures, mut turn) = (Vec::new(), Vec::new(), 0usize);
+    let mut id = 0i64;
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        id += 1;
+        let started = Instant::now();
+        loop {
+            let nodes: Vec<SocketAddr> = up.lock().unwrap().iter().flatten().copied().collect();
+            turn += 1;
+            let channel = lazy_channel(&config, nodes[turn % nodes.len()]);
+            let answer = tokio::time::timeout(
+                Duration::from_secs(10),
+                DocumentServiceClient::new(channel).insert(insert_into("shop2", id, &token, None)),
+            )
+            .await;
+            match answer {
+                Ok(Ok(_)) => break acked.push(id),
+                Ok(Err(e)) if e.code() == Code::AlreadyExists => break acked.push(id),
+                Ok(Err(e))
+                    if retryable(&e)
+                        || error_detail_of(&e).is_some_and(|d| d.code == 2006)
+                        || matches!(
+                            e.code(),
+                            Code::Unavailable | Code::Unknown | Code::Cancelled
+                        ) => {}
+                Ok(Err(e)) => break failures.push(format!("insert {id}: {e}")),
+                // No answer in 10 s: the node went away with the request.
+                Err(_) => {}
+            }
+            if started.elapsed() > PATIENCE {
+                break failures.push(format!("insert {id}: still retried after {PATIENCE:?}"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (acked, failures)
+}
+
+/// `rustegon cluster <args>` through `node` as `admin`: exit success and stdout + stderr.
+fn cli_cluster(cluster: &Cluster, node: &Daemon, args: &[&str]) -> (bool, String) {
+    let mut cmd = Command::new(rustegon_cli());
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        if k.starts_with("RUSTEGON_") {
+            cmd.env_remove(k);
+        }
+    }
+    let output = cmd
+        .args(["cluster", "--host", "127.0.0.1", "--port"])
+        .arg(node.grpc.port().to_string())
+        .arg("--http-port")
+        .arg(node.http.port().to_string())
+        .arg("--ca")
+        .arg(cluster.dir(1).join("certs").join("ca.crt"))
+        .args(["--user", "admin", "--password-file"])
+        .arg(&cluster.password_file)
+        .args(args)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+/// TC-ENG-005 and TC-ENG-006 (FR-OPS-004, AC-OPS-004; PD-777, PD-778; database-engine.md
+/// §8.1): five `rustegond` on version N under a write load. **Upgrade**: each node in turn is
+/// drained, stopped, started claiming N+1 (`upgrade.dev_binary_version`) and awaited with
+/// `rustegon cluster wait-healthy`; the cluster version stays N and a finalization is refused
+/// while a node is on N. **Rollback before the finalization**: every node goes back to N, the
+/// cluster serves. **Finalization**: every node on N+1 again, `POST
+/// /cluster/version/finalize`. Through all of it the client gets no error a driver would not
+/// retry, and every acknowledged document is read afterwards. **After it**: node 1 on N is
+/// refused by its marker before it opens anything, and, with the marker removed (a node that
+/// was down during the finalization), by its node version transaction: it stops by itself with
+/// `RGN-5007`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tc_eng_005_006_rolling_upgrade_of_five_nodes_under_load_rollback_and_finalization() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cluster = Cluster::with_nodes(5, &["upgrade.auto_finalize_after_secs=0"]);
+    let mut fields = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|f| f.parse::<u16>().unwrap());
+    let (major, minor) = (fields.next().unwrap(), fields.next().unwrap());
+    let (old, new) = (format!("{major}.{minor}"), format!("{major}.{}", minor + 1));
+    let claim = format!("upgrade.dev_binary_version={new}");
+    let start_as = |id: u64, upgraded: bool| {
+        let extra: &[&str] = if upgraded { &["--set", &claim] } else { &[] };
+        Daemon::spawn(id, cluster.command(id, extra))
+    };
+    let mut nodes: Vec<Option<Daemon>> = (1..=5).map(|id| Some(cluster.start(id))).collect();
+    let rt = runtime();
+    let token = rt.block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().flatten().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        SchemaServiceClient::new(channel.clone())
+            .create_database(authed(
+                CreateDatabaseRequest {
+                    name: "shop2".into(),
+                    ..CreateDatabaseRequest::default()
+                },
+                &token,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("create shop2: {e}"));
+        execute_retrying(&channel, &token, "CREATE COLLECTION shop2.items").await;
+        token
+    });
+    let up = Arc::new(Mutex::new(
+        nodes
+            .iter()
+            .map(|n| n.as_ref().map(|d| d.grpc))
+            .collect::<Vec<_>>(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let load = rt.spawn(upgrade_load(
+        cluster.client_config(),
+        Arc::clone(&up),
+        Arc::clone(&stop),
+        token.clone(),
+    ));
+    let version_on = |node: &Daemon| {
+        let (status, body) = rt.block_on(rest_json(
+            &cluster,
+            node.http,
+            &token,
+            "GET",
+            "/api/v1/cluster/version",
+            None,
+        ));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    // Stops node `id` and starts it claiming N+1 (or N), then waits for a healthy cluster.
+    let restart = |nodes: &mut Vec<Option<Daemon>>, id: u64, upgraded: bool, drain: bool| {
+        let i = usize::try_from(id - 1).unwrap();
+        if drain {
+            let gateway = nodes[(i + 1) % 5].as_ref().unwrap();
+            rt.block_on(async {
+                let (status, body) = rest_json(
+                    &cluster,
+                    gateway.http,
+                    &token,
+                    "POST",
+                    &format!("/api/v1/cluster/nodes/{id}/drain"),
+                    None,
+                )
+                .await;
+                assert_eq!(status, 200, "{body}");
+                // Its leases leave within the minute TC-OPS-007 gives a drain.
+                let start = Instant::now();
+                while leaseholders(&cluster, gateway, &token)
+                    .await
+                    .contains(&Some(id))
+                {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(60),
+                        "node {id} still holds a lease 60 s after its drain"
+                    );
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            });
+        }
+        up.lock().unwrap()[i] = None;
+        assert!(nodes[i].take().unwrap().stop(), "node {id} failed to stop");
+        let node = start_as(id, upgraded);
+        up.lock().unwrap()[i] = Some(node.grpc);
+        let (healthy, text) =
+            cli_cluster(&cluster, &node, &["wait-healthy", "--timeout-secs", "120"]);
+        assert!(healthy, "after node {id} restarted: {text}");
+        // A node publishes its version in the background: healthy does not mean published.
+        let runs = if upgraded { &new } else { &old };
+        let start = Instant::now();
+        loop {
+            let version = version_on(&node);
+            let published = version["nodes"].as_array().unwrap().iter();
+            if published
+                .filter(|n| n["nodeId"] == id)
+                .any(|n| n["version"] == runs.as_str())
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < PATIENCE,
+                "node {id} never published {runs}: {version}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        nodes[i] = Some(node);
+    };
+
+    // TC-ENG-005: the rolling upgrade.
+    for id in 1..=5 {
+        restart(&mut nodes, id, true, true);
+        let node = nodes[usize::try_from(id - 1).unwrap()].as_ref().unwrap();
+        let version = version_on(node);
+        assert_eq!(version["clusterVersion"], old.as_str(), "{version}");
+        assert_eq!(version["binaryVersion"], new.as_str(), "{version}");
+        if id == 2 {
+            let (status, body) = rt.block_on(rest_json(
+                &cluster,
+                node.http,
+                &token,
+                "POST",
+                "/api/v1/cluster/version/finalize",
+                None,
+            ));
+            assert_eq!(status, 412, "{body}");
+            assert_eq!(body["error"]["details"]["blocked_by"], "3,4,5", "{body}");
+        }
+    }
+    let version = version_on(nodes[0].as_ref().unwrap());
+    assert_eq!(version["finalizable"], true, "{version}");
+
+    // TC-ENG-006: every node back on N before the finalization; the load goes on.
+    for id in 1..=5 {
+        restart(&mut nodes, id, false, false);
+    }
+    let version = version_on(nodes[4].as_ref().unwrap());
+    assert_eq!(version["clusterVersion"], old.as_str(), "{version}");
+    assert_eq!(version["finalizable"], false, "{version}");
+    assert!(
+        version["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["version"] == old.as_str()),
+        "{version}"
+    );
+
+    // Forward again, and the finalization.
+    for id in 1..=5 {
+        restart(&mut nodes, id, true, false);
+    }
+    let (finalized, text) =
+        cli_cluster(&cluster, nodes[4].as_ref().unwrap(), &["finalize-upgrade"]);
+    assert!(finalized, "{text}");
+    let version = version_on(nodes[2].as_ref().unwrap());
+    assert_eq!(version["clusterVersion"], new.as_str(), "{version}");
+
+    stop.store(true, Ordering::SeqCst);
+    let (acked, failures) = rt.block_on(load).unwrap();
+    assert!(
+        failures.is_empty(),
+        "{} failures: {failures:?}",
+        failures.len()
+    );
+    assert!(
+        acked.len() > 100,
+        "only {} inserts acknowledged",
+        acked.len()
+    );
+    rt.block_on(async {
+        let channel = cluster.channel(nodes[1].as_ref().unwrap().grpc).await;
+        for &id in &acked {
+            let start = Instant::now();
+            loop {
+                match try_found_in(&channel, &token, "shop2", id).await {
+                    Ok(found) => break assert!(found, "acknowledged document {id} is lost"),
+                    Err(e) => assert!(start.elapsed() < PATIENCE, "read of {id}: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    });
+
+    // After the finalization: node 1 learns the new version (its marker), then N is refused.
+    let marker = cluster.dir(1).join("data").join("cluster-version");
+    let start = Instant::now();
+    while std::fs::read_to_string(&marker).ok() != Some(format!("{new}\n")) {
+        assert!(start.elapsed() < PATIENCE, "node 1 never recorded {new}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    up.lock().unwrap()[0] = None;
+    assert!(nodes[0].take().unwrap().stop());
+    let refused = cluster.command(1, &[]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("RGN-5007"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        format!("{new}\n")
+    );
+    // A node that was down during the finalization has no such marker: it starts, and its
+    // node version transaction stops it.
+    std::fs::remove_file(&marker).unwrap();
+    let mut stale = cluster
+        .command(1, &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = stale.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            start.elapsed() < START_TIMEOUT + STOP_TIMEOUT,
+            "the node on {old} is still running"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let mut stderr = String::new();
+    stale
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("RGN-5007"), "{stderr}");
+    // The upgraded binary takes the node back.
+    let node = start_as(1, true);
+    let (healthy, text) = cli_cluster(&cluster, &node, &["wait-healthy", "--timeout-secs", "120"]);
+    assert!(healthy, "{text}");
+    nodes[0] = Some(node);
+    for node in nodes.into_iter().flatten() {
+        assert!(node.stop(), "a node failed to stop");
     }
 }

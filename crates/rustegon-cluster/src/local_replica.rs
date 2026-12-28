@@ -89,7 +89,7 @@ use std::{
     fmt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -175,6 +175,8 @@ struct Shared {
     range_id: u64,
     /// Taken before `inner` and held across every log write with its `fdatasync`.
     log: Mutex<LogStore>,
+    /// [`LogStore::failure`] of `log`, readable without its lock.
+    log_failure: Arc<OnceLock<String>>,
     inner: Mutex<Inner>,
     /// Set when a log write failed after its entries were applied, or an apply failed: the
     /// engine and the log may disagree until reopen. An atomic, because health probes must not
@@ -405,6 +407,7 @@ impl LocalReplica {
         let state = inner.state;
         let shared = Arc::new(Shared {
             range_id,
+            log_failure: log.failure(),
             log: Mutex::new(log),
             inner: Mutex::new(inner),
             poisoned: AtomicBool::new(false),
@@ -712,6 +715,15 @@ impl LocalReplica {
         !self.shared.poisoned.load(Ordering::Acquire)
             && !self.shared.inner.is_poisoned()
             && !self.shared.log.is_poisoned()
+    }
+
+    /// Why the store can no longer be trusted, once a write of the log or of the engine's
+    /// MANIFEST failed: its owner stops the process (ADR-053). Unlike [`Self::is_healthy`] it
+    /// says nothing about a command that does not apply, which a restart would not cure.
+    #[must_use]
+    pub fn failure(&self) -> Option<&str> {
+        let log = || self.shared.log_failure.get().map(String::as_str);
+        self.engine.failure().or_else(log)
     }
 
     /// First and last index of the range's entries still in the log (`first > last`: empty).

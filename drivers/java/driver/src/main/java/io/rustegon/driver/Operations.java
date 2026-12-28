@@ -18,10 +18,12 @@ import io.rustegon.driver.internal.UuidV7;
 import io.rustegon.driver.internal.proto.AuthServiceGrpc;
 import io.rustegon.driver.internal.proto.ExecuteRequest;
 import io.rustegon.driver.internal.proto.ExecuteResponse;
+import io.rustegon.driver.internal.proto.GetServerInfoRequest;
 import io.rustegon.driver.internal.proto.LogoutRequest;
 import io.rustegon.driver.internal.proto.QueryServiceGrpc;
 import io.rustegon.driver.internal.proto.ReadConsistencyLevel;
 import io.rustegon.driver.internal.proto.ResultBatch;
+import io.rustegon.driver.internal.proto.SessionServiceGrpc;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -33,6 +35,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,7 +59,13 @@ import org.slf4j.LoggerFactory;
  *   <li>R4: the caller's own deadline maps to RGN-5006 with {@code retryable = false};
  *   <li>R8: the timeout is one deadline for the whole operation, every attempt and backoff
  *       included; no retry once the backoff would pass it (PD-097, PD-101);
- *   <li>R5: RGN-4005 on a session token re-authenticates and resends once, outside the budget.
+ *   <li>R5: RGN-4005 on a session token re-authenticates and resends once, outside the budget;
+ *   <li>R9 (DEC-066): a node that cannot be reached is left aside and the call goes on at once to
+ *       another, outside the budget; a retry prefers another node, except of a write that may
+ *       have been applied, which only its own node can tell; a transaction and a cursor stay on
+ *       the node that opened them ({@link OpContext#node()});
+ *   <li>R10 (DEC-067): once a minute, after a call that succeeded, the nodes the cluster
+ *       announces are added to the known ones.
  * </ul>
  *
  * <p>Blocking and virtual-thread friendly: no monitor is held across a call or a backoff sleep.
@@ -70,6 +80,12 @@ final class Operations {
     private static final Logger LOG = LoggerFactory.getLogger(Operations.class);
     /** Deadline of the best-effort {@code Logout} at close. */
     private static final long LOGOUT_TIMEOUT_SECONDS = 2;
+    /** Topology discovery (R10): how often, and how long a call may wait for it. */
+    private static final long DISCOVERY_PERIOD_NANOS = TimeUnit.SECONDS.toNanos(60);
+    private static final Duration DISCOVERY_TIMEOUT = Duration.ofSeconds(5);
+    private static final int UNAVAILABLE = 3002;
+    private static final int NODE_DRAINING = 3004;
+    private static final int COMMIT_OUTCOME_UNKNOWN = 2006;
 
     /** How an operation may be retried (rule R2/R3). */
     enum Kind {
@@ -87,10 +103,15 @@ final class Operations {
         T run(Channel channel, CallOptions options, AtomicBoolean delivered);
     }
 
+    /** A result and the node that gave it: what the call opened there lives there (R9). */
+    record Located<T>(T value, ChannelPool.Node node) {}
+
     private final RustegonClientSettings settings;
     private final ChannelPool pool;
     private final SessionAuth auth;
     private final AtomicBoolean closed = new AtomicBoolean();
+    /** {@link System#nanoTime()} of the next topology discovery. */
+    private final AtomicLong discoveryDue = new AtomicLong(System.nanoTime());
     private final ReentrantLock schedulerLock = new ReentrantLock();
     /** Guarded by {@link #schedulerLock}. */
     private ScheduledExecutorService scheduler;
@@ -111,6 +132,12 @@ final class Operations {
 
     /** A unary call. */
     <Q, R> R unary(MethodDescriptor<Q, R> method, Q request, Kind kind, OpContext ctx) {
+        return unaryLocated(method, request, kind, ctx).value();
+    }
+
+    /** {@link #unary}, also returning the node that answered. */
+    <Q, R> Located<R> unaryLocated(MethodDescriptor<Q, R> method, Q request, Kind kind,
+            OpContext ctx) {
         return run(kind, ctx, false,
                 (ch, opts, delivered) -> ClientCalls.blockingUnaryCall(ch, method, opts, request));
     }
@@ -132,23 +159,23 @@ final class Operations {
                         || ErrorMapper.errorDetail(e.getTrailers()).isPresent()) {
                     throw e;
                 }
-                throw ErrorMapper.local(2006, "commit failed in transport ("
+                throw ErrorMapper.local(COMMIT_OUTCOME_UNKNOWN, "commit failed in transport ("
                         + e.getStatus().getCode() + "); its outcome is unknown", e);
             }
-        });
+        }).value();
     }
 
     /** {@code AdminService.ChangePassword}: allowed while a password change is pending. */
     <Q, R> R passwordChange(MethodDescriptor<Q, R> method, Q request) {
-        return run(Kind.NONE, OpContext.NONE, true,
-                (ch, opts, delivered) -> ClientCalls.blockingUnaryCall(ch, method, opts, request));
+        return run(Kind.NONE, OpContext.NONE, true, (ch, opts, delivered) ->
+                ClientCalls.blockingUnaryCall(ch, method, opts, request)).value();
     }
 
     /**
      * {@code QueryService.Execute}, read to the end of the stream (the driver asks for one batch
-     * with {@code max_batches}, the rest comes through GetMore).
+     * with {@code max_batches}, the rest comes through GetMore from the same node).
      */
-    List<ResultBatch> execute(ExecuteRequest request, Kind kind, OpContext ctx) {
+    Located<List<ResultBatch>> execute(ExecuteRequest request, Kind kind, OpContext ctx) {
         return run(kind, ctx, false, (ch, opts, delivered) -> {
             List<ResultBatch> batches = new ArrayList<>();
             Iterator<ExecuteResponse> it = ClientCalls.blockingServerStreamingCall(ch,
@@ -169,21 +196,29 @@ final class Operations {
     <Q, R> R clientStreaming(MethodDescriptor<Q, R> method, Iterator<Q> requests,
             OpContext ctx) {
         AtomicBoolean started = new AtomicBoolean();
+        // The request no call has taken yet: a node that cannot be reached takes none, and the
+        // next one gets it (R9).
+        AtomicReference<Q> unsent = new AtomicReference<>();
         return run(Kind.NONE, ctx, false, (ch, opts, delivered) -> {
             // Only R5 (a fresh login after RGN-4005) runs a second attempt; the input is already
             // partly consumed then, and the refused import left nothing, so report the expiry.
-            if (started.getAndSet(true)) {
+            if (started.get()) {
                 throw ErrorMapper.local(4005, "the session expired during a streaming call; "
                         + "its input is consumed and nothing was applied", null);
             }
             BlockingClientCall<Q, R> call = ClientCalls.blockingClientStreamingCall(ch, method,
                     opts);
             try {
-                while (requests.hasNext()) {
+                while (unsent.get() != null || requests.hasNext()) {
+                    if (unsent.get() == null) {
+                        unsent.set(requests.next());
+                    }
                     // false: the server closed the call early; read() reports its status.
-                    if (!call.write(requests.next())) {
+                    if (!call.write(unsent.get())) {
                         break;
                     }
+                    started.set(true);
+                    unsent.set(null);
                 }
                 call.halfClose();
                 return call.read();
@@ -197,7 +232,7 @@ final class Operations {
                 call.cancel("client failure", e);
                 throw e;
             }
-        });
+        }).value();
     }
 
     /**
@@ -209,10 +244,63 @@ final class Operations {
             Kind kind, OpContext ctx) {
         return run(kind, ctx, false, (ch, opts, delivered) -> StreamCall.open(ch, method,
                 opts.withDeadline(null).withOption(RequestInterceptor.NO_DEADLINE, true), first,
-                halfClose));
+                halfClose)).value();
     }
 
-    private <T> T run(Kind kind, OpContext ctx, boolean passwordChangeCall, Attempt<T> attempt) {
+    private <T> Located<T> run(Kind kind, OpContext ctx, boolean passwordChangeCall,
+            Attempt<T> attempt) {
+        Located<T> result = runRetrying(kind, ctx, passwordChangeCall, attempt);
+        // After a password change the client still holds the old password, and the server may have
+        // ended the session: a call now could log in with it and fail.
+        if (settings.discoverTopology() && !passwordChangeCall) {
+            discover();
+        }
+        return result;
+    }
+
+    /**
+     * Asks a node for the addresses the cluster announces, when it is time to (R10). Not a
+     * background task: that would need a thread that outlives the calls, for one short call a
+     * minute. A failure is not the caller's business: its own call succeeded.
+     */
+    private void discover() {
+        long now = System.nanoTime();
+        long due = discoveryDue.get();
+        // The winner of the exchange does it, the other calls go on. The period is much longer
+        // than the timeout, so two discoveries never overlap.
+        if (now - due < 0 || !discoveryDue.compareAndSet(due, now + DISCOVERY_PERIOD_NANOS)) {
+            return;
+        }
+        try {
+            announced(runRetrying(Kind.NONE, OpContext.NONE.withTimeout(DISCOVERY_TIMEOUT), false,
+                    (ch, opts, delivered) -> ClientCalls.blockingUnaryCall(ch,
+                            SessionServiceGrpc.getGetServerInfoMethod(), opts,
+                            GetServerInfoRequest.getDefaultInstance()))
+                    .value().getNodeAddressesList());
+        } catch (RuntimeException e) {
+            // An interrupt too: the flag stays set for the caller.
+            LOG.debug("topology discovery failed: {}", e.getMessage());
+        }
+    }
+
+    /** Uses the announced nodes; an empty answer changes nothing, what is no address is skipped. */
+    void announced(List<String> addresses) {
+        if (addresses.isEmpty()) {
+            return;
+        }
+        List<String> valid = new ArrayList<>();
+        for (String a : addresses) {
+            try {
+                valid.add(ConnectionString.endpoint(a));
+            } catch (IllegalArgumentException e) {
+                LOG.debug("announced node ignored: {}", e.getMessage());
+            }
+        }
+        pool.announced(valid);
+    }
+
+    private <T> Located<T> runRetrying(Kind kind, OpContext ctx, boolean passwordChangeCall,
+            Attempt<T> attempt) {
         ensureOpen();
         if (ctx.session() != null) {
             ctx.session().ensureOpen();
@@ -224,13 +312,30 @@ final class Operations {
         Deadline deadline = Deadline.after(timeout.toNanos(), TimeUnit.NANOSECONDS);
         boolean reauthenticated = false;
         int retries = 0;
+        ChannelPool.Node only = ctx.node();
+        // Nodes that could not be reached since the last attempt that got through.
+        List<ChannelPool.Node> unreached = new ArrayList<>();
+        // The first failure of a write that may have been applied: only its node can tell (R9).
+        RustegonException unknown = null;
+        // The last attempt that got through and failed.
+        ChannelPool.Lease last = null;
         while (true) {
             AtomicBoolean delivered = new AtomicBoolean();
             String authorization = null;
             RustegonException failure;
-            try {
-                Channel ch = pool.next(settings.connectTimeout());
-                authorization = auth.authorization(ch, passwordChangeCall);
+            // Whether the request itself, not only the login before it, was handed to gRPC.
+            boolean called = false;
+            boolean detailed = false;
+            // After a failure to connect or an expired session any channel but the failed one will
+            // do; after a retryable failure another node is better (R9).
+            ChannelPool.Lease lease = pool.acquire(only, unreached, last,
+                    only != null || retries == 0);
+            ChannelPool.Node node = lease.node();
+            try (lease) {
+                lease.awaitConnection(atMost(settings.connectTimeout(), deadline));
+                Channel ch = lease.channel();
+                authorization = auth.authorization(ch, passwordChangeCall,
+                        atMost(settings.defaultOperationTimeout(), deadline));
                 CallOptions opts = CallOptions.DEFAULT
                         .withOption(RequestInterceptor.REQUEST_ID, requestId)
                         .withDeadline(deadline);
@@ -241,16 +346,49 @@ final class Operations {
                     opts = opts.withOption(RequestInterceptor.CAUSALITY_TOKEN,
                             ctx.session().tokenRef());
                 }
-                return attempt.run(ch, opts, delivered);
+                called = true;
+                T value = attempt.run(ch, opts, delivered);
+                node.reached();
+                return new Located<>(value, node);
             } catch (StatusRuntimeException e) {
                 if (ErrorMapper.isCallerCancellation(e)) {
                     throw ErrorMapper.cancelled("the call", e);
                 }
+                detailed = ErrorMapper.errorDetail(e.getTrailers()).isPresent();
                 failure = ErrorMapper.map(e);
             } catch (RustegonException e) {
                 // Connect timeout or a failed handshake: classified like any other failure.
                 failure = e;
             }
+            if (delivered.get()) {
+                throw failure;
+            }
+            if (neverConnected(lease, failure)) {
+                LOG.debug("node {} cannot be reached: {}", node, failure.getMessage());
+                // A wait that the operation's deadline cut short says nothing about the node.
+                boolean expired = deadline.isExpired();
+                if (!expired) {
+                    node.eject();
+                }
+                if (unknown == null) {
+                    unreached.add(node);
+                    if (!ctx.pinned() && !expired && pool.others(unreached)) {
+                        // Nothing was sent: not a retry, whatever the operation.
+                        only = null;
+                        continue;
+                    }
+                    unreached.clear();
+                } else if (pool.nodes().size() > 1) {
+                    // The only node that knew whether the write was applied is gone. With one
+                    // known node the usual retries go on, on that node.
+                    throw unknown;
+                }
+            } else if (failure.code() == NODE_DRAINING) {
+                node.eject();
+            } else if (lease.streamOpened()) {
+                node.reached();
+            }
+            last = lease;
             if (failure.code() == 4005 && !reauthenticated && authorization != null
                     && auth.usesSession()) {
                 // R5: the session token expired; one fresh login, not counted as a retry.
@@ -259,7 +397,7 @@ final class Operations {
                 auth.invalidate(authorization);
                 continue;
             }
-            if (!failure.isRetryable() || delivered.get() || retries >= settings.maxRetries()
+            if (!failure.isRetryable() || retries >= settings.maxRetries()
                     || !retryAllowed(kind, ctx)) {
                 throw failure;
             }
@@ -268,8 +406,31 @@ final class Operations {
             if (deadline.timeRemaining(TimeUnit.MILLISECONDS) <= backoff) {
                 throw failure;
             }
+            if (kind == Kind.WRITE && called && lease.streamOpened()
+                    && (!detailed || failure.code() == UNAVAILABLE
+                            || failure.code() == COMMIT_OUTCOME_UNKNOWN)) {
+                // The answer was lost, or the server itself does not know.
+                only = node;
+                unknown = unknown == null ? failure : unknown;
+            }
             sleep(backoff);
         }
+    }
+
+    /**
+     * Whether the attempt failed because no connection could be opened, so that nothing was sent
+     * (R9): RGN-3002, or the RGN-2006 {@link #commit} makes of it, without a stream of the call.
+     */
+    private static boolean neverConnected(ChannelPool.Lease lease, RustegonException failure) {
+        return !lease.streamOpened()
+                && (failure.code() == UNAVAILABLE || failure.code() == COMMIT_OUTCOME_UNKNOWN);
+    }
+
+    /** The shorter of {@code limit} and what is left until {@code deadline} (R8). */
+    private static Duration atMost(Duration limit, Deadline deadline) {
+        Duration left = Duration.ofNanos(Math.max(0, deadline.timeRemaining(
+                TimeUnit.NANOSECONDS)));
+        return left.compareTo(limit) < 0 ? left : limit;
     }
 
     private boolean retryAllowed(Kind kind, OpContext ctx) {

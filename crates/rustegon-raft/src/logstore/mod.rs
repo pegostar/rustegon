@@ -67,7 +67,7 @@ use std::{
     mem,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -192,7 +192,8 @@ pub struct LogStore {
     counts: LiveCounts,
     /// Reused record buffer.
     buf: Vec<u8>,
-    poisoned: bool,
+    /// Why a write failed ([`LogStore::failure`]); set once, the store is then poisoned.
+    failure: Arc<OnceLock<String>>,
     recovery: RecoveryInfo,
 }
 
@@ -203,7 +204,7 @@ impl std::fmt::Debug for LogStore {
             .field("segments", &self.segments.keys().collect::<Vec<_>>())
             .field("active", &self.active)
             .field("groups", &self.groups.len())
-            .field("poisoned", &self.poisoned)
+            .field("failure", &self.failure.get())
             .finish_non_exhaustive()
     }
 }
@@ -308,7 +309,7 @@ impl LogStore {
             groups: rec.groups,
             counts: rec.counts,
             buf: Vec::new(),
-            poisoned: false,
+            failure: Arc::default(),
             recovery: rec.info,
         };
         store.create_segment(rec.next_id)?;
@@ -322,6 +323,21 @@ impl LogStore {
         &self.recovery
     }
 
+    /// Set with the cause once a write failed: the store is poisoned until it is opened again,
+    /// and its owner stops the process (ADR-053). A handle, so that asking never waits for a
+    /// write in progress.
+    #[must_use]
+    pub fn failure(&self) -> Arc<OnceLock<String>> {
+        Arc::clone(&self.failure)
+    }
+
+    fn fail(&self, cause: impl std::fmt::Display) {
+        // The first cause is the one to report.
+        let _ = self
+            .failure
+            .set(format!("writing the Raft log failed: {cause}"));
+    }
+
     /// Persists `batch` with a single sync; on `Ok` every operation is durable and visible.
     ///
     /// # Errors
@@ -329,7 +345,7 @@ impl LogStore {
     /// written then); [`LogStoreError::Poisoned`] after an earlier failed write; I/O errors,
     /// after which the store is poisoned.
     pub fn write(&mut self, batch: &LogBatch) -> Result<()> {
-        if self.poisoned {
+        if self.failure.get().is_some() {
             return Err(LogStoreError::Poisoned);
         }
         let ops = self.resolve(batch)?;
@@ -361,7 +377,7 @@ impl LogStore {
             self.create_segment(self.active + 1)?;
         }
         let Some(seg) = self.segments.get_mut(&self.active) else {
-            self.poisoned = true;
+            self.fail("the active segment is missing");
             return Err(LogStoreError::Poisoned);
         };
         let base = seg.size;
@@ -373,7 +389,7 @@ impl LogStore {
         // hold any prefix of the record, so the store refuses further writes (a retry could
         // follow a partial record) and leaves the decision to recovery.
         if let Err(e) = seg.file.append(buf).and_then(|()| seg.file.sync_data()) {
-            self.poisoned = true;
+            self.fail(&e);
             return Err(e.into());
         }
         seg.size += buf.len() as u64;
@@ -409,7 +425,7 @@ impl LogStore {
             if let Err(e) = apply_to(&mut self.groups, &mut self.counts, group, change) {
                 // Resolution validated every op against the same state, so this is a bug; the
                 // batch is durable, so the in-memory index no longer matches the file.
-                self.poisoned = true;
+                self.fail(&e);
                 return Err(LogStoreError::corruption(format!(
                     "in-memory index rejected an acknowledged batch: {e}"
                 )));
@@ -453,7 +469,7 @@ impl LogStore {
         };
         // A failed registry rewrite leaves the old or the new registry (atomic rename); like a
         // failed segment creation, the store refuses writes until reopened.
-        let cipher = cipher.transpose().inspect_err(|_| self.poisoned = true)?;
+        let cipher = cipher.transpose().inspect_err(|e| self.fail(e))?;
         let mut bytes = segment_header(id, cipher.is_some()).to_vec();
         bytes.extend_from_slice(&record);
         let path = segment_path(&self.dir, id);
@@ -484,7 +500,7 @@ impl LogStore {
             }
             Err(e) => {
                 // A partial segment file may exist; recovery removes or repairs it.
-                self.poisoned = true;
+                self.fail(&e);
                 Err(e.into())
             }
         }
@@ -739,7 +755,7 @@ impl LogStore {
     /// creating the new segment, after which the store is poisoned (as for a rollover in
     /// [`LogStore::write`]).
     pub fn force_roll(&mut self) -> Result<Option<u64>> {
-        if self.poisoned {
+        if self.failure.get().is_some() {
             return Err(LogStoreError::Poisoned);
         }
         let sealed = self.active;
@@ -760,7 +776,7 @@ impl LogStore {
     /// Runs a deletion pass of obsolete segments without writing anything: after the archive
     /// floor was raised, this releases the segments it held. A poisoned store deletes nothing.
     pub fn delete_obsolete(&mut self) {
-        if !self.poisoned {
+        if self.failure.get().is_none() {
             self.delete_obsolete_segments();
         }
     }

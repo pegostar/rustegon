@@ -16,7 +16,7 @@ use crate::{
     session::Session,
     settings::Settings,
     transaction::{self, Transaction, TransactionOptions},
-    transport::{CallSpec, Executor, OpKind, unary},
+    transport::{CallSpec, Executor, On, OpKind, unary},
 };
 
 /// What `get_server_info` reports.
@@ -70,18 +70,14 @@ impl Client {
     /// Logs in now (otherwise the first operation does), surfacing credential errors early.
     pub async fn connect(&self) -> Result<()> {
         self.exec.check_open()?;
-        self.exec
-            .auth
-            .authorization(&self.exec.pool.first())
-            .await
-            .map(|_| ())
+        self.exec.login().await
     }
 
     /// Closes the client: logs the session out (best effort) and refuses later operations with
     /// [`Error::InvalidState`]. Idempotent.
     pub async fn close(&self) {
         if self.exec.mark_closed() {
-            self.exec.auth.logout(self.exec.pool.first()).await;
+            self.exec.auth.logout(self.exec.pool.any()).await;
         }
     }
 
@@ -109,6 +105,7 @@ impl Client {
         Action::new(move |o| async move {
             let spec = CallSpec {
                 kind: OpKind::Read,
+                on: On::Any,
                 timeout: o.timeout,
                 session: None,
             };
@@ -128,6 +125,7 @@ impl Client {
         Action::new(move |o| async move {
             let spec = CallSpec {
                 kind: OpKind::Read,
+                on: On::Any,
                 timeout: o.timeout,
                 session: None,
             };
@@ -152,6 +150,7 @@ impl Client {
         Action::new(move |o| async move {
             let spec = CallSpec {
                 kind: OpKind::Read,
+                on: On::Any,
                 timeout: o.timeout,
                 session: None,
             };
@@ -177,6 +176,7 @@ impl Client {
             }
             let spec = CallSpec {
                 kind: OpKind::NoRetry,
+                on: On::Any,
                 timeout: o.timeout,
                 session: None,
             };
@@ -205,6 +205,7 @@ impl Client {
             }
             let spec = CallSpec {
                 kind: OpKind::NoRetry,
+                on: On::Any,
                 timeout: o.timeout,
                 session: None,
             };
@@ -286,17 +287,23 @@ impl Client {
             }
             let spec = CallSpec {
                 kind: OpKind::Write,
+                on: On::Any,
                 timeout: o.timeout,
                 session: None,
             };
-            unary!(
-                self.exec,
-                spec,
-                admin_service_client::AdminServiceClient,
-                change_password,
-                req
-            )
-            .map(|_| ())
+            // No discovery after it (R10): that call could log in with the old password.
+            self.exec
+                .run_retrying(spec, |a| {
+                    let req = req.clone();
+                    async move {
+                        crate::pb::admin_service_client::AdminServiceClient::new(a.channel.clone())
+                            .change_password(a.request(req))
+                            .await
+                            .map_err(Into::into)
+                    }
+                })
+                .await
+                .map(|_| ())
         })
     }
 

@@ -3,11 +3,14 @@
 
 //! gRPC adapter of [`crate::services::TransactionService`].
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use rustegon_engine::{Isolation, TxnInfo, format_txn_id};
+use rustegon_mvcc::Timestamp;
 use rustegon_proto::v1::{
-    BeginRequest, BeginResponse, CommitRequest, CommitResponse, HeartbeatRequest,
-    HeartbeatResponse, RollbackRequest, RollbackResponse, StatusRequest, StatusResponse,
+    AstIsolation, BeginRequest, BeginResponse, CommitRequest, CommitResponse, HeartbeatRequest,
+    HeartbeatResponse, HlcTimestamp, KillRequest, KillResponse, ListRequest, ListResponse,
+    RollbackRequest, RollbackResponse, StatusRequest, StatusResponse, TransactionInfo,
     TransactionState, transaction_service_server,
 };
 use tonic::{Request, Response, Status};
@@ -19,7 +22,7 @@ use super::{
     data::{DataGrpc, millis_u32},
     metadata::{context_from_request, respond, status_of},
 };
-use crate::services::{BeginInput, TxnState};
+use crate::services::{BeginInput, TxnState, txn_age_ms};
 
 /// `rustegon.v1.TransactionService` over the data services.
 #[derive(Debug, Clone)]
@@ -43,6 +46,7 @@ impl transaction_service_server::TransactionService for TransactionGrpc {
                 .idle_timeout_ms
                 .map(|ms| Duration::from_millis(u64::from(ms))),
             write_concern: write_concern_from_proto(r.write_concern).map_err(fail)?,
+            label: r.label,
         };
         let out = self
             .0
@@ -137,5 +141,74 @@ impl transaction_service_server::TransactionService for TransactionGrpc {
             },
             self.0.trailers(&ctx),
         ))
+    }
+
+    async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListResponse>, Status> {
+        let ctx = context_from_request(&request, self.0.services.deps())?;
+        let listing = self
+            .0
+            .data()?
+            .transaction
+            .list(&ctx)
+            .await
+            .map_err(|e| status_of(&e, &ctx.trace_id_hex()))?;
+        let now = self.0.services.deps().clock.wall();
+        let transactions = listing
+            .transactions
+            .into_iter()
+            .map(|(node, txn)| info_to_proto(node, txn, now))
+            .collect();
+        Ok(respond(
+            ListResponse {
+                transactions,
+                unreachable_nodes: listing.unreachable,
+            },
+            self.0.trailers(&ctx),
+        ))
+    }
+
+    async fn kill(&self, request: Request<KillRequest>) -> Result<Response<KillResponse>, Status> {
+        let ctx = context_from_request(&request, self.0.services.deps())?;
+        let r = request.into_inner();
+        let killed = self
+            .0
+            .data()?
+            .transaction
+            .kill(&ctx, &r.txn_id)
+            .await
+            .map_err(|e| status_of(&e, &ctx.trace_id_hex()))?;
+        Ok(respond(KillResponse { killed }, self.0.trailers(&ctx)))
+    }
+}
+
+fn info_to_proto(node: u64, txn: TxnInfo, now: SystemTime) -> TransactionInfo {
+    let hlc = |t: Timestamp| HlcTimestamp {
+        wall_ns: t.wall,
+        logical: t.logical,
+    };
+    TransactionInfo {
+        txn_id: format_txn_id(&txn.id),
+        node_id: node,
+        isolation: match txn.isolation {
+            Isolation::Serializable => AstIsolation::Serializable,
+            Isolation::Snapshot => AstIsolation::Snapshot,
+            Isolation::ReadCommitted => AstIsolation::ReadCommitted,
+        }
+        .into(),
+        state: if txn.committing {
+            TransactionState::Committing
+        } else {
+            TransactionState::Active
+        }
+        .into(),
+        start_unix_ms: i64::try_from(txn.start_ts.wall / 1_000_000).unwrap_or(i64::MAX),
+        duration_ms: txn_age_ms(&txn, now),
+        read_ts: Some(hlc(txn.read_ts)),
+        write_ts: Some(hlc(txn.write_ts)),
+        keys_written: txn.keys_written,
+        ranges: txn.ranges,
+        waiting_on: txn.waiting_on.as_ref().map(format_txn_id),
+        label: txn.label,
+        user: txn.user,
     }
 }

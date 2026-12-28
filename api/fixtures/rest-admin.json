@@ -1352,6 +1352,97 @@
       "path": "/api/v1/cluster/nodes/8/decommission"
     },
     {
+      "expect": {
+        "body": {
+          "binaryVersion": "0.4",
+          "blockedBy": [],
+          "clusterVersion": "0.3",
+          "finalizable": true,
+          "nodes": [
+            {
+              "nodeId": 7,
+              "sinceUnixMs": 1700000000000,
+              "version": "0.4"
+            },
+            {
+              "nodeId": 8,
+              "sinceUnixMs": 1700000000000,
+              "version": "0.4"
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "the cluster version before the finalization",
+      "path": "/api/v1/cluster/version"
+    },
+    {
+      "expect": {
+        "body": {
+          "binaryVersion": "0.4",
+          "blockedBy": [],
+          "clusterVersion": "0.4",
+          "finalizable": false,
+          "nodes": [
+            {
+              "nodeId": 7,
+              "sinceUnixMs": 1700000000000,
+              "version": "0.4"
+            },
+            {
+              "nodeId": 8,
+              "sinceUnixMs": 1700000000000,
+              "version": "0.4"
+            }
+          ]
+        },
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "POST",
+      "name": "finalize the upgrade",
+      "path": "/api/v1/cluster/version/finalize"
+    },
+    {
+      "expect": {
+        "body": "{\"msg\":\"rustegond started\"}\n{\"msg\":\"rustegond ready\"}\n",
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/x-ndjson",
+          "rgn-node-id": "7",
+          "rgn-server-time": "<unix-ms>",
+          "x-content-type-options": "nosniff"
+        },
+        "status": 200
+      },
+      "headers": {
+        "authorization": "Bearer ${token}"
+      },
+      "method": "GET",
+      "name": "the node's recent log lines for a diagnostics bundle",
+      "path": "/api/v1/diagnostics/logs?maxBytes=1024"
+    },
+    {
       "body": {
         "values": {
           "no.such_setting": "1"
@@ -1490,6 +1581,8 @@
           "# HELP rustegon_build Version and platform of this binary.",
           "# TYPE rustegon_ready gauge",
           "# HELP rustegon_ready 1 when the node reports ready on /api/v1/health/ready, else 0.",
+          "# TYPE rustegon_node_slow_disk gauge",
+          "# HELP rustegon_node_slow_disk 1 while the syncs of this node's Raft log stay above cluster.slow_disk_ms and it hands its leases over, else 0.",
           "# TYPE rustegon_executor_in_flight gauge",
           "# HELP rustegon_executor_in_flight Engine calls holding an executor permit.",
           "# TYPE rustegon_executor_queued gauge",
@@ -1546,6 +1639,12 @@
           "# HELP rustegon_range_splits Range splits this node performed, by trigger (size, load, manual).",
           "# TYPE rustegon_range_merges counter",
           "# HELP rustegon_range_merges Range merges this node performed.",
+          "# TYPE rustegon_raft_proposals counter",
+          "# HELP rustegon_raft_proposals Commands and leases this node proposed as a Raft leader (0 on a single node).",
+          "# TYPE rustegon_ttl_deleted counter",
+          "# HELP rustegon_ttl_deleted Expired documents this node deleted (the TTL loop runs on one node at a time).",
+          "# TYPE rustegon_index_build_progress_ratio gauge",
+          "# HELP rustegon_index_build_progress_ratio How far the least advanced index build of this node has read its collection, 0 to 1.",
           "# TYPE rustegon_range_replication_lag_seconds gauge",
           "# HELP rustegon_range_replication_lag_seconds HLC time between the last command the range's leader applied and the last one the follower holds.",
           "# TYPE rustegon_range_replication_match_lag_entries gauge",
@@ -1554,6 +1653,10 @@
           "# HELP rustegon_range_replication_applied_lag_entries Entries the leader applied that the follower does not hold.",
           "# TYPE rustegon_ranges gauge",
           "# HELP rustegon_ranges Ranges this node holds a replica of (1 on a single node).",
+          "# TYPE rustegon_ranges_quarantined gauge",
+          "# HELP rustegon_ranges_quarantined Ranges out of service here until rebuilt from their leader (corrupt data).",
+          "# TYPE rustegon_raft_leader_ranges gauge",
+          "# HELP rustegon_raft_leader_ranges Ranges this node leads (1 on a single node).",
           "# TYPE rustegon_storage_l0_files gauge",
           "# HELP rustegon_storage_l0_files Storage engine statistic.",
           "# TYPE rustegon_storage_compaction_bytes counter",
@@ -1576,6 +1679,12 @@
           "# HELP rustegon_storage_ingest_bytes Storage engine statistic.",
           "# TYPE rustegon_storage_write_batches counter",
           "# HELP rustegon_storage_write_batches Storage engine statistic.",
+          "# TYPE rustegon_storage_corrupt_blocks counter",
+          "# HELP rustegon_storage_corrupt_blocks Storage engine statistic.",
+          "# TYPE rustegon_storage_free_space_bytes gauge",
+          "# HELP rustegon_storage_free_space_bytes Storage engine statistic.",
+          "# TYPE rustegon_storage_min_free_space_bytes gauge",
+          "# HELP rustegon_storage_min_free_space_bytes Storage engine statistic.",
           "# TYPE rustegon_storage_immutable_memtables gauge",
           "# HELP rustegon_storage_immutable_memtables Storage engine statistic.",
           "# TYPE rustegon_storage_snapshots gauge",

@@ -36,12 +36,13 @@ public final class Cursor<T> implements Iterator<T>, Iterable<T>, AutoCloseable 
     private boolean closed;
 
     Cursor(Operations ops, OpContext ctx, DocCodec<T> codec, Integer batchSize,
-            List<ResultBatch> first) {
+            Operations.Located<List<ResultBatch>> first) {
         this.ops = ops;
-        this.ctx = ctx;
+        // Only the node that opened the cursor has the rest (R9).
+        this.ctx = ctx.onlyOn(first.node());
         this.codec = codec;
         this.batchSize = batchSize;
-        for (ResultBatch b : first) {
+        for (ResultBatch b : first.value()) {
             take(b);
         }
     }

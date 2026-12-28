@@ -9,6 +9,7 @@ import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobu
 import type { Message } from "@bufbuild/protobuf";
 import type { AstIsolation, AstPriority } from "./query_ast_pb.js";
 import type { ReadConsistency, WriteConcern } from "./common_pb.js";
+import type { HlcTimestamp } from "./backup_pb.js";
 
 /**
  * Describes the file rustegon/v1/transaction.proto.
@@ -63,6 +64,13 @@ export declare type BeginRequest = Message<"rustegon.v1.BeginRequest"> & {
    * @generated from field: rustegon.v1.WriteConcern write_concern = 6;
    */
   writeConcern: WriteConcern;
+
+  /**
+   * Name shown by List and `SHOW TRANSACTIONS`, at most 128 bytes.
+   *
+   * @generated from field: optional string label = 7;
+   */
+  label?: string | undefined;
 };
 
 /**
@@ -254,6 +262,191 @@ export declare type HeartbeatResponse = Message<"rustegon.v1.HeartbeatResponse">
 export declare const HeartbeatResponseSchema: GenMessage<HeartbeatResponse>;
 
 /**
+ * Request of TransactionService.List.
+ *
+ * @generated from message rustegon.v1.ListRequest
+ */
+export declare type ListRequest = Message<"rustegon.v1.ListRequest"> & {
+};
+
+/**
+ * Describes the message rustegon.v1.ListRequest.
+ * Use `create(ListRequestSchema)` to create a new message.
+ */
+export declare const ListRequestSchema: GenMessage<ListRequest>;
+
+/**
+ * An open transaction.
+ *
+ * @generated from message rustegon.v1.TransactionInfo
+ */
+export declare type TransactionInfo = Message<"rustegon.v1.TransactionInfo"> & {
+  /**
+   * Transaction id.
+   *
+   * @generated from field: string txn_id = 1;
+   */
+  txnId: string;
+
+  /**
+   * Label given at Begin.
+   *
+   * @generated from field: optional string label = 2;
+   */
+  label?: string | undefined;
+
+  /**
+   * Principal that began it.
+   *
+   * @generated from field: optional string user = 3;
+   */
+  user?: string | undefined;
+
+  /**
+   * Node that began it and holds it.
+   *
+   * @generated from field: uint64 node_id = 4;
+   */
+  nodeId: bigint;
+
+  /**
+   * Isolation level.
+   *
+   * @generated from field: rustegon.v1.AstIsolation isolation = 5;
+   */
+  isolation: AstIsolation;
+
+  /**
+   * ACTIVE, or COMMITTING once its commit started.
+   *
+   * @generated from field: rustegon.v1.TransactionState state = 6;
+   */
+  state: TransactionState;
+
+  /**
+   * Start, milliseconds since the Unix epoch.
+   *
+   * @generated from field: int64 start_unix_ms = 7;
+   */
+  startUnixMs: bigint;
+
+  /**
+   * Time since the start.
+   *
+   * @generated from field: uint64 duration_ms = 8;
+   */
+  durationMs: bigint;
+
+  /**
+   * Read timestamp.
+   *
+   * @generated from field: rustegon.v1.HlcTimestamp read_ts = 9;
+   */
+  readTs?: HlcTimestamp | undefined;
+
+  /**
+   * Provisional commit timestamp.
+   *
+   * @generated from field: rustegon.v1.HlcTimestamp write_ts = 10;
+   */
+  writeTs?: HlcTimestamp | undefined;
+
+  /**
+   * Distinct keys written.
+   *
+   * @generated from field: uint64 keys_written = 11;
+   */
+  keysWritten: bigint;
+
+  /**
+   * Distinct ranges written to.
+   *
+   * @generated from field: uint32 ranges = 12;
+   */
+  ranges: number;
+
+  /**
+   * Transaction whose lock it waits for.
+   *
+   * @generated from field: optional string waiting_on = 13;
+   */
+  waitingOn?: string | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.TransactionInfo.
+ * Use `create(TransactionInfoSchema)` to create a new message.
+ */
+export declare const TransactionInfoSchema: GenMessage<TransactionInfo>;
+
+/**
+ * Response of TransactionService.List.
+ *
+ * @generated from message rustegon.v1.ListResponse
+ */
+export declare type ListResponse = Message<"rustegon.v1.ListResponse"> & {
+  /**
+   * Open transactions, oldest first.
+   *
+   * @generated from field: repeated rustegon.v1.TransactionInfo transactions = 1;
+   */
+  transactions: TransactionInfo[];
+
+  /**
+   * Nodes that did not answer: their transactions are missing.
+   *
+   * @generated from field: repeated uint64 unreachable_nodes = 2;
+   */
+  unreachableNodes: bigint[];
+};
+
+/**
+ * Describes the message rustegon.v1.ListResponse.
+ * Use `create(ListResponseSchema)` to create a new message.
+ */
+export declare const ListResponseSchema: GenMessage<ListResponse>;
+
+/**
+ * Request of TransactionService.Kill.
+ *
+ * @generated from message rustegon.v1.KillRequest
+ */
+export declare type KillRequest = Message<"rustegon.v1.KillRequest"> & {
+  /**
+   * Transaction.
+   *
+   * @generated from field: string txn_id = 1;
+   */
+  txnId: string;
+};
+
+/**
+ * Describes the message rustegon.v1.KillRequest.
+ * Use `create(KillRequestSchema)` to create a new message.
+ */
+export declare const KillRequestSchema: GenMessage<KillRequest>;
+
+/**
+ * Response of TransactionService.Kill.
+ *
+ * @generated from message rustegon.v1.KillResponse
+ */
+export declare type KillResponse = Message<"rustegon.v1.KillResponse"> & {
+  /**
+   * False when its commit had started or it had ended: nothing was done.
+   *
+   * @generated from field: bool killed = 1;
+   */
+  killed: boolean;
+};
+
+/**
+ * Describes the message rustegon.v1.KillResponse.
+ * Use `create(KillResponseSchema)` to create a new message.
+ */
+export declare const KillResponseSchema: GenMessage<KillResponse>;
+
+/**
  * Transaction state.
  *
  * @generated from enum rustegon.v1.TransactionState
@@ -357,6 +550,27 @@ export declare const TransactionService: GenService<{
     methodKind: "unary";
     input: typeof HeartbeatRequestSchema;
     output: typeof HeartbeatResponseSchema;
+  },
+  /**
+   * Open transactions of every node: the caller's, or everyone's with `txn_kill` on `cluster`.
+   *
+   * @generated from rpc rustegon.v1.TransactionService.List
+   */
+  list: {
+    methodKind: "unary";
+    input: typeof ListRequestSchema;
+    output: typeof ListResponseSchema;
+  },
+  /**
+   * Aborts an open transaction and releases its locks; the same rule as List. RGN-1030 for a
+   * transaction the caller may not see, as for an unknown one.
+   *
+   * @generated from rpc rustegon.v1.TransactionService.Kill
+   */
+  kill: {
+    methodKind: "unary";
+    input: typeof KillRequestSchema;
+    output: typeof KillResponseSchema;
   },
 }>;
 

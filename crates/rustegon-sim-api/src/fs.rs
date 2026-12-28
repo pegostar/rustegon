@@ -157,6 +157,16 @@ pub trait FileSystem: Send + Sync + 'static {
         ))
     }
 
+    /// The space of the volume holding the existing directory `path` (NFR-REL-004), or `None`
+    /// where it is not known (the default: wrapper file systems of tests).
+    ///
+    /// # Errors
+    /// I/O errors (e.g. not found).
+    fn volume_space(&self, path: &Path) -> io::Result<Option<VolumeSpace>> {
+        let _ = path;
+        Ok(None)
+    }
+
     /// Removes the empty directory `path` (staging directories of backups and snapshots,
     /// deleted snapshots; M13a, PD-082). Durable only after [`FileSystem::sync_dir`] on the
     /// parent.
@@ -174,6 +184,46 @@ pub trait FileSystem: Send + Sync + 'static {
             "this file system cannot remove directories",
         ))
     }
+}
+
+/// Answer of [`FileSystem::volume_space`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeSpace {
+    /// Bytes this process may still write.
+    pub free: u64,
+    /// Size of the volume in bytes.
+    pub total: u64,
+}
+
+#[cfg(unix)]
+fn volume_space(path: &Path) -> io::Result<VolumeSpace> {
+    let v = rustix::fs::statvfs(path)?;
+    Ok(VolumeSpace {
+        // `bavail`, not `bfree`: the blocks reserved for root are not ours.
+        free: v.f_bavail.saturating_mul(v.f_frsize),
+        total: v.f_blocks.saturating_mul(v.f_frsize),
+    })
+}
+
+#[cfg(windows)]
+fn volume_space(path: &Path) -> io::Result<VolumeSpace> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the two pointers are valid for a
+    // `u64` write each, and the last out parameter may be null.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut free,
+            &raw mut total,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(VolumeSpace { free, total })
 }
 
 /// An exclusive file lock taken by [`FileSystem::try_lock_exclusive`]; released on drop.
@@ -403,6 +453,10 @@ impl FileSystem for StdFileSystem {
         }
     }
 
+    fn volume_space(&self, path: &Path) -> io::Result<Option<VolumeSpace>> {
+        volume_space(path).map(Some)
+    }
+
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_dir(path)
     }
@@ -551,6 +605,14 @@ fn links_supported_in(_link: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nfr_rel_004_std_fs_tells_the_space_of_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = StdFileSystem.volume_space(dir.path()).unwrap().unwrap();
+        assert!(0 < space.free && space.free <= space.total, "{space:?}");
+        assert!(StdFileSystem.volume_space(&dir.path().join("no")).is_err());
+    }
 
     #[test]
     fn std_fs_append_sync_and_read_back() {

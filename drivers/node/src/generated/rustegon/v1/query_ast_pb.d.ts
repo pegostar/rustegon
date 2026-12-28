@@ -3941,6 +3941,14 @@ export declare type AstShowTarget = Message<"rustegon.v1.AstShowTarget"> & {
      */
     value: AstEmpty;
     case: "transactions";
+  } | {
+    /**
+     * `QUERIES`.
+     *
+     * @generated from field: rustegon.v1.AstEmpty queries = 5;
+     */
+    value: AstEmpty;
+    case: "queries";
   } | { case: undefined; value?: undefined };
 };
 
@@ -4341,6 +4349,14 @@ export declare type AstStatement = Message<"rustegon.v1.AstStatement"> & {
      */
     value: AstDeleteCounter;
     case: "deleteCounter";
+  } | {
+    /**
+     * ANALYZE.
+     *
+     * @generated from field: rustegon.v1.AstAnalyze analyze = 35;
+     */
+    value: AstAnalyze;
+    case: "analyze";
   } | { case: undefined; value?: undefined };
 };
 
@@ -4349,6 +4365,26 @@ export declare type AstStatement = Message<"rustegon.v1.AstStatement"> & {
  * Use `create(AstStatementSchema)` to create a new message.
  */
 export declare const AstStatementSchema: GenMessage<AstStatement>;
+
+/**
+ * `ANALYZE coll`.
+ *
+ * @generated from message rustegon.v1.AstAnalyze
+ */
+export declare type AstAnalyze = Message<"rustegon.v1.AstAnalyze"> & {
+  /**
+   * Collection.
+   *
+   * @generated from field: rustegon.v1.AstQualifiedName collection = 1;
+   */
+  collection?: AstQualifiedName | undefined;
+};
+
+/**
+ * Describes the message rustegon.v1.AstAnalyze.
+ * Use `create(AstAnalyzeSchema)` to create a new message.
+ */
+export declare const AstAnalyzeSchema: GenMessage<AstAnalyze>;
 
 /**
  * `INCREMENT COUNTER name ON coll WHERE _id = id BY delta`.
