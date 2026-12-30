@@ -68,10 +68,8 @@ use std::{
     time::Duration,
 };
 
-use rustegon_catalog::{
-    CatalogRead, Descriptor, DescriptorState, Mutation, get_collection, get_database,
-    get_descriptor,
-};
+use rustegon_catalog::{CatalogRead, Mutation};
+use rustegon_catalog::{Descriptor, DescriptorState, get_collection, get_database, get_descriptor};
 use rustegon_cdc::{
     ChangeEvent, ChangeSource, Op, Position, Reason, Scope, WindowRequest,
     subscription::{

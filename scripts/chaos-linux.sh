@@ -15,6 +15,7 @@
 #   disks      three nodes, each on a disk of its own that slows down, fills up, fails its writes
 #              or reads, or loses what was not synced (TC-CHAOS-009…012, 014); privileged container
 #   elle       five nodes, serializable transactions (AC-TXN-001; 3600 s for the criterion)
+# ARENAS (a number or `default`) replaces the nodes' count of glibc arenas (scripts/arenas.c).
 # RGN_CHAOS_FAULTS and RGN_CHAOS_INTERVAL_SECS choose the faults and their pace. After a failure
 # the nodes' logs are in OUT (default target/chaos-linux), in a directory named after the time.
 set -euo pipefail
@@ -46,7 +47,7 @@ MSYS_NO_PATHCONV=1 docker run --rm --init --cap-add NET_ADMIN "${privileged[@]}"
   -e CARGO_TARGET_DIR=/tmp/target -e CARGO_BUILD_JOBS="${JOBS:-12}" \
   -e RGN_CHAOS_SECS="$secs" -e RGN_ELLE_SECS="$secs" -e RGN_CHAOS_SEED="$seed" \
   -e RGN_CHAOS_INTERVAL_SECS="${RGN_CHAOS_INTERVAL_SECS:-10}" \
-  -e RGN_CHAOS_MEMORY_MB -e RGN_CHAOS_LOADS \
+  -e ARENAS="${ARENAS:-}" -e RGN_CHAOS_MEMORY_MB -e RGN_CHAOS_LOADS \
   -e RGN_CHAOS_FAULTS="${RGN_CHAOS_FAULTS:-$kinds}" -e TEST="$test" -e RUN="$run-$seed" \
   rust:1-bookworm bash -euo pipefail -c '
     (apt-get update && apt-get install -y iproute2 faketime dmsetup e2fsprogs) >/dev/null 2>&1
@@ -54,7 +55,17 @@ MSYS_NO_PATHCONV=1 docker run --rm --init --cap-add NET_ADMIN "${privileged[@]}"
     export RGN_CHAOS_FAKETIME="$(find /usr/lib -name libfaketime.so.1)" TMPDIR=/tmp/chaos
     [[ -n "$RGN_CHAOS_FAKETIME" ]]; mkdir -p "$TMPDIR"
     rc=0
+    if [[ -n "$ARENAS" ]]; then
+      cc -shared -fPIC -o /tmp/arenas.so scripts/arenas.c
+      # The harness preloads this list into every node, and nothing else.
+      export ARENAS_LOG=/tmp/arenas.txt RGN_CHAOS_FAKETIME="/tmp/arenas.so:$RGN_CHAOS_FAKETIME"
+    fi
     cargo test --locked --release -p rustegond --test cluster "$TEST" -- --ignored --nocapture || rc=$?
+    if [[ -n "$ARENAS" ]]; then
+      echo "arenas $ARENAS: $(sort "$ARENAS_LOG" | uniq -c | tr "\n" " ")"
+      # The variant is what the nodes did, not what was asked.
+      [[ "$(sort -u "$ARENAS_LOG")" == taken ]]
+    fi
     if [[ $rc != 0 ]]; then
       kept="/out/$RUN-$(date -u +%Y%m%dT%H%M%S)"; mkdir -p "$kept"
       (cd "$TMPDIR" && find . -name "*.log" -path "*/data/logs/*" -exec cp --parents {} "$kept" \;)

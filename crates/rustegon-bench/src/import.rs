@@ -169,14 +169,12 @@ pub fn run(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use std::time::Duration;
-
+    use super::*;
     use rustegon_sim::{
         SimFileSystem,
         workload::{clock::SimClock, rng::SimRng},
     };
-
-    use super::*;
+    use std::time::Duration;
 
     #[test]
     fn bm_blk_02_small_run_imports_every_document() {

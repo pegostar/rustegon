@@ -407,9 +407,11 @@ final class Operations {
                 throw failure;
             }
             if (kind == Kind.WRITE && called && lease.streamOpened()
-                    && (!detailed || failure.code() == UNAVAILABLE
+                    && (!detailed || (failure.code() == UNAVAILABLE
+                                    && !"not_run".equals(failure.details().get("reason")))
                             || failure.code() == COMMIT_OUTCOME_UNKNOWN)) {
-                // The answer was lost, or the server itself does not know.
+                // The answer was lost, or the server itself does not know. RGN-3002 "not_run"
+                // surely did not run (DEC-076).
                 only = node;
                 unknown = unknown == null ? failure : unknown;
             }

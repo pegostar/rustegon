@@ -242,6 +242,8 @@ pub struct Cluster {
     trace: AtomicU64,
     stats: Mutex<ClusterStats>,
     armed: Mutex<Option<Armed>>,
+    /// Outcomes lost by a node that lives on ([`Cluster::lose_outcomes`]).
+    losing: Mutex<Option<SimRng>>,
     /// Hits of every fault point so far (enumeration for reports).
     hits: Mutex<BTreeMap<&'static str, u64>>,
     /// Epoch leases (PD-740): the workload's clock, which every pump advances and every node
@@ -314,6 +316,7 @@ impl Cluster {
             trace: AtomicU64::new(0),
             stats: Mutex::new(ClusterStats::default()),
             armed: Mutex::new(None),
+            losing: Mutex::default(),
             hits: Mutex::new(BTreeMap::new()),
             leases,
             hlcs: Mutex::new(BTreeMap::new()),
@@ -471,7 +474,9 @@ impl Cluster {
             range_id: 0,
             replica_id: id,
             bootstrap: Membership::default(),
-            election_ticks: 10 + 3 * usize::try_from(id % self.config.nodes)?,
+            // One off the ticks of `open_range_with` below: a split hands them on, and two
+            // replicas with equal ones, without jitter, split every vote for good.
+            election_ticks: 11 + 3 * usize::try_from(id % self.config.nodes)?,
             heartbeat_ticks: 2,
             election_jitter_ticks: 1,
             log_retention_entries: DEFAULT_LOG_RETENTION_ENTRIES,
@@ -557,6 +562,13 @@ impl Cluster {
                 .map_or(0, |(_, hits)| *hits)
                 .saturating_add(k.max(1)),
         });
+    }
+
+    /// From now until [`Cluster::calm`], a coordinator now and then does not learn what became of
+    /// a step of its commit or cleanup (`LOST_OUTCOMES`), as past a request's deadline: its
+    /// node lives on, and has to settle the transaction itself (PD-825).
+    pub fn lose_outcomes(&self, rng: SimRng) {
+        *lock(&self.losing) = Some(rng);
     }
 
     /// Installs this cluster as the fault hook of the current thread.
@@ -1276,6 +1288,18 @@ fn span_keys(store: &RaftStore, d: &RangeDescriptor) -> Result<super::store::Key
         .collect())
 }
 
+/// Where a proposal or a request between nodes can end without an answer.
+const LOST_OUTCOMES: &[&str] = &[
+    "txn.commit1pc.after_propose",
+    "txn.pc.before_staging",
+    "txn.pc.after_staging",
+    "txn.pc.before_prove",
+    "txn.pc.after_prove",
+    "txn.rollback.before_range",
+];
+/// Chance that it does, at each hit.
+const LOST_PER_MILLE: u64 = 30;
+
 /// The fault hook of a cluster (module docs, "Fault points").
 struct Hook(Arc<Cluster>);
 
@@ -1292,7 +1316,16 @@ impl FaultHook for Hook {
             .as_ref()
             .is_some_and(|a| a.point == point && a.k == hits);
         let Some(disk) = cluster.disks.get(&node).filter(|_| fire) else {
-            return FaultAction::Continue;
+            let lost = LOST_OUTCOMES.contains(&point)
+                && !cluster.calm.load(Ordering::Relaxed)
+                && lock(&cluster.losing)
+                    .as_ref()
+                    .is_some_and(|rng| rng.chance(LOST_PER_MILLE));
+            return if lost {
+                FaultAction::Crash
+            } else {
+                FaultAction::Continue
+            };
         };
         *lock(&cluster.armed) = None;
         disk.halt_after_ops(0);

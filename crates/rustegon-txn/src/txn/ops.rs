@@ -115,6 +115,13 @@ impl Txn {
     /// below the GC threshold; storage errors.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Bytes>> {
         rerouted(|| {
+            if let Some(own) = self.buffered(key).cloned() {
+                self.check_active()?;
+                return Ok(match own {
+                    VersionValue::Value(value) => Some(value),
+                    VersionValue::Tombstone | VersionValue::MergeOperand(_) => None,
+                });
+            }
             let range = self.core.range_for(key)?;
             let read = self.get_unsettled(&range, key);
             settled_on(&range, read)
@@ -257,6 +264,7 @@ impl Txn {
         max_keys: usize,
         stages: Option<&[u8]>,
     ) -> Result<crate::fragment::PausedRows> {
+        self.flush_for(start, end)?;
         rerouted(|| {
             let parts = self.core.router.ranges_for_span(start, end)?;
             let rows = self.scan_unsettled(&parts, start, end, max_keys, stages);
@@ -372,6 +380,9 @@ impl Txn {
     /// As [`Txn::put`].
     pub fn write(&mut self, key: &[u8], value: &VersionValue) -> Result<()> {
         self.check_fence(key)?;
+        if self.buffer_write(key, value)? {
+            return Ok(());
+        }
         // A write to a range that no longer holds the key is refused before anything is
         // logged (`RGN-3003`, `eval.rs`) and leaves nothing tracked: routed again.
         rerouted(|| {
@@ -395,7 +406,7 @@ impl Txn {
                         &RangeRequest::Write(prepared.req.clone()),
                         &self.core.config,
                     );
-                    self.after_write(&prepared, range.range_id(), resp)?
+                    self.after_write(range.range_id(), resp, |txn| txn.track_write(&prepared))?
                 }
                 Err(step) => step,
             };
@@ -425,6 +436,7 @@ impl Txn {
         F: FnMut(Option<&Bytes>) -> Option<VersionValue>,
     {
         let mut f = f;
+        self.flush_for(key, &[])?;
         rerouted(|| {
             let range = self.core.range_for(key)?;
             let read = self.update_unsettled(&range, key, &mut f);
@@ -498,7 +510,7 @@ impl Txn {
             return Ok(match self.prepare_write(key, &new, strict)? {
                 Ok(prepared) => {
                     let resp = local.write_locked(&prepared.req, &self.core.config);
-                    self.after_write(&prepared, range.range_id(), resp)?
+                    self.after_write(range.range_id(), resp, |txn| txn.track_write(&prepared))?
                         .map(|()| current)
                 }
                 Err(step) => step.map(|()| current),
@@ -526,7 +538,7 @@ impl Txn {
                     &RangeRequest::Write(prepared.req.clone()),
                     &self.core.config,
                 );
-                self.after_write(&prepared, range.range_id(), resp)?
+                self.after_write(range.range_id(), resp, |txn| txn.track_write(&prepared))?
                     .map(|()| current)
             }
             Err(step) => step.map(|()| current),
@@ -587,6 +599,7 @@ impl Txn {
                 Ok(RangeResponse::Intents(intents)) => Step::Conflict(intents),
                 Ok(RangeResponse::ProposeFailed(e)) | Err(TxnError::CommitOutcomeUnknown(e)) => {
                     self.phase = Phase::Unknown;
+                    self.leave();
                     return Err(TxnError::CommitOutcomeUnknown(e));
                 }
                 Ok(other) => return Err(unexpected(&other)),
@@ -598,6 +611,7 @@ impl Txn {
                     && let Err(e) = local.replica().sync_through(index)
                 {
                     self.phase = Phase::Unknown;
+                    self.leave();
                     return Err(TxnError::CommitOutcomeUnknown(e));
                 }
                 self.finish_committed(ts);
@@ -607,7 +621,7 @@ impl Txn {
     }
 
     /// Acts on a step outside the latch: `Some` when done, `None` to retry.
-    fn handle_step<T>(&mut self, step: Step<T>, access: Access) -> Result<Option<T>> {
+    pub(super) fn handle_step<T>(&mut self, step: Step<T>, access: Access) -> Result<Option<T>> {
         match step {
             Step::Done(v) => Ok(Some(v)),
             Step::Conflict(intents) => {
@@ -630,7 +644,7 @@ impl Txn {
     /// The read timestamp of a new statement: the epoch's for SERIALIZABLE / SNAPSHOT, a fresh
     /// one for READ COMMITTED, which also raises the provisional commit timestamp to it (a
     /// READ COMMITTED transaction never commits below a value it observed).
-    fn statement_read_ts(&mut self) -> Timestamp {
+    pub(super) fn statement_read_ts(&mut self) -> Timestamp {
         if self.options.isolation != Isolation::ReadCommitted || self.stale_reads {
             return self.read_ts;
         }
@@ -712,9 +726,19 @@ impl Txn {
 
     /// The write-set limits for writing `value` at `key` (§9): the new byte total, or the
     /// exceeded limit.
-    fn charge_write(&self, key: &[u8], value: &VersionValue) -> std::result::Result<u64, Step<()>> {
+    pub(super) fn charge_write(
+        &self,
+        key: &[u8],
+        value: &VersionValue,
+    ) -> std::result::Result<u64, Step<()>> {
         let config = &self.core.config;
-        let keys = self.writes.len() as u64 + u64::from(!self.writes.contains(key));
+        let new = !self.writes.contains(key) && !self.buffer.contains_key(key);
+        let mut keys = (self.writes.len() + self.buffer.len()) as u64 + u64::from(new);
+        if keys > config.max_write_keys {
+            // A key both sent and buffered again counts once; looked for only when it matters.
+            let twice = self.buffer.keys().filter(|k| self.writes.contains(*k));
+            keys -= twice.count() as u64;
+        }
         if keys > config.max_write_keys {
             return Err(Step::TooLarge {
                 what: "keys",
@@ -755,10 +779,7 @@ impl Txn {
             Ok(bytes) => bytes,
             Err(step) => return Ok(Err(step)),
         };
-        let seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| TxnError::Internal("sequence number overflow".into()))?;
+        let seq = self.next_seq(self.seq)?;
         // The first write's key is the anchor: its record goes in this command, in this range.
         let anchor = self.anchor.clone().unwrap_or_else(|| key.to_vec());
         let record = self
@@ -787,16 +808,24 @@ impl Txn {
         }))
     }
 
-    /// The transaction's side of an intent write's answer (module docs, "Writes").
-    fn after_write(
+    /// The sequence number after `seq`.
+    #[allow(clippy::unused_self)] // reads as the transaction's own counter at its callers
+    pub(super) fn next_seq(&self, seq: u32) -> Result<u32> {
+        seq.checked_add(1)
+            .ok_or_else(|| TxnError::Internal("sequence number overflow".into()))
+    }
+
+    /// The transaction's side of the answer to intent writes (module docs, "Writes"); `track`
+    /// records them once they passed their checks.
+    pub(super) fn after_write(
         &mut self,
-        prepared: &PreparedWrite,
         range_id: u64,
         resp: Result<RangeResponse>,
+        track: impl FnOnce(&mut Self),
     ) -> Result<Step<()>> {
         match resp {
             Ok(RangeResponse::Written { ts, .. }) => {
-                self.track_write(prepared);
+                track(self);
                 // Every timestamp written stays below the HLC, so later transactions start
                 // above it.
                 self.core.hlc.update(ts);
@@ -808,20 +837,12 @@ impl Txn {
             }
             // Possibly logged: tracked for cleanup, as a failed proposal always was.
             Ok(RangeResponse::ProposeFailed(e)) | Err(TxnError::CommitOutcomeUnknown(e)) => {
-                self.track_write(prepared);
+                track(self);
                 Err(TxnError::Replica(e))
             }
             Ok(RangeResponse::Intents(intents)) => Ok(Step::Conflict(intents)),
             Ok(RangeResponse::SnapshotConflict { existing }) => {
-                self.phase = Phase::RestartRequired;
-                self.core
-                    .stats
-                    .restarted(crate::stats::RestartReason::WriteConflict);
-                Err(TxnError::Conflict(format!(
-                    "SNAPSHOT write-write conflict: key committed at {existing} after the read \
-                     timestamp {}",
-                    self.read_ts
-                )))
+                Err(self.snapshot_conflict(existing))
             }
             // The value read is no longer the latest: run the statement again.
             Ok(RangeResponse::Changed) => Ok(Step::Conflict(Vec::new())),

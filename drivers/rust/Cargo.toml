@@ -28,6 +28,8 @@ name = "rustegon"
 [dependencies]
 base64 = "0.23"
 hmac = "0.13"
+# The TCP connector tonic uses by itself, wrapped by the driver (`transport.rs`, `Dialer`).
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "tokio"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 prost = "0.14"
 sha2 = "0.11"

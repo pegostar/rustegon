@@ -222,7 +222,13 @@ fn fr_rep_001_rw_register_on_three_replicas() {
 #[test]
 fn fr_rep_001_rw_register_faults_on_three_replicas() {
     for isolation in rustegon_sim::workload::ISOLATIONS {
-        let stats = sweep_replicas(isolation, true, true, 3);
+        // Twice the seeds: a partition is drawn once in a thousand steps, and a transaction that
+        // buffers its writes takes fewer of them (ADR-056).
+        let mut stats = sweep_replicas(isolation, true, true, 3);
+        stats.add(&sweep_from(11, isolation, true, |config| {
+            config.raft = true;
+            config.replicas = 3;
+        }));
         assert_faults_exercised(&stats);
         // The coordinator's replica was cut off and the leadership moved away from it.
         assert!(stats.partitions > 0, "no partition: {stats:?}");

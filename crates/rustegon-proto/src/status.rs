@@ -4,7 +4,7 @@
 //! Mapping of [`rustegon_common::Error`] onto the gRPC error model (protocol.md §3, §7).
 
 use prost::Message as _;
-use rustegon_common::{Error, GrpcCode};
+use rustegon_common::{Error, ErrorCode, GrpcCode};
 
 use crate::v1::ErrorDetail;
 
@@ -61,6 +61,43 @@ pub fn error_detail(error: &Error, trace_id: &str) -> ErrorDetail {
         trace_id: trace_id.to_owned(),
         retry_after_ms: None,
     }
+}
+
+/// `details.reason` of an `RGN-3002` that stands for a node-internal refusal: the request surely
+/// did not run (protocol.md §7, DEC-076).
+pub const NOT_RUN: &str = "not_run";
+
+/// The code a client sees for `code`: a node-internal one never leaves the cluster (protocol.md
+/// §7 "Internal codes at the client edge", DEC-076).
+#[must_use]
+pub fn client_code(code: ErrorCode) -> ErrorCode {
+    if code.is_internal() {
+        ErrorCode::Unavailable
+    } else {
+        code
+    }
+}
+
+/// Replaces a node-internal code in `detail` by [`client_code`], marked [`NOT_RUN`], and returns
+/// the code it replaced; `None` leaves `detail` as it was.
+pub fn hide_internal(detail: &mut ErrorDetail) -> Option<ErrorCode> {
+    let code = u16::try_from(detail.code)
+        .ok()
+        .and_then(ErrorCode::from_code)
+        .filter(|c| c.is_internal())?;
+    let shown = client_code(code);
+    detail.code = u32::from(shown.code());
+    shown.name().clone_into(&mut detail.name);
+    detail.details.insert("reason".into(), NOT_RUN.into());
+    Some(code)
+}
+
+/// [`error_detail`] as a client may see it, for an error carried inside a response message.
+#[must_use]
+pub fn client_error_detail(error: &Error, trace_id: &str) -> ErrorDetail {
+    let mut detail = error_detail(error, trace_id);
+    hide_internal(&mut detail);
+    detail
 }
 
 /// Converts an error into the `tonic::Status` returned by every Rustegon RPC (protocol.md §7).

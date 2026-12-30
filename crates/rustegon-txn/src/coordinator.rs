@@ -405,7 +405,7 @@ impl TxnCoordinator {
     /// [`TxnError::CloseTimedOut`] (`RGN-5006`) after `timeout` with blockers left;
     /// [`TxnError::Cancelled`] (`RGN-5005`) once `cancelled` returns `true`;
     /// [`TxnError::Internal`] if a blocker's commit outcome is unknown (`RGN-2006` earlier: the
-    /// log decides at the next open, so T cannot be closed until the store is reopened). The
+    /// log decides, and `Core::forget_left` settles it after `txn.liveness_timeout`, PD-825). The
     /// raised low-water mark stays in every case; it only costs pushes.
     pub fn close_timestamp(
         &self,
@@ -468,7 +468,7 @@ impl TxnCoordinator {
 
     /// Publishes a closed timestamp, `target` behind the HLC, for every local range `publish`
     /// accepts (replication.md §5, TC-REP-006; per range, PD-578 (a)): each range's bound is
-    /// computed from its own intents, whoever coordinates them (`RangeEvaluator::publish_closed`,
+    /// computed from its own intents, whoever coordinates them (`RangeEvaluator::queue_closed`,
     /// `range/closed.rs` for the argument), and published through its log. Returns, per range,
     /// the closed timestamp its replica applied then (`None`: none yet, or a replica that
     /// publishes nothing, as on a single node) or why nothing was published (`RGN-3001` on a
@@ -486,18 +486,31 @@ impl TxnCoordinator {
         publish: &dyn Fn(u64) -> bool,
     ) -> Vec<(u64, Result<Option<Timestamp>>)> {
         let ts = self.lagged_now(target);
-        self.core
+        // Every range's entry first, then the waits: the ranges of a raft worker share the log
+        // write (PD-824 (b)), and no range's latch is taken while another's entry syncs.
+        let queued: Vec<_> = self
+            .core
             .local_ranges()
             .into_iter()
             .filter(|range| publish(range.range_id()))
             .map(|range| {
-                let published = range.publish_closed(ts);
+                let queued = range.queue_closed(ts);
+                (range, queued)
+            })
+            .collect();
+        let published = queued
+            .into_iter()
+            .map(|(range, queued)| {
+                let published = queued.and_then(|queued| range.await_closed(queued));
                 if published.is_ok() {
                     self.push_old_intents(&range);
                 }
                 (range.range_id(), published)
             })
-            .collect()
+            .collect();
+        // Last: it may wait for a range without a quorum. The next round pushes what was left.
+        self.core.forget_left();
+        published
     }
 
     /// The push of [`Self::publish_closed_timestamps`] on one range (PD-692 (a)).
@@ -558,7 +571,7 @@ impl TxnCoordinator {
                             Status::Ambiguous => {
                                 return Err(TxnError::Internal(format!(
                                     "cannot close {ts}: a transaction's commit outcome is \
-                                     unknown until the store is reopened"
+                                     still unknown"
                                 )));
                             }
                             Status::Pending

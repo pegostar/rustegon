@@ -35,7 +35,8 @@ pub use hlc::{Hlc, HlcBoundStore, Timestamp};
 pub use key::{MvccKey, MvccPrefixExtractor, meta_key, txn_record_key, version_key};
 pub use read::{MvccReader, ReadOptions, TxnContext};
 pub use replica::{
-    IngestSst, ProposerView, RangeAppliedState, Replica, ReplicaCommand, ReplicaError, Sideload,
+    IngestSst, ProposerView, QueuedClosed, RangeAppliedState, Replica, ReplicaCommand,
+    ReplicaError, Sideload,
 };
 pub use value::{
     Intent, IntentValue, SeqRange, TxnId, TxnMeta, TxnRecord, TxnStatus, VersionValue,

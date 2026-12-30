@@ -14,14 +14,18 @@
 
 use std::{
     future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use hyper_util::client::legacy::connect::HttpConnector;
 use tonic::{
+    codegen::{Service, http::Uri},
     metadata::{AsciiMetadataValue, MetadataMap},
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity},
 };
@@ -148,6 +152,67 @@ impl From<Error> for Failure {
     }
 }
 
+/// How long a failed attempt to connect answers the attempts after it: enough for the calls
+/// that waited for it, all of which come at once.
+const SHARED_FAILURE: Duration = Duration::from_millis(100);
+
+/// tonic's TCP connector, except that the calls waiting for a connection that fails learn it
+/// together (R9). tonic hands a failure to one call and dials again for the next: with a node
+/// that is off, each waited for the attempts of all those before it, up to the connect timeout
+/// every time, instead of going to another node. A refusal that comes at once is not kept: there
+/// is no queue behind it, and a node that just came back is found by the next attempt.
+#[derive(Clone)]
+struct Dialer {
+    http: HttpConnector,
+    failed: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Dialer {
+    fn new(connect_timeout: Duration) -> Self {
+        // As tonic's own (`Endpoint::connect_lazy`).
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_nodelay(true);
+        http.set_connect_timeout(Some(connect_timeout));
+        Self {
+            http,
+            failed: Arc::default(),
+        }
+    }
+}
+
+type Dialed = std::result::Result<
+    <HttpConnector as Service<Uri>>::Response,
+    Box<dyn std::error::Error + Send + Sync>,
+>;
+
+impl Service<Uri> for Dialer {
+    type Response = <HttpConnector as Service<Uri>>::Response;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Dialed> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.http.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let failed = Arc::clone(&self.failed);
+        let recent = *failed.lock().unwrap_or_else(PoisonError::into_inner);
+        if recent.is_some_and(|at| at.elapsed() < SHARED_FAILURE) {
+            return Box::pin(async { Err("the connection attempt before this one failed".into()) });
+        }
+        let dial = self.http.call(uri);
+        Box::pin(async move {
+            let started = Instant::now();
+            let dialed = dial.await;
+            if dialed.is_err() && started.elapsed() >= SHARED_FAILURE {
+                *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            }
+            dialed.map_err(Into::into)
+        })
+    }
+}
+
 struct Slot {
     // Created on first use: tonic spawns the channel's worker on the current Tokio runtime, and
     // `Client::new` may run outside one.
@@ -167,6 +232,7 @@ pub(crate) struct Node {
     /// `host:port`, normalized.
     address: String,
     endpoint: Endpoint,
+    dialer: Dialer,
     slots: Vec<Slot>,
     health: Mutex<Health>,
 }
@@ -210,7 +276,10 @@ impl Lease {
     fn channel(&self) -> Channel {
         let slot = &self.node.slots[self.slot];
         slot.channel
-            .get_or_init(|| self.node.endpoint.connect_lazy())
+            .get_or_init(|| {
+                let dialer = self.node.dialer.clone();
+                self.node.endpoint.connect_with_connector_lazy(dialer)
+            })
             .clone()
     }
 }
@@ -377,6 +446,7 @@ fn node(s: &Settings, tls: Option<&ClientTlsConfig>, e: &str) -> Result<Node> {
     Ok(Node {
         address: e.to_owned(),
         endpoint,
+        dialer: Dialer::new(s.connect_timeout),
         slots,
         health: Mutex::default(),
     })
@@ -735,9 +805,13 @@ pub(crate) fn may_have_reached_server(e: &Error) -> bool {
 }
 
 /// `true` when a write that failed with `e` may still have been applied (R9): the answer was
-/// lost, or the server itself does not know.
+/// lost, or the server itself does not know. `RGN-3002` with the reason `not_run` surely did
+/// not run (DEC-076).
 fn may_have_been_applied(e: &RustegonError) -> bool {
-    !e.has_detail || matches!(e.code, codes::UNAVAILABLE | codes::COMMIT_OUTCOME_UNKNOWN)
+    let not_run = e.details.get("reason").is_some_and(|r| r == "not_run");
+    !e.has_detail
+        || (e.code == codes::UNAVAILABLE && !not_run)
+        || e.code == codes::COMMIT_OUTCOME_UNKNOWN
 }
 
 /// `true` when no connection could be opened, so nothing was sent.
@@ -818,6 +892,42 @@ mod tests {
         let status = tonic::Status::unavailable("tcp connect error: connection refused");
         let e = Error::from_status(&status);
         assert!(!never_connected(&e) && may_have_reached_server(&e));
+    }
+
+    /// R9: calls waiting for one connection that cannot be opened learn it together. One attempt
+    /// each, in turn, kept the last of them for the attempts of all the others (on Windows a
+    /// closed port takes two seconds to refuse; elsewhere a node that is off takes the whole
+    /// connect timeout, and this test passes without telling).
+    #[tokio::test]
+    async fn fr_drv_005_calls_waiting_for_one_connection_fail_together() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        drop(socket);
+        let mut settings = Settings::builder().endpoints([address]).build().unwrap();
+        settings.max_retries = 0;
+        settings.connections_per_endpoint = 1;
+        let exec = Executor::new(settings).unwrap();
+        let started = Instant::now();
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let exec = Arc::clone(&exec);
+            calls.spawn(async move {
+                exec.run(CallSpec::of(OpKind::Read), |a: Attempt| async move {
+                    let mut c = SessionServiceClient::new(a.channel.clone());
+                    let r = c.get_server_info(a.request(GetServerInfoRequest {})).await;
+                    r.map_err(Failure::from)
+                })
+                .await
+            });
+        }
+        while let Some(r) = calls.join_next().await {
+            assert!(never_connected(&r.unwrap().unwrap_err()));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// R9: when the node of a write whose answer was lost is gone, no other node is asked and

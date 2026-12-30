@@ -194,6 +194,8 @@ pub(super) struct Shared {
 struct Inner {
     txn: Txn,
     status: TransactionStatus,
+    /// See [`Transaction::set_one_request`].
+    one_request: bool,
 }
 
 impl EmbeddedDb {
@@ -222,6 +224,7 @@ impl EmbeddedDb {
             inner: Mutex::new(Inner {
                 txn,
                 status: TransactionStatus::Active,
+                one_request: false,
             }),
             cancel: CancelHandle::new(),
         });
@@ -252,6 +255,12 @@ impl Transaction {
     #[must_use]
     pub fn id(&self) -> TxnId {
         self.id
+    }
+
+    /// Says that the transaction is one request of a client, which learns nothing before the
+    /// commit: the writes of its statements leave together with it (ADR-056).
+    pub fn set_one_request(&self) {
+        self.shared.lock().one_request = true;
     }
 
     /// Executes one RGQL statement in the transaction (module docs, "Statements").
@@ -535,7 +544,15 @@ impl Transaction {
             if let Err(t) = inner.txn.savepoint(STATEMENT_SAVEPOINT) {
                 return Err(inner.fail(t));
             }
-            match op(self.db.as_ref(), &mut inner.txn) {
+            // One command per range for the statement's writes (ADR-056), sent before its answer:
+            // it says that they hold their keys. Not in a transaction that is one request: its
+            // answer is the commit's.
+            inner.txn.buffer_writes();
+            let mut ran = op(self.db.as_ref(), &mut inner.txn);
+            if !inner.one_request && matches!(ran, Ok(Ok(_))) {
+                ran = inner.txn.flush_writes().and(ran);
+            }
+            match ran {
                 Ok(Ok(v)) => match inner.txn.release_savepoint(STATEMENT_SAVEPOINT) {
                     Ok(()) => Ok(v),
                     Err(t) => Err(inner.fail(t)),

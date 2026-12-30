@@ -72,10 +72,11 @@ const NODE_DRAINING = 3004;
 
 /**
  * Whether a write that was sent and failed with `e` may still have been applied (R9): the answer
- * was lost, or the server itself does not know (RGN-3002, RGN-2006).
+ * was lost, or the server itself does not know (RGN-3002, RGN-2006). Not
+ * RGN-3002 with the reason `not_run`: the server says it surely did not run (DEC-076).
  */
 function mayHaveBeenApplied(e: RustegonError): boolean {
-  return !hasErrorDetail(e) || e.code === 3002 || e.code === 2006;
+  return !hasErrorDetail(e) || (e.code === 3002 && e.details.reason !== 'not_run') || e.code === 2006;
 }
 
 /** Sleeps at least `ms` (timers may fire a little early on some platforms). */

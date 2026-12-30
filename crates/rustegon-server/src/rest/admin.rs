@@ -1307,7 +1307,7 @@ async fn list_cluster_members(
 }
 
 /// Makes a node a voter or a learner of the cluster (PD-380; rule of `UpdateSettings`,
-/// `cluster_manage`). On the leader only (RGN-3001 elsewhere). A new voter is added as a
+/// `cluster_manage`). On the leader only (RGN-3002 elsewhere). A new voter is added as a
 /// learner and promoted once it caught up; the call waits for that up to 30 s and answers
 /// RGN-3002 (retryable: call again) if the change is not in force by then. The node must be in
 /// the peer list (`cluster.peers`) of every member.
@@ -1349,7 +1349,7 @@ async fn set_cluster_member(
 }
 
 /// Removes a node from the cluster's configuration (PD-380; rule of `UpdateSettings`,
-/// `cluster_manage`). On the leader only (RGN-3001 elsewhere), which does not remove itself
+/// `cluster_manage`). On the leader only (RGN-3002 elsewhere), which does not remove itself
 /// (RGN-2009 `reason = leader`). Removing a voter while another one is down can leave the
 /// group without a quorum. A removed node id must never be added again (replication.md §9).
 #[utoipa::path(
@@ -1523,7 +1523,7 @@ async fn list_cluster_ranges(
 }
 
 /// Moves a range's lease, and its Raft leadership, to another voter (FR-MM-002, PD-521; rule
-/// of `UpdateSettings`, `cluster_manage`). On the current leaseholder only (RGN-3001 elsewhere,
+/// of `UpdateSettings`, `cluster_manage`). On the current leaseholder only (RGN-3002 elsewhere,
 /// `details.leader` naming it). The holder stops serving the range before the move is
 /// proposed, so two nodes never serve it at once; the call waits until the move is applied
 /// (up to 10 s, then RGN-3002 `reason = lease_transfer_pending`). RGN-3002 `reason =

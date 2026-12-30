@@ -17,7 +17,7 @@
 //! [`TxnCoordinator::collect_txn_records`] visits the transaction records of every range this
 //! node leads (a record lies in the range holding its anchor key, so splits and merges move it
 //! with its anchor), skipping transactions registered on this node (their coordinator is alive
-//! and finishes them):
+//! and finishes them; an aborted one still registered is one whose cleanup failed, PD-825):
 //! - `PENDING` within `txn.liveness_timeout` of its last persisted heartbeat, or `STAGING`
 //!   likewise: kept (a live coordinator, possibly on another node, PD-563).
 //! - `PENDING` expired: aborted as a pusher would (`ABORTED` record and the anchor's intent, one
@@ -41,7 +41,7 @@
 //!
 //! **Intents of dead transactions** that no record lists (a `PENDING` record does not list its
 //! intents) are swept: an intent older than `txn.liveness_timeout` whose holder is not
-//! registered here is decided as a scan meeting it would (`Core::decide`: resolve as its record
+//! registered here, or is registered as aborted, is decided as a scan meeting it would (`Core::decide`: resolve as its record
 //! says, push an expired holder, wait for anything live) and resolved accordingly.
 //!
 //! Every action is a range request evaluated by the leaseholder of the range it touches, with
@@ -63,6 +63,7 @@ use crate::{
     conflict::{Access, Decision},
     coordinator::{Core, TxnCoordinator},
     error::{Result, TxnError},
+    registry::Status,
     txn::parallel::Step,
 };
 
@@ -137,6 +138,79 @@ impl Core {
         true
     }
 
+    /// Whether a coordinator on this node still finishes `txn_id` itself. Not once it is aborted:
+    /// that is final, and it stays registered only when its cleanup failed (`finish_aborted`),
+    /// so nobody else would remove what it left (PD-825). A cleanup still running meets the
+    /// sweep as it meets any pusher that finds the intent of an aborted holder.
+    fn finished_here(&self, txn_id: &TxnId) -> bool {
+        self.registry
+            .get(txn_id)
+            .is_some_and(|txn| !matches!(txn.lock().status, Status::Aborted(_)))
+    }
+
+    /// Unregisters the transactions their coordinator left unfinished more than
+    /// `txn.liveness_timeout` ago (PD-825): from then on their persisted record decides, as for a
+    /// coordinator that died. Registered, a commit of unknown outcome held every change stream
+    /// and failed every fence until the node restarted, and a failed cleanup leaked its entry.
+    ///
+    /// Why the record may decide: a commit command whose outcome is unknown may still be in the
+    /// log, unapplied, and a record read before it applies says `PENDING` of a transaction about
+    /// to commit. A command proposed after it and applied is applied after it (or it was lost
+    /// with its term), so past that barrier the record is the outcome. A `STAGING` record is
+    /// recovered first: it may still commit at its timestamp, which a fence must not close.
+    /// The first failure ends the round (a range without a quorum would hold up the others);
+    /// that transaction is tried again a `txn.liveness_timeout` later.
+    pub(crate) fn forget_left(&self) {
+        for txn in self.registry.all() {
+            let (anchor, unknown) = {
+                let st = txn.lock();
+                match &st.left {
+                    Some((anchor, at))
+                        if self.now().saturating_sub(*at) > self.config.liveness_timeout =>
+                    {
+                        (anchor.clone(), st.status == Status::Ambiguous)
+                    }
+                    _ => continue,
+                }
+            };
+            let decided = if unknown {
+                self.log_decided(&anchor, &txn.id)
+            } else {
+                Ok(true)
+            };
+            match decided {
+                Ok(true) => {
+                    self.registry.remove(&txn.id);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => tracing::debug!(txn = ?txn.id, error = %e, "unfinished transaction"),
+            }
+            txn.lock().left = Some((anchor, self.now()));
+            return;
+        }
+    }
+
+    /// The barrier of [`Self::forget_left`], then the record: whether nothing of `txn_id` can
+    /// commit any more that has not.
+    fn log_decided(&self, anchor: &[u8], txn_id: &TxnId) -> Result<bool> {
+        // The barrier is the deletion of a record that never exists (transaction ids are
+        // random): an empty batch is not proposed, and a request of its own would need a new
+        // version of the frames between nodes.
+        let barrier = IntentResolution::Abort { txn_id: [0; 16] };
+        self.resolve_and_forget(anchor, &[], &barrier, true)
+            .map_err(step_error)?;
+        Ok(match self.get_record(anchor, txn_id)? {
+            Some(record) if record.status == RecordStatus::Staging => {
+                crate::eval::record_expired(self.hlc.now(), &record, &self.config)
+                    && self
+                        .recover_staging(anchor, txn_id)?
+                        .is_none_or(|r| r.status != RecordStatus::Staging)
+            }
+            _ => true,
+        })
+    }
+
     /// One record (module docs, "Record GC").
     fn gc_record(
         &self,
@@ -145,7 +219,7 @@ impl Core {
         record: TxnRecord,
         retention: Duration,
     ) -> Result<Fate> {
-        if self.registry.get(txn_id).is_some() {
+        if self.finished_here(txn_id) {
             return Ok(Fate::Kept);
         }
         let now = self.hlc.now();
@@ -199,7 +273,7 @@ impl Core {
     /// The sweep of one intent (module docs, "Intents of dead transactions"): `true` once
     /// resolved.
     pub(crate) fn gc_intent(&self, intent: &Intent) -> Result<bool> {
-        if self.registry.get(&intent.meta.txn_id).is_some() {
+        if self.finished_here(&intent.meta.txn_id) {
             return Ok(false);
         }
         // Lowest priority: the sweep never pushes a live holder, only an expired one.
@@ -271,6 +345,7 @@ impl TxnCoordinator {
     /// Storage errors reading a range's records or intents.
     pub fn collect_txn_records(&self, retention: Duration) -> Result<RecordGcStats> {
         let core = self.core();
+        core.forget_left();
         let mut stats = RecordGcStats::default();
         for range in core.router.ranges() {
             let Some(local) = range.local() else {

@@ -45,7 +45,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use rustegon_mvcc::{
-    ReplicaCommand, ReplicaError, Timestamp,
+    QueuedClosed, ReplicaCommand, ReplicaError, Timestamp,
     intents::{IntentDelta, scan_intents},
     just_below,
 };
@@ -229,19 +229,29 @@ impl RangeEvaluator {
         self.intent_index().written_before(before)
     }
 
-    /// Publishes this range's closed timestamp for `ts` (module docs) through its replica and
-    /// returns the closed timestamp the replica applied then (`None`: none yet, or a replica
-    /// that publishes nothing).
+    /// Proposes this range's closed timestamp for `ts` (module docs) through its replica;
+    /// [`Self::await_closed`] waits for it.
     ///
     /// # Errors
     /// As [`Self::closed_bound`]; the replica's publication errors.
-    pub fn publish_closed(&self, ts: Timestamp) -> Result<Option<Timestamp>> {
+    pub(crate) fn queue_closed(&self, ts: Timestamp) -> Result<Option<QueuedClosed>> {
         let (bound, generation) = self.closed_bound(ts)?;
         // Commits at or below the bound are applied; durable before anyone acts on it.
         self.settle_now()?;
-        Ok(self
-            .replica
-            .publish_closed(bound, generation, crate::settle::request_deadline())?)
+        Ok(self.replica.queue_closed(bound, generation)?)
+    }
+
+    /// Waits for what [`Self::queue_closed`] proposed and returns the closed timestamp the
+    /// replica applied then (`None`: none yet, or a replica that publishes nothing).
+    ///
+    /// # Errors
+    /// The replica's publication errors.
+    pub(crate) fn await_closed(&self, queued: Option<QueuedClosed>) -> Result<Option<Timestamp>> {
+        if let Some(queued) = queued {
+            self.replica
+                .await_closed(queued, crate::settle::request_deadline())?;
+        }
+        Ok(self.replica.applied_closed())
     }
 }
 

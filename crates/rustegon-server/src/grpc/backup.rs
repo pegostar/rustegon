@@ -228,7 +228,7 @@ impl backup_service_server::BackupService for BackupGrpc {
                     .iter()
                     .map(|(id, e)| UnreadableBackup {
                         backup_id: id.clone(),
-                        error: Some(rustegon_proto::status::error_detail(e, &trace)),
+                        error: Some(rustegon_proto::status::client_error_detail(e, &trace)),
                     })
                     .collect(),
             });
@@ -332,7 +332,7 @@ impl backup_service_server::BackupService for BackupGrpc {
                         state: RestoreState::Failed as i32,
                         backup_id,
                         finished_at_unix_ms,
-                        error: Some(rustegon_proto::status::error_detail(&error, &trace)),
+                        error: Some(rustegon_proto::status::client_error_detail(&error, &trace)),
                         previous_store: String::new(),
                     },
                 });

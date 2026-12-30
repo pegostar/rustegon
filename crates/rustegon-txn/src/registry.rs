@@ -79,6 +79,10 @@ pub struct SharedState {
     pub keys_written: u64,
     /// The ranges its writes went to, for the listing.
     pub ranges: BTreeSet<u64>,
+    /// Set once its coordinator is done with it without having finished it (its commit's outcome
+    /// is unknown, or its cleanup failed): the anchor key and when (monotonic). `Core::forget_left`
+    /// unregisters it later (PD-825).
+    pub left: Option<(Vec<u8>, Duration)>,
 }
 
 /// A live transaction as seen by others.
@@ -111,6 +115,7 @@ impl TxnShared {
                 has_intents: false,
                 keys_written: 0,
                 ranges: BTreeSet::new(),
+                left: None,
             }),
             changed: Condvar::new(),
         }

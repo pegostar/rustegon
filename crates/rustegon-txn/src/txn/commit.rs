@@ -48,14 +48,14 @@
 //! the other ranges are refreshed again at the new one. The anchor range's own reads are
 //! refreshed under its latch as in step 2.
 
-use rustegon_mvcc::{ReplicaError, Timestamp};
+use rustegon_mvcc::{ReplicaError, Timestamp, VersionValue};
 
 use super::{Phase, Txn, ops::unexpected};
 use crate::{
     config::Isolation,
     coordinator::CommitInfo,
     error::{AbortReason, Result, TxnError},
-    eval::{CommitRequest, RangeRequest, RangeResponse},
+    eval::{CommitRequest, CommitWritesRequest, RangeRequest, RangeResponse},
     fault,
     range::Range,
     read_set::ReadSet,
@@ -71,6 +71,13 @@ pub(super) enum CommitFailure {
     Refresh(String),
     /// The proposal failed: outcome unknown.
     Ambiguous(ReplicaError),
+    /// Foreign intents on keys it writes ([`RangeRequest::CommitWrites`]): nothing happened.
+    Blocked(Vec<rustegon_mvcc::Intent>),
+    /// A key does not take the commit timestamp ([`RangeRequest::CommitWrites`]): nothing
+    /// happened.
+    WriteIntents,
+    /// SNAPSHOT: a key written was committed at this timestamp after the read timestamp.
+    WriteConflict(Timestamp),
     /// Any other error before the proposal: nothing happened.
     Other(TxnError),
 }
@@ -113,7 +120,7 @@ impl Txn {
     }
 
     /// Settles `result` on every range (the commit may have read any of them).
-    fn settle_all<T>(&self, result: Result<T>) -> Result<T> {
+    pub(super) fn settle_all<T>(&self, result: Result<T>) -> Result<T> {
         self.core
             .router
             .ranges()
@@ -123,6 +130,15 @@ impl Txn {
 
     fn commit_unsettled(&mut self) -> Result<CommitInfo> {
         self.check_active()?;
+        if !self.buffer.is_empty() {
+            if !self.unfenced
+                && let Some(commit_ts) = self.commit_buffered()?
+            {
+                self.finish_committed(commit_ts);
+                return Ok(CommitInfo { commit_ts });
+            }
+            self.flush_unsettled()?;
+        }
         if self.writes.is_empty() {
             // Read-only: nothing to make durable; it is serialized at its read timestamp
             // (READ COMMITTED: at the last statement's).
@@ -149,54 +165,73 @@ impl Txn {
         let outcome = if groups.len() > 1 {
             self.commit_parallel(&anchor_range, &groups)
         } else {
-            let node = self.core.config.fault_node;
-            // Group commit (ADR-040): the latch is free while the log syncs.
-            self.commit_one_phase(&anchor_range, &anchor)
-                .and_then(|(commit_ts, sync)| {
-                    crash_unknown(
-                        &self.shared,
-                        fault::hit("txn.commit1pc.after_propose", node),
-                    )?;
-                    self.sync_commit(&anchor_range, sync)?;
-                    crash_unknown(&self.shared, fault::hit("txn.commit1pc.after_sync", node))?;
-                    Ok(commit_ts)
-                })
+            self.one_phase(&anchor_range, &anchor, None)
         };
-        match outcome {
-            Ok(commit_ts) => {
-                self.finish_committed(commit_ts);
-                Ok(CommitInfo { commit_ts })
-            }
-            Err(CommitFailure::Inactive) => {
+        let commit_ts = outcome.or_else(|failure| self.commit_failed(failure))?;
+        self.finish_committed(commit_ts);
+        Ok(CommitInfo { commit_ts })
+    }
+
+    /// The one-phase commit and its log sync: the commit timestamp.
+    pub(super) fn one_phase(
+        &mut self,
+        range: &Range,
+        anchor: &[u8],
+        writes: Option<&[(Vec<u8>, VersionValue)]>,
+    ) -> Result<Timestamp, CommitFailure> {
+        let node = self.core.config.fault_node;
+        // Group commit (ADR-040): the latch is free while the log syncs.
+        let (commit_ts, sync) = self.commit_one_phase(range, anchor, writes)?;
+        crash_unknown(
+            &self.shared,
+            fault::hit("txn.commit1pc.after_propose", node),
+        )?;
+        self.sync_commit(range, sync)?;
+        crash_unknown(&self.shared, fault::hit("txn.commit1pc.after_sync", node))?;
+        Ok(commit_ts)
+    }
+
+    /// What a failed commit leaves the transaction in, and its error.
+    pub(super) fn commit_failed(&mut self, failure: CommitFailure) -> Result<Timestamp> {
+        match failure {
+            CommitFailure::Inactive => {
                 self.check_active()?;
                 Err(TxnError::Internal(
                     "transaction neither pending nor aborted".into(),
                 ))
             }
-            Err(CommitFailure::Refresh(reason)) => {
+            CommitFailure::Refresh(reason) => {
                 self.phase = Phase::RestartRequired;
                 self.core
                     .stats
                     .restarted(crate::stats::RestartReason::Refresh);
                 Err(TxnError::Conflict(reason))
             }
-            Err(CommitFailure::Ambiguous(e)) => {
+            CommitFailure::Ambiguous(e) => {
                 // Stays registered as `Ambiguous`: its intents must not be resolved by anyone
-                // until the log decides (replay at the next open).
+                // until the log decided (`Core::forget_left`).
                 self.phase = Phase::Unknown;
+                self.leave();
                 Err(TxnError::CommitOutcomeUnknown(e))
             }
-            Err(CommitFailure::Other(e)) => Err(e),
+            CommitFailure::WriteConflict(existing) => Err(self.snapshot_conflict(existing)),
+            // Only a commit by its writes meets these, and handles them (`buffer.rs`).
+            CommitFailure::Blocked(_) | CommitFailure::WriteIntents => Err(TxnError::Internal(
+                "a commit of written intents met another's".into(),
+            )),
+            CommitFailure::Other(e) => Err(e),
         }
     }
 
     /// The 1PC of the module docs on `anchor_range`, every write being there, after refreshing
     /// the reads of other ranges (module docs, "Ranges"). Returns the commit timestamp and the
-    /// applied index of the commit command to wait for (`None`: durable already).
+    /// applied index of the commit command to wait for (`None`: durable already). `writes`: the
+    /// whole write set, not sent before (`buffer.rs`).
     fn commit_one_phase(
         &mut self,
         anchor_range: &Range,
         anchor: &[u8],
+        writes: Option<&[(Vec<u8>, VersionValue)]>,
     ) -> Result<(Timestamp, Option<u64>), CommitFailure> {
         let mut reads = self.reads_by_range().map_err(CommitFailure::Other)?;
         let own = reads
@@ -231,12 +266,14 @@ impl Txn {
                     return Err(CommitFailure::Refresh(reason));
                 }
                 self.shared.set_status(&mut st, Status::Committing);
+                // Before anything is sent (PD-063, `prepare_write`).
+                st.has_intents = true;
                 commit_ts
             };
             let refresh = (self.options.isolation == Isolation::Serializable
                 && commit_ts > self.read_ts)
                 .then(|| own.clone());
-            let req = RangeRequest::Commit(CommitRequest {
+            let commit = CommitRequest {
                 anchor: anchor.to_vec(),
                 txn_id: self.shared.id,
                 epoch: self.epoch,
@@ -245,11 +282,25 @@ impl Txn {
                 ignored: self.ignored.clone(),
                 keys: self.writes.iter().cloned().collect(),
                 refresh,
-            });
+            };
+            let req = match writes {
+                None => RangeRequest::Commit(commit),
+                Some(writes) => RangeRequest::CommitWrites(CommitWritesRequest {
+                    commit,
+                    writes: writes.to_vec(),
+                    snapshot_read_ts: (self.options.isolation == Isolation::Snapshot)
+                        .then_some(self.read_ts),
+                }),
+            };
             let result = match anchor_range.eval(&req, &self.core.config) {
                 Ok(RangeResponse::Written { sync, .. }) => Ok(sync),
                 Ok(RangeResponse::Refused(reason)) => Err(CommitFailure::Refresh(reason)),
                 Ok(RangeResponse::RecordGone(_)) => Err(CommitFailure::Inactive),
+                Ok(RangeResponse::Intents(intents)) => Err(CommitFailure::Blocked(intents)),
+                Ok(RangeResponse::Changed) => Err(CommitFailure::WriteIntents),
+                Ok(RangeResponse::SnapshotConflict { existing }) => {
+                    Err(CommitFailure::WriteConflict(existing))
+                }
                 Ok(RangeResponse::ProposeFailed(e)) | Err(TxnError::CommitOutcomeUnknown(e)) => {
                     Err(CommitFailure::Ambiguous(e))
                 }

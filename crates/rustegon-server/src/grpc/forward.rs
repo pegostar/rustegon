@@ -19,6 +19,8 @@
 //!
 //! **One hop.** Calls that arrive through a tunnel are never forwarded again: a leaseholder that
 //! lost its lease meanwhile answers `RGN-3001` itself, which the gateway relays (retryable).
+//! The client never sees that code: the gateway's listener replaces it by `RGN-3002 not_run` in
+//! every answer (`super::server`, protocol.md §7, DEC-076).
 //!
 //! **What the leaseholder learns of the client.** The connection the client made to the gateway
 //! (its address, its verified certificate chain, the TLS exporter of the channel binding)
@@ -27,8 +29,15 @@
 //! trusts it as it trusts its own listener. A client that sets the header itself on the client
 //! port is ignored there and overwritten by the gateway.
 //!
-//! **Failures.** A request that never left the gateway (no connection to the leaseholder)
-//! answers `RGN-3001` with the leaseholder as `leader`: nothing ran, retrying is safe. One sent
+//! **While nobody serves the range** (a failover, a lease on its way; PD-828) a call waits
+//! instead of being refused, until its deadline and at most [`SETTLE_WAIT`]
+//! ([`Forwarder::settle`]): on the gateway while the leaseholder it knows cannot be reached or
+//! none is known, and on the node a call was forwarded to while that node leads the range and
+//! its lease is not in force yet. Nothing of the call has run or left the node meanwhile.
+//!
+//! **Failures.** A request that never left the gateway (no connection to the leaseholder, after
+//! the wait above) answers `RGN-3001` with the leaseholder as `leader`: nothing ran, retrying is
+//! safe. One sent
 //! and lost with the tunnel answers `RGN-3002` (`reason = forward_lost`): the outcome is
 //! unknown, a retry with the same `rgn-request-id` is deduplicated by the leaseholder. A
 //! response head that does not arrive within the request deadline (60 s without one) answers
@@ -69,12 +78,22 @@ use crate::{
     },
 };
 
+/// Where a data-plane call runs now ([`ForwardRoute::place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// On this node.
+    Here,
+    /// On this other node, as far as this one knows.
+    Node(u64),
+    /// Nowhere yet: no leaseholder is known, or this node leads and its lease is not in force.
+    Unsettled,
+}
+
 /// Where a forwarded call goes (module docs).
 pub trait ForwardRoute: Send + Sync {
-    /// The node to forward a data-plane call to now, `None` to serve it here (this node holds
-    /// the lease, or no other leaseholder is known). May take the store's locks: called on the
-    /// blocking pool.
-    fn target(&self) -> Option<u64>;
+    /// Where a data-plane call runs now. May take the store's locks: called on the blocking
+    /// pool.
+    fn place(&self) -> Place;
 
     /// A byte stream to `node`'s tunnel server.
     ///
@@ -86,7 +105,7 @@ pub trait ForwardRoute: Send + Sync {
     /// `details` in a trailers-only response, the shape of every refusal before a call runs
     /// (`RGN-3001 NotLeaseholder` with its `leader` hint, `RGN-3003 RangeKeyMismatch`): the
     /// route drops or corrects what made it choose `node` (range cache invalidation,
-    /// distributed-architecture.md §3). The answer itself is relayed to the client unchanged.
+    /// distributed-architecture.md §3). The answer itself is relayed to the client.
     /// Called on the executor: must not block.
     fn refused(&self, node: u64, code: u32, details: &HashMap<String, String>) {
         let _ = (node, code, details);
@@ -111,6 +130,13 @@ pub const FORWARDED_CONNECTION: &str = "rgn-forwarded-connection";
 /// Longest wait for a response head without a request deadline: the proposal wait limit of
 /// cluster mode (`txn.max_duration`), past which the leaseholder has answered anyway.
 pub const FORWARD_WAIT: Duration = Duration::from_secs(60);
+
+/// Longest wait of a call for a node that serves the range (module docs): twice the failover
+/// target of NFR-PERF-016 (4.5 s) and some; without a quorum the refusal must still come.
+pub const SETTLE_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a waiting call looks for that node again.
+const SETTLE_POLL: Duration = Duration::from_millis(20);
 
 /// Concurrent forwarded calls one gateway may have on one tunnel (the tunnel server's HTTP/2
 /// stream limit): the in-flight bound per peer.
@@ -367,13 +393,44 @@ impl Forwarder {
         service_of(path).is_some_and(|s| FORWARDED.contains(&s))
     }
 
-    /// Where to forward a call now (the route may lock the store: blocking pool).
-    pub(crate) async fn target(&self) -> Option<u64> {
+    /// Where a call runs now (the route may lock the store: blocking pool).
+    pub(crate) async fn place(&self) -> Place {
         let route = Arc::clone(&self.route);
-        tokio::task::spawn_blocking(move || route.target())
+        tokio::task::spawn_blocking(move || route.place())
             .await
-            .ok()
-            .flatten()
+            .unwrap_or(Place::Here)
+    }
+
+    /// Waits from `place` on until a node serves the range (module docs), at most
+    /// [`SETTLE_WAIT`] and the deadline in `headers`; returns the last place seen. A call that
+    /// was `forwarded` here goes nowhere else, so for it only this node's own lease matters.
+    pub(crate) async fn settle(
+        &self,
+        mut place: Place,
+        forwarded: bool,
+        headers: &http::HeaderMap,
+        deps: &ServiceDeps,
+    ) -> Place {
+        let clock = deps.clock.as_ref();
+        let metadata = MetadataMap::from_headers(headers.clone());
+        // Unreadable metadata is refused where the call goes: no wait for it.
+        let wait = context_from_metadata(&metadata, deps).map_or(Duration::ZERO, |ctx| {
+            ctx.deadline()
+                .map_or(SETTLE_WAIT, |d| d.remaining(clock).min(SETTLE_WAIT))
+        });
+        let until = clock.monotonic().saturating_add(wait);
+        loop {
+            let settled = match place {
+                Place::Here => true,
+                Place::Node(node) => forwarded || self.sender(node).await.is_ok(),
+                Place::Unsettled => false,
+            };
+            if settled || clock.monotonic() >= until {
+                return place;
+            }
+            clock.sleep(SETTLE_POLL).await;
+            place = self.place().await;
+        }
     }
 
     fn senders(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, SendRequest<tonic::body::Body>>> {
@@ -514,8 +571,8 @@ mod tests {
     }
 
     impl ForwardRoute for Route {
-        fn target(&self) -> Option<u64> {
-            Some(2)
+        fn place(&self) -> Place {
+            Place::Node(2)
         }
         fn connect(&self, _: u64) -> io::Result<Box<dyn Connection>> {
             if !self.reachable {
@@ -613,6 +670,73 @@ mod tests {
     async fn tc_mm_007_unreachable_leaseholder_answers_retryable_not_leaseholder() {
         let (code, _) = forward(route(false, true), 5_000).await;
         assert_eq!(code, Some(3001));
+    }
+
+    /// PD-828: a call waits for a node that serves the range, on either side of a tunnel, and
+    /// no longer than its deadline.
+    #[tokio::test]
+    async fn pd_828_call_waits_for_a_serving_node_within_its_deadline() {
+        /// Answers `places` in order, then the last one; only node 3 can be reached.
+        struct Failover(Mutex<Vec<Place>>, Mutex<Vec<tokio::io::DuplexStream>>);
+        impl ForwardRoute for Failover {
+            fn place(&self) -> Place {
+                let mut places = self.0.lock().unwrap();
+                if places.len() > 1 {
+                    places.remove(0)
+                } else {
+                    places[0]
+                }
+            }
+            fn connect(&self, node: u64) -> io::Result<Box<dyn Connection>> {
+                if node != 3 {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+                let (near, far) = tokio::io::duplex(1 << 16);
+                self.1.lock().unwrap().push(far);
+                Ok(Box::new(near))
+            }
+        }
+        let settle = |places: &[Place], forwarded, timeout_ms| {
+            let forwarder = Forwarder::new(Arc::new(Failover(
+                Mutex::new(places.to_vec()),
+                Mutex::default(),
+            )));
+            async move {
+                let first = forwarder.place().await;
+                let headers = request(timeout_ms).headers().clone();
+                forwarder.settle(first, forwarded, &headers, &deps()).await
+            }
+        };
+        let (dead, new) = (Place::Node(2), Place::Node(3));
+        let clock = SystemClock::new();
+        let started = clock.monotonic();
+        // The gateway: the dead leaseholder, an election, the new leaseholder.
+        assert_eq!(
+            settle(&[dead, dead, Place::Unsettled, new], false, 5_000).await,
+            new
+        );
+        // The gateway takes the range over itself.
+        assert_eq!(
+            settle(&[dead, Place::Unsettled, Place::Here], false, 5_000).await,
+            Place::Here
+        );
+        // The new leader, called by a gateway before its lease is in force.
+        assert_eq!(
+            settle(&[Place::Unsettled, Place::Here], true, 5_000).await,
+            Place::Here
+        );
+        // One hop: a forwarded call does not wait for another node.
+        assert_eq!(settle(&[dead], true, 60_000).await, dead);
+        // Each of these ended by what it waited for, not by its deadline.
+        assert!(clock.monotonic().saturating_sub(started) < Duration::from_secs(4));
+        // Nobody comes: the deadline ends the wait, and the call is refused as before.
+        let started = clock.monotonic();
+        assert_eq!(settle(&[dead], false, 200).await, dead);
+        let waited = clock.monotonic().saturating_sub(started);
+        assert!(
+            waited >= Duration::from_millis(150) && waited < Duration::from_secs(5),
+            "waited {waited:?}"
+        );
     }
 
     /// A leaseholder that never answers: the gateway stops at the request deadline (RGN-5006).

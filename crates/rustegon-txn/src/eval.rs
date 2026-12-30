@@ -21,8 +21,9 @@
 
 use bytes::Bytes;
 use rustegon_mvcc::{
-    Intent, IntentResolution, MvccError, ReadOptions, ReplicaError, Timestamp, TxnContext, TxnId,
-    TxnMeta, TxnRecord, TxnStatus as RecordStatus, VersionValue, value::InFlightWrite,
+    Intent, IntentResolution, MvccError, MvccWriter, ReadOptions, ReplicaError, Timestamp,
+    TxnContext, TxnId, TxnMeta, TxnRecord, TxnStatus as RecordStatus, VersionValue,
+    value::InFlightWrite,
 };
 
 use crate::{
@@ -91,6 +92,17 @@ pub struct CommitRequest {
     pub(crate) refresh: Option<ReadSet>,
 }
 
+/// A commit whose writes were not sent before it (`RangeEvaluator::commit_writes`, ADR-056).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitWritesRequest {
+    /// The commit; its `anchor` is the first key written and `keys` is empty.
+    pub(crate) commit: CommitRequest,
+    /// Every key written, in this range, with its value.
+    pub(crate) writes: Vec<(Vec<u8>, VersionValue)>,
+    /// SNAPSHOT: as [`WriteRequest::snapshot_read_ts`].
+    pub(crate) snapshot_read_ts: Option<Timestamp>,
+}
+
 /// One step evaluated against one range (module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeRequest {
@@ -151,6 +163,10 @@ pub enum RangeRequest {
     },
     /// One-phase commit.
     Commit(CommitRequest),
+    /// Intent writes of one transaction, of different keys, as one command (ADR-056).
+    WriteBatch(Vec<WriteRequest>),
+    /// The writes and the commit of a transaction in one command (ADR-056).
+    CommitWrites(CommitWritesRequest),
     /// Read refresh of the reads in this range at `target`, then registered there.
     Refresh {
         /// Transaction.
@@ -462,6 +478,13 @@ impl RangeRequest {
                 vec![w.key.as_slice(), w.meta.anchor_key.as_slice()]
             }
             Self::Write(w) => vec![w.key.as_slice()],
+            Self::WriteBatch(writes) => {
+                let anchor = writes.iter().find(|w| w.record.is_some());
+                let keys = writes.iter().map(|w| w.key.as_slice());
+                keys.chain(anchor.map(|w| w.meta.anchor_key.as_slice()))
+                    .collect()
+            }
+            Self::CommitWrites(c) => c.writes.iter().map(|(key, _)| key.as_slice()).collect(),
             Self::FastWrite { key, .. } | Self::QueryIntent { key, .. } => vec![key.as_slice()],
             Self::Commit(c) => {
                 let mut keys: Vec<&[u8]> = c.keys.iter().map(Vec::as_slice).collect();
@@ -561,13 +584,25 @@ impl RangeEvaluator {
             | RangeRequest::Fragment { read: r, .. } => self.load().record(&r.start),
             RangeRequest::Write(w) => self.load().record(&w.key),
             RangeRequest::FastWrite { key, .. } => self.load().record(key),
+            RangeRequest::WriteBatch(_) | RangeRequest::CommitWrites(_) => {
+                for key in req.keys() {
+                    self.load().record(key);
+                }
+            }
             _ => {}
         }
         // A volume short of space takes no client data (ADR-054); records, resolutions and
         // system keys go on, so that open transactions end and space can be freed.
-        if let RangeRequest::Write(WriteRequest { key, .. }) | RangeRequest::FastWrite { key, .. } =
-            req
-            && key.first() == Some(&USER_NAMESPACE)
+        if matches!(
+            req,
+            RangeRequest::Write(_)
+                | RangeRequest::FastWrite { .. }
+                | RangeRequest::WriteBatch(_)
+                | RangeRequest::CommitWrites(_)
+        ) && req
+            .keys()
+            .iter()
+            .any(|key| key.first() == Some(&USER_NAMESPACE))
         {
             let space = self.replica().engine().check_disk_space();
             space.map_err(|e| TxnError::Refused(Box::new(e)))?;
@@ -716,11 +751,18 @@ impl RangeEvaluator {
         // floor of §8 rely on it).
         if let IntentResolution::Commit { commit_ts, .. } = resolution {
             self.hlc().update(*commit_ts);
+            self.propose(writer)?;
+        } else {
+            // What an aborted transaction leaves needs no log sync of its own (ADR-057): lost in
+            // a crash, its intents and record are back, of a transaction nobody can commit any
+            // more, and read as aborted. A sync here holds the latch, so the more transactions
+            // abort the slower every other one gets, and the more abort (PD-826).
+            self.propose_deferred(writer)?;
         }
-        self.propose(writer)?;
         Ok(RangeResponse::Done)
     }
 
+    #[allow(clippy::too_many_lines)] // one arm per request, the exhaustive match kept
     fn evaluate_unchecked(&self, req: &RangeRequest, config: &TxnConfig) -> Result<RangeResponse> {
         match req {
             RangeRequest::Get(r) => {
@@ -736,6 +778,11 @@ impl RangeEvaluator {
                 max_keys,
             } => self.export_at(start, end, *ts, *max_keys),
             RangeRequest::ExportChanges { .. } => self.export_changes(req),
+            RangeRequest::WriteBatch(writes) => {
+                let _latch = self.write_latch()?;
+                self.write_all_locked(writes, config)
+            }
+            RangeRequest::CommitWrites(c) => self.commit_writes(c, config),
             RangeRequest::Write(w) => {
                 let _latch = self.write_latch()?;
                 self.write_locked(w, config)
@@ -1068,6 +1115,93 @@ impl RangeEvaluator {
         w: &WriteRequest,
         config: &TxnConfig,
     ) -> Result<RangeResponse> {
+        self.write_all_locked(std::slice::from_ref(w), config)
+    }
+
+    /// Evaluates the intents `intents` of one transaction, of different keys, and proposes them
+    /// as one command (ADR-056): all of them or, with a conflict, none. Must hold the exclusive
+    /// latch: evaluated one after the other against a state nothing changes in between, they
+    /// are what the same writes sent one by one would be, without the round trips between them.
+    fn write_all_locked(
+        &self,
+        intents: &[WriteRequest],
+        config: &TxnConfig,
+    ) -> Result<RangeResponse> {
+        let mut writer = self.replica().writer();
+        let mut newest = Timestamp::MIN;
+        let mut conflicts = Vec::new();
+        for w in intents {
+            match self.stage_intent(w, &mut writer)? {
+                Ok(ts) => newest = newest.max(ts),
+                // Every conflict at once: the coordinator waits for them all, then tries again.
+                Err(RangeResponse::Intents(others)) => conflicts.extend(others),
+                Err(refused) => return Ok(refused),
+            }
+        }
+        if !conflicts.is_empty() {
+            return Ok(RangeResponse::Intents(conflicts));
+        }
+        // Every timestamp written stays below the HLC, so later transactions start above it.
+        // Before proposing: the command's `ts` (`hlc.now()` in `propose*`) is then above every
+        // timestamp its batch writes, which a replica merging the applied `max_ts` into its
+        // HLC relies on (linearizability across a leader change, `raft_replica::merge_hlc`).
+        self.hlc().update(newest);
+        let node = config.fault_node;
+        // From here the intents may be logged: a failure is `ProposeFailed` (the coordinator
+        // tracks the keys for cleanup, as before the proposal in M2).
+        let proposed = fault::hit("txn.write.before_intent", node)
+            // An intent (and the PENDING record) needs no fsync of its own: the commit's makes
+            // it durable first (ADR-038), or parallel commit proves it durable (`parallel.rs`).
+            .and_then(|()| self.propose_deferred(writer))
+            .and_then(|_| fault::hit("txn.write.after_intent", node));
+        Ok(match proposed {
+            Ok(()) => RangeResponse::Written {
+                ts: newest,
+                sync: None,
+            },
+            Err(e) => RangeResponse::ProposeFailed(e),
+        })
+    }
+
+    /// Whether SNAPSHOT refuses a write of `key` (first-committer-wins, §4.1): `Some` with the
+    /// answer when a version was committed after `read_ts`, or an intent is in the way.
+    fn snapshot_refuses(
+        &self,
+        key: &[u8],
+        read_ts: Timestamp,
+        txn_id: TxnId,
+        epoch: u32,
+    ) -> Result<Option<RangeResponse>> {
+        // `(read_ts, MAX]` as the uncertainty window reports any later version; sequence 0
+        // keeps the own intent from hiding versions below it.
+        let ctx = TxnContext {
+            txn_id,
+            epoch,
+            seq: 0,
+            ignored_seq_ranges: Vec::new(),
+        };
+        let opts = ReadOptions {
+            read_ts,
+            uncertainty_limit: Timestamp::MAX,
+            txn: Some(&ctx),
+        };
+        match self.replica().get(key, &opts) {
+            Ok(_) => Ok(None),
+            Err(MvccError::IntentConflict(intents)) => Ok(Some(RangeResponse::Intents(intents))),
+            Err(MvccError::ReadWithinUncertainty { existing, .. }) => {
+                Ok(Some(RangeResponse::SnapshotConflict { existing }))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Evaluates one intent into `writer`: its timestamp, or the answer that stops it. Nothing
+    /// is proposed. Must hold the exclusive latch.
+    fn stage_intent(
+        &self,
+        w: &WriteRequest,
+        writer: &mut MvccWriter<'_>,
+    ) -> Result<std::result::Result<Timestamp, RangeResponse>> {
         let floor = w.meta.write_ts;
         let cached = self.ts_cache().max_point(&w.key);
         let mut ts = if cached.blocks(&w.meta.txn_id) && cached.ts >= floor {
@@ -1075,33 +1209,12 @@ impl RangeEvaluator {
         } else {
             floor
         };
-        if let Some(read_ts) = w.snapshot_read_ts {
-            // SNAPSHOT first-committer-wins (§4.1): `(read_ts, MAX]` as the uncertainty window
-            // reports any later version; sequence 0 keeps the own intent from hiding versions
-            // below it.
-            let ctx = TxnContext {
-                txn_id: w.meta.txn_id,
-                epoch: w.meta.epoch,
-                seq: 0,
-                ignored_seq_ranges: Vec::new(),
-            };
-            let opts = ReadOptions {
-                read_ts,
-                uncertainty_limit: Timestamp::MAX,
-                txn: Some(&ctx),
-            };
-            match self.replica().get(&w.key, &opts) {
-                Ok(_) => {}
-                Err(MvccError::IntentConflict(intents)) => {
-                    return Ok(RangeResponse::Intents(intents));
-                }
-                Err(MvccError::ReadWithinUncertainty { existing, .. }) => {
-                    return Ok(RangeResponse::SnapshotConflict { existing });
-                }
-                Err(e) => return Err(e.into()),
-            }
+        if let Some(read_ts) = w.snapshot_read_ts
+            && let Some(refused) =
+                self.snapshot_refuses(&w.key, read_ts, w.meta.txn_id, w.meta.epoch)?
+        {
+            return Ok(Err(refused));
         }
-        let mut writer = self.replica().writer();
         loop {
             let meta = TxnMeta {
                 write_ts: ts,
@@ -1113,12 +1226,12 @@ impl RangeEvaluator {
                 // then needs a refresh at commit; SNAPSHOT already refused such keys above.
                 Err(MvccError::WriteTooOld { existing, .. }) => {
                     if w.strict.is_some_and(|read| existing > read) {
-                        return Ok(RangeResponse::Changed);
+                        return Ok(Err(RangeResponse::Changed));
                     }
                     ts = existing.next();
                 }
                 Err(MvccError::IntentConflict(intents)) => {
-                    return Ok(RangeResponse::Intents(intents));
+                    return Ok(Err(RangeResponse::Intents(intents)));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -1128,23 +1241,108 @@ impl RangeEvaluator {
             record.write_ts = record.write_ts.max(ts);
             writer.put_txn_record(&w.meta.anchor_key, &w.meta.txn_id, &record);
         }
-        // Every timestamp written stays below the HLC, so later transactions start above it.
-        // Before proposing: the command's `ts` (`hlc.now()` in `propose*`) is then above every
-        // timestamp its batch writes, which a replica merging the applied `max_ts` into its
-        // HLC relies on (linearizability across a leader change, `raft_replica::merge_hlc`).
-        self.hlc().update(ts);
-        let node = config.fault_node;
-        // From here the intent may be logged: a failure is `ProposeFailed` (the coordinator
-        // tracks the key for cleanup, as before the proposal in M2).
-        let proposed = fault::hit("txn.write.before_intent", node)
-            // An intent (and the PENDING record) needs no fsync of its own: the commit's makes
-            // it durable first (ADR-038), or parallel commit proves it durable (`parallel.rs`).
-            .and_then(|()| self.propose_deferred(writer))
-            .and_then(|_| fault::hit("txn.write.after_intent", node));
-        Ok(match proposed {
-            Ok(()) => RangeResponse::Written { ts, sync: None },
+        Ok(Ok(ts))
+    }
+
+    /// Commits a transaction that wrote nothing yet by its writes themselves (ADR-056): every
+    /// write of it as a version at the commit timestamp, in one command, without an intent or a
+    /// record. [`RangeResponse::Changed`]: the commit timestamp does not fit a key (read or
+    /// written above it meanwhile); nothing happened, the coordinator writes intents instead.
+    ///
+    /// Why this is the one-phase commit with its intents left out: that commit makes the
+    /// intents written before it versions at `commit_ts`; here both steps are one, under one
+    /// latch. The checks are the same, against the same state: the lease floor and the refresh
+    /// of the reads as [`Self::commit_one_phase`]; per key, the timestamp cache, the newest
+    /// version, a foreign intent and, for SNAPSHOT, first-committer-wins, as
+    /// [`Self::stage_intent`], except that the timestamp cannot move here. The check of the
+    /// record is not needed: without a record or an intent nobody knew the transaction, so
+    /// nobody pushed it.
+    fn commit_writes(&self, c: &CommitWritesRequest, config: &TxnConfig) -> Result<RangeResponse> {
+        let (_latch, floor) = self.write_latch_floor()?;
+        if let Some(refused) = self.commit_refused(&c.commit, floor)? {
+            return Ok(refused);
+        }
+        let CommitRequest {
+            txn_id,
+            epoch,
+            commit_ts,
+            ..
+        } = c.commit;
+        let mut writer = self.replica().writer();
+        let mut conflicts = Vec::new();
+        for (key, value) in &c.writes {
+            let cached = self.ts_cache().max_point(key);
+            if cached.blocks(&txn_id) && cached.ts >= commit_ts {
+                return Ok(RangeResponse::Changed);
+            }
+            if let Some(read_ts) = c.snapshot_read_ts {
+                match self.snapshot_refuses(key, read_ts, txn_id, epoch)? {
+                    None => {}
+                    Some(RangeResponse::Intents(intents)) => {
+                        conflicts.extend(intents);
+                        continue;
+                    }
+                    Some(refused) => return Ok(refused),
+                }
+            }
+            match writer.put_version(key, commit_ts, value) {
+                Ok(()) => {}
+                Err(MvccError::WriteTooOld { .. }) => return Ok(RangeResponse::Changed),
+                Err(MvccError::IntentConflict(intents)) => conflicts.extend(intents),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !conflicts.is_empty() {
+            return Ok(RangeResponse::Intents(conflicts));
+        }
+        Ok(self.propose_commit(writer, commit_ts, config))
+    }
+
+    /// The checks of a commit under the anchor's write latch, which holds since the lease start
+    /// `floor`, and the refresh of its reads there: the refusal, if any.
+    fn commit_refused(&self, c: &CommitRequest, floor: Timestamp) -> Result<Option<RangeResponse>> {
+        // Every intent written under the current lease is above its start (timestamp cache):
+        // a commit at or below it resolves intents written under an earlier lease of this
+        // replica, and would land below the closed timestamps (TC-REP-006) other leaseholders
+        // published in between, whose coordinators never knew this transaction (replication.md
+        // §5 "Commit floor", PD-371). A restart writes the next epoch above the floor.
+        if c.commit_ts <= floor {
+            return Ok(Some(RangeResponse::Refused(format!(
+                "commit timestamp {} at or below the lease start {floor}: the transaction \
+                 wrote under an earlier lease",
+                c.commit_ts
+            ))));
+        }
+        if let Some(reads) = &c.refresh {
+            if let Err(reason) = self.refresh(c.txn_id, c.epoch, c.read_ts, reads, c.commit_ts)? {
+                return Ok(Some(RangeResponse::Refused(reason)));
+            }
+            self.register_reads(c.txn_id, reads, c.commit_ts);
+            // Registered, then checked (`evaluate`): refreshed reads a split moved away would
+            // not bound the writers of their new range (PD-545).
+            self.check_reads(reads)?;
+        }
+        Ok(None)
+    }
+
+    /// Proposes the command that commits at `commit_ts`.
+    fn propose_commit(
+        &self,
+        writer: MvccWriter<'_>,
+        commit_ts: Timestamp,
+        config: &TxnConfig,
+    ) -> RangeResponse {
+        // Before proposing (see `write_all_locked`).
+        self.hlc().update(commit_ts);
+        let proposed = fault::hit("txn.commit1pc.before_propose", config.fault_node)
+            .and_then(|()| self.propose_unsynced(writer));
+        match proposed {
+            Ok(applied) => RangeResponse::Written {
+                ts: commit_ts,
+                sync: applied.map(|s| s.applied_index),
+            },
             Err(e) => RangeResponse::ProposeFailed(e),
-        })
+        }
     }
 
     /// Single-key fast path (§6): a committed version above the cache and the newest version,
@@ -1167,7 +1365,7 @@ impl RangeEvaluator {
                 Err(e) => return Err(e.into()),
             }
         }
-        // Before proposing (see `write_locked`).
+        // Before proposing (see `write_all_locked`).
         self.hlc().update(ts);
         Ok(match self.propose_unsynced(writer) {
             Ok(applied) => RangeResponse::Written {
@@ -1182,18 +1380,6 @@ impl RangeEvaluator {
     /// checking the lease floor and that the record is still this transaction's `PENDING` one.
     fn commit_one_phase(&self, c: &CommitRequest, config: &TxnConfig) -> Result<RangeResponse> {
         let (_latch, floor) = self.write_latch_floor()?;
-        // Every intent written under the current lease is above its start (timestamp cache):
-        // a commit at or below it resolves intents written under an earlier lease of this
-        // replica, and would land below the closed timestamps (TC-REP-006) other leaseholders
-        // published in between, whose coordinators never knew this transaction (replication.md
-        // §5 "Commit floor", PD-371). A restart writes the next epoch above the floor.
-        if c.commit_ts <= floor {
-            return Ok(RangeResponse::Refused(format!(
-                "commit timestamp {} at or below the lease start {floor}: the transaction \
-                 wrote under an earlier lease",
-                c.commit_ts
-            )));
-        }
         // A pusher on another node aborts an expired transaction through its record only
         // (PD-553): a record no longer PENDING means this commit must not happen.
         let record = self
@@ -1202,16 +1388,12 @@ impl RangeEvaluator {
             .get_txn_record(&c.anchor, &c.txn_id)?;
         match record.map(|r| r.status) {
             Some(RecordStatus::Pending) => {}
+            // At or below the floor it is refused as before, whatever the record says.
+            _ if c.commit_ts <= floor => {}
             other => return Ok(RangeResponse::RecordGone(other)),
         }
-        if let Some(reads) = &c.refresh {
-            if let Err(reason) = self.refresh(c.txn_id, c.epoch, c.read_ts, reads, c.commit_ts)? {
-                return Ok(RangeResponse::Refused(reason));
-            }
-            self.register_reads(c.txn_id, reads, c.commit_ts);
-            // Registered, then checked (`evaluate`): refreshed reads a split moved away would
-            // not bound the writers of their new range (PD-545).
-            self.check_reads(reads)?;
+        if let Some(refused) = self.commit_refused(c, floor)? {
+            return Ok(refused);
         }
         let mut writer = self.replica().writer();
         let resolution = IntentResolution::Commit {
@@ -1232,17 +1414,7 @@ impl RangeEvaluator {
             }
         }
         writer.delete_txn_record(&c.anchor, &c.txn_id);
-        // Before proposing (see `write_locked`).
-        self.hlc().update(c.commit_ts);
-        let proposed = fault::hit("txn.commit1pc.before_propose", config.fault_node)
-            .and_then(|()| self.propose_unsynced(writer));
-        Ok(match proposed {
-            Ok(applied) => RangeResponse::Written {
-                ts: c.commit_ts,
-                sync: applied.map(|s| s.applied_index),
-            },
-            Err(e) => RangeResponse::ProposeFailed(e),
-        })
+        Ok(self.propose_commit(writer, c.commit_ts, config))
     }
 
     /// The read refresh of `reads` (`commit.rs` step 2) under a latch of this range: `Ok(Err)`

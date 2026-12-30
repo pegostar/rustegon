@@ -34,6 +34,7 @@ use std::{
     time::Duration,
 };
 
+use crate::staging::Staging;
 use rustegon_net::{node_name, tokio_rustls::TlsAcceptor};
 use rustegon_raft::{
     group::PeerMessage,
@@ -51,7 +52,7 @@ use tokio::{
 use tracing::{debug, warn};
 
 use super::{Outgoing, PeerConfig, PeerEnv, PeerStats, timed, tunnel::Forwarding};
-use crate::{clock_offset::OffsetMonitor, raft_replica::RaftStore, staging::Staging};
+use crate::{clock_offset::OffsetMonitor, raft_replica::RaftStore};
 
 /// The TLS handshake of an incoming connection must finish within this time.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);

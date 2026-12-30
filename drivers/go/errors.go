@@ -262,9 +262,10 @@ func (e *Error) hasDetail() bool {
 }
 
 // mayHaveBeenApplied reports whether a write that was sent and failed with e may still have run:
-// the answer was lost, or the server itself does not know (R9).
+// the answer was lost, or the server itself does not know (R9). CodeUnavailable with the reason
+// "not_run" surely did not run (DEC-076).
 func (e *Error) mayHaveBeenApplied() bool {
-	return !e.hasDetail() || e.Code == CodeUnavailable || e.Code == CodeCommitOutcomeUnknown
+	return !e.hasDetail() || (e.Code == CodeUnavailable && e.Details["reason"] != "not_run") || e.Code == CodeCommitOutcomeUnknown
 }
 
 // reachedServer reports whether a failed call may have reached the server: no ErrorDetail and

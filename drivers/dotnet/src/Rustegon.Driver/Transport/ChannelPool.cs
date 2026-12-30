@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -164,7 +165,8 @@ internal sealed class ChannelPool : IDisposable
                 // request URI, not from SslOptions.TargetHost: address the channel by the expected
                 // name and connect the socket to the real endpoint.
                 authority = new Endpoint(tls.ServerName, endpoint.Port).Authority;
-                handler.ConnectCallback = (_, ct) => ConnectAsync(endpoint, ct);
+                var dialer = new Dialer(endpoint);
+                handler.ConnectCallback = (_, ct) => dialer.ConnectAsync(ct);
             }
         }
 
@@ -179,21 +181,52 @@ internal sealed class ChannelPool : IDisposable
         });
     }
 
-    private static async ValueTask<Stream> ConnectAsync(Endpoint endpoint, CancellationToken cancellationToken)
+    /// <summary>
+    /// Opens the sockets of one channel whose TLS name is not its address. The calls waiting for a
+    /// connection that fails learn it together (retry.yaml R9): the HTTP layer hands a failure to one
+    /// call and dials again for the next, so with a node that is off each waited for the attempts of
+    /// all those before it instead of going to another node. The channel's own dial does not do that.
+    /// A refusal that comes at once is not kept: there is no queue behind it, and a node that just came
+    /// back is found by the next attempt.
+    /// </summary>
+    private sealed class Dialer(Endpoint endpoint)
     {
-        // Ownership moves to the NetworkStream on success and is released in the catch otherwise.
+        /// <summary>How long a failed attempt answers the ones after it: enough for the calls that
+        /// waited for it, all of which come at once.</summary>
+        private static readonly TimeSpan SharedFailure = TimeSpan.FromMilliseconds(100);
+
+        // Stopwatch timestamp of the last failure to share; 0 for none.
+        private long _failed;
+
+        internal async ValueTask<Stream> ConnectAsync(CancellationToken cancellationToken)
+        {
+            long failed = Volatile.Read(ref _failed);
+            if (failed != 0 && Stopwatch.GetElapsedTime(failed) < SharedFailure)
+            {
+                throw new SocketException((int)SocketError.TimedOut, "the connection attempt before this one failed");
+            }
+
+            long started = Stopwatch.GetTimestamp();
+
+            // Ownership moves to the NetworkStream on success and is released in the catch otherwise.
 #pragma warning disable CA2000
-        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
 #pragma warning restore CA2000
-        try
-        {
-            await socket.ConnectAsync(endpoint.Host, endpoint.Port, cancellationToken).ConfigureAwait(false);
-            return new NetworkStream(socket, ownsSocket: true);
-        }
-        catch
-        {
-            socket.Dispose();
-            throw;
+            try
+            {
+                await socket.ConnectAsync(endpoint.Host, endpoint.Port, cancellationToken).ConfigureAwait(false);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                if (Stopwatch.GetElapsedTime(started) >= SharedFailure)
+                {
+                    Volatile.Write(ref _failed, Stopwatch.GetTimestamp());
+                }
+
+                throw;
+            }
         }
     }
 
