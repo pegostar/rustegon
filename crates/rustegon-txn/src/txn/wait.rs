@@ -15,6 +15,17 @@
 //! node, and at most every `deadlock::PROBE_INTERVAL` once one of their requests went to
 //! another node (PD-562).
 //!
+//! # Hot keys (PD-826)
+//! A waiter that holds intents makes others wait while it waits. On a key many want, each such
+//! waiter holds its other keys longer the longer the queue is, so more transactions queue there
+//! too: past some number of transactions under way the store commits less with every one more,
+//! and stays so when the load falls back. A transaction with intents therefore joins a queue
+//! only behind [`crate::TxnConfig::max_waiters_ahead`] others; else it is aborted at once
+//! (`RGN-2002` `conflict`, retryable), which frees its keys, and its client tries again after a
+//! backoff. One without intents holds nobody up and waits as before (a single statement, the
+//! first write of a transaction), and one of a higher priority pushes the holder and never
+//! gets here.
+//!
 //! No latch is held while waiting; the only lock held across a blocking wait is the mutex of
 //! the condition variable waited on (the holder's state, the waiter's own state, or the wait
 //! queues), each a leaf at that point.
@@ -79,6 +90,7 @@ impl Txn {
     ) -> Result<bool> {
         let slice = core.config.wait_slice;
         let mut yielded = false;
+        let mut admitted = false;
         // When the next probe round is due (module docs, PD-562): every slice while rounds stay
         // on this node, every `PROBE_INTERVAL` once one reached another node.
         let mut next_round = core.now();
@@ -120,6 +132,13 @@ impl Txn {
                     slot.wait_turn(slice);
                 }
                 Decision::Wait(holder) => {
+                    if !admitted
+                        && self.anchor.is_some()
+                        && slot.ahead() >= core.config.max_waiters_ahead
+                    {
+                        return Err(self.abort(AbortReason::Conflict));
+                    }
+                    admitted = true;
                     self.shared.set_waiting_on(Some(intent.meta.txn_id));
                     let local = core.registry.find_deadlock_victim(&self.shared);
                     if round {

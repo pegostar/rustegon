@@ -165,6 +165,48 @@ fn requests() -> Vec<(&'static str, RangeRequest)> {
                 refresh: Some(reads()),
             }),
         ),
+        // Commands of several writes (ADR-056), added to frame v1.
+        (
+            "write_batch",
+            RangeRequest::WriteBatch(vec![
+                WriteRequest {
+                    key: anchor(),
+                    value: VersionValue::Value(Bytes::from_static(b"v")),
+                    meta: meta(),
+                    snapshot_read_ts: None,
+                    record: Some(record(TxnStatus::Pending)),
+                    strict: None,
+                },
+                WriteRequest {
+                    key: key(),
+                    value: VersionValue::Tombstone,
+                    meta: meta(),
+                    snapshot_read_ts: Some(ts(1)),
+                    record: None,
+                    strict: None,
+                },
+            ]),
+        ),
+        (
+            "commit_writes",
+            RangeRequest::CommitWrites(CommitWritesRequest {
+                commit: CommitRequest {
+                    anchor: anchor(),
+                    txn_id: ID,
+                    epoch: 0,
+                    read_ts: ts(1),
+                    commit_ts: ts(8),
+                    ignored: Vec::new(),
+                    keys: Vec::new(),
+                    refresh: Some(reads()),
+                },
+                writes: vec![
+                    (anchor(), VersionValue::Value(Bytes::from_static(b"v"))),
+                    (key(), VersionValue::Tombstone),
+                ],
+                snapshot_read_ts: Some(ts(1)),
+            }),
+        ),
         (
             "refresh",
             RangeRequest::Refresh {

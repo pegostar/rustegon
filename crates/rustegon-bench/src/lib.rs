@@ -3,6 +3,8 @@
 
 //! Benchmark workloads and runner.
 
+pub mod cpu;
 pub mod import;
 pub mod manifest;
+pub mod server;
 pub mod storage;

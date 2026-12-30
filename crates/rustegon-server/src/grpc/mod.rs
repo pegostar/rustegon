@@ -39,8 +39,8 @@ pub use backup::{BackupGrpc, DumpResponses, backup_info, hlc_to_proto};
 pub use change_stream::{ChangeStreamGrpc, MappedStream, event_to_proto};
 pub use document::DocumentGrpc;
 pub use forward::{
-    FORWARD_WAIT, FORWARDED_CONNECTION, ForwardRoute, MAX_FORWARDED_STREAMS, decode_connection,
-    encode_connection,
+    FORWARD_WAIT, FORWARDED_CONNECTION, ForwardRoute, MAX_FORWARDED_STREAMS, Place, SETTLE_WAIT,
+    decode_connection, encode_connection,
 };
 pub use gate::served_rpcs;
 pub use import::ImportGrpc;

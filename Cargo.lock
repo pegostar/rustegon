@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-backup"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2012,24 +2012,27 @@ dependencies = [
 
 [[package]]
 name = "rustegon-bench"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "rustegon-catalog",
  "rustegon-common",
  "rustegon-doc",
+ "rustegon-driver",
  "rustegon-engine",
+ "rustegon-query",
  "rustegon-sim",
  "rustegon-sim-api",
  "rustegon-storage",
  "serde",
  "serde_json",
+ "tokio",
  "toml",
 ]
 
 [[package]]
 name = "rustegon-catalog"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
  "regex",
@@ -2042,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-cdc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "proptest",
@@ -2054,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "flate2",
@@ -2081,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-cluster"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "proptest",
@@ -2100,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-common"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rustegon-sim-api",
  "serde",
@@ -2114,7 +2117,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-doc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
  "rustegon-common",
@@ -2124,8 +2127,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustegon-driver"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "getrandom 0.4.3",
+ "hmac",
+ "hyper-util",
+ "pbkdf2",
+ "prost",
+ "protox",
+ "sha2",
+ "stringprep",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "twox-hash",
+ "zeroize",
+]
+
+[[package]]
 name = "rustegon-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -2147,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-index"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "proptest",
@@ -2162,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-jobs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rustegon-catalog",
  "rustegon-common",
@@ -2171,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-mvcc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "proptest",
@@ -2186,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-net"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2216,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "prost",
  "prost-types",
@@ -2229,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-query"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "proptest",
@@ -2250,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-raft"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
  "raft",
@@ -2267,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-security"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2301,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -2357,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-sim"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
  "rustegon-catalog",
@@ -2378,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-sim-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.4.3",
  "rustix",
@@ -2389,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-storage"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -2411,11 +2438,11 @@ dependencies = [
 
 [[package]]
 name = "rustegon-timeseries"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "rustegon-txn"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytes",
  "rustegon-cluster",
@@ -2431,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "rustegon-xdc"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hyper-util",
  "rustegon-common",
@@ -2449,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "rustegond"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "http",
@@ -2515,6 +2542,7 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -3138,9 +3166,11 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",
@@ -3658,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "flate2",

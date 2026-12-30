@@ -5,7 +5,8 @@
 //! `{"error": {code, name, message, retryable, committed?, details, traceId}}`.
 //!
 //! The body is built from the same `ErrorDetail` the gRPC front end packs into its status
-//! ([`rustegon_proto::status::error_detail`]), so both channels report identical code, name,
+//! ([`rustegon_proto::status::client_error_detail`]: a node-internal code
+//! becomes `RGN-3002`, DEC-076), so both channels report identical code, name,
 //! retry and commit flags, details and trace id for the same failure (TC-API-006).
 
 use std::collections::BTreeMap;
@@ -16,6 +17,7 @@ use axum::{
 };
 use http::StatusCode;
 use rustegon_common::Error;
+use rustegon_proto::status::client_code;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -57,7 +59,7 @@ impl ErrorBody {
     /// The body for `error` reported under `trace_id`.
     #[must_use]
     pub fn of(error: &Error, trace_id: &str) -> Self {
-        let detail = rustegon_proto::status::error_detail(error, trace_id);
+        let detail = rustegon_proto::status::client_error_detail(error, trace_id);
         Self {
             error: ErrorInfo {
                 code: detail.code,
@@ -130,23 +132,47 @@ impl ApiError {
 pub fn status_of(error: &Error) -> StatusCode {
     // Catalog statuses are generated from proto/errors.yaml and checked against protocol.md
     // by TC-API-005, so the fallback is unreachable unless the catalog is broken.
-    StatusCode::from_u16(error.code().http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    StatusCode::from_u16(client_code(error.code()).http_status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.error.code().is_internal() {
-            // Node-internal codes (protocol.md §7 "internal") must never reach clients; reaching
-            // here is a routing bug. The catalog maps them to 503 (retryable), so the client
-            // retries instead of failing; the log makes the bug visible.
-            tracing::error!(code = %self.error.code(), "internal error code escaped to a client");
+            tracing::warn!(
+                code = %self.error.code(),
+                trace = self.trace_id,
+                error = %self.error,
+                "internal error code answered to a client as RGN-3002"
+            );
         }
         let status = self.status();
         let mut response =
             (status, Json(ErrorBody::of(&self.error, &self.trace_id))).into_response();
         response
             .extensions_mut()
-            .insert(super::observability::ResponseCode(self.error.code()));
+            .insert(super::observability::ResponseCode(client_code(
+                self.error.code(),
+            )));
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustegon_common::ErrorCode;
+
+    use super::*;
+
+    /// PD-823 (DEC-076): REST hides node-internal codes exactly as gRPC does.
+    #[test]
+    fn pd_823_rest_hides_internal_codes() {
+        let e = Error::new(ErrorCode::NotLeaseholder, "moved").with_detail("leader", "3");
+        assert_eq!(status_of(&e), StatusCode::SERVICE_UNAVAILABLE);
+        let info = ErrorBody::of(&e, "t").error;
+        assert_eq!((info.code, info.name.as_str()), (3002, "Unavailable"));
+        assert!(info.retryable);
+        assert_eq!(info.details["reason"], "not_run");
+        assert_eq!(info.details["leader"], "3");
     }
 }

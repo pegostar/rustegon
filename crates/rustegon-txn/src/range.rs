@@ -173,6 +173,7 @@ impl RangeEvaluator {
     pub fn exclusive<T>(&self, f: impl FnOnce() -> T) -> T {
         // Without a deadline the latch is always got: the caller runs `f` or never returns.
         let _latch = self.latch.write(None);
+        self.replica.await_decided(None);
         f()
     }
 
@@ -195,6 +196,7 @@ impl RangeEvaluator {
         // A wait for a write's proposal is not busy time (`crate::load`, PD-711).
         let guard = crate::load::waiting(|| self.latch.read(self.latch_until()))
             .ok_or_else(|| self.latch_timeout())?;
+        self.await_decided()?;
         match self.replica.read_fence(read_ts) {
             Ok(low_water) => {
                 // Reads the previous leaseholder served are below the lease start
@@ -205,6 +207,17 @@ impl RangeEvaluator {
             Err(ReplicaError::NotLeader { .. }) if local => Ok((guard, None)),
             Err(e) => Err(e),
         }
+    }
+
+    /// Under a latch just taken: nothing is evaluated while a command that gave its latch back at
+    /// its deadline may still be applied ([`Replica::await_decided`], PD-830).
+    fn await_decided(&self) -> Result<(), ReplicaError> {
+        crate::load::waiting(|| {
+            self.replica
+                .await_decided(crate::settle::request_deadline())
+        })
+        .then_some(())
+        .ok_or_else(|| self.latch_timeout())
     }
 
     /// Until when this thread's request may wait for the latch: its deadline (PD-797), as
@@ -242,6 +255,7 @@ impl RangeEvaluator {
     pub(crate) fn write_latch_floor(&self) -> Result<(Exclusive<'_>, Timestamp), ReplicaError> {
         let guard = crate::load::waiting(|| self.latch.write(self.latch_until()))
             .ok_or_else(|| self.latch_timeout())?;
+        self.await_decided()?;
         // Everything evaluated under this latch is proposed against the leadership and the
         // lease seen now; no write may land below a read the previous leaseholder served.
         let low_water = self.replica.fence();
@@ -653,7 +667,26 @@ impl RoutedRange {
             }
             if (rerouted, leaderless) != (0, 0) && self.transport.serves(range_id) {
                 // The lease came here meanwhile.
-                return self.local.evaluate(req, config);
+                match self.local.evaluate(req, config) {
+                    // Not yet: the right range of a split holds its lease here before its
+                    // replica leads, and nothing was evaluated (PD-823). It is a refusal naming
+                    // no leader like any other: paused, counted, tried again; returned as it
+                    // is, this node-internal refusal reached the client.
+                    Err(TxnError::Replica(ReplicaError::NotLeader { .. })) => {
+                        let e = Error::new(
+                            ErrorCode::NotLeaseholder,
+                            format!(
+                                "range {range_id}: the lease is here, the replica does not lead yet"
+                            ),
+                        )
+                        // Without it the error names range 0 once it is a `NotLeader` again.
+                        .with_detail("range_id", range_id.to_string());
+                        self.after_refusal(range_id, &e, left, &mut rerouted, &mut leaderless);
+                        last = Some(e);
+                        continue;
+                    }
+                    other => return other,
+                }
             }
             let frame = wire::encode_request(
                 range_id,

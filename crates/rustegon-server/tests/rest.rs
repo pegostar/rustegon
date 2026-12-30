@@ -169,6 +169,12 @@ async fn tc_api_005_every_catalog_code_has_protocol_http_status_and_error_body()
     assert_eq!(rows.len(), ErrorCode::ALL.len());
     for (code, http) in rows {
         let error_code = ErrorCode::from_code(code).unwrap();
+        // A node-internal code leaves as RGN-3002 (protocol.md §7, DEC-076).
+        let (shown, http) = if error_code.is_internal() {
+            (ErrorCode::Unavailable, 503)
+        } else {
+            (error_code, http)
+        };
         let error = Error::new(error_code, "boom").with_detail("k", "v");
         let retryable = error.retryable();
         let response = ApiError::new(error, TRACE_ID).into_response();
@@ -180,8 +186,8 @@ async fn tc_api_005_every_catalog_code_has_protocol_http_status_and_error_body()
         );
         let body = json_of(response).await;
         let e = &body["error"];
-        assert_eq!(e["code"], u32::from(code), "RGN-{code}");
-        assert_eq!(e["name"], error_code.name(), "RGN-{code}");
+        assert_eq!(e["code"], u32::from(shown.code()), "RGN-{code}");
+        assert_eq!(e["name"], shown.name(), "RGN-{code}");
         assert_eq!(e["message"], "boom");
         assert_eq!(e["retryable"], retryable, "RGN-{code}");
         assert_eq!(e["details"]["k"], "v");
@@ -194,7 +200,7 @@ async fn tc_api_005_every_catalog_code_has_protocol_http_status_and_error_body()
         }
         // The body deserializes into the documented schema.
         let typed: ErrorBody = serde_json::from_value(body).unwrap();
-        assert_eq!(typed.error.code, u32::from(code));
+        assert_eq!(typed.error.code, u32::from(shown.code()));
     }
 }
 

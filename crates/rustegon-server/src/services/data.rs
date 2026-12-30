@@ -428,6 +428,7 @@ pub(crate) fn run_implicit<T>(
     let mut attempt = 1;
     loop {
         let txn = db.begin(options);
+        txn.set_one_request();
         let ran = match at {
             Some(ts) => txn.read_at(ts).and_then(|()| body(&txn)),
             None => body(&txn),

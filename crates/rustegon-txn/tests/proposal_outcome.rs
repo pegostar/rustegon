@@ -13,17 +13,23 @@
 mod common;
 
 use std::{
-    sync::{Arc, Mutex},
+    cell::RefCell,
+    rc::Rc,
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 
-use common::{ManualClock, T0, as_int, coordinator, int, key, open_replica};
+use common::{
+    ManualClock, T0, as_int, coordinator, int, key, open_replica, open_split, split_coordinator,
+    split_key,
+};
 use rustegon_cluster::LocalReplica;
 use rustegon_common::{Error, ErrorCode};
 use rustegon_mvcc::{
     GcThreshold, RangeAppliedState, Replica, ReplicaCommand, ReplicaError, VersionValue,
 };
 use rustegon_sim::SimFileSystem;
+use rustegon_sim_api::fault::{self, FaultAction, FaultHook};
 use rustegon_storage::LsmEngine;
 use rustegon_txn::{Isolation, TxnConfig, TxnCoordinator, TxnError, TxnOptions};
 
@@ -237,4 +243,66 @@ fn unproposed_maps_to_the_not_leader_it_stands_for() {
         leader: None,
     };
     assert!(not_leader.unproposed().is_none());
+}
+
+/// Runs a step (once) at the first hit of a point.
+struct At(&'static str, RefCell<Option<Box<dyn FnOnce()>>>);
+
+impl FaultHook for At {
+    fn hit(&self, point: &'static str, _node: u64) -> FaultAction {
+        if point == self.0
+            && let Some(step) = self.1.take()
+        {
+            step();
+        }
+        FaultAction::Continue
+    }
+}
+
+/// PD-827 (AC-TXN-002): an acknowledged parallel commit stays whole when its record could not be
+/// made `COMMITTED` and someone met one of its intents meanwhile. That intent must not be
+/// resolved while the record still says `STAGING`: a recovery would miss it and abort the rest.
+#[test]
+fn pd_827_an_acknowledged_commit_survives_a_record_left_staging() {
+    let fs = Arc::new(SimFileSystem::new());
+    let (a, b) = open_split(&fs).unwrap();
+    let a = Arc::new(Failing {
+        inner: a,
+        fail: Mutex::new(Fail::No),
+    });
+    let clock = ManualClock::new(T0);
+    let co = split_coordinator(a.clone(), b.clone(), clock.clone(), TxnConfig::default(), 1);
+    let (low, high) = (key(1), [split_key(), key(1)].concat());
+    let mut txn = co.begin(TxnOptions::with_isolation(Isolation::Serializable));
+    txn.put(&low, int(7)).unwrap();
+    txn.put(&high, int(7)).unwrap();
+    let step = {
+        let (co, a, high) = (co.clone(), a.clone(), high.clone());
+        move || {
+            // The transaction is implicitly committed: a reader meets one of its intents, then
+            // the anchor's range takes no proposal (its leader moves).
+            // It may resolve the intent at once, or wait for the commit under way here.
+            let (done, waited) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(co.get_latest(&high));
+            });
+            let _ = waited.recv_timeout(Duration::from_millis(500));
+            a.fail(Fail::BeforeAppend);
+        }
+    };
+    let hook = At(
+        "txn.pc.implicitly_committed",
+        RefCell::new(Some(Box::new(step))),
+    );
+    let guard = fault::install(Rc::new(hook));
+    let outcome = txn.commit();
+    drop(guard);
+    drop(txn);
+    a.fail(Fail::No);
+    outcome.unwrap();
+    // The coordinator's node goes away; another one meets the intent left.
+    clock.advance(TxnConfig::default().liveness_timeout * 2);
+    let other = split_coordinator(a, b, clock, TxnConfig::default(), 2);
+    let seen = [&low, &high].map(|k| other.get_latest(k).unwrap().is_some());
+    assert_eq!(seen, [true, true], "an acknowledged commit is torn");
 }

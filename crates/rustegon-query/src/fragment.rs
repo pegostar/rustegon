@@ -51,12 +51,9 @@ use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{Document, Value, rdoc};
 
 use crate::{
-    ast::{
-        expr::Expr,
-        query::{Query, Source},
-        stmt::Statement,
-    },
-    bind::{BoundStage, ExprBinder, bind_fragment_group, bind_fragment_rows},
+    ast::{expr::Expr, query::Query, query::Source, stmt::Statement},
+    bind::BoundStage,
+    bind::{ExprBinder, bind_fragment_group, bind_fragment_rows},
     exec::partials::{
         GroupSpec, Partials, RowsSpec, TopRows, TopSpec, combinable, declined, kept_fields,
     },

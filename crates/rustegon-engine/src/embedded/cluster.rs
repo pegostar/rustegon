@@ -604,11 +604,19 @@ impl RangeTransport for RaftRangeTransport {
     fn pause(&self, range_id: u64, slice: Duration) -> bool {
         // Without a replica here there is no view to wait on: the next attempt asks the next
         // replica in turn (PD-623). With one, a leader it hears of ends the pause (PD-751).
-        if self.store.descriptor(range_id).is_none() || self.store.leader(range_id).is_some() {
+        // This node as the known leader does not end it (PD-823): a refusal naming no leader
+        // then came from here, a replica that leads without its own term applied yet (the
+        // right range of a split); the attempts would all be spent within milliseconds.
+        let elsewhere = || {
+            self.store
+                .leader(range_id)
+                .is_some_and(|l| l != self.node_id)
+        };
+        if self.store.descriptor(range_id).is_none() || elsewhere() {
             return false;
         }
         self.store.wait_progress(slice);
-        self.store.leader(range_id).is_none()
+        !elsewhere()
     }
 }
 
@@ -1748,6 +1756,60 @@ mod tests {
             matches!(read, Ok(Some(_))),
             "the new leader missed the acknowledged write: {read:?}"
         );
+    }
+
+    /// PD-830 (FR-TXN-002): an insert that is a transaction of its own (ADR-056: no intent)
+    /// passes its deadline while the followers are late, and commits once they answer, node 1
+    /// still leading. A SERIALIZABLE transaction begun in between reads the document twice, with
+    /// that commit in the middle: both reads say the same.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn pd_830_a_write_decided_after_its_deadline_does_not_change_what_others_read() {
+        use std::sync::{atomic::Ordering, mpsc};
+
+        let trio = Trio::start([Duration::ZERO; 3]);
+        put(&trio.dbs[0], &doc(1));
+        // Nobody steps down: node 1 keeps its term and its lease (3 s) throughout.
+        trio.tick_only(NOBODY);
+        trio.net.hold.store(true, Ordering::Relaxed);
+        let writer = trio.dbs[0].begin(&crate::TxnOptions::default());
+        writer.set_one_request();
+        let deadline = trio.clocks[0].monotonic() + Duration::from_millis(200);
+        let outcome = rustegon_txn::with_deadline(Some(deadline), || {
+            writer.insert("shop", "items", &doc(7))?;
+            writer.commit()
+        });
+        assert_eq!(outcome.unwrap_err().code(), ErrorCode::CommitOutcomeUnknown);
+        let (first, reads) = mpsc::channel();
+        let reader = {
+            let db = Arc::clone(&trio.dbs[0]);
+            let (go, resume) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let txn = db.begin(&crate::TxnOptions::default());
+                let read = || {
+                    txn.get("shop", "items", &Value::Int64(7))
+                        .unwrap()
+                        .is_some()
+                };
+                first.send(read()).unwrap();
+                resume.recv().unwrap();
+                first.send(read()).unwrap();
+            });
+            (go, thread)
+        };
+        // The first read either comes now or waits for the outcome.
+        let early = reads.recv_timeout(Duration::from_millis(500)).ok();
+        trio.net.hold.store(false, Ordering::Relaxed);
+        Trio::until("the insert to commit", || {
+            trio.dbs[0]
+                .get("shop", "items", &Value::Int64(7))
+                .is_ok_and(|found| found.is_some())
+        });
+        let before = early.unwrap_or_else(|| reads.recv().unwrap());
+        reader.0.send(()).unwrap();
+        let after = reads.recv().unwrap();
+        reader.1.join().unwrap();
+        assert_eq!(before, after, "one transaction read two states");
     }
 
     /// DEC-050 (2): a transfer whose messages wait 300 ms (as a loaded host delays them) still

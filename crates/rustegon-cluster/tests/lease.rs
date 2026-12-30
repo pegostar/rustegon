@@ -24,6 +24,7 @@ use rustegon_cluster::{
     clock_offset::{self, OffsetMonitor},
     lease::LeaseOptions,
     raft_replica::{RaftReplica, RaftStore, RangeOptions, Ticket, Transport},
+    range_desc::{INITIAL_GENERATION, RangeDescriptor},
 };
 use rustegon_mvcc::{Hlc, Replica, ReplicaError, Timestamp};
 use rustegon_raft::{
@@ -874,5 +875,91 @@ fn tc_txn_009_negative_control_without_the_monitor_serves_a_stale_read() {
             .iter()
             .any(|s| s.contains(&old) && s.contains(&new)),
         "never two leaseholders at once"
+    );
+}
+
+/// PD-824 (b): the closed timestamps of the ranges a node leads leave with one log write. Each
+/// is queued without any log I/O; the wait for the first writes all of a worker, the others
+/// find theirs written.
+#[test]
+fn pd_824_the_ranges_of_a_worker_publish_with_one_log_write() {
+    const RANGES: u64 = 8;
+    let disk = Arc::new(SimFileSystem::new());
+    let clock = Arc::new(NodeClock {
+        time: Arc::new(AtomicU64::new(ns(EPOCH))),
+        ahead: AtomicU64::new(ns(OFFSET)),
+    });
+    let engine =
+        Arc::new(LsmEngine::open(disk.clone(), Path::new(LSM_DIR), engine_options()).unwrap());
+    let log = LogStore::open(disk.clone(), Path::new(LOG_DIR), LogStoreOptions::default()).unwrap();
+    let hlc = Arc::new(Hlc::new(clock.clone()));
+    let store = Arc::new(
+        RaftStore::new(engine, Arc::new(Mutex::new(log)), Arc::new(Net::default()))
+            .with_workers(1)
+            .with_leases(
+                Arc::clone(&hlc),
+                LeaseOptions {
+                    clock: clock.clone(),
+                    duration: LEASE,
+                    max_clock_offset: OFFSET,
+                },
+            ),
+    );
+    let bound = |n: u64| {
+        if n == 0 || n == RANGES {
+            Vec::new()
+        } else {
+            vec![0x03, u8::try_from(n).unwrap()]
+        }
+    };
+    for id in 1..=RANGES {
+        store
+            .open_range_with(
+                &RangeOptions {
+                    range_id: id,
+                    replica_id: 1,
+                    bootstrap: Membership::voters([1]),
+                    election_ticks: 10,
+                    heartbeat_ticks: 2,
+                    election_jitter_ticks: 1,
+                    log_retention_entries: 1000,
+                },
+                RangeDescriptor::bounded(id, bound(id - 1), bound(id)),
+            )
+            .unwrap();
+    }
+    for _ in 0..100 {
+        clock.time.fetch_add(ns(STEP), Ordering::SeqCst);
+        store.tick();
+    }
+    assert!((1..=RANGES).all(|id| store.serves(id)), "no lease");
+
+    let closed = Timestamp::new(hlc.now().wall - 1, 0);
+    let before = disk.op_count();
+    let tickets: Vec<_> = (1..=RANGES)
+        .map(|id| {
+            let replica = RaftReplica::new(Arc::clone(&store), id, None);
+            let queued = replica
+                .queue_closed(closed, INITIAL_GENERATION)
+                .unwrap()
+                .expect("nothing to publish");
+            (replica, queued)
+        })
+        .collect();
+    assert_eq!(disk.op_count(), before, "queueing wrote to the log");
+    let (first, rest) = tickets.split_first().unwrap();
+    first.0.await_closed(first.1, None).unwrap();
+    let one = disk.op_count() - before;
+    // An append and a sync, and once more for the commit index.
+    assert!((2..=4).contains(&one), "{one} file operations");
+    for (replica, queued) in rest {
+        replica.await_closed(*queued, None).unwrap();
+        assert_eq!(replica.applied_closed(), Some(closed));
+    }
+    assert_eq!(disk.op_count() - before, one, "a range wrote on its own");
+    // Published already: nothing more to say.
+    assert_eq!(
+        rest[0].0.queue_closed(closed, INITIAL_GENERATION).unwrap(),
+        None
     );
 }

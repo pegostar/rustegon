@@ -827,7 +827,11 @@ impl EmbeddedDb {
     fn run<T>(&self, mut body: impl FnMut(&mut Txn) -> Body<T>) -> Result<T, Error> {
         let (result, _) = self
             .coord
-            .run(&TxnOptions::default(), MAX_ATTEMPTS, |txn| body(txn))?;
+            .run(&TxnOptions::default(), MAX_ATTEMPTS, |txn| {
+                // The transaction is one statement: its writes leave with its commit (ADR-056).
+                txn.buffer_writes();
+                body(txn)
+            })?;
         result
     }
 }

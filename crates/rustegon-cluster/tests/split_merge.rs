@@ -647,6 +647,29 @@ fn tc_shd_002_merge_takes_the_right_range_back_on_every_replica() {
     assert_eq!(c.converge().len(), 2);
 }
 
+/// PD-821 (FR-SHD-001): a command sent to a range the node merged away is a stale route
+/// (`RGN-3003`, retryable: the sender looks the key up again), not an invalid argument. Found
+/// by a `CREATE INDEX` refused for good on three nodes after a merge (lane BN).
+#[test]
+fn pd_821_a_command_for_a_merged_range_is_a_retryable_routing_miss() {
+    let c = Cluster::new(1000);
+    let holder = c.holder(2).unwrap();
+    c.store(holder).split_range(2, &db(4), 10, &c).unwrap();
+    c.run_until("the new range serves", |c| c.holder(10) == Some(holder));
+    c.store(holder).merge_ranges(2, 10, &c).unwrap();
+    c.converge();
+    let mut batch = WriteBatch::new();
+    batch.put(&key(5, 1), b"v".to_vec());
+    let command = ReplicaCommand::new(Timestamp::new(1, 0), batch);
+    for id in NODES {
+        let Err(e) = c.store(id).start(10, &command) else {
+            panic!("node {id} took a command for a merged range");
+        };
+        assert_eq!(code(&e), ErrorCode::RangeKeyMismatch, "node {id}: {e}");
+        assert!(rustegon_common::Error::from(e).retryable(), "node {id}");
+    }
+}
+
 /// TC-SHD-003 (store level): a power loss of each node, in every crash mode, right after a
 /// split or a merge applied on it (the in-memory halves not done, or the engine batch lost),
 /// leaves the same layout and data on every node once it restarted.

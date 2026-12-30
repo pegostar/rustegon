@@ -35,7 +35,9 @@ use crate::{
     IndexUse, Isolation, KillOutcome, QueryInfo, TxnInfo,
     deadlock::WaitEdge,
     error::TxnError,
-    eval::{CommitRequest, RangeRequest, RangeResponse, ReadRequest, WriteRequest},
+    eval::{
+        CommitRequest, CommitWritesRequest, RangeRequest, RangeResponse, ReadRequest, WriteRequest,
+    },
     read_set::ReadSet,
     uncertainty::Uncertainty,
 };
@@ -321,6 +323,31 @@ fn put_error(w: &mut Vec<u8>, e: &Error) {
     });
 }
 
+/// The fields of an intent write (tag 3; each item of 34).
+fn put_write(w: &mut Vec<u8>, x: &WriteRequest) {
+    put_bytes(w, &x.key);
+    put_bytes(w, &x.value.encode());
+    put_bytes(w, &x.meta.encode());
+    put_opt(w, x.snapshot_read_ts, put_ts);
+    put_opt(w, x.record.as_ref(), |w, r| put_bytes(w, &r.encode()));
+    put_opt(w, x.strict, put_ts);
+}
+
+/// The fields of a commit (tag 5; the first ones of 35).
+fn put_commit(w: &mut Vec<u8>, c: &CommitRequest) {
+    put_bytes(w, &c.anchor);
+    w.extend_from_slice(&c.txn_id);
+    put_u32(w, c.epoch);
+    put_ts(w, c.read_ts);
+    put_ts(w, c.commit_ts);
+    put_seq_ranges(w, &c.ignored);
+    put_keys(w, &c.keys);
+    put_opt(w, c.refresh.as_ref(), put_read_set);
+}
+
+/// Writes a request. `34 ‖ list<write>` and `35 ‖ commit ‖ list<key ‖ value> ‖ opt<ts>` (ADR-056)
+/// were added to frame v1: an older node refuses them as unknown tags, before it evaluates
+/// anything, and the coordinator sends the writes one by one instead.
 fn put_request(w: &mut Vec<u8>, req: &RangeRequest) {
     match req {
         RangeRequest::Get(r) => {
@@ -333,12 +360,7 @@ fn put_request(w: &mut Vec<u8>, req: &RangeRequest) {
         }
         RangeRequest::Write(x) => {
             w.push(3);
-            put_bytes(w, &x.key);
-            put_bytes(w, &x.value.encode());
-            put_bytes(w, &x.meta.encode());
-            put_opt(w, x.snapshot_read_ts, put_ts);
-            put_opt(w, x.record.as_ref(), |w, r| put_bytes(w, &r.encode()));
-            put_opt(w, x.strict, put_ts);
+            put_write(w, x);
         }
         RangeRequest::FastWrite { key, value } => {
             w.push(4);
@@ -347,14 +369,20 @@ fn put_request(w: &mut Vec<u8>, req: &RangeRequest) {
         }
         RangeRequest::Commit(c) => {
             w.push(5);
-            put_bytes(w, &c.anchor);
-            w.extend_from_slice(&c.txn_id);
-            put_u32(w, c.epoch);
-            put_ts(w, c.read_ts);
-            put_ts(w, c.commit_ts);
-            put_seq_ranges(w, &c.ignored);
-            put_keys(w, &c.keys);
-            put_opt(w, c.refresh.as_ref(), put_read_set);
+            put_commit(w, c);
+        }
+        RangeRequest::WriteBatch(writes) => {
+            w.push(34);
+            put_list(w, writes, put_write);
+        }
+        RangeRequest::CommitWrites(c) => {
+            w.push(35);
+            put_commit(w, &c.commit);
+            put_list(w, &c.writes, |w, (key, value)| {
+                put_bytes(w, key);
+                put_bytes(w, &value.encode());
+            });
+            put_opt(w, c.snapshot_read_ts, put_ts);
         }
         RangeRequest::Refresh {
             txn_id,
@@ -398,6 +426,8 @@ fn put_record_request(w: &mut Vec<u8>, req: &RangeRequest) {
         | RangeRequest::Write(_)
         | RangeRequest::FastWrite { .. }
         | RangeRequest::Commit(_)
+        | RangeRequest::WriteBatch(_)
+        | RangeRequest::CommitWrites(_)
         | RangeRequest::Refresh { .. }
         | RangeRequest::Verify { .. } => put_request(w, req),
         RangeRequest::PutRecord {
@@ -1019,31 +1049,45 @@ impl Reader<'_> {
         Ok(err)
     }
 
+    fn write(&mut self) -> DecodeResult<WriteRequest> {
+        Ok(WriteRequest {
+            key: self.bytes()?,
+            value: self.value()?,
+            meta: self.meta()?,
+            snapshot_read_ts: self.opt(Self::ts)?,
+            record: self.opt(Self::record)?,
+            strict: self.opt(Self::ts)?,
+        })
+    }
+
+    fn commit(&mut self) -> DecodeResult<CommitRequest> {
+        Ok(CommitRequest {
+            anchor: self.bytes()?,
+            txn_id: self.txn_id()?,
+            epoch: self.u32()?,
+            read_ts: self.ts()?,
+            commit_ts: self.ts()?,
+            ignored: self.seq_ranges()?,
+            keys: self.keys()?,
+            refresh: self.opt(Self::read_set)?,
+        })
+    }
+
     fn request(&mut self) -> DecodeResult<RangeRequest> {
         Ok(match self.u8()? {
             1 => RangeRequest::Get(self.read()?),
             2 => RangeRequest::Scan(self.read()?),
-            3 => RangeRequest::Write(WriteRequest {
-                key: self.bytes()?,
-                value: self.value()?,
-                meta: self.meta()?,
-                snapshot_read_ts: self.opt(Self::ts)?,
-                record: self.opt(Self::record)?,
-                strict: self.opt(Self::ts)?,
-            }),
+            3 => RangeRequest::Write(self.write()?),
             4 => RangeRequest::FastWrite {
                 key: self.bytes()?,
                 value: self.value()?,
             },
-            5 => RangeRequest::Commit(CommitRequest {
-                anchor: self.bytes()?,
-                txn_id: self.txn_id()?,
-                epoch: self.u32()?,
-                read_ts: self.ts()?,
-                commit_ts: self.ts()?,
-                ignored: self.seq_ranges()?,
-                keys: self.keys()?,
-                refresh: self.opt(Self::read_set)?,
+            5 => RangeRequest::Commit(self.commit()?),
+            34 => RangeRequest::WriteBatch(self.list(Self::write)?),
+            35 => RangeRequest::CommitWrites(CommitWritesRequest {
+                commit: self.commit()?,
+                writes: self.list(|r| Ok((r.bytes()?, r.value()?)))?,
+                snapshot_read_ts: self.opt(Self::ts)?,
             }),
             6 => RangeRequest::Refresh {
                 txn_id: self.txn_id()?,

@@ -50,6 +50,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use crate::{
+    logstore::{HardState, LogBatch, LogStore, LogStoreError},
+    snapshot::{SnapshotData, SnapshotSource, SnapshotStatus, truncation_index},
+};
 use raft::{
     Config, GetEntriesContext, RaftState, RawNode, SnapshotStatus as RaftSnapshotStatus, StateRole,
     Storage,
@@ -57,11 +61,6 @@ use raft::{
         ConfChangeSingle, ConfChangeType, ConfChangeV2, ConfState, Entry as RaftEntry, EntryType,
         HardState as RaftHardState, Message, MessageType, Snapshot,
     },
-};
-
-use crate::{
-    logstore::{HardState, LogBatch, LogStore, LogStoreError},
-    snapshot::{SnapshotData, SnapshotSource, SnapshotStatus, truncation_index},
 };
 
 /// First payload byte of a membership change entry (module docs).

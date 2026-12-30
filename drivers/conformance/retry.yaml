@@ -77,7 +77,8 @@
 #      a node not tried yet, whatever its class and outside maxRetries; RGN-3004 leaves the node
 #      aside too. With every node left aside, all are candidates again;
 #    - a retry prefers another node, except of a write that may have been applied (a transport
-#      failure after it was sent, RGN-3002, RGN-2006): only its own node remembers the
+#      failure after it was sent, RGN-2006, RGN-3002 unless its details say reason = not_run:
+#      the server surely did not run it, protocol.md §7, DEC-076): only its own node remembers the
 #      rgn-request-id, so it goes there; if that node can no longer be reached, the first error is
 #      surfaced and nothing is sent elsewhere;
 #    - the calls of a transaction (operations, Heartbeat, Commit, Rollback) and of a cursor
@@ -621,6 +622,19 @@ scenarios:
     server:
       DocumentService.Insert:
         - {error: {code: 3001, retryable: true}}
+        - {ok: {results: [{id: 7}]}}
+    expect:
+      calls: {DocumentService.Insert: 2}
+      otherNode: [DocumentService.Insert]
+      sameRequestId: [DocumentService.Insert]
+      outcome: {result: {insertedId: 7}}
+  - name: a_write_the_server_says_did_not_run_is_retried_on_another_node
+    covers: [Behavior.MultiEndpoint, Behavior.RetryWrites]
+    nodes: {up: 3}
+    operation: {object: collection, name: insertOne, args: {document: {"_id": 7}}}
+    server:
+      DocumentService.Insert:
+        - {error: {code: 3002, retryable: true, details: {reason: not_run}}}
         - {ok: {results: [{id: 7}]}}
     expect:
       calls: {DocumentService.Insert: 2}

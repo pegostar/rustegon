@@ -142,8 +142,8 @@ use std::{
 
 use rustegon_common::{Error, ErrorCode};
 use rustegon_mvcc::{
-    GcThreshold, Hlc, MvccError, ProposerView, RangeAppliedState, Replica, ReplicaCommand,
-    ReplicaError, Timestamp,
+    GcThreshold, Hlc, MvccError, ProposerView, QueuedClosed, RangeAppliedState, Replica,
+    ReplicaCommand, ReplicaError, Timestamp,
     key::LOCAL_PREFIX,
     replica::{LOCAL_RANGE_ID_MARKER, read_applied_state},
 };
@@ -656,6 +656,11 @@ pub struct RaftStore {
     /// Per range, what its reads check (module docs, "Leases"). Locked after a worker lock,
     /// never before it.
     serving: Mutex<BTreeMap<u64, Serving>>,
+    /// Per range, the last proposal whose proposer gave up waiting
+    /// ([`RaftStore::await_decided`], PD-830). Leaf lock.
+    undecided: Mutex<BTreeMap<u64, Ticket>>,
+    /// Whether `undecided` may hold anything: what the hot path looks at.
+    any_undecided: std::sync::atomic::AtomicBool,
     /// Per range, its replicated GC floor (ADR-048; [`RaftStore::gc_floor`]). A leaf lock.
     floors: Mutex<BTreeMap<u64, Arc<GcThreshold>>>,
     /// Flow control bound of the groups opened from now on ([`RaftStore::with_max_inflight_bytes`]).
@@ -1128,6 +1133,8 @@ impl RaftStore {
             liveness: None,
             epoch_increments: Mutex::new(std::collections::BTreeSet::new()),
             serving: Mutex::new(BTreeMap::new()),
+            undecided: Mutex::new(BTreeMap::new()),
+            any_undecided: std::sync::atomic::AtomicBool::new(false),
             floors: Mutex::new(BTreeMap::new()),
             max_inflight_bytes: rustegon_raft::settings::DEFAULT_MAX_INFLIGHT_BYTES,
             clock_fenced: std::sync::atomic::AtomicBool::new(false),
@@ -2457,7 +2464,7 @@ impl RaftStore {
         let payload = cmd.encode()?;
         let mut inner = self.lock(range_id);
         Self::check(&inner, range_id)?;
-        let unknown = || MvccError::InvalidArgument(format!("no replica of range {range_id}"));
+        let unknown = || admin::gone(range_id);
         let range = inner.ranges.get(&range_id).ok_or_else(unknown)?;
         // Before anything is logged (module docs, "Several ranges"). The whole key space has
         // no other range to leak into.
@@ -2483,7 +2490,8 @@ impl RaftStore {
     /// lease changes hold. `closed` must come from this node's evaluator of the range
     /// (`RangeEvaluator::closed_bound`), after the fence that gave `term`. `Ok(None)`:
     /// nothing to publish, the store runs without leases or `closed` is not above the closed
-    /// timestamp this replica applied or proposed already.
+    /// timestamp this replica applied or proposed already. The entry is written by the next
+    /// round of passes of the range's worker: the ranges of a node publish with one log write.
     ///
     /// # Errors
     /// [`ReplicaError::NotLeader`] unless this replica leads in `term` with its own term
@@ -2527,7 +2535,7 @@ impl RaftStore {
         }
         let mut inner = self.lock(range_id);
         Self::check(&inner, range_id)?;
-        let unknown = || MvccError::InvalidArgument(format!("no replica of range {range_id}"));
+        let unknown = || admin::gone(range_id);
         let range = inner.ranges.get(&range_id).ok_or_else(unknown)?;
         let group = inner.driver.group(range_id).ok_or_else(unknown)?;
         // Leading with its own term applied, it applied every closed timestamp before its own
@@ -2563,7 +2571,9 @@ impl RaftStore {
             return Ok(None);
         }
         let payload = closed_ts::command(range_id, closed, now).encode()?;
-        let ticket = self.propose_in_term(&mut inner, range_id, payload, term)?;
+        // Not settled: the entry leaves with the next round of passes of the worker, whoever
+        // runs it, as a stepped message would; `settle_through` runs one (PD-824 (b)).
+        let ticket = self.append_in_term(&mut inner, range_id, payload, term)?;
         if let Some(range) = inner.ranges.get_mut(&range_id) {
             range.closed_ts_proposed = closed;
         }
@@ -2598,7 +2608,41 @@ impl RaftStore {
         payload: Vec<u8>,
         term: Option<u64>,
     ) -> Result<Ticket, ReplicaError> {
-        let unknown = || MvccError::InvalidArgument(format!("no replica of range {range_id}"));
+        let ticket = self.append_in_term(inner, range_id, payload, term)?;
+        self.settle(inner);
+        let node = inner
+            .ranges
+            .get(&range_id)
+            .map_or(0, |r| r.options.replica_id);
+        // Fault point (PD-490): the node dies once the entry is in its log, before the
+        // proposer learns anything: the outcome is unknown to it.
+        if fault_point!("cluster.propose.after_append", node).is_crash() {
+            return Err(outcome_unknown(format!(
+                "range {range_id}: node {node} crashed after logging index {}",
+                ticket.index
+            )));
+        }
+        Ok(ticket)
+    }
+
+    /// Runs the passes that write the entry of `ticket` to the log, unless another thread's did.
+    fn settle_through(&self, ticket: &Ticket) {
+        let mut inner = self.lock(ticket.range_id);
+        let last = locked(inner.driver.log()).last_index(ticket.range_id);
+        if last < ticket.index {
+            self.settle(&mut inner);
+        }
+    }
+
+    /// [`RaftStore::propose_in_term`] up to the group's own log; the caller settles.
+    fn append_in_term(
+        &self,
+        inner: &mut Inner,
+        range_id: u64,
+        payload: Vec<u8>,
+        term: Option<u64>,
+    ) -> Result<Ticket, ReplicaError> {
+        let unknown = || admin::gone(range_id);
         let range = inner.ranges.get(&range_id).ok_or_else(unknown)?;
         let applied_term = range.state.applied_term;
         // Leases (module docs, 1.): only the holder of the applied lease proposes commands,
@@ -2623,15 +2667,6 @@ impl RaftStore {
         let range = inner.ranges.get_mut(&range_id).ok_or_else(unknown)?;
         // An older ticket for this index (its entry was dropped) now sees this entry's term.
         range.waiting.insert(index, Slot::Pending);
-        let node = range.options.replica_id;
-        self.settle(inner);
-        // Fault point (PD-490): the node dies once the entry is in its log, before the
-        // proposer learns anything: the outcome is unknown to it.
-        if fault_point!("cluster.propose.after_append", node).is_crash() {
-            return Err(outcome_unknown(format!(
-                "range {range_id}: node {node} crashed after logging index {index}"
-            )));
-        }
         Ok(Ticket {
             range_id,
             index,
@@ -2748,6 +2783,17 @@ impl RaftStore {
                 if let Some(range) = inner.ranges.get_mut(&ticket.range_id) {
                     range.waiting.remove(&ticket.index);
                 }
+                // Before the caller gives its latch back: whoever evaluates next must see it.
+                // The furthest one: once it is decided, so are those before it.
+                locked(&self.undecided)
+                    .entry(ticket.range_id)
+                    .and_modify(|t| {
+                        if (t.term, t.index) < (ticket.term, ticket.index) {
+                            *t = *ticket;
+                        }
+                    })
+                    .or_insert(*ticket);
+                self.any_undecided.store(true, Ordering::SeqCst);
                 return Err(outcome_unknown(format!(
                     "range {}: no outcome for the proposal at index {} before the deadline; \
                      outcome unknown",
@@ -2760,6 +2806,56 @@ impl RaftStore {
             inner = worker
                 .progressed
                 .wait_timeout(inner, slice)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Waits until the last proposal of the range that ended at its deadline
+    /// ([`RaftStore::wait_until`]) is decided, at most until `deadline` on `clock`: `false` when it
+    /// still is not (PD-830). It is decided once this replica applied its index, which covers every
+    /// earlier one too, or once the replica no longer leads in the term of the proposal: then it
+    /// serves nothing, and if it leads again it serves only after an entry of its new term, which
+    /// comes after everything the old term left in the log (PD-271). A leader cut off from its
+    /// quorum steps down (check-quorum), so without a deadline the wait ends too.
+    pub fn await_decided(
+        &self,
+        range_id: u64,
+        clock: &dyn Clock,
+        deadline: Option<Duration>,
+    ) -> bool {
+        if !self.any_undecided.load(Ordering::SeqCst) {
+            return true;
+        }
+        let worker = &self.workers[self.worker_of(range_id)];
+        let mut inner = self.lock(range_id);
+        loop {
+            let mut undecided = locked(&self.undecided);
+            let Some(ticket) = undecided.get(&range_id).copied() else {
+                return true;
+            };
+            let leads = inner
+                .driver
+                .group(range_id)
+                .is_some_and(|g| g.is_leader() && g.term() == ticket.term);
+            let applied = inner
+                .ranges
+                .get(&range_id)
+                .is_none_or(|r| r.poisoned || r.state.applied_index >= ticket.index);
+            if inner.failed || !leads || applied {
+                undecided.remove(&range_id);
+                self.any_undecided
+                    .store(!undecided.is_empty(), Ordering::SeqCst);
+                return true;
+            }
+            drop(undecided);
+            let left = deadline.map_or(WAIT_SLICE, |d| d.saturating_sub(clock.monotonic()));
+            if left.is_zero() {
+                return false;
+            }
+            inner = worker
+                .progressed
+                .wait_timeout(inner, left.min(WAIT_SLICE))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -3803,21 +3899,32 @@ impl Replica for RaftReplica {
         self.wait(&ticket, deadline)
     }
 
-    fn publish_closed(
+    fn queue_closed(
         &self,
         closed: Timestamp,
         generation: u64,
-        deadline: Option<Duration>,
-    ) -> Result<Option<Timestamp>, ReplicaError> {
-        if let Some(ticket) = self.store.start_closed_at(
+    ) -> Result<Option<QueuedClosed>, ReplicaError> {
+        let ticket = self.store.start_closed_at(
             self.range_id,
             closed,
             self.fenced_term()?,
             Some(generation),
-        )? {
-            self.wait(&ticket, deadline)?;
-        }
-        Ok(self.store.closed_timestamp(self.range_id).map(|(ts, _)| ts))
+        )?;
+        Ok(ticket.map(|Ticket { index, term, .. }| QueuedClosed { index, term }))
+    }
+
+    fn await_closed(
+        &self,
+        queued: QueuedClosed,
+        deadline: Option<Duration>,
+    ) -> Result<(), ReplicaError> {
+        let ticket = Ticket {
+            range_id: self.range_id,
+            index: queued.index,
+            term: queued.term,
+        };
+        self.store.settle_through(&ticket);
+        self.wait(&ticket, deadline).map(|_| ())
     }
 
     /// [`RaftStore::await_voters_applied`] on the replica's clock; not known (`false`) without
@@ -3829,6 +3936,13 @@ impl Replica for RaftReplica {
                 .await_voters_applied(self.range_id, &**clock, limit),
             _ => false,
         }
+    }
+
+    fn await_decided(&self, deadline: Option<Duration>) -> bool {
+        // Without a clock no proposal ends at a deadline (`wait`).
+        self.clock
+            .as_ref()
+            .is_none_or(|c| self.store.await_decided(self.range_id, &**c, deadline))
     }
 
     fn applied_state(&self) -> RangeAppliedState {

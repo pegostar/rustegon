@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -280,6 +280,9 @@ pub struct RoutedNet {
     pub owner: BTreeMap<u64, u64>,
     /// Range requests that crossed to the other node.
     pub remote_requests: AtomicU64,
+    /// The receiving node is of a version before ADR-056: it does not know commands of several
+    /// writes (request tags 34 and 35).
+    pub before_adr_056: AtomicBool,
 }
 
 struct RoutedTransport {
@@ -295,7 +298,7 @@ impl RangeTransport for RoutedTransport {
     fn send(
         &self,
         range_id: u64,
-        request: Vec<u8>,
+        mut request: Vec<u8>,
         _deadline: Option<Duration>,
     ) -> Result<Vec<u8>, SendError> {
         let owner = self.net.owner[&range_id];
@@ -304,6 +307,13 @@ impl RangeTransport for RoutedTransport {
             SendError::NotSent(Error::new(ErrorCode::NotLeaseholder, "node down"))
         })?;
         self.net.remote_requests.fetch_add(1, Ordering::Relaxed);
+        if self.net.before_adr_056.load(Ordering::Relaxed) {
+            // The tag follows version, range, clock and the optional deadline (`wire.rs`).
+            let tag = if request[21] == 1 { 30 } else { 22 };
+            if matches!(request[tag], 34 | 35) {
+                request[tag] = u8::MAX;
+            }
+        }
         Ok(co.serve_range_request(&request))
     }
 }
@@ -320,6 +330,7 @@ pub fn routed_pair(
         coords: Mutex::new(BTreeMap::new()),
         owner: BTreeMap::from([(RANGE, 1), (RANGE_B, 2)]),
         remote_requests: AtomicU64::new(0),
+        before_adr_056: AtomicBool::new(false),
     });
     for node in [1, 2] {
         let hlc = Arc::new(Hlc::new(Arc::clone(clock)));

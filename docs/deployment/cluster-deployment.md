@@ -71,7 +71,7 @@ flowchart TB
    `RUSTEGON_INITIAL_ADMIN_PASSWORD_FILE`): the nodes elect a leader, which creates the first
    administrator once it applied an entry of its own term; the other nodes see it through the log
    (a node serves before that; logins fail until the administrator exists).
-6. Writes go to the leader: another node answers RGN-3001 (retryable on the leader) until routing
+6. Writes go to the leader: another node answers RGN-3002 with `reason = not_run` (retryable on the leader) until routing
    arrives (M6). Reads on another node are served from its applied state.
 
 **Implemented (M5 lane WR; FR-REP-001, FR-CON-004):** steps 1–6 above with the static `peers`

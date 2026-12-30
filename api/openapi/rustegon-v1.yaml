@@ -4229,7 +4229,7 @@ paths:
         - bearer: []
         - apiKey: []
         - sessionCookie: []
-      summary: "Removes a node from the cluster's configuration (PD-380; rule of `UpdateSettings`,\n`cluster_manage`). On the leader only (RGN-3001 elsewhere), which does not remove itself\n(RGN-2009 `reason = leader`). Removing a voter while another one is down can leave the\ngroup without a quorum. A removed node id must never be added again (replication.md §9)."
+      summary: "Removes a node from the cluster's configuration (PD-380; rule of `UpdateSettings`,\n`cluster_manage`). On the leader only (RGN-3002 elsewhere), which does not remove itself\n(RGN-2009 `reason = leader`). Removing a voter while another one is down can leave the\ngroup without a quorum. A removed node id must never be added again (replication.md §9)."
       tags:
         - admin
     put:
@@ -4274,7 +4274,7 @@ paths:
         - bearer: []
         - apiKey: []
         - sessionCookie: []
-      summary: "Makes a node a voter or a learner of the cluster (PD-380; rule of `UpdateSettings`,\n`cluster_manage`). On the leader only (RGN-3001 elsewhere). A new voter is added as a\nlearner and promoted once it caught up; the call waits for that up to 30 s and answers\nRGN-3002 (retryable: call again) if the change is not in force by then. The node must be in\nthe peer list (`cluster.peers`) of every member."
+      summary: "Makes a node a voter or a learner of the cluster (PD-380; rule of `UpdateSettings`,\n`cluster_manage`). On the leader only (RGN-3002 elsewhere). A new voter is added as a\nlearner and promoted once it caught up; the call waits for that up to 30 s and answers\nRGN-3002 (retryable: call again) if the change is not in force by then. The node must be in\nthe peer list (`cluster.peers`) of every member."
       tags:
         - admin
   "/api/v1/cluster/nodes/{node_id}/decommission":
@@ -4472,7 +4472,7 @@ paths:
         - bearer: []
         - apiKey: []
         - sessionCookie: []
-      summary: "Moves a range's lease, and its Raft leadership, to another voter (FR-MM-002, PD-521; rule\nof `UpdateSettings`, `cluster_manage`). On the current leaseholder only (RGN-3001 elsewhere,\n`details.leader` naming it). The holder stops serving the range before the move is\nproposed, so two nodes never serve it at once; the call waits until the move is applied\n(up to 10 s, then RGN-3002 `reason = lease_transfer_pending`). RGN-3002 `reason =\ntarget_not_ready` when the target is down or behind, `lease_change_pending` while another\nlease change of the range is in flight (both retryable); RGN-1001 for a target that is not\nanother voter of the range. Lease balancing (every node, every second) may move the lease\nagain later."
+      summary: "Moves a range's lease, and its Raft leadership, to another voter (FR-MM-002, PD-521; rule\nof `UpdateSettings`, `cluster_manage`). On the current leaseholder only (RGN-3002 elsewhere,\n`details.leader` naming it). The holder stops serving the range before the move is\nproposed, so two nodes never serve it at once; the call waits until the move is applied\n(up to 10 s, then RGN-3002 `reason = lease_transfer_pending`). RGN-3002 `reason =\ntarget_not_ready` when the target is down or behind, `lease_change_pending` while another\nlease change of the range is in flight (both retryable); RGN-1001 for a target that is not\nanother voter of the range. Lease balancing (every node, every second) may move the lease\nagain later."
       tags:
         - admin
   /api/v1/cluster/version:

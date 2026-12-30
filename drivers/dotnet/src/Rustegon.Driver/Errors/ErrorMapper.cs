@@ -142,10 +142,12 @@ internal static class ErrorMapper
 
     /// <summary>
     /// Whether a write that was sent and failed with <paramref name="e"/> may still have been applied
-    /// (R9): the answer was lost, or the server itself does not know.
+    /// (R9): the answer was lost, or the server itself does not know. RGN-3002 with the reason
+    /// <c>not_run</c> surely did not run (DEC-076).
     /// </summary>
     internal static bool MayHaveBeenApplied(RustegonException e) =>
-        e.Code is Errors.ErrorCodes.Unavailable or Errors.ErrorCodes.CommitOutcomeUnknown
+        (e.Code == Errors.ErrorCodes.Unavailable && e.Details.GetValueOrDefault("reason") != "not_run")
+        || e.Code == Errors.ErrorCodes.CommitOutcomeUnknown
         || (e.InnerException is RpcException rpc && TryGetDetail(rpc) is null);
 
     private static bool HasConnectTimeout(Exception? e)

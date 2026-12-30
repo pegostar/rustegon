@@ -897,6 +897,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "hmac",
+ "hyper-util",
  "pbkdf2",
  "prost",
  "prost-reflect",

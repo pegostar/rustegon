@@ -1404,7 +1404,11 @@ impl Driver {
                 timeout,
                 ..TxnOptions::with_isolation(self.config.isolation)
             };
-            let txn = self.store()?.co.begin(options);
+            let mut txn = self.store()?.co.begin(options);
+            // Buffered writes (ADR-056) against writes sent at once, in one history.
+            if self.planned.is_multiple_of(2) {
+                txn.buffer_writes();
+            }
             let attempt = self.new_attempt(txn.id());
             let client = &mut self.clients[c];
             client.txn = Some(txn);
