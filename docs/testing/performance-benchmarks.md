@@ -11,6 +11,11 @@ Reproducible (workload definitions versioned in `bench/workloads/*.toml`, fixed 
 - Collected: client-side HdrHistograms, server `/metrics` scraped every 5 s, `node_exporter`, `iostat`, `pidstat`.
 - Environment manifest: hardware, OS, kernel, FS, Rustegon commit, config diff from defaults, dataset hash.
 
+### 2a. Server benchmarks as built (lane BN, PD-818, PD-819)
+`rustegon-bench server --workload bench/workloads/<id>.toml --uri rustegon://… --env <label> --out bench/results/` drives one workload through the Rust driver against nodes that are already running; `scripts/bench-cluster.sh` starts one or three on the dev host. Open loop: operation `n` is due at `start + n / rate` whatever the earlier ones did, and its latency counts from then (coordinated omission included); at most `max_in_flight` are under way, and what could not start in time is reported as `late`. A workload with `stop_on_time` (BM-INS-01, BM-TXN-03) ends with its time and reports the operations it never started as `skipped`. Warm-up is run and reported apart. A result holds the manifest, the workload, the achieved rate, errors by code and p50/p95/p99/p99.9/max per operation kind. **1.0 scope**: all of §4 but BM-FTS-01, BM-VEC-01/02, BM-GEO-01, BM-TS-01 and BM-REP-02 (1.x, DEC-058) and BM-JOIN-01 (`LOOKUP` is FR-JOIN-001, M7b, 1.x by DEC-049: a 1.0 node refuses it with `RGN-1001`). Before the REF machines every figure is provisional and labelled `dev-*`. Beside the workloads of §4 the runner has **BM-SORT-01** (PD-814; no target): `ORDER BY` on a field without an index over 50 000 small documents, every row read back, one at a time. A node with default settings serves one source address 2 000 requests a second and refuses the rest with `RGN-4003` (`rate_limit.request_per_ip_per_sec`): a run above that rate sets it to 0 and says so in its notes. `scripts/bench-linux.sh` runs one node and the runner in a Linux container (`dev-docker-linux-x64`).
+
+Three workloads have a script of their own, each with its contract in its header. **BM-FAIL-01**, `scripts/bench-failover.sh`: kills the leader under 20 inserts a second; a trial's figure is `longest_gap_seconds`, the longest time without a successful write (the largest latency is not it: it also holds writes that hung on the dead node while others already succeeded, and no failed one). **BM-REP-01**, `scripts/bench-replag.sh`: samples `rustegon_range_replication_lag_seconds` of every node under BM-INS-01. The gauge is zero while the follower holds every entry the leader applied, so with one proposal at a time (PD-820) it says little; `match_lag_entries` is reported beside it. **BM-DRV-01**, `scripts/bench-drivers.sh`: the same point reads, one at a time, by the Rust, .NET and Java drivers in turn (`bench/drivers/`, `drivers/rust/examples/point_reads.rs`).
+
 ## 3. Datasets
 | Name | Description |
 |---|---|
@@ -33,6 +38,7 @@ Large-dataset tier: dataset size = 3× cluster RAM to exercise disk paths.
 | BM-STO-02 | Engine write batches 1 KiB (sequential keys; steady-state variant: random key order, 8 GiB) | REF-1N | MB/s, write amp, batch p99 | WA ≤ 20 at steady state; ≥ 150 MiB/s user bytes sustained incl. compaction; batch-of-16 apply p99 ≤ 500 µs (§4a) |
 | BM-STO-03 | Range scan | REF-1N | GB/s | ≥ 1.5 GB/s raw |
 | BM-DOC-01 | RDoc encode/decode 1 KiB | 1 core | µs | ≤ 2 µs (NFR-PERF-010) |
+| BM-PLAN-01 | Parse, bind and plan of a point, a page and a group-by query, in-memory catalog, rule-based chooser | 1 core | µs | ≤ 100 µs (NFR-PERF-011) |
 | BM-INS-01 | Insert DS-DOC-1K, 64 clients, 2 secondary indexes | REF-3N | docs/s sustained 1 h | ≥ 60 000 (NFR-PERF-005) |
 | BM-INS-02 | Single insert latency at 50 % load | REF-1N / REF-3N | p99 | ≤ 5 ms / ≤ 8 ms (NFR-PERF-003/004) |
 | BM-UPD-01 | Update by `_id` (`SET` 2 fields), uniform | REF-3N | ops/s, p99 | p99 ≤ 8 ms at 50 % |

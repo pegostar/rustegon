@@ -14,6 +14,9 @@ decisions
 docs
 # Compiled into `rustegon` (`config reference`).
 !docs/reference/settings.md
-drivers
+drivers/*
+# A path dependency of `rustegon-bench`: Cargo reads its manifest in every build of the workspace.
+!drivers/rust
+drivers/rust/target
 fuzz
 dist

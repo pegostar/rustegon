@@ -162,7 +162,7 @@ export const SubscriptionMode = /*@__PURE__*/
  * and in (commit timestamp, key) order inside each resolved window. A `Resolved` item promises
  * that no event at or below its timestamp follows on the stream. Resume tokens are opaque
  * bytes (resume token format 1); a token older than the retained history fails with RGN-1032.
- * In cluster mode the range's leader serves streams; other nodes answer RGN-3001.
+ * In cluster mode the range's leader serves streams; other nodes answer RGN-3002.
  *
  * Privileges: `change_stream` on the watched scope (collection, database or `cluster`);
  * subscriptions also need `subscription_manage` there to be created or deleted, `change_stream`

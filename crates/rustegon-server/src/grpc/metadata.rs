@@ -5,8 +5,9 @@
 //! §7; PD-050).
 
 use rustegon_common::Error;
-use rustegon_security::ratelimit::RETRY_AFTER_MS;
 use tonic::metadata::MetadataMap;
+
+use rustegon_security::ratelimit::RETRY_AFTER_MS;
 
 use crate::services::{
     ConnectionInfo, RawRequestHeaders, RequestContext, ServiceDeps, TraceContext,
@@ -101,14 +102,11 @@ pub fn context_from_request<T>(
 
 /// Maps a service error onto the gRPC status with its packed `ErrorDetail`; the
 /// `retry_after_ms` detail of `RGN-4003` also fills `ErrorDetail.retry_after_ms`.
+///
+/// A node-internal code stays as it is: on a peer tunnel the gateway reads it. The client
+/// listener replaces it on the way out (`server::with_trailers`, DEC-076).
 #[must_use]
 pub fn status_of(error: &Error, trace_id: &str) -> tonic::Status {
-    if error.code().is_internal() {
-        // Node-internal codes (protocol.md §7 "internal") must never reach clients; reaching
-        // here is a routing bug. The catalog maps them to UNAVAILABLE (retryable), so the
-        // client retries instead of failing; the log makes the bug visible.
-        tracing::error!(code = %error.code(), "internal error code escaped to a client");
-    }
     let mut detail = rustegon_proto::status::error_detail(error, trace_id);
     detail.retry_after_ms = error
         .details()

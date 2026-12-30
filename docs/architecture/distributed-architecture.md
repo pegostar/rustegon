@@ -186,7 +186,7 @@ The "global tables" mode (FR-MDC-003 related) uses **non-blocking transactions**
 | Single node crash | Raft election timeout (randomized 3–6 s ⚙ `raft.election_timeout`; check-quorum on) + liveness expiry 9 s | Ranges with leader on node elect new leader; lease acquired after old lease expiry (≤ 9 s worst, typical ≤ 4.5 s); clients retry transparently (drivers) | No loss (majority holds data) |
 | Node slow (gray failure) | Sync time of its own Raft log | It hands its leases over and gets none back until well (ADR-055); slowness that is not the disk's is not detected | — |
 | Network partition, majority side | — | Continues serving | — |
-| Network partition, minority side | Lease expiry; Raft check-quorum makes minority leaders step down | Requests fail with `RGN-3002 Unavailable` (retryable); follower reads with bounded staleness continue until staleness bound exceeded | No divergent commits possible |
+| Network partition, minority side | Lease expiry; Raft check-quorum makes minority leaders step down | Requests fail with `RGN-3002 Unavailable` (retryable), calls that would be forwarded after waiting up to 10 s for a leaseholder (replication.md §2, PD-828); follower reads with bounded staleness continue until staleness bound exceeded | No divergent commits possible |
 | **Split-brain** | — | Impossible by construction: commits require Raft majority; leases require liveness epoch in a majority-replicated range; a minority side can't renew leases or elect leaders | Safe |
 | Symmetric partition of 3 equal parts | — | Ranges with no majority unavailable until heal | Safe |
 | Disk failure | I/O errors | Store marked failed; replicas re-created elsewhere after 5 min (or immediately if store reported failed) | Safe if RF ≥ 3 |

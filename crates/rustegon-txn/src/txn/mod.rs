@@ -20,6 +20,7 @@
 //! persisted record at most every `txn.heartbeat_interval`, for recovery after a coordinator
 //! crash.
 
+mod buffer;
 mod commit;
 mod deadline;
 pub(crate) use ops::unexpected;
@@ -35,7 +36,6 @@ use std::{
 };
 
 use bytes::Bytes;
-pub use deadline::CommitDeadline;
 use rustegon_mvcc::{
     IntentResolution, SeqRange, Timestamp, TxnContext, TxnId, TxnRecord, TxnStatus as RecordStatus,
 };
@@ -50,6 +50,8 @@ use crate::{
     registry::{Status, TxnShared},
     uncertainty::Uncertainty,
 };
+
+pub use deadline::CommitDeadline;
 
 /// Bit position of the restart count in a bumped priority (§5.3: `restart_count << 24`).
 const RESTART_SHIFT: u32 = 24;
@@ -107,6 +109,12 @@ pub struct Txn {
     /// (ranges) are found by routing these keys at use ([`Txn::writes_by_range`], PD-460).
     writes: BTreeSet<Vec<u8>>,
     write_bytes: u64,
+    /// Writes are kept in `buffer` until something needs them in their ranges (`buffer.rs`).
+    buffering: bool,
+    /// The writes not sent yet.
+    buffer: BTreeMap<Vec<u8>, buffer::Buffered>,
+    /// A leaseholder of an older version refused a command of several writes.
+    one_by_one: bool,
     /// Refresh spans (SERIALIZABLE only).
     reads: ReadSet,
     started: Duration,
@@ -169,6 +177,9 @@ impl Txn {
             anchor: None,
             writes: BTreeSet::new(),
             write_bytes: 0,
+            buffering: false,
+            buffer: BTreeMap::new(),
+            one_by_one: false,
             reads: ReadSet::default(),
             started,
             limit,
@@ -281,6 +292,9 @@ impl Txn {
     /// Whether this transaction wrote a key starting with `prefix`.
     #[must_use]
     pub fn wrote_under(&self, prefix: &[u8]) -> bool {
+        if self.buffered_under(prefix) {
+            return true;
+        }
         self.writes
             .range(prefix.to_vec()..)
             .next()
@@ -486,6 +500,7 @@ impl Txn {
         self.check_active()?;
         let index = self.savepoint_index(name)?;
         let since = self.savepoints[index].1;
+        self.drop_buffered_since(since);
         if self.seq > since {
             add_ignored(
                 &mut self.ignored,
@@ -555,6 +570,7 @@ impl Txn {
         self.epoch = epoch;
         self.restarts = restarts;
         self.reads.clear();
+        self.buffer.clear();
         // The new epoch runs its statements again and takes their leases again.
         self.deadlines.clear();
         self.savepoints.clear();
@@ -678,14 +694,22 @@ impl Txn {
             }
         };
         self.phase = Phase::Aborted(reason);
+        self.buffer.clear();
         self.core.stats.aborted(reason);
         match self.remove_own_intents() {
             Ok(()) => self.core.registry.remove(&self.shared.id),
             Err(e) => {
                 tracing::warn!(error = %e, "transaction cleanup failed; intents resolved lazily");
+                self.leave();
             }
         }
         reason
+    }
+
+    /// Leaves the transaction in the registry unfinished ([`crate::registry::SharedState::left`]).
+    pub(super) fn leave(&self) {
+        let anchor = self.anchor.clone().unwrap_or_default();
+        self.shared.lock().left = Some((anchor, self.core.now()));
     }
 
     /// Removes the intents, one command per range, and the record with the anchor range's

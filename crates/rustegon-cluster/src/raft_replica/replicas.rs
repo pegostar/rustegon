@@ -83,11 +83,9 @@ use rustegon_storage::WriteBatch;
 use tracing::{info, warn};
 
 use super::{Inner, RaftStore, RangeOptions, Waiter, group_error, locked};
-use crate::{
-    range_desc::{KEYSPACE_END, RangeDescriptor},
-    replica_gc::{self, QUIET_ELECTIONS, Verdict},
-    replica_tombstone,
-};
+use crate::range_desc::{KEYSPACE_END, RangeDescriptor};
+use crate::replica_gc::{self, QUIET_ELECTIONS, Verdict};
+use crate::replica_tombstone;
 
 /// A refusal of a replica change before anything was proposed: retryable, `RGN-2009`
 /// with a `reason` (the allocator tries again at its next pass).

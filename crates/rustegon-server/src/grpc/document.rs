@@ -5,7 +5,7 @@
 
 use rustegon_common::Error;
 use rustegon_proto::{
-    status::error_detail,
+    status::client_error_detail,
     v1::{
         self as pb, BulkWriteRequest, BulkWriteResponse, DeleteRequest, DeleteResponse,
         GetManyRequest, GetManyResponse, GetRequest, GetResponse, InsertRequest, InsertResponse,
@@ -402,7 +402,7 @@ impl document_service_server::DocumentService for DocumentGrpc {
                     .iter()
                     .map(|e| pb::BulkWriteError {
                         index: e.index,
-                        error: Some(error_detail(&e.to_error(), &trace_id)),
+                        error: Some(client_error_detail(&e.to_error(), &trace_id)),
                         message: e.message.clone(),
                     })
                     .collect(),

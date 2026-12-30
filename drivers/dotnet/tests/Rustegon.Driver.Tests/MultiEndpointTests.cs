@@ -227,4 +227,36 @@ public sealed class MultiEndpointTests
         Assert.True(neverConnected == ErrorMapper.NeverConnected(e), e.InnerException!.ToString());
         Assert.Equal(3002, e.Code);
     }
+
+    /// <summary>
+    /// R9: calls waiting for one connection that cannot be opened learn it together. The HTTP layer
+    /// hands a failed attempt to one call and dials again for the next (on Windows a closed port takes
+    /// two seconds to refuse; elsewhere it refuses at once and this test passes without telling).
+    /// </summary>
+    [Fact]
+    public async Task tc_drv_net_034_calls_waiting_for_one_connection_fail_together()
+    {
+        System.Threading.CancellationToken ct = TestContext.Current.CancellationToken;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        var s = new RustegonClientSettings
+        {
+            Endpoints = { $"127.0.0.1:{port}" },
+            MaxRetries = 0,
+            ConnectionsPerEndpoint = 1,
+            ConnectTimeout = TimeSpan.FromSeconds(1),
+        };
+        s.Tls.Enabled = true;
+        s.Tls.ServerName = "node.example";
+        await using var client = new RustegonClient(s);
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        RustegonException[] errors = await Task.WhenAll(
+            Enumerable.Range(0, 8).Select(_ => Assert.ThrowsAnyAsync<RustegonException>(() => client.PingAsync(ct))));
+
+        Assert.All(errors, e => Assert.True(e.Code == 3002 && ErrorMapper.NeverConnected(e), e.InnerException!.ToString()));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(4), $"{watch.Elapsed}");
+    }
 }

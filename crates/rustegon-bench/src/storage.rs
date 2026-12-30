@@ -579,7 +579,7 @@ fn drain(engine: &Arc<LsmEngine>, threads: u64) -> Result<(), StorageError> {
 }
 
 /// Exact percentiles of `samples` in microseconds.
-fn summarize(mut samples: Vec<Duration>) -> Latency {
+pub(crate) fn summarize(mut samples: Vec<Duration>) -> Latency {
     samples.sort_unstable();
     let at = |q: f64| {
         if samples.is_empty() {

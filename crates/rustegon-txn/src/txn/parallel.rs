@@ -20,10 +20,12 @@
 //! 4. **Prove** every other participant's intents durable (`Replica::sync_through` of its
 //!    applied index). With the STAGING record durable this is the commit condition: the
 //!    transaction is **implicitly committed** — status recovery would now commit it, whatever
-//!    happens to this coordinator. It is published `Committed` in the registry.
+//!    happens to this coordinator.
 //! 5. **Explicit commit**: the record, re-read under the anchor's latch, becomes `COMMITTED`
 //!    (durably) before any intent is resolved: a resolved intent no longer proves its write,
 //!    so resolving under a `STAGING` record could make recovery abort a committed transaction.
+//!    Only now is it published `Committed` in the registry: whoever meets an intent of a
+//!    transaction published so resolves it (PD-827). Pushers wait until then.
 //! 6. **Resolve** the intents one range at a time, durably, the anchor's range last, whose
 //!    command also deletes the record: an intent never outlives its record (an intent without
 //!    a record reads as aborted, `conflict.rs`). With `TxnConfig::deferred_resolution` (cluster
@@ -43,12 +45,12 @@
 //! re-reads the record and refuses one a pusher on another node already made `ABORTED`
 //! (PD-553): a transaction is staged only while its record says it is running.
 
-use std::collections::BTreeMap;
-
 use rustegon_common::Error;
 use rustegon_mvcc::{
     IntentResolution, ReplicaError, Timestamp, TxnStatus as RecordStatus, value::InFlightWrite,
 };
+
+use std::collections::BTreeMap;
 
 use super::{RangeKeys, Txn, commit::CommitFailure, ops::unexpected};
 use crate::{
@@ -87,8 +89,17 @@ impl Txn {
             self.shared.set_status(&mut st, status);
             return Err(failure);
         }
-        self.prove(anchor_range, groups, commit_ts)?;
-        self.explicit_commit(anchor_range, groups, commit_ts)?;
+        let done = self
+            .prove(anchor_range, groups, commit_ts)
+            .and_then(|()| self.explicit_commit(anchor_range, groups, commit_ts));
+        if let Err(failure) = done {
+            let mut st = self.shared.lock();
+            // Published once its record says so: that stays true.
+            if !matches!(st.status, Status::Committed { .. }) {
+                self.shared.set_status(&mut st, Status::Ambiguous);
+            }
+            return Err(failure);
+        }
         Ok(commit_ts)
     }
 
@@ -203,20 +214,8 @@ impl Txn {
                 }
                 fault::hit("txn.pc.after_prove", node)
             });
-        // From here the outcome is decided (commit) even if the node dies next.
-        let status = match proven {
-            Ok(()) => Status::Committed {
-                commit_ts,
-                epoch: self.epoch,
-                ignored: self.ignored.clone(),
-            },
-            Err(_) => Status::Ambiguous,
-        };
-        {
-            let mut st = self.shared.lock();
-            self.shared.set_status(&mut st, status);
-        }
         proven.map_err(CommitFailure::Ambiguous)?;
+        // From here the outcome is decided (commit) even if the node dies next.
         self.core.hlc.update(commit_ts);
         fault::hit("txn.pc.implicitly_committed", node).map_err(CommitFailure::Ambiguous)
     }
@@ -259,6 +258,15 @@ impl Txn {
                     ))));
                 }
                 other => return Err(Step::Failed(unexpected(&other))),
+            }
+            {
+                let mut st = self.shared.lock();
+                let status = Status::Committed {
+                    commit_ts,
+                    epoch: self.epoch,
+                    ignored: self.ignored.clone(),
+                };
+                self.shared.set_status(&mut st, status);
             }
             fault::hit("txn.pc.after_explicit_commit", node).map_err(Step::Crash)?;
             // Asynchronous resolution (PD-640): the record is durably COMMITTED, so every

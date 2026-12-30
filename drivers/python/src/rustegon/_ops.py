@@ -403,8 +403,11 @@ def _unconnected(message: str) -> errors.RustegonException:
 
 def _may_have_been_applied(e: errors.RustegonException) -> bool:
     """Whether a write that was sent and failed with ``e`` may still have been applied (R9): the
-    answer was lost, or the server itself does not know."""
-    return not e._unconnected and (not e._answered or e.code in (3002, 2006))
+    answer was lost, or the server itself does not know. RGN-3002 with the reason ``not_run``
+    surely did not run (DEC-076)."""
+    if e._unconnected or (e._answered and e.code == 3002 and e.details.get("reason") == "not_run"):
+        return False
+    return not e._answered or e.code in (3002, 2006)
 
 
 # ------------------------------------------------------------------------- authentication

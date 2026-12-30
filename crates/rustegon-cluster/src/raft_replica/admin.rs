@@ -294,7 +294,7 @@ fn overlaps(a: &RangeDescriptor, b: &RangeDescriptor) -> bool {
 }
 
 /// `RGN-3003` for a range this store does not hold (any more).
-fn gone(range_id: u64) -> ReplicaError {
+pub(super) fn gone(range_id: u64) -> ReplicaError {
     ReplicaError::Log(
         Error::new(
             ErrorCode::RangeKeyMismatch,

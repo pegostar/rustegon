@@ -13,7 +13,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::path::PathBuf;
+
+use std::collections::BTreeSet;
 
 use rustegon_server::{
     rest::{REST_ENDPOINTS, openapi, openapi_yaml},

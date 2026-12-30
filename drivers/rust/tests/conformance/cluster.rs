@@ -40,7 +40,10 @@ struct Cluster {
 /// `n` peer ports, free now and below the ephemeral ranges, where no other `bind(:0)` lands.
 fn peer_ports(n: usize) -> Vec<u16> {
     let mut held = Vec::new();
-    let mut at = std::process::id().wrapping_mul(7919) % 8_000;
+    // The clusters of one process start side by side: each looks from a place of its own.
+    static CLUSTERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nth = CLUSTERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut at = (std::process::id().wrapping_mul(7919) % 8_000 + nth * 500) % 8_000;
     while held.len() < n {
         at = (at + 1) % 8_000;
         let port = u16::try_from(11_000 + at).unwrap();

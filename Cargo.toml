@@ -1,9 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "bins/*", "xtask"]
+# The Rust driver is a workspace of its own (PD-180); `rustegon-bench` uses it by path (PD-818).
+exclude = ["drivers/rust"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"

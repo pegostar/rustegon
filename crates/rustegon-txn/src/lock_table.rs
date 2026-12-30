@@ -81,6 +81,16 @@ impl QueueSlot<'_> {
             .is_some_and(|t| *t == self.txn)
     }
 
+    /// The waiters ahead of this one.
+    #[must_use]
+    pub fn ahead(&self) -> usize {
+        self.table
+            .queues()
+            .get(&self.key)
+            .and_then(|q| q.iter().position(|t| *t == self.txn))
+            .unwrap_or(0)
+    }
+
     /// Blocks up to `slice` unless this waiter is at the head (woken when anyone leaves).
     pub fn wait_turn(&self, slice: Duration) {
         let queues = self.table.queues();

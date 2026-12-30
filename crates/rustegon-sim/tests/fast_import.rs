@@ -44,9 +44,10 @@ use rustegon_catalog::{
 };
 use rustegon_common::{Error, ErrorCode};
 use rustegon_doc::{Document, Value, rdoc};
+use rustegon_engine::embedded::FenceOptions;
 use rustegon_engine::embedded::{
-    DumpedCounter, EmbeddedDb, FastImportOptions, FenceOptions, ImportOptions, ImportTarget,
-    PinnedSnapshot, ScanOptions,
+    DumpedCounter, EmbeddedDb, FastImportOptions, ImportOptions, ImportTarget, PinnedSnapshot,
+    ScanOptions,
 };
 use rustegon_mvcc::{MvccReader, Replica, Timestamp, read::ReadOptions};
 use rustegon_sim::{

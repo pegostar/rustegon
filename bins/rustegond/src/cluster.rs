@@ -78,13 +78,11 @@ use rustegon_raft::{
     group::{Change, Membership},
 };
 use rustegon_security::authn::bootstrap::is_bootstrapped;
-use rustegon_server::{
-    grpc::{ForwardRoute, ForwardedServer},
-    metrics::{ClockOffsets, PeerClock, ServerMetrics},
-    security::{EngineTxn, Security},
-    services::admin::{
-        ClusterControl, ClusterMember, ClusterMembers, ClusterRange, ClusterRanges, MemberRole,
-    },
+use rustegon_server::grpc::{ForwardRoute, ForwardedServer, Place};
+use rustegon_server::metrics::{ClockOffsets, PeerClock, ServerMetrics};
+use rustegon_server::security::{EngineTxn, Security};
+use rustegon_server::services::admin::{
+    ClusterControl, ClusterMember, ClusterMembers, ClusterRange, ClusterRanges, MemberRole,
 };
 use rustegon_sim_api::{Clock, Connection, FileSystem, Network, Rng, TokioNetwork};
 use rustegon_storage::DiskSpace;
@@ -1151,9 +1149,8 @@ pub const ROUTING_KEY: &[u8] = &[0x02];
 /// PD-480, PD-522; distributed-architecture.md §3): the range from the range cache over this
 /// node's meta1 entries, its leaseholder from the lease this node's replica applied
 /// (`RaftStore::leaseholder`) and the Raft leader it knows (the leader when they differ, see
-/// `target`), else the last `leader` hint a refusal gave.
-/// `None` while this node serves the range, or when no other node is known (the call is then
-/// served here and answers RGN-3001 if the lease is still missing).
+/// `place`), else the last `leader` hint a refusal gave. While this node leads the range without
+/// a lease in force, or knows of no other node, the place is unsettled: the call waits (PD-828).
 ///
 /// **Invalidation** ([`ForwardRoute::refused`]): `RGN-3003` (`RangeKeyMismatch`) from the target
 /// drops the cached descriptor, so the next call reads meta1 again; `RGN-3001` replaces the hint
@@ -1192,28 +1189,35 @@ impl RangeRoute {
 }
 
 impl ForwardRoute for RangeRoute {
-    fn target(&self) -> Option<u64> {
+    fn place(&self) -> Place {
         // Several ranges (split at runtime, PD-570): every call runs where it arrives, its
         // coordinator routing each key to its range's leaseholder (PD-555).
         if self.store.descriptors().len() > 1 {
-            return None;
+            return Place::Here;
         }
-        let range = self.range()?;
+        let Some(range) = self.range() else {
+            return Place::Here;
+        };
         if self.store.serves(range) {
-            return None;
+            return Place::Here;
+        }
+        let leader = self.store.leader(range);
+        // Only the leader acquires the lease, so the holder this replica still knows (a dead
+        // node, until its lease runs out) is not the one to ask.
+        if leader == Some(self.node_id) {
+            return Place::Unsettled;
         }
         let hint = (*self.hint()).filter(|(r, _)| *r == range).map(|(_, n)| n);
         let holder = self.store.leaseholder(range).filter(|n| *n != self.node_id);
-        let leader = self.store.leader(range).filter(|n| *n != self.node_id);
         // The lease follows the leadership (a transfer moves both, and only a leader acquires
         // a lease), and this replica learns of a new leader by heartbeats before it applies the
         // lease entry that leader commits. So when the two differ the leader is the fresher
         // guess: it serves already or will once its lease entry applies. The lease decides
         // when no leader is known (an election in progress) and the refusal hint comes last.
-        match (holder, leader) {
-            (Some(h), Some(l)) if h != l => Some(l),
-            (h, l) => h.or(l).or(hint.filter(|n| *n != self.node_id)),
-        }
+        leader
+            .or(holder)
+            .or(hint.filter(|n| *n != self.node_id))
+            .map_or(Place::Unsettled, Place::Node)
     }
 
     fn connect(&self, node: u64) -> std::io::Result<Box<dyn Connection>> {

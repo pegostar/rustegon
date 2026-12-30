@@ -8,7 +8,7 @@
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::{Parser, Subcommand};
-use rustegon_bench::{import, manifest::Manifest, storage};
+use rustegon_bench::{cpu, import, manifest::Manifest, server, storage};
 use rustegon_sim_api::{Clock, FileSystem, OpenMode, OsRng, Rng, StdFileSystem, SystemClock};
 
 #[derive(Parser)]
@@ -22,8 +22,14 @@ struct Cli {
 enum Command {
     /// Storage engine microbenchmarks (BM-STO-*).
     Storage(Args),
+    /// Single-core benchmarks without a store (BM-DOC-01, BM-PLAN-01); `--dir` is not used.
+    Cpu(Args),
     /// Bulk import fast path (BM-BLK-02, NFR-PERF-009).
     Import(Args),
+    /// A workload through the Rust driver against running nodes (performance-benchmarks.md
+    /// §2a). `--dir` is not used; the connection string is read from `RUSTEGON_BENCH_URI`, so
+    /// that its password is in no command line.
+    Server(Args),
 }
 
 #[derive(clap::Args)]
@@ -87,6 +93,13 @@ fn run(cli: Cli) -> Result<PathBuf, String> {
             let result = serde_json::to_value(result).map_err(|e| e.to_string())?;
             (args, workload.id, result)
         }
+        Command::Cpu(args) => {
+            let text = read_to_string(fs.as_ref(), &args.workload)?;
+            let workload: cpu::Workload = toml::from_str(&text).map_err(|e| e.to_string())?;
+            let result = cpu::run(&clock, &workload)?;
+            let result = serde_json::to_value(result).map_err(|e| e.to_string())?;
+            (args, workload.id, result)
+        }
         Command::Import(args) => {
             let text = read_to_string(fs.as_ref(), &args.workload)?;
             let workload: import::Workload = toml::from_str(&text).map_err(|e| e.to_string())?;
@@ -96,6 +109,28 @@ fn run(cli: Cli) -> Result<PathBuf, String> {
                 .map_err(|e| e.to_string())?;
             let result = serde_json::to_value(result).map_err(|e| e.to_string())?;
             (args, workload.id, result)
+        }
+        Command::Server(args) => {
+            let text = read_to_string(fs.as_ref(), &args.workload)?;
+            let workload: server::Workload = toml::from_str(&text).map_err(|e| e.to_string())?;
+            let uri = std::env::var("RUSTEGON_BENCH_URI")
+                .map_err(|_| "RUSTEGON_BENCH_URI is not set".to_owned())?;
+            let shared_clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+            // A collection per run: results of two runs never mix.
+            let stamp = clock
+                .wall()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let collection = format!("{}_{stamp}", workload.id.to_lowercase().replace('-', "_"));
+            let id = workload.id.clone();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let run = runtime.spawn(server::run(shared_clock, uri, collection, workload));
+            let result = runtime.block_on(run).map_err(|e| e.to_string())??;
+            let result = serde_json::to_value(result).map_err(|e| e.to_string())?;
+            (args, id, result)
         }
     };
     let Args {

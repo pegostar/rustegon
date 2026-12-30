@@ -46,6 +46,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use rustegon_common::{Error, ErrorCode};
 use rustegon_proto::v1::{
     admin_service_server::AdminServiceServer, auth_service_server::AuthServiceServer,
     backup_service_server::BackupServiceServer,
@@ -62,7 +63,7 @@ use super::{
     AdminGrpc, AuthGrpc, BackupGrpc, ChangeStreamGrpc, DocumentGrpc, ImportGrpc, QueryGrpc,
     SchemaGrpc, SessionGrpc, TransactionGrpc,
     data::DataGrpc,
-    forward::{FORWARDED_CONNECTION, Forwarder, MAX_FORWARDED_STREAMS, decode_connection},
+    forward::{FORWARDED_CONNECTION, Forwarder, MAX_FORWARDED_STREAMS, Place, decode_connection},
     gate, local_read,
     metadata::{CAUSALITY_TOKEN, NODE_ID, ResponseTrailers, SERVER_TIME},
 };
@@ -377,7 +378,7 @@ where
         let clock = Arc::clone(&self.clock);
         let forwarded = self.forwarded;
         // One body type for both ways a call goes (the forwarder reads some first, PD-767).
-        let mut request = request.map(local_read::boxed);
+        let request = request.map(local_read::boxed);
         Box::pin(async move {
             let path = request.uri().path().to_owned();
             let timer = services.metrics().start(Route::grpc(&path), &clock);
@@ -386,30 +387,27 @@ where
             // internal range requests.
             if forwarded && path == super::range_rpc::RANGE_RPC_PATH {
                 let response = super::range_rpc::serve(&services, request).await;
-                return Ok(with_trailers(response, node_id, clock.as_ref(), timer));
+                return Ok(with_trailers(
+                    response,
+                    node_id,
+                    clock.as_ref(),
+                    timer,
+                    forwarded,
+                ));
             }
-            // At most one hop (module docs of `forward`).
-            if !forwarded
-                && Forwarder::applies(&path)
-                && let Some(forwarder) = services.forwarder()
-                && let Some(node) = forwarder.target().await
-            {
-                let (read, here) =
-                    match local_read::stays_here(request, &path, services.data()).await {
-                        Ok(peeked) => peeked,
-                        Err(status) => {
-                            let response = status.into_http();
-                            return Ok(with_trailers(response, node_id, clock.as_ref(), timer));
-                        }
-                    };
-                request = read;
-                if !here {
-                    let response = forwarder
-                        .forward(node, request, conn.as_ref(), services.deps())
-                        .await;
-                    return Ok(with_trailers(response, node_id, clock.as_ref(), timer));
-                }
-            }
+            let mut request =
+                match elsewhere(&services, request, &path, conn.as_ref(), forwarded).await {
+                    Ok(request) => request,
+                    Err(response) => {
+                        return Ok(with_trailers(
+                            response,
+                            node_id,
+                            clock.as_ref(),
+                            timer,
+                            forwarded,
+                        ));
+                    }
+                };
             let started = clock.monotonic();
             let admitted = gate::admit(&services, &path, request.headers(), conn.as_ref()).await;
             let admit_took = clock.monotonic().saturating_sub(started);
@@ -438,8 +436,48 @@ where
                 let total = clock.monotonic().saturating_sub(started);
                 log_slow(&path, &trace_id, &user, admit_took, total);
             }
-            Ok(with_trailers(response, node_id, clock.as_ref(), timer))
+            Ok(with_trailers(
+                response,
+                node_id,
+                clock.as_ref(),
+                timer,
+                forwarded,
+            ))
         })
+    }
+}
+
+/// Runs a data-plane call on the node that serves it ([`super::forward`]): `Err` is the answer
+/// of that node, `Ok` the request to serve here, after the wait for a serving node (PD-828).
+#[allow(clippy::result_large_err)] // the response the caller returns as it is
+async fn elsewhere(
+    services: &Services,
+    request: http::Request<local_read::BoxedBody>,
+    path: &str,
+    conn: Option<&ConnectionInfo>,
+    forwarded: bool,
+) -> Result<http::Request<local_read::BoxedBody>, http::Response<tonic::body::Body>> {
+    let Some(gateway) = services.forwarder().filter(|_| Forwarder::applies(path)) else {
+        return Ok(request);
+    };
+    let place = gateway.place().await;
+    if place == Place::Here {
+        return Ok(request);
+    }
+    let (request, here) = local_read::stays_here(request, path, services.data())
+        .await
+        .map_err(tonic::Status::into_http)?;
+    if here {
+        return Ok(request);
+    }
+    let deps = services.deps();
+    match gateway
+        .settle(place, forwarded, request.headers(), deps)
+        .await
+    {
+        // At most one hop (module docs of `forward`).
+        Place::Node(node) if !forwarded => Err(gateway.forward(node, request, conn, deps).await),
+        _ => Ok(request),
     }
 }
 
@@ -475,6 +513,7 @@ fn with_trailers(
     node_id: HeaderValue,
     clock: &dyn Clock,
     timer: InFlight,
+    forwarded: bool,
 ) -> http::Response<TrailerBody> {
     let (mut parts, inner) = response.into_parts();
     let mut extra = HeaderMap::new();
@@ -489,6 +528,9 @@ fn with_trailers(
         extra.insert(CAUSALITY_TOKEN, token);
     }
     let (extra, timer) = if parts.headers.contains_key("grpc-status") {
+        if !forwarded {
+            hide_internal_code(&mut parts.headers);
+        }
         timer.finish(grpc_outcome(&parts.headers));
         parts.headers.extend(extra);
         (None, None)
@@ -501,8 +543,39 @@ fn with_trailers(
             inner,
             extra,
             timer,
+            forwarded,
         },
     )
+}
+
+/// The client edge of protocol.md §7 (DEC-076): a node-internal code in the gRPC status of
+/// `headers` becomes `RGN-3002 not_run`. Here and not where the status is made, because the
+/// same handlers answer a gateway over a tunnel, which needs the original code
+/// (`ForwardRoute::refused`), and because this also covers the answers a gateway relays.
+fn hide_internal_code(headers: &mut HeaderMap) {
+    if headers.get("grpc-status").is_none_or(|v| v == "0") {
+        return;
+    }
+    let Some(status) = tonic::Status::from_header_map(headers) else {
+        return;
+    };
+    let Some(mut detail) = rustegon_proto::status::error_detail_of(&status) else {
+        return;
+    };
+    let Some(code) = rustegon_proto::status::hide_internal(&mut detail) else {
+        return;
+    };
+    tracing::warn!(
+        %code,
+        trace = detail.trace_id,
+        error = status.message(),
+        "internal error code answered to a client as RGN-3002"
+    );
+    let shown = Error::new(ErrorCode::Unavailable, status.message());
+    let status = rustegon_proto::status::to_status_with_detail(&shown, &detail);
+    if let Err(e) = status.add_header(headers) {
+        tracing::error!(error = %e, "the replaced status does not fit the response headers");
+    }
 }
 
 /// The outcome label of a gRPC status in `headers` (trailers, or the headers of a
@@ -531,6 +604,8 @@ pub struct TrailerBody {
     /// Finished with the status in the trailers; dropped unfinished (client reset) it counts
     /// the request as cancelled.
     timer: Option<InFlight>,
+    /// Answers a gateway over a tunnel, which reads node-internal codes; a client must not.
+    forwarded: bool,
 }
 
 impl Body for TrailerBody {
@@ -545,6 +620,9 @@ impl Body for TrailerBody {
         match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
             Some(Ok(mut frame)) => {
                 if let Some(trailers) = frame.trailers_mut() {
+                    if !this.forwarded {
+                        hide_internal_code(trailers);
+                    }
                     if let Some(timer) = this.timer.take() {
                         timer.finish(grpc_outcome(trailers));
                     }
@@ -576,5 +654,73 @@ impl Body for TrailerBody {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grpc::metadata::status_of;
+
+    /// A refusal between nodes, in the headers or trailers of a gRPC answer.
+    fn refusal() -> HeaderMap {
+        let e = Error::new(ErrorCode::NotLeaseholder, "moved").with_detail("leader", "3");
+        let mut headers = HeaderMap::new();
+        status_of(&e, "t").add_header(&mut headers).unwrap();
+        headers
+    }
+
+    fn detail(headers: &HeaderMap) -> rustegon_proto::v1::ErrorDetail {
+        let status = tonic::Status::from_header_map(headers).unwrap();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "moved");
+        rustegon_proto::status::error_detail_of(&status).unwrap()
+    }
+
+    /// PD-823 (DEC-076): a client gets `RGN-3002 not_run` for a node-internal code, with the
+    /// leader hint, the retry flag and the trace id kept; other codes and `OK` do not change.
+    #[test]
+    fn pd_823_client_edge_hides_internal_codes() {
+        let mut headers = refusal();
+        assert_eq!(detail(&headers).code, 3001);
+        hide_internal_code(&mut headers);
+        let d = detail(&headers);
+        assert_eq!((d.code, d.name.as_str()), (3002, "Unavailable"));
+        assert!(d.retryable);
+        assert_eq!(d.trace_id, "t");
+        assert_eq!(d.details["reason"], "not_run");
+        assert_eq!(d.details["leader"], "3");
+
+        let mut lost = HeaderMap::new();
+        let e = Error::new(ErrorCode::Unavailable, "lost").with_detail("reason", "forward_lost");
+        status_of(&e, "t").add_header(&mut lost).unwrap();
+        let mut ok = HeaderMap::new();
+        tonic::Status::ok("").add_header(&mut ok).unwrap();
+        for unchanged in [lost, ok] {
+            let mut headers = unchanged.clone();
+            hide_internal_code(&mut headers);
+            assert_eq!(headers, unchanged);
+        }
+    }
+
+    /// PD-823: the trailers of a stream are hidden from a client and kept for a gateway, which
+    /// corrects its route with them (PD-522).
+    #[tokio::test]
+    async fn pd_823_stream_trailers_keep_internal_codes_only_on_a_tunnel() {
+        use http_body_util::BodyExt as _;
+
+        for (forwarded, code) in [(false, 3002), (true, 3001)] {
+            let frames = [Ok::<_, tonic::Status>(Frame::<Bytes>::trailers(refusal()))];
+            let body = TrailerBody {
+                inner: tonic::body::Body::new(http_body_util::StreamBody::new(
+                    futures_util::stream::iter(frames),
+                )),
+                extra: None,
+                timer: None,
+                forwarded,
+            };
+            let trailers = body.collect().await.unwrap().trailers().cloned().unwrap();
+            assert_eq!(detail(&trailers).code, code);
+        }
     }
 }

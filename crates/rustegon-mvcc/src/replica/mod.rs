@@ -173,6 +173,15 @@ pub struct ProposerView {
     pub end: Vec<u8>,
 }
 
+/// A closed timestamp proposed and not awaited yet ([`Replica::queue_closed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedClosed {
+    /// Index of its log entry.
+    pub index: u64,
+    /// Term it was proposed in.
+    pub term: u64,
+}
+
 /// A range's replica as seen by the transaction layer (module docs).
 ///
 /// Concurrency: implementations are `Sync`; proposals are serialised internally in log order.
@@ -301,6 +310,16 @@ pub trait Replica: Send + Sync {
         None
     }
 
+    /// Waits, at most until `deadline` (as for [`Replica::propose`]), until no command whose
+    /// proposer gave up at its own deadline may still be applied here (PD-830). Called under the
+    /// range's latch before anything is evaluated: such a command was evaluated before, at lower
+    /// timestamps, and applied after this evaluation it would change what was read. `false`: still
+    /// undecided at the deadline. The default suits a replica whose proposals never end undecided.
+    fn await_decided(&self, deadline: Option<Duration>) -> bool {
+        let _ = deadline;
+        true
+    }
+
     /// The applied state of the last applied command (in memory, equal to the persisted one).
     fn applied_state(&self) -> RangeAppliedState;
 
@@ -386,13 +405,13 @@ pub trait Replica: Send + Sync {
         Err(no_meta(self.range_id()))
     }
 
-    /// Publishes `closed` as the range's closed timestamp for the other replicas
-    /// (replication.md §5) and waits, at most until `deadline`, until this replica applied it.
-    /// `closed` must be a timestamp at or below which the range's only proposer can commit
-    /// nothing any more, taken after its last [`Replica::fence`]
-    /// (`TxnCoordinator::resolved_timestamp`). Returns the closed timestamp this replica has
-    /// applied then: `closed`, or a later one published before. The default (one voter, nobody
-    /// to tell) publishes nothing and returns `None`.
+    /// Proposes `closed` as the range's closed timestamp for the other replicas (replication.md
+    /// §5), without waiting for anything: the entry may leave with the next log write of the
+    /// replica's store, so that the ranges of a node publish with one (PD-824 (b)).
+    /// [`Replica::await_closed`] sees to it. `closed` must be a timestamp at or below which the
+    /// range's only proposer can commit nothing any more, taken after its last
+    /// [`Replica::fence`]. `None`: nothing to publish, a timestamp at or above it was published
+    /// before. The default (one voter, nobody to tell) publishes nothing.
     ///
     /// # Errors
     /// [`ReplicaError::NotLeader`] on a replica that does not hold a lease it may publish
@@ -402,14 +421,27 @@ pub trait Replica: Send + Sync {
     /// computed under: nothing is published once the range split or merged since, or while a
     /// split or merge is in flight (a bound computed over the old span would be applied to the
     /// new one, PD-580).
-    fn publish_closed(
+    fn queue_closed(
         &self,
         closed: Timestamp,
         generation: u64,
-        deadline: Option<Duration>,
-    ) -> std::result::Result<Option<Timestamp>, ReplicaError> {
-        let _ = (closed, generation, deadline);
+    ) -> std::result::Result<Option<QueuedClosed>, ReplicaError> {
+        let _ = (closed, generation);
         Ok(None)
+    }
+
+    /// Waits, at most until `deadline`, until this replica applied `queued`;
+    /// [`Replica::applied_closed`] then tells its closed timestamp.
+    ///
+    /// # Errors
+    /// The errors of [`Replica::propose`] after the append.
+    fn await_closed(
+        &self,
+        queued: QueuedClosed,
+        deadline: Option<Duration>,
+    ) -> std::result::Result<(), ReplicaError> {
+        let _ = (queued, deadline);
+        Ok(())
     }
 
     /// The term, descriptor generation and span this replica proposes under now, `None` when

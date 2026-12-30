@@ -9,11 +9,12 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use common::{int, key, manual, manual_split, split_coordinator};
 use rustegon_mvcc::Replica as _;
-use rustegon_txn::{TxnConfig, TxnOptions};
+use rustegon_sim_api::fault::{self, FaultAction, FaultHook};
+use rustegon_txn::{TxnConfig, TxnError, TxnOptions};
 
 #[test]
 fn tc_cdc_004_resolved_stays_below_open_intents_and_later_commits_land_above() {
@@ -145,4 +146,139 @@ fn pd_692_publisher_pushes_the_owner_of_an_expired_orphan_intent() {
     clock.advance(Duration::from_millis(5));
     let t = co.hlc().now();
     assert_eq!(range.closed_bound(t).unwrap().0, t);
+}
+
+/// Fails the first step of a rollback's cleanup (this thread only).
+struct CleanupFails;
+
+impl FaultHook for CleanupFails {
+    fn hit(&self, point: &'static str, _node: u64) -> FaultAction {
+        if point == "txn.rollback.before_range" {
+            FaultAction::Crash
+        } else {
+            FaultAction::Continue
+        }
+    }
+}
+
+/// PD-825: a transaction aborted on a node that lives on, whose cleanup failed (a write past its
+/// deadline on a busy range), stays registered as aborted. Nobody finishes it any more, so the
+/// publisher and the record GC must: skipped as "alive", its intent held every change stream
+/// until something happened to read the key.
+#[test]
+fn pd_825_an_aborted_transaction_whose_cleanup_failed_does_not_hold_the_bound() {
+    let (co, clock, a, _b) = manual_split(TxnConfig::default());
+    let range = co.router().ranges()[0].local().cloned().unwrap();
+    let intent = |k| a.reader().get_intent(&key(k)).unwrap();
+    let abort_without_cleanup = |k| {
+        let mut txn = co.begin(TxnOptions::default());
+        txn.put(&key(k), int(9)).unwrap();
+        let guard = fault::install(Rc::new(CleanupFails));
+        let _ = txn.rollback();
+        drop(guard);
+        assert!(intent(k).is_some(), "the cleanup did not fail");
+    };
+    abort_without_cleanup(1);
+    clock.advance(TxnConfig::default().liveness_timeout + Duration::from_secs(1));
+    for (id, published) in co.publish_closed_timestamps(Duration::ZERO, &|_| true) {
+        published.unwrap_or_else(|e| panic!("range {id}: {e}"));
+    }
+    assert!(intent(1).is_none(), "the aborted intent holds the bound");
+    clock.advance(Duration::from_millis(5));
+    let t = co.hlc().now();
+    assert_eq!(range.closed_bound(t).unwrap().0, t);
+
+    // The record GC finishes such a transaction too: its record goes with its intent.
+    abort_without_cleanup(2);
+    clock.advance(Duration::from_secs(3600));
+    co.collect_txn_records(Duration::ZERO).unwrap();
+    assert!(intent(2).is_none());
+    let stats = co.collect_txn_records(Duration::ZERO).unwrap();
+    assert_eq!(stats.records_seen, 0, "{stats:?}");
+}
+
+/// The coordinator stops, without the node dying, at a point of a parallel commit.
+struct CommitFails(&'static str);
+
+impl FaultHook for CommitFails {
+    fn hit(&self, point: &'static str, _node: u64) -> FaultAction {
+        if point == self.0 {
+            FaultAction::Crash
+        } else {
+            FaultAction::Continue
+        }
+    }
+}
+
+/// PD-825 (2), (3): a commit of unknown outcome on a node that lives on is settled by the
+/// closed-timestamp publisher once its record expired, with the outcome the log says: aborted
+/// if it was never staged, committed if it was. Until then nobody touches its intents. Before,
+/// they held every change stream, and a fence (backup, PITR) failed, until the node restarted.
+#[test]
+fn pd_825_a_commit_of_unknown_outcome_is_settled_by_what_the_log_says() {
+    for (point, committed) in [
+        ("txn.pc.before_staging", false),
+        ("txn.pc.after_staging", true),
+    ] {
+        let (co, clock, a, b) = manual_split(TxnConfig::default());
+        let (low, high) = (key(1), [common::split_key(), key(1)].concat());
+        let intents = || {
+            let of = |r: &rustegon_cluster::LocalReplica, k: &[u8]| {
+                usize::from(r.reader().get_intent(k).unwrap().is_some())
+            };
+            of(&a, &low) + of(&b, &high)
+        };
+        let publish = || {
+            for (id, published) in co.publish_closed_timestamps(Duration::ZERO, &|_| true) {
+                published.unwrap_or_else(|e| panic!("range {id}: {e}"));
+            }
+        };
+        let mut txn = co.begin(TxnOptions::default());
+        txn.put(&low, int(7)).unwrap();
+        txn.put(&high, int(7)).unwrap();
+        let guard = fault::install(Rc::new(CommitFails(point)));
+        let outcome = txn.commit();
+        drop(guard);
+        assert!(
+            matches!(outcome, Err(TxnError::CommitOutcomeUnknown(_))),
+            "{point}: {outcome:?}"
+        );
+        drop(txn);
+        publish();
+        publish();
+        assert_eq!(intents(), 2, "{point}: touched while the record is fresh");
+
+        clock.advance(TxnConfig::default().liveness_timeout + Duration::from_secs(1));
+        // One round settles the transaction, the next pushes what it left.
+        publish();
+        publish();
+        assert_eq!(intents(), 0, "{point}: the intents hold the bound");
+        clock.advance(Duration::from_millis(5));
+        let t = co.hlc().now();
+        for range in co.router().ranges() {
+            assert_eq!(range.local().unwrap().closed_bound(t).unwrap().0, t);
+        }
+        co.close_timestamp(Duration::ZERO, &|| false).unwrap();
+        let mut read = co.begin(TxnOptions::default());
+        for k in [&low, &high] {
+            assert_eq!(read.get(k).unwrap().is_some(), committed, "{point}");
+        }
+    }
+}
+
+/// PD-825 (3): a transaction whose cleanup failed leaves the registry too, through the record GC
+/// (a single node publishes no closed timestamps).
+#[test]
+fn pd_825_a_failed_cleanup_leaves_the_registry() {
+    let (co, clock, _a, _b) = manual_split(TxnConfig::default());
+    let mut txn = co.begin(TxnOptions::default());
+    txn.put(&key(1), int(9)).unwrap();
+    let guard = fault::install(Rc::new(CleanupFails));
+    let _ = txn.rollback();
+    drop(guard);
+    drop(txn);
+    assert_eq!(co.live_transactions(), 1);
+    clock.advance(TxnConfig::default().liveness_timeout + Duration::from_secs(1));
+    co.collect_txn_records(Duration::ZERO).unwrap();
+    assert_eq!(co.live_transactions(), 0);
 }

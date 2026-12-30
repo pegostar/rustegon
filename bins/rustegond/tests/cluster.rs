@@ -1757,7 +1757,7 @@ async fn range_lease(cluster: &Cluster, node: &Daemon, token: &str) -> (Option<u
 
 /// TC-MM-008 (FR-MM-002, PD-521, PD-523), the lease transfer API on three `rustegond`
 /// processes: every node lists the range with the same leaseholder; a transfer asked on a node
-/// that does not hold the lease is refused with RGN-3001 naming the holder, one to a node that
+/// that does not hold the lease is refused with RGN-3002 `not_run` naming the holder, one to a node that
 /// is not a voter with RGN-1001; asked on the holder it moves the lease (sequence + 1) and the
 /// leadership to the target, which every node then names. The gRPC forwarding follows the
 /// lease (PD-522): a client of the *old* holder writes and reads linearizably through it. The
@@ -1799,7 +1799,8 @@ fn tc_mm_008_lease_transfer_api_moves_the_lease_and_forwarding_follows_it() {
 
             let (status, refused) =
                 rest_json(&cluster, bystander.http, &token, "POST", path, Some(&body)).await;
-            assert_eq!(refused["error"]["code"], 3001, "{status} {refused}");
+            assert_eq!(refused["error"]["code"], 3002, "{status} {refused}");
+            assert_eq!(refused["error"]["details"]["reason"], "not_run");
             assert_eq!(
                 refused["error"]["details"]["leader"],
                 holder.to_string(),
@@ -1937,6 +1938,76 @@ fn fr_rep_004_failover_under_load_is_within_the_target() {
     assert!(
         read <= LIMIT,
         "first linearizable read {read:?} after the crash"
+    );
+    for node in nodes.into_iter().flatten() {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// PD-828 (FR-MM-001, FR-REP-004): writes sent to the survivors all through a failover, each
+/// with time to spare and never repeated, are not refused because nobody serves the range yet.
+/// Two refusals did that: of a gateway whose leaseholder is dead, and of the new leader while
+/// the dead node's lease runs out. Only a call that was already with the dead node may fail
+/// (`forward_lost`: it may have been applied, so nobody but the client can repeat it).
+#[test]
+fn pd_828_no_call_is_refused_while_a_failover_runs() {
+    let cluster = Cluster::new(&[]);
+    let mut nodes: Vec<Option<Daemon>> = NODES.iter().map(|&id| Some(cluster.start(id))).collect();
+    let refused = runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().flatten().collect();
+        let (first, channel, token) = leader(&cluster, &live).await;
+        let leader_id = live[first].id;
+        create_shop(&channel, &token).await;
+        insert(&channel, &token, 1).await;
+        leader_known(&cluster, &live, &token, leader_id).await;
+        let mut survivors = Vec::new();
+        for node in live.iter().filter(|n| n.id != leader_id) {
+            survivors.push(cluster.channel(node.grpc).await);
+        }
+        drop(live);
+        nodes[usize::try_from(leader_id - 1).unwrap()]
+            .take()
+            .unwrap()
+            .kill();
+        let killed = Instant::now();
+        let mut calls = tokio::task::JoinSet::new();
+        let mut id = 1;
+        while killed.elapsed() < Duration::from_secs(5) {
+            for survivor in &survivors {
+                id += 1;
+                let mut request = insert_request(id, &token);
+                request.set_timeout(Duration::from_secs(20));
+                let mut client = DocumentServiceClient::new(survivor.clone());
+                let sent = killed.elapsed();
+                calls.spawn(
+                    async move { (sent, client.insert(request).await.err(), killed.elapsed()) },
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut refused = Vec::new();
+        let mut slowest = Duration::ZERO;
+        while let Some(call) = calls.join_next().await {
+            let (sent, failed, ended) = call.unwrap();
+            slowest = slowest.max(ended.saturating_sub(sent));
+            let Some(status) = failed else {
+                continue;
+            };
+            let lost = error_detail_of(&status)
+                .is_some_and(|d| d.details.get("reason").is_some_and(|r| r == "forward_lost"));
+            if !lost {
+                refused.push((sent, status.message().to_owned()));
+            }
+        }
+        eprintln!("PD-828: the slowest of {id} calls took {slowest:?}");
+        refused.sort();
+        refused
+    });
+    assert!(
+        refused.is_empty(),
+        "{} calls refused during the failover: {refused:#?}",
+        refused.len()
     );
     for node in nodes.into_iter().flatten() {
         let id = node.id;
@@ -2529,7 +2600,7 @@ fn role_list(pairs: &[(u64, &str)]) -> Vec<(u64, String)> {
 /// FR-REP-001 / PD-380: node 1 initializes a cluster (`cluster.bootstrap = "init"`) and is its
 /// single voter; nodes 2 and 3 start waiting (`join`). Through the membership API on the leader
 /// they are added (learner, then voter once caught up) and listed; a follower answers the list
-/// but refuses changes (RGN-3001); the leader refuses to remove itself. Once the initializer
+/// but refuses changes (RGN-3002 `not_run`); the leader refuses to remove itself. Once the initializer
 /// dies the two joiners elect a leader holding the acknowledged writes, which removes node 1
 /// and keeps accepting writes with the two voters left.
 #[test]
@@ -2621,7 +2692,8 @@ fn fr_rep_001_cluster_init_join_list_and_remove_through_the_membership_api() {
             None,
         )
         .await;
-        assert_eq!(body["error"]["code"], 3001, "{status} {body}");
+        assert_eq!(body["error"]["code"], 3002, "{status} {body}");
+        assert_eq!(body["error"]["details"]["reason"], "not_run");
         // The leader does not remove itself.
         let (status, body) = rest_json(
             &cluster,
@@ -2773,11 +2845,8 @@ async fn transfer_lease(
         let (status, answer) =
             rest_json(cluster, holder.http, token, "POST", &path, Some(&body)).await;
         if status != 200 {
-            // 3002: the target is catching up; 3001: the lease moved meanwhile.
-            assert!(
-                matches!(answer["error"]["code"].as_u64(), Some(3001 | 3002)),
-                "{status} {answer}"
-            );
+            // The target is catching up, or the lease moved meanwhile.
+            assert_eq!(answer["error"]["code"], 3002, "{status} {answer}");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
@@ -3888,6 +3957,88 @@ fn tc_shd_001_load_split_under_a_write_load_keeps_every_write() {
             }
         }
     });
+    for node in nodes {
+        let id = node.id;
+        assert!(node.stop(), "node {id} stopped with an error");
+    }
+}
+
+/// PD-823 (FR-SHD-001): three `rustegond` that split by load; clients read ranges of a
+/// secondary index through every node while the store splits and its leases move. No answer
+/// may carry a node-internal code (`RGN-3001`, protocol.md §7, DEC-076): when the routing gives
+/// up after its bounded attempts the client gets a retryable `RGN-3002`.
+#[test]
+fn pd_823_no_internal_code_reaches_a_client_while_ranges_split_by_load() {
+    const DOCS: i64 = 400;
+    let cluster = Cluster::new(&[
+        "range.auto_split=true",
+        "range.split_qps=5",
+        "range.split_qps_secs=2",
+        "range.auto_merge=false",
+    ]);
+    let nodes: Vec<Daemon> = NODES.iter().map(|&id| cluster.start(id)).collect();
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        create_shop(&channel, &token).await;
+        execute_retrying(&channel, &token, "CREATE COLLECTION shop.items").await;
+        for from in (0..DOCS).step_by(50) {
+            let rows: Vec<String> = (from..from + 50)
+                .map(|i| format!("{{_id: {i}, n: {i}}}"))
+                .collect();
+            let insert = format!("INSERT INTO shop.items VALUES {}", rows.join(", "));
+            execute_retrying(&channel, &token, &insert).await;
+        }
+        execute_retrying(&channel, &token, "CREATE INDEX by_n ON shop.items (n)").await;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = tokio::task::JoinSet::new();
+        for (r, node) in nodes.iter().enumerate() {
+            let (channel, token) = (cluster.channel(node.grpc).await, token.clone());
+            let stop = Arc::clone(&stop);
+            readers.spawn(async move {
+                let mut from = i64::try_from(r).unwrap() * 100;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let query = format!("FROM shop.items WHERE n >= {from} AND n < {}", from + 20);
+                    if let Err(e) = execute(&channel, &token, &query).await {
+                        let internal = error_detail_of(&e)
+                            .and_then(|d| u16::try_from(d.code).ok())
+                            .and_then(rustegon_common::ErrorCode::from_code)
+                            .is_some_and(rustegon_common::ErrorCode::is_internal);
+                        assert!(!internal, "{query}: {e}");
+                        assert!(
+                            retryable(&e) || e.code() == tonic::Code::Unavailable,
+                            "{query}: {e}"
+                        );
+                    }
+                    from = (from + 20) % (DOCS - 20);
+                }
+            });
+        }
+        // Several splits, and some time after them for the leases to settle.
+        let start = Instant::now();
+        while leaseholders(&cluster, &nodes[0], &token).await.len() < 4 {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "the store did not split by load"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        while let Some(reader) = readers.join_next().await {
+            reader.unwrap();
+        }
+    });
+    let hidden: usize = NODES
+        .iter()
+        .map(|&id| {
+            node_log(&cluster, id)
+                .iter()
+                .filter(|l| l["msg"] == "internal error code answered to a client as RGN-3002")
+                .count()
+        })
+        .sum();
+    eprintln!("PD-823: {hidden} internal codes answered as RGN-3002");
     for node in nodes {
         let id = node.id;
         assert!(node.stop(), "node {id} stopped with an error");
@@ -5525,6 +5676,81 @@ fn tc_chaos_009_a_node_with_a_slow_log_hands_its_leases_over() {
     }
 }
 
+/// PD-829 (FR-REP-002, FR-REP-004): more calls than three `rustegond` with slow logs can serve,
+/// on a store of several ranges, so that every node is full of its clients' calls and of the
+/// other nodes'. All of them wait on blocking threads, where the Raft ticks and the liveness
+/// heartbeats run too: no healthy node may be taken for dead, and once the load ends the
+/// cluster serves.
+#[cfg(debug_assertions)]
+#[test]
+fn pd_829_an_overload_does_not_stop_the_raft_ticks_and_the_heartbeats() {
+    const CALLS_PER_NODE: i64 = 500;
+    let cluster = Cluster::new(&[]);
+    let nodes = start_with_slow_sync_switches(&cluster);
+    runtime().block_on(async {
+        let live: Vec<&Daemon> = nodes.iter().collect();
+        let (_, channel, token) = leader(&cluster, &live).await;
+        split_shop(&channel, &token, 5).await;
+        // Balancing spreads the leases: from then on every node needs the others.
+        let start = Instant::now();
+        loop {
+            let holders = leaseholders(&cluster, live[0], &token).await;
+            if NODES.iter().all(|&id| holders.contains(&Some(id))) {
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "leases not spread: {holders:?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        for id in NODES {
+            std::fs::write(slow_sync_switch(&cluster, id), "100").unwrap();
+        }
+        let mut calls = tokio::task::JoinSet::new();
+        for (node, first) in live.iter().zip((1000..).step_by(10_000)) {
+            // A connection takes 256 calls at a time at most: more of them fill a node.
+            for part in 0..5 {
+                let channel = cluster.channel(node.grpc).await;
+                for id in 0..CALLS_PER_NODE / 5 {
+                    let id = first + part * CALLS_PER_NODE + id;
+                    let mut client = DocumentServiceClient::new(channel.clone());
+                    let mut request = insert_request(id, &token);
+                    request.set_timeout(Duration::from_secs(30));
+                    calls.spawn(async move { client.insert(request).await.is_ok() });
+                }
+            }
+        }
+        let mut served = 0;
+        while let Some(ok) = calls.join_next().await {
+            served += u32::from(ok.unwrap());
+        }
+        eprintln!("PD-829: {served} calls served in the overload");
+        // Threads that wait in a circle serve next to nothing (0 to 11 in five runs of six, 125 to
+        // 143 without the circle); the false deaths below do not come in every run.
+        assert!(
+            served >= 40,
+            "only {served} calls served: the nodes wait for each other"
+        );
+        for id in NODES {
+            std::fs::remove_file(slow_sync_switch(&cluster, id)).unwrap();
+        }
+        assert!(insert_acknowledged(&channel, &token, 999).await);
+    });
+    let taken_for_dead: Vec<(u64, usize)> = NODES
+        .iter()
+        .map(|&id| {
+            let lost =
+                |l: &&serde_json::Value| l["msg"] == "liveness: this node's epoch was incremented";
+            (id, node_log(&cluster, id).iter().filter(lost).count())
+        })
+        .collect();
+    assert!(
+        taken_for_dead.iter().all(|(_, n)| *n == 0),
+        "nodes taken for dead (node, times): {taken_for_dead:?}"
+    );
+    for node in nodes {
+        assert!(node.stop(), "a node stopped with an error");
+    }
+}
+
 /// TC-CHAOS-009, ADR-055 point 3: with every log slow there is nobody better, so no lease
 /// moves and the cluster goes on.
 #[cfg(debug_assertions)]
@@ -6124,11 +6350,20 @@ fn tc_chaos_016_a_node_leaves_while_another_one_is_killed() {
             decommissioned,
         )
         .await;
-        for (range, voters) in data(&nodes).await {
-            assert!(
-                voters.len() == 3 && !voters.contains(&leaving),
-                "{range}: {voters:?}"
-            );
+        // A node that was away lists a replica it lost meanwhile until it collects it.
+        let start = Instant::now();
+        loop {
+            let ranges = data(&nodes).await;
+            let settled = |v: &Vec<u64>| v.len() == 3 && !v.contains(&leaving);
+            if ranges.iter().all(|(_, v)| settled(v)) {
+                eprintln!(
+                    "TC-CHAOS-016: every view settled after {:?}",
+                    start.elapsed()
+                );
+                break;
+            }
+            assert!(start.elapsed() < PATIENCE, "{leaving} left: {ranges:?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let (present, unknown) = writers.stop().await;
         eprintln!(
@@ -6800,7 +7035,7 @@ fn tc_shd_005_adding_and_removing_nodes_rebalances_without_unavailability() {
     // Node 1 initializes the cluster; 2..=4 join through the membership API (node 5 later).
     let mut nodes: Vec<Daemon> = vec![start(1, "init")];
     nodes.extend((2..=4).map(|id| start(id, "join")));
-    // On range 1's leader: each node of `https` in turn until one accepts (RGN-3001 elsewhere).
+    // On range 1's leader: each node of `https` in turn until one accepts (RGN-3002 elsewhere).
     let add = |https: Vec<SocketAddr>, token: String, id: u64| {
         let cluster = &cluster;
         async move {
@@ -7417,7 +7652,7 @@ async fn stream_status(channel: &Channel, token: &str, name: &str) -> pb::Stream
 
 /// DEC-050 (4), ADR-049 point 2, TC-MDC-006 (adoption): the stream job of a three-node target
 /// survives the kill (no shutdown) of the node running it, three times. Round 1 kills it once
-/// the bootstrap of 2 000 documents has applied its first pages, and checks the stream has no
+/// the bootstrap of 20 000 documents has applied its first pages, and checks the stream has no
 /// frontier yet (the kill landed inside the bootstrap). Rounds 2 and 3 kill it under a load of
 /// two-document transactions on the source, at a random point of its step loop (50 ms
 /// polls). Each time another node adopts the job after its lease (30 s) and the killed node
@@ -7428,7 +7663,8 @@ async fn stream_status(channel: &Channel, token: &str, name: &str) -> pb::Stream
 #[test]
 #[allow(clippy::too_many_lines)]
 fn tc_mdc_006_xdc_job_is_adopted_after_its_node_is_killed_during_steps() {
-    const DOCS: i64 = 2_000;
+    // Enough that the kill lands inside the bootstrap: a page is one command since ADR-056.
+    const DOCS: i64 = 20_000;
     const ROUNDS: usize = 3;
     const PAIRS_FROM: i64 = 1_000_000;
     let src = Cluster::with_nodes(1, &[]);
@@ -7483,7 +7719,7 @@ fn tc_mdc_006_xdc_job_is_adopted_after_its_node_is_killed_during_steps() {
         let mut seen = std::collections::BTreeMap::new();
         let mut runners = vec![await_xdc_runner(&dst, &ids(&targets), &mut seen).await];
         // Round 1: inside the bootstrap, once a first page is on the target.
-        let sample: Vec<i64> = (0..DOCS).step_by(250).collect();
+        let sample: Vec<i64> = (0..DOCS).step_by(2_500).collect();
         let started = Instant::now();
         'applied: loop {
             for &id in &sample {

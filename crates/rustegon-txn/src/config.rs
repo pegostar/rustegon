@@ -41,6 +41,11 @@ pub const DEFAULT_MAX_CLOCK_OFFSET: Duration = Duration::ZERO;
 /// `TxnStatus` answers for an ambiguous commit is "available for 24 h" (transactions.md §4).
 pub const DEFAULT_RECORD_RETENTION: Duration = Duration::from_hours(24);
 
+/// Transactions ahead in a key's queue that turn a waiter with locks away (PD-826). Measured on
+/// a skewed load (Zipf 0.99): without a limit 256 clients commit about a quarter of what 32 do,
+/// with 2 most of it; 1 a little more, for more aborts; more lets the collapse back in.
+pub const DEFAULT_MAX_WAITERS_AHEAD: usize = 2;
+
 /// Coordinator settings (transaction-management.md §9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxnConfig {
@@ -60,6 +65,9 @@ pub struct TxnConfig {
     pub ts_cache_capacity: usize,
     /// Wait-loop slice.
     pub wait_slice: Duration,
+    /// Transactions that may wait for a key before one that holds locks of its own; it is
+    /// aborted instead of queueing behind them (`txn/wait.rs` "Hot keys", PD-826).
+    pub max_waiters_ahead: usize,
     /// READ COMMITTED statement re-evaluations before `RGN-2008`.
     pub rc_statement_retries: u32,
     /// Node the coordinator runs on, as its fault points report it (`crate::FAULT_POINTS`;
@@ -88,6 +96,7 @@ impl Default for TxnConfig {
             max_refresh_spans_bytes: DEFAULT_MAX_REFRESH_SPANS_BYTES,
             ts_cache_capacity: DEFAULT_TS_CACHE_CAPACITY,
             wait_slice: DEFAULT_WAIT_SLICE,
+            max_waiters_ahead: DEFAULT_MAX_WAITERS_AHEAD,
             rc_statement_retries: DEFAULT_RC_STATEMENT_RETRIES,
             fault_node: 0,
             max_clock_offset: DEFAULT_MAX_CLOCK_OFFSET,

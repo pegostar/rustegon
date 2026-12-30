@@ -87,7 +87,7 @@ use rustegon_security::authn::{
 };
 use rustegon_server::{
     DEFAULT_MAX_IN_FLIGHT, Executor,
-    grpc::{ForwardedServer, GrpcServer, GrpcServerOptions},
+    grpc::{ForwardedServer, GrpcServer, GrpcServerOptions, MAX_FORWARDED_STREAMS},
     rest::{RestServer, RestServerOptions},
     security::{
         BootstrapOutcome, EngineTxn, INITIAL_ADMIN_PASSWORD_FILE, Security, SecurityConfig,
@@ -323,6 +323,16 @@ fn io_error(what: &Path, e: &io::Error) -> Error {
     Error::new(ErrorCode::Internal, format!("{}: {e}", what.display()))
 }
 
+/// The blocking threads of a node with `peers` peers: room for all the calls that may wait on them
+/// at once, those of its clients (the executor's permits) and those each peer sends it (the
+/// streams of a tunnel), and as many again as the clients' for the node's own work. The Raft ticks
+/// and the liveness heartbeats run there too: with every thread taken by calls that wait for other
+/// nodes, whose threads wait for this one, they stopped, and healthy nodes were taken for dead
+/// (PD-829). A thread is started only when it is needed; a node without peers has tokio's 512.
+fn blocking_threads(peers: usize) -> usize {
+    2 * DEFAULT_MAX_IN_FLIGHT + peers * MAX_FORWARDED_STREAMS as usize
+}
+
 /// Runs the node until a shutdown is requested (module docs).
 ///
 /// # Errors
@@ -348,9 +358,11 @@ pub fn run(mut config: Config, mut options: Options) -> Result<()> {
         control.serving.store(false, Ordering::SeqCst);
         // An online restore accepted before a stop or a crash finishes before the node serves.
         let restored = crate::restore::run_pending(&config, &sources)?;
+        let peers = config.section::<ClusterSettings>()?.peers.len();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("rustegond")
+            .max_blocking_threads(blocking_threads(peers))
             .build()
             .map_err(|e| {
                 Error::new(ErrorCode::Internal, "cannot start the runtime").with_source(e)

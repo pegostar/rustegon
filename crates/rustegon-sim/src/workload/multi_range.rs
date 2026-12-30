@@ -61,6 +61,9 @@
 //! reopened coordinator loses what was queued. After the final reads the run collects the
 //! transaction records and dead intents (`TxnCoordinator::collect_txn_records`) past the
 //! liveness timeout and checks that **no record and no intent is left** on any replica.
+//! Between steps the running coordinator now and then publishes closed timestamps, as `rustegond`
+//! does: past the liveness timeout that settles its own commits of unknown outcome (PD-825,
+//! counted in `MultiRangeStats::settled`), and the histories check that it settled them right.
 //!
 //! # Epoch leases (`epoch_leases`; ADR-045, PD-736, PD-740)
 //! The nodes run leases on their own reading of the workload's clock (offsets up to 16 ms,
@@ -174,6 +177,8 @@ const FIRST_SPLIT_RANGE_ID: u64 = 1000;
 const ADMIN_PUMPS: usize = 3000;
 /// Chance (per mille) that the deferred resolutions are drained after an acknowledged commit.
 const DRAIN_PER_MILLE: u64 = 500;
+/// Chance per step that the global coordinator publishes closed timestamps.
+const CLOSE_PER_MILLE: u64 = 200;
 
 /// Parameters of one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,6 +353,8 @@ pub struct MultiRangeStats {
     pub cross_range_committed: u64,
     /// Deferred intent resolutions drained (PD-640).
     pub deferred_resolved: u64,
+    /// Transactions left unfinished that a coordinator still running settled (PD-825).
+    pub settled: u64,
     /// Transaction records deleted by the final record GC (PD-641).
     pub records_collected: u64,
     /// Coordinators opened on a new leader of their range.
@@ -378,6 +385,7 @@ impl MultiRangeStats {
         self.info += other.info;
         self.cross_range_committed += other.cross_range_committed;
         self.deferred_resolved += other.deferred_resolved;
+        self.settled += other.settled;
         self.records_collected += other.records_collected;
         self.leader_changes += other.leader_changes;
         self.splits += other.splits;
@@ -479,6 +487,8 @@ struct Driver {
     admin: SimRng,
     /// Drains of the deferred resolutions.
     drain: SimRng,
+    /// Decides when closed timestamps are published; a stream of its own.
+    closer: SimRng,
     /// Id of the next range a split makes.
     next_range_id: u64,
     coords: BTreeMap<u64, Coord>,
@@ -574,11 +584,15 @@ impl Driver {
                 cluster.arm(point, 1 + faults.below(MAX_ARMED_HIT));
             }
         }
+        if config.faults && config.cross_range {
+            cluster.lose_outcomes(SimRng::new(mix(config.seed ^ 0x6c6f_7374)));
+        }
         let mut driver = Self {
             rng: SimRng::new(mix(config.seed)),
             faults,
             admin: SimRng::new(mix(config.seed ^ 0x7370_6c69)),
             drain: SimRng::new(mix(config.seed ^ 0x6472_6169)),
+            closer: SimRng::new(mix(config.seed ^ 0x636c_6f73)),
             next_range_id: FIRST_SPLIT_RANGE_ID,
             cluster,
             hlc: Arc::new(Hlc::new(clock.clone())),
@@ -1139,6 +1153,10 @@ impl Driver {
             .map(|s| ((s.range, s.n), self.data_key(s.range, s.n)))
             .collect();
         let mut txn = co.begin(TxnOptions::with_isolation(isolation));
+        // Buffered writes (ADR-056) against writes sent at once, in one history.
+        if self.next_value.is_multiple_of(2) {
+            txn.buffer_writes();
+        }
         let mut values = values.into_iter();
         // With splits and merges, now and then one while this transaction is open (between
         // its first and second operation): it then meets `RGN-3003` and is routed again.
@@ -1228,6 +1246,21 @@ impl Driver {
         Ok(())
     }
 
+    /// The closed-timestamp publisher of the global coordinator, if one runs (module docs).
+    /// Refusals are expected: no lease, a leader change, a fault.
+    fn publish_closed(&mut self) {
+        if !self.config.cross_range || !self.closer.chance(CLOSE_PER_MILLE) {
+            return;
+        }
+        let Some(co) = self.global.as_ref().map(|g| g.co.clone()) else {
+            return;
+        };
+        // No transaction runs between steps: what leaves the registry was left unfinished.
+        let before = co.live_transactions();
+        co.publish_closed_timestamps(LIVENESS, &|_| true);
+        self.stats.settled += before.saturating_sub(co.live_transactions()) as u64;
+    }
+
     fn step(&mut self) -> Result<(), String> {
         self.clock.begin_step();
         self.cluster.begin_step();
@@ -1259,6 +1292,7 @@ impl Driver {
         {
             return self.run_ddl();
         }
+        self.publish_closed();
         let range = 1 + self.rng.below(self.config.ranges);
         let plan = self.plan(range);
         self.run_txn(range, &plan)?;
@@ -1456,7 +1490,45 @@ pub fn check_history(config: &MultiRangeConfig, history: &[Txn]) -> Result<(), S
             }
         }
     }
-    check_no_lost_writes(config, history)
+    check_no_lost_writes(config, history)?;
+    check_whole(config, history)
+}
+
+/// The appends of a transaction of unknown outcome are in the final lists all or not at all:
+/// the anomaly checks cannot see one that is half there, since nothing orders an append that
+/// nobody read. Not at READ COMMITTED, where a later append may lose one (PD-825).
+fn check_whole(config: &MultiRangeConfig, history: &[Txn]) -> Result<(), String> {
+    if config.isolation == Isolation::ReadCommitted {
+        return Ok(());
+    }
+    let mut last_read: BTreeMap<u64, &Vec<Value>> = BTreeMap::new();
+    for txn in history.iter().filter(|t| t.outcome == Outcome::Ok) {
+        for op in &txn.ops {
+            if let Op::ReadList {
+                key,
+                value: Some(list),
+            } = op
+            {
+                last_read.insert(*key, list);
+            }
+        }
+    }
+    for txn in history.iter().filter(|t| t.outcome == Outcome::Info) {
+        let mut seen = txn.ops.iter().filter_map(|op| match op {
+            Op::Append { key, value } => {
+                Some(last_read.get(key).is_some_and(|l| l.contains(value)))
+            }
+            _ => None,
+        });
+        let first = seen.next();
+        if seen.any(|s| Some(s) != first) {
+            return Err(format!(
+                "transaction {} of unknown outcome is half applied: {:?}",
+                txn.id, txn.ops
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_no_lost_writes(config: &MultiRangeConfig, history: &[Txn]) -> Result<(), String> {
